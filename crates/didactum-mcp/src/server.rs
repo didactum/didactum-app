@@ -234,7 +234,7 @@ impl DidactumMcpServer {
                 return Ok(tool_error(
                     "INVALID_LOOK_ARGS",
                     format!(
-                        "Repair: `look` requires `sheet_id` (plus optional `mode`: summary|audit|filmstrip and optional `beat`). ({e})"
+                        "Repair: `look` requires `sheet_id` (plus optional `mode`: summary|audit|filmstrip|onion|diff and optional `beat`). ({e})"
                     ),
                 ));
             }

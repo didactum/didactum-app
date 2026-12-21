@@ -1147,3 +1147,342 @@ fn extract_stage_source_round_trips_literal_escapes_and_closing_tags_verbatim() 
     let extracted = page::extract_stage_source(&html).expect("extracted source");
     assert_eq!(extracted, tricky);
 }
+
+#[test]
+fn kinetic_form_compiles_schema_enforces_bounds_and_streams_safely() {
+    // Registry auto-discovery and kebab-case KitTag wire format.
+    assert!(registry().get("kinetic").is_some());
+    assert_eq!(serde_json::to_value(KitTag::DidactumKinetic).unwrap(), serde_json::json!("didactum-kinetic"));
+
+    let script = concat!(
+        "@kinetic\n",
+        "bg #080a14\n",
+        "view 640 360\n",
+        "bpm 120\n",
+        "grain on\n",
+        "slider twist 0..90 = 30 label:\"Twist\"\n",
+        "shape petal petal w:12 h:28 grad:#38bdf8->#a78bfa glow:6 blend:screen opacity:0.9\n",
+        "repeat bloom petal count:36 layout:spiral spacing:10 facing_out:true hue_from:180 hue_to:320 scale_step:0.98\n",
+        "bars sort [3, 1, 4, 1, 5] beats:1 hue_from:190 hue_to:300\n",
+        "steps sort [[3,1,4,1,5],[1,1,3,4,5]]\n",
+        "motion bloom spin beats:4 by:360 ease:in_out stagger:one_by_one trail:12 gap:0.03\n",
+        "react bloom on:slider:twist do:scale amount:1.25 sound:bell\n",
+        "react bloom on:audio:low do:pulse amount:0.4 sound:kick\n",
+        "react bloom on:key:space do:flash\n",
+        "say \"Watch the golden angle unfold.\"\n",
+    );
+
+    let mut whole = Session::new("k-whole");
+    whole.feed(script);
+    whole.finish();
+    assert!(whole.findings().is_empty(), "{:?}", whole.findings());
+
+    let embed = whole
+        .scene()
+        .iter()
+        .find_map(|(_, op)| match op {
+            Op::Embed { id, tag: KitTag::DidactumKinetic, json } => Some((id.clone(), json.clone())),
+            _ => None,
+        })
+        .expect("kinetic embed");
+    assert_eq!(embed.0, "kinetic.kinetic");
+    let j = &embed.1;
+    assert_eq!(j["version"], 1);
+    assert_eq!(j["view"], serde_json::json!([640.0, 360.0]));
+    assert_eq!(j["bg"], "#080a14");
+    assert_eq!(j["bpm"], 120.0);
+    assert_eq!(j["grain"], true);
+    assert_eq!(j["sliders"][0]["name"], "twist");
+    assert_eq!(j["sliders"][0]["value"], 30.0);
+    assert_eq!(j["shapes"][0]["gradFrom"], "#38bdf8");
+    assert_eq!(j["shapes"][0]["gradTo"], "#a78bfa");
+    assert_eq!(j["repeats"][0]["count"], 36);
+    assert_eq!(j["repeats"][0]["facingOut"], true);
+    assert_eq!(j["bars"][0]["values"], serde_json::json!([3.0, 1.0, 4.0, 1.0, 5.0]));
+    assert_eq!(j["bars"][0]["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(j["bars"][0]["every"], 0.5);
+    assert_eq!(j["motions"][0]["every"], 2.0);
+    assert_eq!(j["motions"][0]["oneByOne"], true);
+    assert_eq!(j["motions"][0]["trail"], 12);
+    assert_eq!(j["motions"][0]["trailGap"], 0.03);
+    assert_eq!(j["reacts"][0]["slider"], "twist");
+    assert_eq!(j["reacts"][0]["doKind"], "scale");
+    assert_eq!(j["reacts"][1]["band"], "low");
+    assert_eq!(j["reacts"][2]["key"], "space");
+    assert!(whole.scene().iter().any(|(f, op)| f.is_empty() && matches!(op, Op::Say { .. })));
+
+    // Streaming cut parity across every char boundary.
+    for cut in 1..script.len() {
+        if !script.is_char_boundary(cut) {
+            continue;
+        }
+        let mut split = Session::new("k-whole");
+        split.feed(&script[..cut]);
+        split.feed(&script[cut..]);
+        split.finish();
+        assert_eq!(split.scene(), whole.scene(), "kinetic cut at {cut}");
+    }
+
+    // Bounds enforcement: max 1200 primitives, max 400 trail ghosts, max 24 shapes/repeats, max 8 sliders.
+    let mut bounded_script = String::from("@kinetic\nshape d circle r:4\n");
+    for i in 0..10 {
+        bounded_script.push_str(&format!("slider s{i} 0..10 = {i}\n"));
+    }
+    for i in 0..26 {
+        bounded_script.push_str(&format!("shape sh{i} circle r:2\n"));
+    }
+    bounded_script.push_str("repeat r1 d count:900 layout:spiral\n");
+    bounded_script.push_str("bars b1 [1,2,3,4]\n");
+    bounded_script.push_str("motion d spin trail:300\n");
+    bounded_script.push_str("motion d pulse trail:200\n");
+    // Malformed partial lines + non-finite values must never panic.
+    bounded_script.push_str("bpm NaN\nview inf 200\nslider broken\nshape bad bogus\nrepeat\n");
+
+    let mut b = Session::new("k-bounds");
+    b.feed(&bounded_script);
+    b.finish();
+    let bj = b
+        .scene()
+        .iter()
+        .find_map(|(_, op)| match op {
+            Op::Embed { tag: KitTag::DidactumKinetic, json, .. } => Some(json.clone()),
+            _ => None,
+        })
+        .expect("bounded kinetic embed");
+    assert_eq!(bj["sliders"].as_array().unwrap().len(), 8);
+    assert!(bj["shapes"].as_array().unwrap().len() + bj["repeats"].as_array().unwrap().len() <= 24);
+    let total_trail: u64 = bj["motions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m.get("trail").and_then(|t| t.as_u64()))
+        .sum();
+    assert!(total_trail <= 400, "trail ghosts exceeded 400: {total_trail}");
+    assert!(b.findings().iter().any(|f| f.message.contains("Maximum 8 sliders")));
+    assert!(b.findings().iter().any(|f| f.message.contains("Maximum 24 shapes/repeats")));
+    assert!(b.findings().iter().any(|f| f.message.contains("400 ghosts")));
+
+    // Separate primitive cap test with room for repeats (staying under 24 shapes/repeats).
+    let mut prim = Session::new("k-prim");
+    prim.feed("@kinetic\nshape d circle r:4\nrepeat r1 d count:800 layout:ring\nrepeat r2 d count:700 layout:spiral\n");
+    prim.finish();
+    let pj = prim
+        .scene()
+        .iter()
+        .find_map(|(_, op)| match op {
+            Op::Embed { tag: KitTag::DidactumKinetic, json, .. } => Some(json.clone()),
+            _ => None,
+        })
+        .expect("prim kinetic embed");
+    let total_prims: u64 = pj["repeats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["count"].as_u64())
+        .sum();
+    assert_eq!(total_prims, 1200);
+    assert!(prim.findings().iter().any(|f| f.message.contains("1200 primitives")));
+}
+
+#[test]
+fn stack_form_compiles_slices_revolve_math_and_enforces_bounds() {
+    assert!(registry().get("stack").is_some());
+    assert_eq!(serde_json::to_value(KitTag::DidactumStack).unwrap(), serde_json::json!("didactum-stack"));
+
+    let script = concat!(
+        "@stack\n",
+        "view 420 320\n",
+        "bg #0b1118\n",
+        "angle 40\n",
+        "tilt 0.6\n",
+        "step 8\n",
+        "explode 0.25\n",
+        "depth_shade on\n",
+        "spin 15\n",
+        "slice base z:0 color:#1e293b opacity:0.9\n",
+        "rect w:120 h:80 color:#334155 stroke:#94a3b8 label:\"Base\"\n",
+        "circle x:0 y:0 r:30 color:#38bdf8\n",
+        "ring r:50 inner:28 color:#22d3ee\n",
+        "ellipse rx:40 ry:22 color:#a78bfa\n",
+        "polygon pts:0,0;50,0;25,40 color:#f472b6\n",
+        "dot x:10 y:-12 r:4 color:#facc15 label:\"Node\"\n",
+        "revolve expr:\"2 + cos(x) + abs(x - 2) * 0.5 + sqrt(x) + (x^2) / 16\" from:0 to:4 slices:8 color:#38bdf8\n",
+        "say \"Drag to orbit the slices.\"\n",
+    );
+
+    let mut s = Session::new("st-ok");
+    s.feed(script);
+    s.finish();
+    assert!(s.findings().is_empty(), "{:?}", s.findings());
+    let j = s
+        .scene()
+        .iter()
+        .find_map(|(_, op)| match op {
+            Op::Embed { id, tag: KitTag::DidactumStack, json } if id == "stack.stack" => Some(json.clone()),
+            _ => None,
+        })
+        .expect("stack embed");
+    assert_eq!(j["version"], 1);
+    assert_eq!(j["angle"], 40.0);
+    assert_eq!(j["tilt"], 0.6);
+    assert_eq!(j["step"], 8.0);
+    assert_eq!(j["explode"], 0.25);
+    assert_eq!(j["depthShade"], true);
+    assert_eq!(j["spin"], 15.0);
+    let slices = j["slices"].as_array().unwrap();
+    assert_eq!(slices.len(), 9);
+    assert_eq!(slices[0]["shapes"].as_array().unwrap().len(), 6);
+    assert_eq!(slices[0]["shapes"][4]["kind"], "polygon");
+    assert_eq!(slices[0]["shapes"][4]["pts"].as_array().unwrap().len(), 3);
+    assert!(s.scene().iter().any(|(f, op)| f.is_empty() && matches!(op, Op::Say { .. })));
+
+    // Verify exact radius proportionality for revolve expr:"x^2" with explicit scale:1.
+    let mut rev = Session::new("st-rev");
+    rev.feed("@stack\nrevolve expr:\"x^2\" from:0 to:4 slices:4 scale:1 color:#38bdf8\n");
+    rev.finish();
+    assert!(rev.findings().is_empty(), "{:?}", rev.findings());
+    let rj = rev
+        .scene()
+        .iter()
+        .find_map(|(_, op)| match op {
+            Op::Embed { tag: KitTag::DidactumStack, json, .. } => Some(json.clone()),
+            _ => None,
+        })
+        .expect("rev embed");
+    let rs: Vec<f64> = rj["slices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|sl| sl["shapes"][0]["r"].as_f64().unwrap())
+        .collect();
+    // Midpoints 0.5, 1.5, 2.5, 3.5 -> x^2 = 0.25 (clamped 0.5), 2.25, 6.25, 12.25.
+    assert!((rs[0] - 0.5).abs() < 1e-6 && (rs[1] - 2.25).abs() < 1e-6 && (rs[2] - 6.25).abs() < 1e-6 && (rs[3] - 12.25).abs() < 1e-6, "{rs:?}");
+
+    // Adversarial math & bounds: deep nesting (both >token cap AND <128 tokens >24 depth), div-by-zero, near-zero div, negative sqrt, >64 slices, >32 shapes/slice.
+    let deep = format!("{}x{}", "(".repeat(28), ")".repeat(28));
+    let mut bad = Session::new("st-bad");
+    bad.feed(&format!(
+        "@stack\nrevolve expr:\"{deep}\" from:0 to:1 slices:4\nrevolve expr:\"1/0\" from:0 to:1 slices:4\nrevolve expr:\"1/1e-13\" from:0 to:1 slices:4\nrevolve expr:\"sqrt(-1)\" from:0 to:1 slices:4\n"
+    ));
+    bad.finish();
+    assert!(bad.findings().iter().filter(|f| f.severity == Severity::Error).count() >= 4);
+
+    let mut capped = String::from("@stack\nslice many color:#38bdf8\n");
+    for _ in 0..40 {
+        capped.push_str("dot x:0 y:0 r:2\n");
+    }
+    capped.push_str("revolve expr:\"sin(x)+2\" from:0 to:6 slices:80 color:#38bdf8\n");
+    let mut c = Session::new("st-cap");
+    c.feed(&capped);
+    c.finish();
+    let cj = c
+        .scene()
+        .iter()
+        .find_map(|(_, op)| match op {
+            Op::Embed { tag: KitTag::DidactumStack, json, .. } => Some(json.clone()),
+            _ => None,
+        })
+        .expect("capped stack embed");
+    let cs = cj["slices"].as_array().unwrap();
+    assert_eq!(cs.len(), 64);
+    assert_eq!(cs[0]["shapes"].as_array().unwrap().len(), 32);
+    assert!(c.findings().iter().any(|f| f.message.contains("Maximum 32 shapes per slice")));
+    assert!(c.findings().iter().any(|f| f.message.contains("max 64")));
+}
+
+#[test]
+fn look_onion_diff_prev_scene_and_pre_reveal_redaction() {
+    // LookMode serde round-trip for Onion and Diff.
+    assert_eq!(serde_json::to_value(LookMode::Onion).unwrap(), serde_json::json!("onion"));
+    assert_eq!(serde_json::to_value(LookMode::Diff).unwrap(), serde_json::json!("diff"));
+    assert_eq!(serde_json::from_value::<LookMode>(serde_json::json!("onion")).unwrap(), LookMode::Onion);
+    assert_eq!(serde_json::from_value::<LookMode>(serde_json::json!("diff")).unwrap(), LookMode::Diff);
+
+    let mut stages = Stages::default();
+    let mut host = Collect(Vec::new());
+    let secret = "Dividing by zero hides here.";
+
+    let r1 = stages.handle(
+        StageRequest::StageShow {
+            aim: "Intro".into(),
+            form: "board".into(),
+            source: "put a \"Alpha\"\nbeat\nput b \"Beta\" right-of a\nbeat\nput c \"Gamma\" below a".into(),
+            id: Some("eye".into()),
+            edit: None,
+        },
+        &mut host,
+    );
+    assert!(r1.ok);
+    // Initial revision prev_scene is empty; diff shows a, b, c added.
+    let d1 = stages.handle(
+        StageRequest::StageLook { stage_id: "eye".into(), mode: LookMode::Diff, beat: None },
+        &mut host,
+    );
+    assert!(d1.text.contains("+3 added") && d1.text.contains("changedBounds:") && d1.text.contains("percentChanged:"), "{}", d1.text);
+
+    // Beat slice + onion mode at beat 2 exposes prev: 1, next: 2? wait max_beat=2 so next:none; check beat 1.
+    let onion1 = stages.handle(
+        StageRequest::StageLook { stage_id: "eye".into(), mode: LookMode::Onion, beat: Some(1) },
+        &mut host,
+    );
+    assert!(onion1.text.contains("onion: beat 1 (prev: none, next: 2)"), "{}", onion1.text);
+    assert!(onion1.text.contains("Alpha") && !onion1.text.contains("Beta"), "{}", onion1.text);
+    assert_eq!(stages.session("eye").unwrap().beat_slice(Some(1)).iter().filter(|(_, op)| matches!(op, Op::Put { .. })).count(), 1);
+
+    // Append with a hidden lie: diff & onion MUST NOT leak `why:` or lie target!
+    let r2 = stages.handle(
+        StageRequest::StageShow {
+            aim: "Add lie".into(),
+            form: "board".into(),
+            source: format!("put a \"Alpha!\"\nmark b lie why:\"{secret}\""),
+            id: Some("eye".into()),
+            edit: Some(EditMode::Append),
+        },
+        &mut host,
+    );
+    assert!(r2.ok);
+    assert!(stages.session("eye").unwrap().prev_scene().iter().any(|(_, op)| matches!(op, Op::Put { id, label, .. } if id == "a" && label == "Alpha")));
+
+    let d2 = stages.handle(
+        StageRequest::StageLook { stage_id: "eye".into(), mode: LookMode::Diff, beat: None },
+        &mut host,
+    );
+    assert!(d2.text.contains("modified: a"), "{}", d2.text);
+    assert!(!d2.text.contains(secret) && !d2.text.contains("mark b lie") && !d2.text.contains("why:"), "diff leaked lie: {}", d2.text);
+
+    let onion2 = stages.handle(
+        StageRequest::StageLook { stage_id: "eye".into(), mode: LookMode::Onion, beat: None },
+        &mut host,
+    );
+    assert!(!onion2.text.contains(secret) && !onion2.text.contains("mark b lie"), "onion leaked lie: {}", onion2.text);
+
+    // Direct diff_report where ONLY a hidden lie changed reports no changes and zero leak.
+    let mut base = Session::new("secret-diff");
+    base.feed("put x \"X\"\n");
+    base.finish();
+    let prev = base.scene().to_vec();
+    base.feed(&format!("mark x lie why:\"{secret}\"\n"));
+    base.finish();
+    let only_lie_diff = eyes::diff_report(&prev, base.scene());
+    assert!(only_lie_diff.contains("diff: no changes") && only_lie_diff.contains("0.0%"), "{only_lie_diff}");
+    assert!(!only_lie_diff.contains(secret) && !only_lie_diff.contains("why:"), "{only_lie_diff}");
+
+    // Replace preserves pre-replace prev_scene (does NOT snapshot post-Clear empty scene!).
+    let r3 = stages.handle(
+        StageRequest::StageShow {
+            aim: "Replace stage".into(),
+            form: "board".into(),
+            source: "put z \"Zed\"".into(),
+            id: Some("eye".into()),
+            edit: Some(EditMode::Replace),
+        },
+        &mut host,
+    );
+    assert!(r3.ok);
+    let d3 = stages.handle(
+        StageRequest::StageLook { stage_id: "eye".into(), mode: LookMode::Diff, beat: None },
+        &mut host,
+    );
+    assert!(d3.text.contains("added: z") && d3.text.contains("removed: a, b, c"), "{}", d3.text);
+    assert!(!d3.text.contains(secret));
+}

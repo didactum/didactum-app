@@ -138,6 +138,50 @@ export interface BufferSourceNodeLike extends AudioNodeLike {
   stop: (when?: number) => void;
 }
 
+export interface AnalyserNodeLike extends AudioNodeLike {
+  fftSize: number;
+  smoothingTimeConstant?: number;
+  readonly frequencyBinCount: number;
+  getByteFrequencyData: (array: Uint8Array) => void;
+  getByteTimeDomainData?: (array: Uint8Array) => void;
+}
+
+export interface AudioBands {
+  /** Normalized low-band energy (roughly 20-250 Hz) in [0, 1]. */
+  low: number;
+  /** Normalized mid-band energy (roughly 250-2500 Hz) in [0, 1]. */
+  mid: number;
+  /** Normalized high-band energy (roughly 2500-12000 Hz) in [0, 1]. */
+  high: number;
+  /** Adaptive low-band onset flag. */
+  beat: boolean;
+  /** Overall peak amplitude in [0, 1]. */
+  peak: number;
+}
+
+export interface DriftSyncResult {
+  timeSec: number;
+  reanchored: boolean;
+  driftSec: number;
+}
+
+export type KineticPercussionVoice = 'bell' | 'pop' | 'kick' | 'snare' | 'hat' | 'clap';
+
+export const KINETIC_PERCUSSION_VOICES: readonly KineticPercussionVoice[] = [
+  'bell',
+  'pop',
+  'kick',
+  'snare',
+  'hat',
+  'clap',
+];
+
+/** Maximum allowed drift between visual playhead and AudioClock before re-anchoring (80 ms). */
+export const MAX_DRIFT_SECS = 0.08;
+
+const WAVEFORM_RING_SIZE = 240; // 2 seconds at 120 bins/sec
+const WAVEFORM_BIN_MS = 1000 / 120;
+
 export interface AudioContextLike {
   readonly currentTime: number;
   readonly sampleRate: number;
@@ -148,6 +192,7 @@ export interface AudioContextLike {
   createOscillator: () => OscillatorNodeLike;
   createGain: () => GainNodeLike;
   createBiquadFilter: () => BiquadFilterNodeLike;
+  createAnalyser?: () => AnalyserNodeLike;
   createBuffer: (channels: number, length: number, sampleRate: number) => {
     length: number;
     sampleRate: number;
@@ -347,6 +392,47 @@ export function parsePitchAtom(token: string): { hz: number; voice?: AudioVoiceK
     return { hz: rawNum, voice };
   }
   return null;
+}
+
+/**
+ * Parses a kinetic synth note name (e.g. `c3`..`c6`, `f#4`, `bb3`, `a4`) into Hz.
+ * Returns `null` for percussion voice names (`bell`, `pop`, `kick`, `snare`, `hat`, `clap`) or invalid strings.
+ */
+export function parseKineticNoteHz(name: string): number | null {
+  const clean = name.trim().toLowerCase();
+  if (!clean) return null;
+  if ((KINETIC_PERCUSSION_VOICES as readonly string[]).includes(clean)) return null;
+  if (!/^[a-g][#b]?-?\d$/.test(clean)) return null;
+  return parsePitchAtom(clean)?.hz ?? null;
+}
+
+/**
+ * Drift-locked audio-visual sync clamp (`MAX_DRIFT_SECS = 0.08`).
+ * Smooth visual progression continues when drift is within threshold; larger drift snaps back to AudioClock.
+ */
+export function clampAudioVisualDrift(
+  visualTimeSec: number,
+  audioClockTimeSec: number,
+  maxDriftSecs = MAX_DRIFT_SECS,
+): DriftSyncResult {
+  const limit = Number.isFinite(maxDriftSecs) && maxDriftSecs > 0 ? maxDriftSecs : MAX_DRIFT_SECS;
+  if (!Number.isFinite(audioClockTimeSec)) {
+    return {
+      timeSec: Number.isFinite(visualTimeSec) ? Math.max(0, visualTimeSec) : 0,
+      reanchored: false,
+      driftSec: 0,
+    };
+  }
+  const safeAudio = Math.max(0, audioClockTimeSec);
+  if (!Number.isFinite(visualTimeSec)) {
+    return { timeSec: safeAudio, reanchored: true, driftSec: 0 };
+  }
+  const safeVisual = Math.max(0, visualTimeSec);
+  const driftSec = safeVisual - safeAudio;
+  if (Math.abs(driftSec) > limit) {
+    return { timeSec: safeAudio, reanchored: true, driftSec };
+  }
+  return { timeSec: safeVisual, reanchored: false, driftSec };
 }
 
 /** Bjorklund algorithm for Euclidean rhythms `(pulses, steps, rotation)`. */
@@ -576,6 +662,20 @@ export class AudioMasterClock {
   private _sonifyGain: GainNodeLike | null = null;
   private _sonifyActive = false;
 
+  // Feedback-isolated FFT analyser (music -> analyser -> speakers; effect SFX -> speakers directly)
+  private _analyser: AnalyserNodeLike | null = null;
+  private _analyserCtx: AudioContextLike | null = null;
+  private _freqBuf: Uint8Array | null = null;
+  private _timeBuf: Uint8Array | null = null;
+  private _rollingLow = 0.08;
+  private _lastBeatAtMs = -Infinity;
+  private _fallbackPeak = 0;
+  private _fallbackPeakUntilMs = -Infinity;
+  private _lastAudioActivityMs = -Infinity;
+  private _waveformRing = new Float32Array(WAVEFORM_RING_SIZE);
+  private _waveformCursor = 0;
+  private _lastWaveformSampleMs = -Infinity;
+
   // Recorded AudioContext schedule log (useful for sample-accurate diagnostics & testing)
   private readonly _scheduledLog: Array<{
     id: string;
@@ -687,6 +787,185 @@ export class AudioMasterClock {
     if (!ctx) return this._pausedOffsetMs;
     const elapsedMs = Math.max(0, (ctx.currentTime - this._startCtxTimeSec) * 1000);
     return this._pausedOffsetMs + elapsedMs;
+  }
+
+  /** Current master clock position in seconds. */
+  getClockTimeSec(): number {
+    return this.nowMs() / 1000;
+  }
+
+  /** Clamps visual playhead drift against AudioClock (`MAX_DRIFT_SECS = 0.08`). */
+  syncVisualTimeSec(visualTimeSec: number, maxDriftSecs = MAX_DRIFT_SECS): DriftSyncResult {
+    return clampAudioVisualDrift(visualTimeSec, this.getClockTimeSec(), maxDriftSecs);
+  }
+
+  /** Returns true when scheduled/playing music or recent non-bypassed tones are active. */
+  hasActiveAudio(): boolean {
+    if (this._sonifyActive || this._playing || this._queue.length > 0 || this._scheduledLog.length > 0) {
+      return true;
+    }
+    const now = this._monotonicMs();
+    return now <= this._fallbackPeakUntilMs || now - this._lastAudioActivityMs < 2000;
+  }
+
+  /** Registers an external tone (e.g. from Stage `op:note`) for waveform envelope awareness. */
+  recordExternalTone(durMs: number, hz = 440): void {
+    if (this._muted) return;
+    const safeDur = Math.max(30, Number.isFinite(durMs) ? durMs : 250);
+    const now = this._monotonicMs();
+    const level = clamp(0.42 + normalizePitch(hz) * 0.45, 0.2, 0.95);
+    this._fallbackPeak = Math.max(this._fallbackPeak, level);
+    this._fallbackPeakUntilMs = Math.max(this._fallbackPeakUntilMs, now + safeDur);
+    this._lastAudioActivityMs = now;
+    this._pushWaveformSample(level, now, true);
+  }
+
+  /**
+   * Reads feedback-isolated analyser bands (`low`, `mid`, `high`, `beat`, `peak`).
+   * Only music/clock signals routed through `_getOutputDestination` excite the analyser.
+   */
+  getAudioBands(): AudioBands {
+    if (this._muted) {
+      return { low: 0, mid: 0, high: 0, beat: false, peak: 0 };
+    }
+    const now = this._monotonicMs();
+    const analyser = this._analyser;
+    if (analyser && this._freqBuf) {
+      try {
+        analyser.getByteFrequencyData(this._freqBuf);
+        const len = this._freqBuf.length;
+        if (len > 0) {
+          const lowEnd = Math.max(1, Math.floor(len * 0.12));
+          const midEnd = Math.max(lowEnd + 1, Math.floor(len * 0.45));
+          let lowSum = 0;
+          let midSum = 0;
+          let highSum = 0;
+          let peakRaw = 0;
+          for (let i = 0; i < len; i++) {
+            const v = this._freqBuf[i]!;
+            if (v > peakRaw) peakRaw = v;
+            if (i < lowEnd) lowSum += v;
+            else if (i < midEnd) midSum += v;
+            else highSum += v;
+          }
+          const low = clamp(lowSum / (lowEnd * 255), 0, 1);
+          const mid = clamp(midSum / (Math.max(1, midEnd - lowEnd) * 255), 0, 1);
+          const high = clamp(highSum / (Math.max(1, len - midEnd) * 255), 0, 1);
+          const peak = clamp(peakRaw / 255, 0, 1);
+          const beat = low > Math.max(0.28, this._rollingLow * 1.28) && now - this._lastBeatAtMs >= 160;
+          if (beat) this._lastBeatAtMs = now;
+          this._rollingLow = this._rollingLow * 0.9 + low * 0.1;
+          if (peak > 0.01) this._lastAudioActivityMs = now;
+          this._pushWaveformSample(peak, now);
+          return { low, mid, high, beat, peak };
+        }
+      } catch {
+        // Fall through to synthetic envelope below.
+      }
+    }
+
+    // Fallback envelope when AnalyserNode is unavailable (e.g. jsdom/headless).
+    const active = now <= this._fallbackPeakUntilMs;
+    const peak = active ? clamp(this._fallbackPeak, 0, 1) : 0;
+    if (!active && this._fallbackPeak > 0) this._fallbackPeak = 0;
+    this._pushWaveformSample(peak, now);
+    return {
+      low: peak * 0.72,
+      mid: peak * 0.56,
+      high: peak * 0.34,
+      beat: false,
+      peak,
+    };
+  }
+
+  /**
+   * Returns the most recent `count` peak waveform bins in [0, 1] (120 bins/sec ring buffer).
+   * When live analyser time-domain data is available, samples the current peak first.
+   */
+  getWaveformBins(count = 24): Float32Array {
+    const n = clamp(Math.floor(Number.isFinite(count) ? count : 24), 1, 512);
+    const out = new Float32Array(n);
+    if (this._muted) return out;
+
+    const now = this._monotonicMs();
+    if (this._analyser && this._analyser.getByteTimeDomainData && this._timeBuf) {
+      try {
+        this._analyser.getByteTimeDomainData(this._timeBuf);
+        let peak = 0;
+        for (let i = 0; i < this._timeBuf.length; i++) {
+          const amp = Math.abs(this._timeBuf[i]! - 128) / 128;
+          if (amp > peak) peak = amp;
+        }
+        if (peak > 0.01) this._lastAudioActivityMs = now;
+        this._pushWaveformSample(peak, now);
+      } catch {
+        // Use existing ring buffer contents.
+      }
+    } else if (now <= this._fallbackPeakUntilMs && this._fallbackPeak > 0) {
+      this._pushWaveformSample(this._fallbackPeak, now);
+    } else {
+      this._pushWaveformSample(0, now);
+    }
+
+    const windowLen = Math.min(WAVEFORM_RING_SIZE, Math.max(n, Math.floor(n * 2)));
+    const bucketSize = windowLen / n;
+    for (let i = 0; i < n; i++) {
+      const startOffset = windowLen - Math.floor(i * bucketSize);
+      const endOffset = windowLen - Math.floor((i + 1) * bucketSize);
+      let maxVal = 0;
+      for (let off = startOffset; off > endOffset; off--) {
+        const idx = (this._waveformCursor - off + WAVEFORM_RING_SIZE * 2) % WAVEFORM_RING_SIZE;
+        const v = this._waveformRing[idx]!;
+        if (v > maxVal) maxVal = v;
+      }
+      out[i] = clamp(maxVal, 0, 1);
+    }
+    return out;
+  }
+
+  /**
+   * Built-in compact Web Audio synth trigger for kinetic sheets:
+   * - Pitch note names (`c3`..`c6`, `f#4`, `bb3`, ...)
+   * - Percussion/FX voices (`bell`, `pop`, `kick`, `snare`, `hat`, `clap`)
+   *
+   * Feedback-loop isolation: `bypassAnalyser = true` (default) routes directly to `ctx.destination`
+   * so sounds triggered by `on:beat` or `on:audio:*` never re-trigger reactive visuals.
+   */
+  playKineticSound(name: string, bypassAnalyser = true): boolean {
+    const voiceName = String(name ?? '').trim().toLowerCase();
+    if (!voiceName) return false;
+
+    const noteHz = parseKineticNoteHz(voiceName);
+    const isPerc = (KINETIC_PERCUSSION_VOICES as readonly string[]).includes(voiceName);
+    if (noteHz === null && !isPerc) return false;
+
+    this._emitVisualPulse({
+      id: `kinetic:${voiceName}`,
+      kind: 'note',
+      atMs: this.nowMs(),
+      durMs: voiceName === 'hat' ? 55 : voiceName === 'pop' ? 75 : voiceName === 'bell' ? 520 : 180,
+      intensity: voiceName === 'kick' ? 0.92 : 0.72,
+      normalizedPitch: noteHz !== null ? normalizePitch(noteHz) : voiceName === 'kick' ? 0.1 : voiceName === 'hat' ? 0.9 : 0.5,
+      label: voiceName,
+      muted: this._muted,
+    });
+
+    if (this._muted) return false;
+    const ctx = this._ensureContext();
+    if (!ctx) return false;
+
+    const dest = bypassAnalyser ? ctx.destination : this._getOutputDestination(ctx);
+    const nowSec = ctx.currentTime;
+    const durMs = this._synthesizeKineticVoice(ctx, dest, voiceName, noteHz, nowSec);
+
+    if (!bypassAnalyser) {
+      const nowMs = this._monotonicMs();
+      this._fallbackPeak = Math.max(this._fallbackPeak, 0.7);
+      this._fallbackPeakUntilMs = Math.max(this._fallbackPeakUntilMs, nowMs + durMs);
+      this._lastAudioActivityMs = nowMs;
+      this._pushWaveformSample(0.7, nowMs, true);
+    }
+    return true;
   }
 
   onVisualPulse(fn: (pulse: VisualPulseDescriptor) => void): () => void {
@@ -854,7 +1133,7 @@ export class AudioMasterClock {
       gain.gain.linearRampToValueAtTime(0.14, ctx.currentTime + 0.02);
       osc.connect(filter);
       filter.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(this._getOutputDestination(ctx));
       osc.start(ctx.currentTime);
       this._sonifyOsc = osc;
       this._sonifyFilter = filter;
@@ -866,6 +1145,12 @@ export class AudioMasterClock {
       this._sonifyOsc.frequency.exponentialRampToValueAtTime(Math.max(20, mapped.hz), t + 0.03);
       this._sonifyFilter.frequency.setValueAtTime(mapped.filterHz, t);
     }
+
+    const nowMs = this._monotonicMs();
+    this._fallbackPeak = Math.max(this._fallbackPeak, 0.25 + mapped.normalized * 0.5);
+    this._fallbackPeakUntilMs = Math.max(this._fallbackPeakUntilMs, nowMs + 120);
+    this._lastAudioActivityMs = nowMs;
+    this._pushWaveformSample(0.25 + mapped.normalized * 0.5, nowMs);
 
     return mapped;
   }
@@ -1057,6 +1342,12 @@ export class AudioMasterClock {
           hz: cue.hz,
           endHz: cue.endHz,
         });
+        const nowMs = this._monotonicMs();
+        const peak = clamp(cue.velocity * 0.85, 0.12, 0.95);
+        this._fallbackPeak = Math.max(this._fallbackPeak, peak);
+        this._fallbackPeakUntilMs = Math.max(this._fallbackPeakUntilMs, nowMs + cue.durMs);
+        this._lastAudioActivityMs = nowMs;
+        this._pushWaveformSample(peak, nowMs, true);
       }
     }
 
@@ -1092,6 +1383,15 @@ export class AudioMasterClock {
     this.clearQueue();
     this._visualListeners.clear();
     this._anchorListeners.clear();
+    try {
+      this._analyser?.disconnect?.();
+    } catch {
+      // Ignore disconnect errors.
+    }
+    this._analyser = null;
+    this._analyserCtx = null;
+    this._freqBuf = null;
+    this._timeBuf = null;
     this._ctx?.close?.();
   }
 
@@ -1100,6 +1400,230 @@ export class AudioMasterClock {
       this._ctx = this._ctxFactory();
     }
     return this._ctx;
+  }
+
+  private _monotonicMs(): number {
+    return typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+  }
+
+  private _getOutputDestination(ctx: AudioContextLike): AudioNodeLike {
+    if (typeof ctx.createAnalyser !== 'function') return ctx.destination;
+    if (!this._analyser || this._analyserCtx !== ctx) {
+      try {
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        if ('smoothingTimeConstant' in analyser) {
+          analyser.smoothingTimeConstant = 0.78;
+        }
+        analyser.connect(ctx.destination);
+        const binCount = Math.max(8, analyser.frequencyBinCount || 128);
+        this._analyser = analyser;
+        this._analyserCtx = ctx;
+        this._freqBuf = new Uint8Array(binCount);
+        this._timeBuf = new Uint8Array(binCount);
+      } catch {
+        return ctx.destination;
+      }
+    }
+    return this._analyser;
+  }
+
+  private _pushWaveformSample(peak: number, nowMs: number, force = false): void {
+    const safePeak = clamp(Number.isFinite(peak) ? peak : 0, 0, 1);
+    if (this._lastWaveformSampleMs < 0) {
+      this._lastWaveformSampleMs = nowMs;
+      this._waveformRing[this._waveformCursor] = safePeak;
+      this._waveformCursor = (this._waveformCursor + 1) % WAVEFORM_RING_SIZE;
+      return;
+    }
+    const elapsed = nowMs - this._lastWaveformSampleMs;
+    if (!force && elapsed < WAVEFORM_BIN_MS) {
+      // Keep the highest peak within the current 1/120s slot.
+      const prevIdx = (this._waveformCursor - 1 + WAVEFORM_RING_SIZE) % WAVEFORM_RING_SIZE;
+      if (safePeak > this._waveformRing[prevIdx]!) {
+        this._waveformRing[prevIdx] = safePeak;
+      }
+      return;
+    }
+    const steps = force ? 1 : clamp(Math.floor(elapsed / WAVEFORM_BIN_MS), 1, WAVEFORM_RING_SIZE);
+    for (let i = 0; i < steps; i++) {
+      this._waveformRing[this._waveformCursor] = i === steps - 1 ? safePeak : safePeak * 0.85;
+      this._waveformCursor = (this._waveformCursor + 1) % WAVEFORM_RING_SIZE;
+    }
+    this._lastWaveformSampleMs = nowMs;
+  }
+
+  private _createNoiseBuffer(ctx: AudioContextLike, durationSec: number, seedInit: number) {
+    const sampleRate = Math.max(8000, ctx.sampleRate || 48000);
+    const frameCount = Math.max(16, Math.round(sampleRate * durationSec));
+    const buffer = ctx.createBuffer(1, frameCount, sampleRate);
+    const data = buffer.getChannelData(0);
+    // Deterministic xorshift32 noise (zero Math.random non-determinism).
+    let state = (seedInit >>> 0) || 0x9e3779b9;
+    for (let i = 0; i < frameCount; i++) {
+      state ^= state << 13;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      data[i] = ((state >>> 0) / 0x80000000) - 1;
+    }
+    return buffer;
+  }
+
+  private _synthesizeKineticVoice(
+    ctx: AudioContextLike,
+    dest: AudioNodeLike,
+    voiceName: string,
+    noteHz: number | null,
+    startSec: number,
+  ): number {
+    try {
+      if (noteHz !== null) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(Math.max(20, noteHz), startSec);
+        gain.gain.setValueAtTime(0.0001, startSec);
+        gain.gain.linearRampToValueAtTime(0.18, startSec + 0.006);
+        gain.gain.exponentialRampToValueAtTime(0.0001, startSec + 0.28);
+        osc.connect(gain);
+        gain.connect(dest);
+        osc.start(startSec);
+        osc.stop(startSec + 0.3);
+        return 280;
+      }
+
+      switch (voiceName) {
+        case 'bell': {
+          const osc1 = ctx.createOscillator();
+          const osc2 = ctx.createOscillator();
+          const gain1 = ctx.createGain();
+          const gain2 = ctx.createGain();
+          osc1.type = 'sine';
+          osc2.type = 'sine';
+          osc1.frequency.setValueAtTime(587.33, startSec);
+          osc2.frequency.setValueAtTime(587.33 * 2.498, startSec);
+          gain1.gain.setValueAtTime(0.0001, startSec);
+          gain1.gain.linearRampToValueAtTime(0.16, startSec + 0.005);
+          gain1.gain.exponentialRampToValueAtTime(0.0001, startSec + 0.52);
+          gain2.gain.setValueAtTime(0.0001, startSec);
+          gain2.gain.linearRampToValueAtTime(0.07, startSec + 0.004);
+          gain2.gain.exponentialRampToValueAtTime(0.0001, startSec + 0.24);
+          osc1.connect(gain1);
+          osc2.connect(gain2);
+          gain1.connect(dest);
+          gain2.connect(dest);
+          osc1.start(startSec);
+          osc2.start(startSec);
+          osc1.stop(startSec + 0.55);
+          osc2.stop(startSec + 0.26);
+          return 520;
+        }
+        case 'pop': {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(520, startSec);
+          osc.frequency.exponentialRampToValueAtTime(140, startSec + 0.065);
+          gain.gain.setValueAtTime(0.0001, startSec);
+          gain.gain.linearRampToValueAtTime(0.22, startSec + 0.004);
+          gain.gain.exponentialRampToValueAtTime(0.0001, startSec + 0.075);
+          osc.connect(gain);
+          gain.connect(dest);
+          osc.start(startSec);
+          osc.stop(startSec + 0.09);
+          return 80;
+        }
+        case 'kick': {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(150, startSec);
+          osc.frequency.exponentialRampToValueAtTime(42, startSec + 0.13);
+          gain.gain.setValueAtTime(0.0001, startSec);
+          gain.gain.linearRampToValueAtTime(0.32, startSec + 0.004);
+          gain.gain.exponentialRampToValueAtTime(0.0001, startSec + 0.18);
+          osc.connect(gain);
+          gain.connect(dest);
+          osc.start(startSec);
+          osc.stop(startSec + 0.2);
+          return 180;
+        }
+        case 'snare': {
+          const src = ctx.createBufferSource();
+          src.buffer = this._createNoiseBuffer(ctx, 0.15, 0x13579bdf);
+          const filter = ctx.createBiquadFilter();
+          filter.type = 'highpass';
+          filter.frequency.setValueAtTime(1200, startSec);
+          filter.Q.setValueAtTime(0.8, startSec);
+          const nGain = ctx.createGain();
+          nGain.gain.setValueAtTime(0.18, startSec);
+          nGain.gain.exponentialRampToValueAtTime(0.0001, startSec + 0.14);
+          src.connect(filter);
+          filter.connect(nGain);
+          nGain.connect(dest);
+          src.start(startSec);
+          src.stop(startSec + 0.15);
+
+          const body = ctx.createOscillator();
+          const bGain = ctx.createGain();
+          body.type = 'triangle';
+          body.frequency.setValueAtTime(190, startSec);
+          body.frequency.exponentialRampToValueAtTime(95, startSec + 0.06);
+          bGain.gain.setValueAtTime(0.15, startSec);
+          bGain.gain.exponentialRampToValueAtTime(0.0001, startSec + 0.08);
+          body.connect(bGain);
+          bGain.connect(dest);
+          body.start(startSec);
+          body.stop(startSec + 0.09);
+          return 150;
+        }
+        case 'hat': {
+          const src = ctx.createBufferSource();
+          src.buffer = this._createNoiseBuffer(ctx, 0.055, 0x2468ace1);
+          const filter = ctx.createBiquadFilter();
+          filter.type = 'highpass';
+          filter.frequency.setValueAtTime(6500, startSec);
+          filter.Q.setValueAtTime(1.2, startSec);
+          const gain = ctx.createGain();
+          gain.gain.setValueAtTime(0.12, startSec);
+          gain.gain.exponentialRampToValueAtTime(0.0001, startSec + 0.05);
+          src.connect(filter);
+          filter.connect(gain);
+          gain.connect(dest);
+          src.start(startSec);
+          src.stop(startSec + 0.055);
+          return 60;
+        }
+        case 'clap': {
+          const offsets = [0, 0.012, 0.024];
+          for (let i = 0; i < offsets.length; i++) {
+            const t0 = startSec + offsets[i]!;
+            const dur = i === 2 ? 0.11 : 0.018;
+            const src = ctx.createBufferSource();
+            src.buffer = this._createNoiseBuffer(ctx, dur, 0xabcdef01 + i);
+            const filter = ctx.createBiquadFilter();
+            filter.type = 'bandpass';
+            filter.frequency.setValueAtTime(1400, t0);
+            filter.Q.setValueAtTime(1.8, t0);
+            const gain = ctx.createGain();
+            gain.gain.setValueAtTime(i === 2 ? 0.16 : 0.12, t0);
+            gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+            src.connect(filter);
+            filter.connect(gain);
+            gain.connect(dest);
+            src.start(t0);
+            src.stop(t0 + dur + 0.004);
+          }
+          return 140;
+        }
+        default:
+          return 0;
+      }
+    } catch {
+      return 0;
+    }
   }
 
   private _insertCue(cue: ScheduledAudioCue): void {
@@ -1141,7 +1665,7 @@ export class AudioMasterClock {
     gain.gain.exponentialRampToValueAtTime(0.0001, Math.max(startSec + attackSec + 0.005, stopSec));
 
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(this._getOutputDestination(ctx));
     osc.start(startSec);
     osc.stop(stopSec + 0.01);
   }

@@ -1,7 +1,7 @@
 ---
 id: packs
 name: Stage Packs & Registered Forms
-summary: Registered @form blocks for board, arch.k8s, audio.strudel, chem.molecule, haptics.motif, html, math, mermaid, plot, shader.wave, study.quiz and svg
+summary: Registered @form blocks for board, arch.k8s, audio.strudel, chem.molecule, haptics.motif, html, kinetic, math, mermaid, plot, shader.wave, stack, study.quiz and svg
 triggers:
   - stage form
   - stage packs
@@ -10,9 +10,14 @@ triggers:
   - kubernetes diagram
   - shader wave
   - study quiz
+  - kinetic animation
+  - 2.5d stack
+  - cross section
+  - volume of revolution
+  - phyllotaxis
 ---
 STAGE PACKS & REGISTERED FORMS
-Bare lines in `<stage>` draw on `board` (`put`, `link`, `write`, `mark`, `set`, `sound`, `say`, `drop`). Switch forms with `@<form-id>` and return to the board with `@end` (or `scene`). Only use the 12 registered forms below.
+Bare lines in `<stage>` draw on `board` (`put`, `link`, `write`, `mark`, `set`, `sound`, `say`, `drop`). Switch forms with `@<form-id>` and return to the board with `@end` (or `scene`). Only use the 14 registered forms below.
 
 REGISTERED FORMS
 - `board`: labelled things, links, handles, bets (`beat wait:ID`), lie hunts (`mark ID lie why:"..."`), and word-anchored cues (`@a`)
@@ -21,10 +26,12 @@ REGISTERED FORMS
 - `chem.molecule`: small molecules as atoms and bonds (`atom ID ELEMENT`, `bond A B [2|3]`)
 - `haptics.motif`: semantic trackpad/audio-click motifs (`feel:heavy|sticky|snap|detent [AT_MS|@anchor]`, max 8 cues)
 - `html`: safe declarative interactive widget/card markup lowered to board controls (`<label>`, `<input type="range">`, `<button>`, no `<script>` or `on*=`)
+- `kinetic`: 60 fps composable motion algebra & reactive audio-visual canvas (`bg`, `bpm`, `slider`, `shape`, `repeat layout:fan|ring|spiral|row|grid`, `bars`/`steps`, `motion`, `react on:click|hover|beat|slider:..|audio:low|mid|high`)
 - `math`: typeset LaTeX and `mhchem` equations rendered via RaTeX SVG (`x^2 - 4 = 0`, `\frac{a}{b}`)
 - `mermaid`: flowcharts, sequence, state, class, and ER diagrams rendered via `merman`
 - `plot`: Vega-Lite JSON charts (`mark`: `line`, `bar`, `point`/`scatter`, `area`; inline `data.values`)
 - `shader.wave`: 2D space-time wave fields (`NAME = VALUE`, `field EXPR` over `x`, `y`, `t`)
+- `stack`: 2.5D rotatable/explodable cross-section stacker (`angle`, `tilt`, `step`, `explode`, `depth_shade`, `spin`, `slice` + `circle|ring|rect|ellipse|polygon|dot`, `revolve expr:"..." from:A to:B slices:N`)
 - `study.quiz`: inline concept check (`q "Question?" | right* | wrong | wrong ; "why"`)
 - `svg`: validated, self-contained inline `<svg>` drawings (no `<script>`, `<image>`, `<a>`, `on*=`, or external URLs)
 
@@ -67,6 +74,34 @@ feel:snap 500
 @end
 @study.quiz
 q "What happens when two crests meet?" | Constructive interference* | Destructive interference | Zero amplitude ; "In-phase crests add together."
+@end
+</stage>
+
+<stage>
+scene "Phyllotaxis spiral"
+@kinetic
+bg #080a14
+view 480 270
+bpm 120
+slider spread 4..18 = 10 label:"Spread"
+shape dot circle r:6 grad:#38bdf8->#a78bfa glow:8
+repeat seeds dot count:96 layout:spiral spacing:10 hue_from:190 hue_to:310
+motion seeds pulse every:4s to:1.25 ease:sine stagger:0.03
+react seeds on:slider:spread do:scale amount:1.2
+@end
+</stage>
+
+<stage>
+scene "Volume of revolution"
+@stack
+view 420 320
+bg #0b1118
+angle 35
+tilt 0.55
+step 6
+depth_shade on
+spin 12
+revolve expr:"sqrt(x)" from:0 to:4 slices:18 color:#38bdf8
 @end
 </stage>
 

@@ -17,7 +17,7 @@ members = [
 exclude = ["crates/airplay-bridge"]
 
 [workspace.package]
-version = "1.0.2"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
 

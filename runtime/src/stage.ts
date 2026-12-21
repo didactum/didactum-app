@@ -6,6 +6,21 @@
  * Study Kit bundle stays within its gzip ceiling.
  */
 
+import { AudioMasterClock } from './living-sheet/audio_clock.js';
+import {
+  hasKineticAudio,
+  mountKinetic,
+  type KineticController,
+  type KineticInteractEvent,
+  type KineticSpec,
+} from './living-sheet/kinetic.js';
+import {
+  mountStack,
+  type StackController,
+  type StackInteractEvent,
+  type StackSpec,
+} from './living-sheet/stack.js';
+
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const MSG_PREFIX = 'didactum:';
 const STAGE_W = 1000;
@@ -24,7 +39,61 @@ const KIT_TAGS = new Set([
   'didactum-plot',
   'didactum-lab',
   'didactum-deck',
+  'didactum-kinetic',
+  'didactum-stack',
 ]);
+
+/** Convert compact inline TeX expressions (`$\theta \approx 137.5^\circ$`) to crisp Unicode math. */
+function formatInlineMath(raw: string): string {
+  if (!raw.includes('$') && !raw.includes('\\')) return raw;
+  const subMap: Record<string, string> = {
+    '0': '₀', '1': '₁', '2': '₂', '3': '₃', '4': '₄',
+    '5': '₅', '6': '₆', '7': '₇', '8': '₈', '9': '₉',
+    n: 'ₙ', i: 'ᵢ', x: 'ₓ',
+  };
+  const supMap: Record<string, string> = {
+    '0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴',
+    '5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹',
+    '-': '⁻', '+': '⁺', n: 'ⁿ',
+  };
+  let s = raw
+    .replace(/\$\$([\s\S]*?)\$\$/g, '$1')
+    .replace(/(?<!\d)\$([^\s$](?:[^$]*[^\s$])?)\$(?!\d)/g, '$1');
+  s = s
+    .replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, '($1)/($2)')
+    .replace(/\\sqrt\{([a-zA-Z0-9])\}/g, '√$1')
+    .replace(/\\sqrt\{([^{}]+)\}/g, '√($1)')
+    .replace(/\^\{\\circ\}|\^\\circ/g, '°')
+    .replace(/\\theta(?![a-zA-Z])/g, 'θ')
+    .replace(/\\varphi(?![a-zA-Z])|\\phi(?![a-zA-Z])/g, 'φ')
+    .replace(/\\pi(?![a-zA-Z])/g, 'π')
+    .replace(/\\omega(?![a-zA-Z])/g, 'ω')
+    .replace(/\\lambda(?![a-zA-Z])/g, 'λ')
+    .replace(/\\Delta(?![a-zA-Z])/g, 'Δ')
+    .replace(/\\Sigma(?![a-zA-Z])/g, 'Σ')
+    .replace(/\\alpha(?![a-zA-Z])/g, 'α')
+    .replace(/\\beta(?![a-zA-Z])/g, 'β')
+    .replace(/\\gamma(?![a-zA-Z])/g, 'γ')
+    .replace(/\\approx(?![a-zA-Z])/g, '≈')
+    .replace(/\\neq(?![a-zA-Z])|\\ne(?![a-zA-Z])/g, '≠')
+    .replace(/\\leq(?![a-zA-Z])|\\le(?![a-zA-Z])/g, '≤')
+    .replace(/\\geq(?![a-zA-Z])|\\ge(?![a-zA-Z])/g, '≥')
+    .replace(/\\times(?![a-zA-Z])/g, '×')
+    .replace(/\\cdot(?![a-zA-Z])/g, '·')
+    .replace(/\\pm(?![a-zA-Z])/g, '±')
+    .replace(/\\infty(?![a-zA-Z])/g, '∞')
+    .replace(/\\to(?![a-zA-Z])|\\rightarrow(?![a-zA-Z])/g, '→')
+    .replace(/\\int(?![a-zA-Z])/g, '∫')
+    .replace(/\\,|\\;|\\:|\\!/g, ' ')
+    .replace(/\\left|\\right/g, '')
+    .replace(/_\{([^{}]+)\}/g, (_, g: string) => [...g].map((c) => subMap[c] ?? c).join(''))
+    .replace(/_([0-9nix])/g, (_, c: string) => subMap[c] ?? c)
+    .replace(/\^\{([^{}]+)\}/g, (_, g: string) => [...g].map((c) => supMap[c] ?? c).join(''))
+    .replace(/\^([0-9n+-])/g, (_, c: string) => supMap[c] ?? c)
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return s;
+}
 
 const SAFE_PATH_RE = /^[MmLlHhVvCcSsQqTtAaZz0-9.,+\-\sEe]*$/;
 const SAFE_BIND_ATTRS = new Set([
@@ -63,7 +132,9 @@ export type KitTag =
   | 'didactum-stepper'
   | 'didactum-plot'
   | 'didactum-lab'
-  | 'didactum-deck';
+  | 'didactum-deck'
+  | 'didactum-kinetic'
+  | 'didactum-stack';
 
 export type PlaceSpec =
   | { at: 'auto' }
@@ -1396,6 +1467,7 @@ const BASE_ELEMENT: typeof HTMLElement =
 export class DidactumStage extends BASE_ELEMENT {
   readonly clock: StageClock;
   readonly haptics: HapticDispatcher;
+  readonly audioClock: AudioMasterClock;
 
   private _state: StageSceneState = createEmptyState();
   private _log: StageDelta[] = [];
@@ -1414,12 +1486,14 @@ export class DidactumStage extends BASE_ELEMENT {
   private _hydrateObserver: MutationObserver | null = null;
   private _onDomReady: (() => void) | null = null;
   private _beatTimer: ReturnType<typeof setInterval> | null = null;
+  private _waveRafId: number | null = null;
 
   // Stable DOM references (append-stable SVG nodes!)
   private _headEl!: HTMLElement;
   private _barEl!: HTMLElement;
   private _titleEl!: HTMLElement;
   private _statusEl!: HTMLElement;
+  private _canvasWrapEl!: HTMLElement;
   private _svg!: SVGSVGElement;
   private _defsEl!: SVGDefsElement;
   private _linkLayer!: SVGGElement;
@@ -1432,6 +1506,7 @@ export class DidactumStage extends BASE_ELEMENT {
   private _huntEl!: HTMLElement;
   private _scrubberEl!: HTMLInputElement;
   private _beatReadoutEl!: HTMLElement;
+  private _waveCanvasEl!: HTMLCanvasElement;
   private _playBtn!: HTMLButtonElement;
   private _muteBtn!: HTMLButtonElement;
 
@@ -1441,6 +1516,10 @@ export class DidactumStage extends BASE_ELEMENT {
   private _handleEls = new Map<string, HTMLElement>();
   private _embedEls = new Map<string, HTMLElement>();
   private _fieldEls = new Map<string, HTMLElement>();
+  private _kineticMounts = new Map<string, KineticController>();
+  private _stackMounts = new Map<string, StackController>();
+  private _embedJsonRefs = new Map<string, unknown>();
+  private _hasEmbedAudio = false;
   private _cueUnsubs: (() => void)[] = [];
   private _gatedOps: StageDelta[] = [];
   private _audioEnabled = true;
@@ -1454,6 +1533,7 @@ export class DidactumStage extends BASE_ELEMENT {
         onPulse: (kind) => this._emitPulse(kind),
       });
     this.clock = opts?.clock ?? new StageClock();
+    this.audioClock = new AudioMasterClock({ muted: opts?.muted ?? false });
     this._onContext = opts?.onContext;
     this._audioEnabled = opts?.audioEnabled ?? true;
     if (opts?.port) this.attachPort(opts.port);
@@ -1510,6 +1590,7 @@ export class DidactumStage extends BASE_ELEMENT {
 
   disconnectedCallback(): void {
     this._stopBeatPlayback();
+    this._stopWaveformLoop();
     this._hydrateObserver?.disconnect();
     this._hydrateObserver = null;
     if (this._onDomReady && typeof document !== 'undefined') {
@@ -1697,6 +1778,7 @@ export class DidactumStage extends BASE_ELEMENT {
       if (this._audioEnabled && !this.haptics.muted) {
         for (const note of effects.notes) {
           this.haptics.playTone(note.hz, note.durMs, note.voice);
+          this.audioClock.recordExternalTone(note.durMs, note.hz);
         }
       }
     }
@@ -1854,10 +1936,18 @@ export class DidactumStage extends BASE_ELEMENT {
   }
 
   destroy(): void {
+    this._stopBeatPlayback();
+    this._stopWaveformLoop();
+    for (const ctrl of this._kineticMounts.values()) ctrl.destroy();
+    this._kineticMounts.clear();
+    for (const ctrl of this._stackMounts.values()) ctrl.destroy();
+    this._stackMounts.clear();
+    this._embedJsonRefs.clear();
     this._detachWindowListeners();
     this.detachPort();
     for (const unsub of this._cueUnsubs.splice(0)) unsub();
     this.clock.destroy();
+    this.audioClock.destroy();
     this.haptics.destroy();
   }
 
@@ -1872,6 +1962,7 @@ export class DidactumStage extends BASE_ELEMENT {
     this._headEl.append(this._titleEl, this._statusEl);
 
     const canvasWrap = htmlEl('div', { class: 'ds-canvas' });
+    this._canvasWrapEl = canvasWrap;
     this._svg = svgEl('svg', {
       viewBox: `0 0 ${STAGE_W} ${STAGE_H}`,
       preserveAspectRatio: 'xMidYMid meet',
@@ -1949,14 +2040,23 @@ export class DidactumStage extends BASE_ELEMENT {
     });
 
     this._beatReadoutEl = htmlEl('span', { class: 'ds-beat' }, '0/0');
+    this._waveCanvasEl = htmlEl('canvas', {
+      class: 'ds-wave-strip',
+      width: '88',
+      height: '18',
+      'aria-hidden': 'true',
+      hidden: '',
+    }) as HTMLCanvasElement;
     this._muteBtn = htmlEl('button', { type: 'button', class: 'ds-btn ds-btn-quiet', 'aria-pressed': String(this.haptics.muted) }, this.haptics.muted ? 'Muted' : 'Sound');
     this._muteBtn.addEventListener('click', () => {
       this.haptics.muted = !this.haptics.muted;
+      this.audioClock.setMuted(this.haptics.muted);
       this._muteBtn.setAttribute('aria-pressed', String(this.haptics.muted));
       this._muteBtn.textContent = this.haptics.muted ? 'Muted' : 'Sound';
+      this._syncWaveformStrip();
     });
 
-    this._barEl.append(this._playBtn, this._scrubberEl, this._beatReadoutEl, this._muteBtn);
+    this._barEl.append(this._playBtn, this._scrubberEl, this._beatReadoutEl, this._waveCanvasEl, this._muteBtn);
 
     const shell = htmlEl('div', { class: 'ds-shell' });
     shell.append(this._headEl, canvasWrap, this._handlesEl, this._fieldsEl, this._embedsEl, this._sayEl, this._huntEl, this._waitEl, this._barEl);
@@ -2095,7 +2195,7 @@ export class DidactumStage extends BASE_ELEMENT {
 
       group.setAttribute('transform', `translate(${node.x} ${node.y})`);
       const labelEl = group.querySelector('text.ds-label');
-      if (labelEl) labelEl.textContent = node.label;
+      if (labelEl) labelEl.textContent = formatInlineMath(node.label);
 
       // Apply safe non-lie marks. NEVER expose `lie` identity before reveal!
       const lie = state.lies.get(id);
@@ -2275,14 +2375,67 @@ export class DidactumStage extends BASE_ELEMENT {
   private _renderEmbeds(state: StageSceneState): void {
     for (const [id, el] of this._embedEls) {
       if (!state.embeds.has(id)) {
+        this._kineticMounts.get(id)?.destroy();
+        this._kineticMounts.delete(id);
+        this._stackMounts.get(id)?.destroy();
+        this._stackMounts.delete(id);
+        this._embedJsonRefs.delete(id);
         el.remove();
         this._embedEls.delete(id);
       }
     }
-    this._embedsEl.toggleAttribute('hidden', state.embeds.size === 0);
+
+    let hasCanvasEmbed = false;
+    let hasEmbedAudio = false;
     for (const [id, em] of state.embeds) {
-      if (this._embedEls.has(id)) continue;
       if (!KIT_TAGS.has(em.tag)) continue;
+
+      if (em.tag === 'didactum-kinetic') {
+        hasCanvasEmbed = true;
+        if (hasKineticAudio(em.json)) hasEmbedAudio = true;
+        const existing = this._kineticMounts.get(id);
+        if (existing) {
+          if (this._embedJsonRefs.get(id) !== em.json) {
+            existing.update((em.json ?? {}) as KineticSpec);
+            this._embedJsonRefs.set(id, em.json);
+          }
+          continue;
+        }
+        const host = htmlEl('div', { class: 'stage-kinetic-host', 'data-stage-embed': id });
+        this._embedsEl.append(host);
+        const ctrl = mountKinetic(host, (em.json ?? {}) as KineticSpec, {
+          audioClock: this.audioClock,
+          muted: this.haptics.muted,
+          onInteract: (ev) => this._handleCanvasInteract(id, ev),
+        });
+        this._kineticMounts.set(id, ctrl);
+        this._embedEls.set(id, host);
+        this._embedJsonRefs.set(id, em.json);
+        continue;
+      }
+
+      if (em.tag === 'didactum-stack') {
+        hasCanvasEmbed = true;
+        const existing = this._stackMounts.get(id);
+        if (existing) {
+          if (this._embedJsonRefs.get(id) !== em.json) {
+            existing.update((em.json ?? {}) as StackSpec);
+            this._embedJsonRefs.set(id, em.json);
+          }
+          continue;
+        }
+        const host = htmlEl('div', { class: 'stage-stack-host', 'data-stage-embed': id });
+        this._embedsEl.append(host);
+        const ctrl = mountStack(host, (em.json ?? {}) as StackSpec, {
+          onInteract: (ev) => this._handleCanvasInteract(id, ev),
+        });
+        this._stackMounts.set(id, ctrl);
+        this._embedEls.set(id, host);
+        this._embedJsonRefs.set(id, em.json);
+        continue;
+      }
+
+      if (this._embedEls.has(id)) continue;
       const widget = document.createElement(em.tag);
       widget.setAttribute('data-stage-embed', id);
       const dataScript = document.createElement('script');
@@ -2292,26 +2445,133 @@ export class DidactumStage extends BASE_ELEMENT {
       this._embedsEl.append(widget);
       this._embedEls.set(id, widget);
     }
+
+    this._hasEmbedAudio = hasEmbedAudio;
+    this._embedsEl.toggleAttribute('hidden', state.embeds.size === 0);
+
+    // Full-bleed viewport when a sheet is a pure kinetic or 2.5D stack visual (ignoring text-only callouts).
+    const hasBoardDiagrams =
+      [...state.nodes.values()].some((n) => n.kind !== 'text') || state.links.size > 0;
+    const fullBleed = hasCanvasEmbed && !hasBoardDiagrams;
+    this._canvasWrapEl.toggleAttribute('hidden', fullBleed);
+    this._embedsEl.classList.toggle('is-full-bleed', fullBleed);
+    this.classList.toggle('ds-full-bleed', fullBleed);
+    // Surface text-only callouts as a sleek compact formula/note chip above the full-bleed canvas.
+    let calloutEl = this._embedsEl.querySelector<HTMLElement>('.ds-embed-callout');
+    const textCallouts = fullBleed
+      ? [...state.nodes.values()]
+          .filter((n) => n.kind === 'text' && n.label.trim().length > 0)
+          .map((n) => formatInlineMath(n.label))
+      : [];
+    if (textCallouts.length > 0) {
+      if (!calloutEl) {
+        calloutEl = htmlEl('div', { class: 'ds-embed-callout' });
+        this._embedsEl.prepend(calloutEl);
+      }
+      calloutEl.textContent = textCallouts.join(' · ');
+    } else if (calloutEl) {
+      calloutEl.remove();
+    }
+    this._syncWaveformStrip();
+  }
+
+  private _handleCanvasInteract(embedId: string, ev: KineticInteractEvent | StackInteractEvent): void {
+    const paramsPatch: Record<string, number> = { ...this._state.params };
+    let detail: string = ev.kind;
+    if (ev.kind === 'slider' && typeof ev.value === 'number') {
+      paramsPatch[ev.id] = ev.value;
+      this._state.params[ev.id] = ev.value;
+      detail = `slider:${ev.id}=${round2(ev.value)}`;
+    } else if (ev.kind === 'orbit' && typeof ev.angle === 'number') {
+      paramsPatch[`${embedId}_angle`] = ev.angle;
+      detail = `orbit=${round2(ev.angle)}`;
+    } else if (ev.kind === 'explode' && typeof ev.explode === 'number') {
+      paramsPatch[`${embedId}_explode`] = ev.explode;
+      detail = `explode=${round2(ev.explode)}`;
+    } else if (ev.kind === 'spin' && typeof ev.spinning === 'boolean') {
+      detail = `spin=${ev.spinning ? 'on' : 'off'}`;
+    } else if (ev.kind === 'click' || ev.kind === 'hover' || ev.kind === 'key') {
+      detail = `${ev.kind}=${ev.target ?? ev.id}`;
+    }
+    this._emitContext(`[STAGE] explore ${embedId} ${detail}`, {
+      step: this._state.beat,
+      stepCount: Math.max(1, this._state.maxBeat),
+      params: paramsPatch,
+    });
+  }
+
+  private _stopWaveformLoop(): void {
+    if (this._waveRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this._waveRafId);
+    }
+    this._waveRafId = null;
+  }
+
+  private _drawWaveformStrip(): void {
+    const canvas = this._waveCanvasEl;
+    const ctx = canvas?.getContext?.('2d');
+    if (!ctx) return;
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    const bars = 24;
+    const bins = this.audioClock.getWaveformBins(bars);
+    const accent =
+      typeof getComputedStyle === 'function'
+        ? getComputedStyle(this).getPropertyValue('--dk-accent').trim() || '#f7d16c'
+        : '#f7d16c';
+    ctx.fillStyle = accent;
+    const step = w / bars;
+    const bw = Math.max(1, step - 1.5);
+    for (let i = 0; i < bars; i++) {
+      const amp = clamp(bins[i] ?? 0, 0.06, 1);
+      const bh = Math.max(1.5, amp * (h - 2));
+      ctx.fillRect(i * step, (h - bh) / 2, bw, bh);
+    }
+  }
+
+  private _syncWaveformStrip(): void {
+    if (!this._waveCanvasEl) return;
+    const active =
+      !this.haptics.muted &&
+      (this._state.notes.size > 0 || this._hasEmbedAudio || this.audioClock.hasActiveAudio());
+    this._waveCanvasEl.toggleAttribute('hidden', !active);
+    if (!active) {
+      this._stopWaveformLoop();
+      return;
+    }
+    this._drawWaveformStrip();
+    if (this._waveRafId === null && typeof requestAnimationFrame === 'function') {
+      const tick = () => {
+        if (this._waveCanvasEl.hasAttribute('hidden') || this.haptics.muted) {
+          this._waveRafId = null;
+          return;
+        }
+        this._drawWaveformStrip();
+        this._waveRafId = requestAnimationFrame(tick);
+      };
+      this._waveRafId = requestAnimationFrame(tick);
+    }
   }
 
   private _renderSay(say: ParsedSay): void {
     this._sayEl.removeAttribute('hidden');
     this._sayEl.textContent = '';
     if (!say.anchors.length) {
-      this._sayEl.textContent = say.cleanText;
+      this._sayEl.textContent = formatInlineMath(say.cleanText);
       return;
     }
     let cursor = 0;
     for (const a of say.anchors) {
       if (a.charStart > cursor) {
-        this._sayEl.append(document.createTextNode(say.cleanText.slice(cursor, a.charStart)));
+        this._sayEl.append(document.createTextNode(formatInlineMath(say.cleanText.slice(cursor, a.charStart))));
       }
-      const mark = htmlEl('span', { class: 'ds-anchor', 'data-anchor': a.id }, a.phrase);
+      const mark = htmlEl('span', { class: 'ds-anchor', 'data-anchor': a.id }, formatInlineMath(a.phrase));
       this._sayEl.append(mark);
       cursor = a.charEnd;
     }
     if (cursor < say.cleanText.length) {
-      this._sayEl.append(document.createTextNode(say.cleanText.slice(cursor)));
+      this._sayEl.append(document.createTextNode(formatInlineMath(say.cleanText.slice(cursor))));
     }
   }
 
@@ -2384,7 +2644,13 @@ export class DidactumStage extends BASE_ELEMENT {
     this._scrubberEl.value = String(current);
     this._scrubberEl.disabled = maxBeat === 0;
     this._beatReadoutEl.textContent = `${current}/${maxBeat}`;
-    this._barEl.toggleAttribute('hidden', maxBeat === 0 && this.clock.durationMs === 0 && this._state.notes.size === 0);
+    this._syncWaveformStrip();
+    const hasTimeline = maxBeat > 0 || this.clock.durationMs > 0;
+    this._playBtn.toggleAttribute('hidden', !hasTimeline);
+    this._scrubberEl.toggleAttribute('hidden', !hasTimeline);
+    this._beatReadoutEl.toggleAttribute('hidden', !hasTimeline);
+    const hasAudio = this._state.notes.size > 0 || this._hasEmbedAudio || this.audioClock.hasActiveAudio();
+    this._barEl.toggleAttribute('hidden', !hasTimeline && !hasAudio);
   }
 
   private _emitContext(summary: string, extra: Partial<Omit<StageContextEmit, 'stage'>>): void {

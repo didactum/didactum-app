@@ -691,3 +691,374 @@ pub fn detect_blank_frame(rgba: &[u8], width: u32, height: u32) -> bool {
 
     !(has_rgb_contrast || has_alpha_contrast)
 }
+
+// ---------------------------------------------------------------------------
+// 5. Deterministic Visual-Tells Linter (Quiet Zone, Edge Crowd, Palette, Jump)
+// ---------------------------------------------------------------------------
+
+/// Max occupied viewport area ratio before flagging `NO_QUIET_ZONE` (leave >= 28% breathing space).
+pub const QUIET_ZONE_MAX_OCCUPIED_RATIO: f64 = 0.72;
+/// Margin ratio from each viewport edge for `EDGE_CROWD` (3% => `< 30` or `> 970` on `0..1000`).
+pub const EDGE_CROWD_MARGIN_RATIO: f64 = 0.03;
+/// Max distinct saturated hex accent colors per sheet before flagging `PALETTE_SPRAWL`.
+pub const PALETTE_SPRAWL_MAX_ACCENTS: usize = 7;
+/// Max persistent ID center jump (as a fraction of stage width or height) between adjacent beats.
+pub const ID_JUMP_MAX_RATIO: f64 = 0.35;
+
+/// Machine-readable code for a mechanical educational-visual quality tell.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub enum VisualTellCode {
+    #[serde(rename = "NO_QUIET_ZONE")]
+    NoQuietZone,
+    #[serde(rename = "EDGE_CROWD")]
+    EdgeCrowd,
+    #[serde(rename = "PALETTE_SPRAWL")]
+    PaletteSprawl,
+    #[serde(rename = "ID_JUMP")]
+    IdJump,
+}
+
+impl VisualTellCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoQuietZone => "NO_QUIET_ZONE",
+            Self::EdgeCrowd => "EDGE_CROWD",
+            Self::PaletteSprawl => "PALETTE_SPRAWL",
+            Self::IdJump => "ID_JUMP",
+        }
+    }
+}
+
+/// One deterministic visual-craft tell with a concise repair hint.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VisualTell {
+    pub code: VisualTellCode,
+    pub detail: String,
+    pub repair_hint: String,
+}
+
+impl VisualTell {
+    /// Formats this tell as a single compact diagnostic line.
+    pub fn format_line(&self) -> String {
+        format!(
+            "[{}] {} -> {}",
+            self.code.as_str(),
+            self.detail,
+            self.repair_hint
+        )
+    }
+}
+
+fn is_full_bleed_box(b: &AuditBox, viewport_w: f64, viewport_h: f64) -> bool {
+    b.x <= 1.0
+        && b.y <= 1.0
+        && (b.x + b.width) >= viewport_w - 1.0
+        && (b.y + b.height) >= viewport_h - 1.0
+}
+
+/// Computes the union occupied area ratio (`0.0..=1.0`) of `boxes` inside `[0, vw] x [0, vh]`
+/// using a fixed 50x50 occupancy grid so overlapping boxes are never double-counted.
+pub fn occupied_area_ratio(boxes: &[AuditBox], viewport_w: f64, viewport_h: f64) -> f64 {
+    if boxes.is_empty() || !viewport_w.is_finite() || !viewport_h.is_finite() {
+        return 0.0;
+    }
+    if viewport_w <= 0.0 || viewport_h <= 0.0 {
+        return 0.0;
+    }
+    const GRID: usize = 50;
+    let mut covered = [false; GRID * GRID];
+    for b in boxes {
+        if !b.x.is_finite() || !b.y.is_finite() || !b.width.is_finite() || !b.height.is_finite() {
+            continue;
+        }
+        if b.width <= 0.0 || b.height <= 0.0 || is_full_bleed_box(b, viewport_w, viewport_h) {
+            continue;
+        }
+        let x0 = (b.x / viewport_w).clamp(0.0, 1.0);
+        let y0 = (b.y / viewport_h).clamp(0.0, 1.0);
+        let x1 = ((b.x + b.width) / viewport_w).clamp(0.0, 1.0);
+        let y1 = ((b.y + b.height) / viewport_h).clamp(0.0, 1.0);
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let c0 = (x0 * GRID as f64).floor().clamp(0.0, (GRID - 1) as f64) as usize;
+        let c1 = (x1 * GRID as f64).ceil().clamp(0.0, GRID as f64) as usize;
+        let r0 = (y0 * GRID as f64).floor().clamp(0.0, (GRID - 1) as f64) as usize;
+        let r1 = (y1 * GRID as f64).ceil().clamp(0.0, GRID as f64) as usize;
+        for row in r0..r1.max(r0 + 1).min(GRID) {
+            for col in c0..c1.max(c0 + 1).min(GRID) {
+                covered[row * GRID + col] = true;
+            }
+        }
+    }
+    let count = covered.iter().filter(|&&c| c).count();
+    count as f64 / (GRID * GRID) as f64
+}
+
+/// Returns IDs of non-full-bleed boxes lying within `margin_ratio` of any viewport edge.
+pub fn edge_crowded_ids(
+    boxes: &[AuditBox],
+    viewport_w: f64,
+    viewport_h: f64,
+    margin_ratio: f64,
+) -> Vec<String> {
+    if viewport_w <= 0.0 || viewport_h <= 0.0 || !margin_ratio.is_finite() {
+        return Vec::new();
+    }
+    let mx = viewport_w * margin_ratio.clamp(0.0, 0.45);
+    let my = viewport_h * margin_ratio.clamp(0.0, 0.45);
+    let mut out = Vec::new();
+    for b in boxes {
+        if !b.x.is_finite() || !b.y.is_finite() || !b.width.is_finite() || !b.height.is_finite() {
+            continue;
+        }
+        if is_full_bleed_box(b, viewport_w, viewport_h) {
+            continue;
+        }
+        if b.x < mx
+            || b.y < my
+            || (b.x + b.width) > viewport_w - mx
+            || (b.y + b.height) > viewport_h - my
+        {
+            out.push(b.id.clone());
+        }
+    }
+    out
+}
+
+fn is_saturated_accent_rgb((r, g, b): (u8, u8, u8)) -> bool {
+    let rf = f64::from(r) / 255.0;
+    let gf = f64::from(g) / 255.0;
+    let bf = f64::from(b) / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+    let sat = if max > 1e-6 { delta / max } else { 0.0 };
+    let lum = 0.5 * (max + min);
+    sat >= 0.30 && max >= 0.20 && (0.12..=0.88).contains(&lum)
+}
+
+fn is_svg_ref_prefix(prefix: &str) -> bool {
+    let lower = prefix.to_ascii_lowercase();
+    lower.ends_with("url(")
+        || lower.ends_with("href=\"")
+        || lower.ends_with("href='")
+        || lower.ends_with("id=\"")
+        || lower.ends_with("id='")
+}
+
+/// Extracts deduplicated lowercase `#rrggbb` saturated accent colors across arbitrary SVG,
+/// `@kinetic`, or `@stack` specification strings, ignoring neutrals and fragment IDs.
+pub fn extract_saturated_hex_accents(texts: &[&str]) -> Vec<String> {
+    use std::collections::BTreeSet;
+    let mut set = BTreeSet::new();
+    for &text in texts {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'#' {
+                let prefix_start = i.saturating_sub(12);
+                if i > 0 && is_svg_ref_prefix(&text[prefix_start..i]) {
+                    i += 1;
+                    continue;
+                }
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                    end += 1;
+                }
+                let len = end - start;
+                let trailing_word = end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+                if !trailing_word && matches!(len, 3 | 6 | 8) {
+                    let hex_slice = &text[start..end];
+                    // Skip fully transparent #RRGGBBAA colors.
+                    let transparent = len == 8
+                        && u8::from_str_radix(&hex_slice[6..8], 16).ok() == Some(0);
+                    if !transparent {
+                        if let Ok(rgb) = parse_hex_rgb(hex_slice) {
+                            if is_saturated_accent_rgb(rgb) {
+                                set.insert(format!("#{:02x}{:02x}{:02x}", rgb.0, rgb.1, rgb.2));
+                            }
+                        }
+                    }
+                }
+                i = end.max(i + 1);
+            } else {
+                i += 1;
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// Returns `(id, dx_ratio, dy_ratio)` for every persistent ID whose center jumps more than
+/// `max_jump_ratio` of viewport width or height between `prev_boxes` and `curr_boxes`.
+pub fn find_id_jumps(
+    prev_boxes: &[AuditBox],
+    curr_boxes: &[AuditBox],
+    viewport_w: f64,
+    viewport_h: f64,
+    max_jump_ratio: f64,
+) -> Vec<(String, f64, f64)> {
+    use std::collections::BTreeMap;
+    if viewport_w <= 0.0 || viewport_h <= 0.0 || !max_jump_ratio.is_finite() {
+        return Vec::new();
+    }
+    let prev_centers: BTreeMap<&str, (f64, f64)> = prev_boxes
+        .iter()
+        .map(|b| (b.id.as_str(), (b.x + b.width * 0.5, b.y + b.height * 0.5)))
+        .collect();
+    let mut jumps = Vec::new();
+    for b in curr_boxes {
+        if let Some(&(px, py)) = prev_centers.get(b.id.as_str()) {
+            let cx = b.x + b.width * 0.5;
+            let cy = b.y + b.height * 0.5;
+            let dx_ratio = (cx - px).abs() / viewport_w;
+            let dy_ratio = (cy - py).abs() / viewport_h;
+            if dx_ratio > max_jump_ratio || dy_ratio > max_jump_ratio {
+                jumps.push((b.id.clone(), dx_ratio, dy_ratio));
+            }
+        }
+    }
+    jumps
+}
+
+/// Runs all 4 deterministic visual-tells checks (`NO_QUIET_ZONE`, `EDGE_CROWD`, `PALETTE_SPRAWL`,
+/// `ID_JUMP`) and returns concise findings with actionable repair hints.
+pub fn audit_visual_tells(
+    boxes: &[AuditBox],
+    viewport_w: f64,
+    viewport_h: f64,
+    color_sources: &[&str],
+    adjacent_beat_pairs: &[(&[AuditBox], &[AuditBox])],
+) -> Vec<VisualTell> {
+    let mut tells = Vec::new();
+
+    let occupied = occupied_area_ratio(boxes, viewport_w, viewport_h);
+    if occupied > QUIET_ZONE_MAX_OCCUPIED_RATIO {
+        tells.push(VisualTell {
+            code: VisualTellCode::NoQuietZone,
+            detail: format!("occupied {:.0}% of stage (>72%)", occupied * 100.0),
+            repair_hint: "Remove or group elements; leave >=28% breathing space.".to_string(),
+        });
+    }
+
+    let crowded = edge_crowded_ids(boxes, viewport_w, viewport_h, EDGE_CROWD_MARGIN_RATIO);
+    if !crowded.is_empty() {
+        let preview = if crowded.len() > 4 {
+            format!("{} (+{} more)", crowded[..4].join(", "), crowded.len() - 4)
+        } else {
+            crowded.join(", ")
+        };
+        tells.push(VisualTell {
+            code: VisualTellCode::EdgeCrowd,
+            detail: format!("{preview} within 3% of stage edge"),
+            repair_hint: "Add margin or switch to full-bleed layout.".to_string(),
+        });
+    }
+
+    let accents = extract_saturated_hex_accents(color_sources);
+    if accents.len() > PALETTE_SPRAWL_MAX_ACCENTS {
+        tells.push(VisualTell {
+            code: VisualTellCode::PaletteSprawl,
+            detail: format!(
+                "{} saturated accent colors (>{PALETTE_SPRAWL_MAX_ACCENTS})",
+                accents.len()
+            ),
+            repair_hint: "Constrain to 2-4 deliberate role colors.".to_string(),
+        });
+    }
+
+    let mut seen_jump_ids = std::collections::BTreeSet::new();
+    for (prev, curr) in adjacent_beat_pairs {
+        for (id, dx, dy) in find_id_jumps(prev, curr, viewport_w, viewport_h, ID_JUMP_MAX_RATIO) {
+            if seen_jump_ids.insert(id.clone()) {
+                let pct = dx.max(dy) * 100.0;
+                tells.push(VisualTell {
+                    code: VisualTellCode::IdJump,
+                    detail: format!("{id} jumped {pct:.0}% across beats (>35%)"),
+                    repair_hint: "Keep persistent IDs anchored across beats (<=35% shift).".to_string(),
+                });
+            }
+        }
+    }
+
+    tells
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visual_tells_catches_no_quiet_zone_and_ignores_sparse_layouts() {
+        let sparse = vec![
+            AuditBox::new("a", 100.0, 100.0, 180.0, 100.0),
+            AuditBox::new("b", 400.0, 100.0, 180.0, 100.0),
+        ];
+        assert!(occupied_area_ratio(&sparse, 1000.0, 1000.0) < 0.10);
+        assert!(audit_visual_tells(&sparse, 1000.0, 1000.0, &[], &[]).is_empty());
+
+        let crowded_sheet = vec![
+            AuditBox::new("p1", 50.0, 50.0, 440.0, 440.0),
+            AuditBox::new("p2", 510.0, 50.0, 440.0, 440.0),
+            AuditBox::new("p3", 50.0, 510.0, 440.0, 440.0),
+            AuditBox::new("p4", 510.0, 510.0, 440.0, 440.0),
+        ];
+        let tells = audit_visual_tells(&crowded_sheet, 1000.0, 1000.0, &[], &[]);
+        assert!(
+            tells.iter().any(|t| t.code == VisualTellCode::NoQuietZone),
+            "expected NO_QUIET_ZONE, got {tells:?}"
+        );
+    }
+
+    #[test]
+    fn visual_tells_catches_edge_crowd_and_skips_full_bleed() {
+        let boxes = vec![
+            AuditBox::new("bg", 0.0, 0.0, 1000.0, 1000.0),
+            AuditBox::new("left_hug", 12.0, 200.0, 120.0, 60.0),
+            AuditBox::new("right_hug", 880.0, 200.0, 100.0, 60.0),
+            AuditBox::new("safe", 200.0, 200.0, 140.0, 80.0),
+        ];
+        let crowded = edge_crowded_ids(&boxes, 1000.0, 1000.0, EDGE_CROWD_MARGIN_RATIO);
+        assert_eq!(crowded, vec!["left_hug".to_string(), "right_hug".to_string()]);
+    }
+
+    #[test]
+    fn visual_tells_catches_palette_sprawl_and_ignores_neutrals_and_refs() {
+        let clean = [
+            r##"<svg><rect fill="#0b1118" stroke="#f1f5f9"/><circle fill="#38bdf8" stroke="#a78bfa"/><use href="#abc"/></svg>"##,
+        ];
+        assert_eq!(extract_saturated_hex_accents(&clean).len(), 2);
+
+        let sprawl = [
+            r##"{"bg":"#080a14","a":"#ef4444","b":"#f97316","c":"#eab308","d":"#22c55e","e":"#06b6d4","f":"#3b82f6","g":"#a855f7","h":"#ec4899"}"##,
+        ];
+        let tells = audit_visual_tells(&[], 1000.0, 1000.0, &sprawl, &[]);
+        assert!(
+            tells.iter().any(|t| t.code == VisualTellCode::PaletteSprawl),
+            "expected PALETTE_SPRAWL, got {tells:?}"
+        );
+    }
+
+    #[test]
+    fn visual_tells_catches_id_jump_across_adjacent_beats() {
+        let prev = vec![AuditBox::new("orb", 100.0, 200.0, 100.0, 60.0)];
+        let curr_small = vec![AuditBox::new("orb", 300.0, 200.0, 100.0, 60.0)];
+        let curr_big = vec![AuditBox::new("orb", 620.0, 200.0, 100.0, 60.0)];
+
+        assert!(find_id_jumps(&prev, &curr_small, 1000.0, 1000.0, ID_JUMP_MAX_RATIO).is_empty());
+        let tells = audit_visual_tells(
+            &curr_big,
+            1000.0,
+            1000.0,
+            &[],
+            &[(&prev[..], &curr_big[..])],
+        );
+        assert!(
+            tells.iter().any(|t| t.code == VisualTellCode::IdJump),
+            "expected ID_JUMP, got {tells:?}"
+        );
+    }
+}

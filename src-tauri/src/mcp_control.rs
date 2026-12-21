@@ -1841,7 +1841,8 @@ pub(crate) fn exec_sheet_look(
         None => session.scene().to_vec(),
     };
     let mut findings = didactum_mcp::eyes::redact_findings(session.scene(), &session.findings());
-    let diag = didactum_mcp::eyes::analyze_visuals(&slice);
+    let diag = didactum_mcp::eyes::analyze_session_visuals(session, args.beat);
+    let tells_text = didactum_mcp::eyes::format_visual_tells(&diag.tells);
 
     let (ok, text, filmstrip_png_b64) = match args.mode {
         stage::LookMode::Summary => {
@@ -1856,11 +1857,19 @@ pub(crate) fn exec_sheet_look(
         stage::LookMode::Audit => {
             let mut text = stage::eyes::audit_report(&findings, session.layout());
             text.push_str(&format!("contrast: {}\n", diag.contrast_hint));
+            if tells_text.is_empty() {
+                text.push_str("tells: none\n");
+            } else {
+                text.push_str(&tells_text);
+            }
             (true, text, None)
         }
         stage::LookMode::Filmstrip => {
             let mut text = stage::eyes::text_map(&slice);
             text.push_str(&format!("contrast: {}\n", diag.contrast_hint));
+            if !tells_text.is_empty() {
+                text.push_str(&tells_text);
+            }
             match didactum_mcp::eyes::try_render_filmstrip_png_b64(session, args.beat) {
                 Ok(png) => (true, text, Some(png)),
                 Err(err) => {
@@ -1874,6 +1883,39 @@ pub(crate) fn exec_sheet_look(
                     (false, text, None)
                 }
             }
+        }
+        stage::LookMode::Onion => {
+            let mut text = didactum_mcp::eyes::onion_beat_summary(session, args.beat);
+            text.push_str(&stage::eyes::text_map(&slice));
+            let occ = stage::eyes::occupancy_map(&stage::layout::LayoutState::from_scene(&slice));
+            if !occ.is_empty() {
+                text.push_str(&occ);
+            }
+            text.push_str(&format!("contrast: {}\n", diag.contrast_hint));
+            if !tells_text.is_empty() {
+                text.push_str(&tells_text);
+            }
+            match didactum_mcp::eyes::try_render_onion_png_b64(session, args.beat) {
+                Ok(png) => (true, text, Some(png)),
+                Err(err) => {
+                    let msg = format!("Failed to render onion PNG: {err}");
+                    text.push_str(&format!("error: {msg}\n"));
+                    findings.push(stage::Finding {
+                        severity: stage::Severity::Error,
+                        line: 0,
+                        message: msg,
+                    });
+                    (false, text, None)
+                }
+            }
+        }
+        stage::LookMode::Diff => {
+            let mut text = stage::eyes::diff_report(session.prev_scene(), session.scene());
+            text.push_str(&didactum_mcp::backend::changed_beats_summary(
+                session.prev_scene(),
+                session.scene(),
+            ));
+            (true, text, None)
         }
     };
 

@@ -171,3 +171,114 @@ pub fn audit_report(findings: &[Finding], layout: &LayoutState) -> String {
     out.push_str(&occupancy_map(layout));
     out
 }
+
+fn redact_unrevealed_lies(
+    scene: &[(String, Op)],
+    revealed: &BTreeSet<&str>,
+) -> Vec<(String, Op)> {
+    scene
+        .iter()
+        .filter(|(_, op)| match op {
+            Op::Mark { target, hidden: true, .. } => revealed.contains(target.as_str()),
+            _ => true,
+        })
+        .cloned()
+        .collect()
+}
+
+fn union_bounds(acc: Option<(f32, f32, f32, f32)>, next: (f32, f32, f32, f32)) -> Option<(f32, f32, f32, f32)> {
+    if !next.0.is_finite() || !next.1.is_finite() || !next.2.is_finite() || !next.3.is_finite() {
+        return acc;
+    }
+    let clamped = (
+        next.0.clamp(0.0, STAGE_SIZE),
+        next.1.clamp(0.0, STAGE_SIZE),
+        next.2.clamp(0.0, STAGE_SIZE),
+        next.3.clamp(0.0, STAGE_SIZE),
+    );
+    Some(match acc {
+        Some((x0, y0, x1, y1)) => (
+            x0.min(clamped.0),
+            y0.min(clamped.1),
+            x1.max(clamped.2),
+            y1.max(clamped.3),
+        ),
+        None => clamped,
+    })
+}
+
+/// Leak-free diff between two stage snapshots. Strictly redacts unrevealed hidden `lie why:`
+/// rationales and targets, and reports added/removed/modified IDs, `changedBounds`, and `percentChanged`.
+pub fn diff_report(prev: &[(String, Op)], curr: &[(String, Op)]) -> String {
+    use std::collections::BTreeMap;
+
+    let revealed = revealed_targets(curr);
+    let prev_safe = redact_unrevealed_lies(prev, &revealed);
+    let curr_safe = redact_unrevealed_lies(curr, &revealed);
+
+    let prev_map: BTreeMap<&str, &Op> = prev_safe
+        .iter()
+        .filter_map(|(_, op)| op.key().map(|k| (k, op)))
+        .collect();
+    let curr_map: BTreeMap<&str, &Op> = curr_safe
+        .iter()
+        .filter_map(|(_, op)| op.key().map(|k| (k, op)))
+        .collect();
+
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut modified = Vec::new();
+
+    for (id, op) in &curr_map {
+        match prev_map.get(id) {
+            None => added.push(*id),
+            Some(old) if old != op => modified.push(*id),
+            Some(_) => {}
+        }
+    }
+    for id in prev_map.keys() {
+        if !curr_map.contains_key(id) {
+            removed.push(*id);
+        }
+    }
+
+    if added.is_empty() && removed.is_empty() && modified.is_empty() {
+        return "diff: no changes\nchangedBounds: none\npercentChanged: 0.0%\n".to_string();
+    }
+
+    let prev_layout = LayoutState::from_scene(&prev_safe);
+    let curr_layout = LayoutState::from_scene(&curr_safe);
+    let mut bounds: Option<(f32, f32, f32, f32)> = None;
+    for id in added.iter().chain(removed.iter()).chain(modified.iter()) {
+        if let Some(r) = prev_layout.get(id) {
+            bounds = union_bounds(bounds, r.bounds());
+        }
+        if let Some(r) = curr_layout.get(id) {
+            bounds = union_bounds(bounds, r.bounds());
+        }
+    }
+    // Full-viewport ops without a pinned LayoutState box (Embed, Field) cover the whole stage.
+    let (x0, y0, x1, y1) = bounds.unwrap_or((0.0, 0.0, STAGE_SIZE, STAGE_SIZE));
+    let area = (x1 - x0).max(0.0) * (y1 - y0).max(0.0);
+    let pct = (area / (STAGE_SIZE * STAGE_SIZE) * 100.0).clamp(0.0, 100.0);
+
+    let mut out = format!(
+        "diff: +{} added, -{} removed, ~{} modified\n",
+        added.len(),
+        removed.len(),
+        modified.len()
+    );
+    if !added.is_empty() {
+        out.push_str(&format!("added: {}\n", added.join(", ")));
+    }
+    if !removed.is_empty() {
+        out.push_str(&format!("removed: {}\n", removed.join(", ")));
+    }
+    if !modified.is_empty() {
+        out.push_str(&format!("modified: {}\n", modified.join(", ")));
+    }
+    out.push_str(&format!(
+        "changedBounds: [{x0:.0}, {y0:.0}, {x1:.0}, {y1:.0}]\npercentChanged: {pct:.1}%\n"
+    ));
+    out
+}

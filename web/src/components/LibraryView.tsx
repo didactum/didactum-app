@@ -31,6 +31,49 @@ import { type LibraryFilter, subjectColor } from './NavRail';
 import type { ReviewScope } from './ReviewDeck';
 import { EmptyState, IconButton, MasteryRing, notify, SubjectPill } from './ui';
 
+/** Render compact inline TeX (`$\theta \approx 137.5^\circ$`) cleanly on library cards. */
+function formatCardMath(raw: string): string {
+  if (!raw.includes('$') && !raw.includes('\\')) return raw;
+  const sub: Record<string, string> = { '0': '₀', '1': '₁', '2': '₂', '3': '₃', '4': '₄', '5': '₅', '6': '₆', '7': '₇', '8': '₈', '9': '₉', n: 'ₙ', i: 'ᵢ', x: 'ₓ' };
+  const sup: Record<string, string> = { '0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴', '5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹', '-': '⁻', '+': '⁺', n: 'ⁿ' };
+  return raw
+    .replace(/\$\$([\s\S]*?)\$\$/g, '$1')
+    .replace(/(?<!\d)\$([^\s$](?:[^$]*[^\s$])?)\$(?!\d)/g, '$1')
+    .replace(/\$(?=[A-Za-z\\])/g, '')
+    .replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, '($1)/($2)')
+    .replace(/\\sqrt\{([a-zA-Z0-9])\}/g, '√$1')
+    .replace(/\\sqrt\{([^{}]+)\}/g, '√($1)')
+    .replace(/\^\{\\circ\}|\^\\circ/g, '°')
+    .replace(/\\theta(?![a-zA-Z])/g, 'θ')
+    .replace(/\\varphi(?![a-zA-Z])|\\phi(?![a-zA-Z])/g, 'φ')
+    .replace(/\\pi(?![a-zA-Z])/g, 'π')
+    .replace(/\\omega(?![a-zA-Z])/g, 'ω')
+    .replace(/\\lambda(?![a-zA-Z])/g, 'λ')
+    .replace(/\\Delta(?![a-zA-Z])/g, 'Δ')
+    .replace(/\\Sigma(?![a-zA-Z])/g, 'Σ')
+    .replace(/\\alpha(?![a-zA-Z])/g, 'α')
+    .replace(/\\beta(?![a-zA-Z])/g, 'β')
+    .replace(/\\gamma(?![a-zA-Z])/g, 'γ')
+    .replace(/\\approx(?![a-zA-Z])/g, '≈')
+    .replace(/\\neq(?![a-zA-Z])|\\ne(?![a-zA-Z])/g, '≠')
+    .replace(/\\leq(?![a-zA-Z])|\\le(?![a-zA-Z])/g, '≤')
+    .replace(/\\geq(?![a-zA-Z])|\\ge(?![a-zA-Z])/g, '≥')
+    .replace(/\\times(?![a-zA-Z])/g, '×')
+    .replace(/\\cdot(?![a-zA-Z])/g, '·')
+    .replace(/\\pm(?![a-zA-Z])/g, '±')
+    .replace(/\\infty(?![a-zA-Z])/g, '∞')
+    .replace(/\\to(?![a-zA-Z])|\\rightarrow(?![a-zA-Z])/g, '→')
+    .replace(/\\int(?![a-zA-Z])/g, '∫')
+    .replace(/\\,|\\;|\\:|\\!/g, ' ')
+    .replace(/\\left|\\right/g, '')
+    .replace(/_\{([^{}]+)\}/g, (_, g: string) => [...g].map((c) => sub[c] ?? c).join(''))
+    .replace(/_([0-9nix])/g, (_, c: string) => sub[c] ?? c)
+    .replace(/\^\{([^{}]+)\}/g, (_, g: string) => [...g].map((c) => sup[c] ?? c).join(''))
+    .replace(/\^([0-9n+-])/g, (_, c: string) => sup[c] ?? c)
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
 /** What the shelf holds: each option is a library view. */
 const KIND_VIEW_OPTIONS: [LibraryFilter['view'], MessageKey][] = [
   ['all', 'library.all'],
@@ -157,7 +200,7 @@ function Card({
             {item.title}
           </button>
         </h2>
-        {item.summary && <span class="card-summary" dir="auto">{item.summary}</span>}
+        {item.summary && <span class="card-summary" dir="auto">{formatCardMath(item.summary)}</span>}
         {companions.length > 0 && (
           <ul class="card-companions">
             {companions.map((companion) => {
@@ -557,7 +600,7 @@ function DeletedCard({
           <span class="deleted-days">{tn('trash.daysLeft', days)}</span>
         </div>
         <h2 class="card-title" dir="auto">{item.title}</h2>
-        {item.summary && <span class="card-summary" dir="auto">{item.summary}</span>}
+        {item.summary && <span class="card-summary" dir="auto">{formatCardMath(item.summary)}</span>}
         <div class="card-foot">
           <span class="card-meta">{meta}</span>
         </div>
