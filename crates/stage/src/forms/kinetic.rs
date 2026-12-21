@@ -32,7 +32,9 @@ const ALLOWED_MOTIONS: &[&str] = &[
 ];
 const ALLOWED_EASES: &[&str] = &["linear", "sine", "in_out", "bounce"];
 const ALLOWED_BLENDS: &[&str] = &["normal", "screen", "multiply", "overlay", "difference", "lighter"];
-const ALLOWED_DO_KINDS: &[&str] = &["pulse", "spin", "sway", "scale", "drift", "flash"];
+const ALLOWED_DO_KINDS: &[&str] = &[
+    "pulse", "spin", "sway", "scale", "drift", "flash", "angle", "spacing", "count",
+];
 const ALLOWED_BANDS: &[&str] = &["low", "mid", "high", "pitch"];
 const ALLOWED_SOUNDS: &[&str] = &["bell", "pop", "kick", "snare", "hat", "clap"];
 
@@ -44,6 +46,8 @@ struct KineticDoc {
     bg: String,
     bpm: f64,
     grain: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    readout: Option<String>,
     sliders: Vec<Slider>,
     shapes: Vec<Shape>,
     repeats: Vec<Repeat>,
@@ -134,6 +138,8 @@ struct Repeat {
     hue_to: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     scale_step: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    angle_deg: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -371,7 +377,7 @@ crate::form!(
             "beat",
             "particle",
         ],
-        syntax_hint: "bg #HEX · view W H · bpm N · grain on|off · slider NAME MIN..MAX = VAL label:\"..\" · shape ID KIND [r:.. fill:.. grad:#a->#b glow:..] · repeat ID SRC count:N layout:fan|ring|spiral|row|grid · bars ID [3,1,4] · motion ID KIND [every:4s|beats:4 stagger:.. trail:N] · react ID on:TRIGGER [do:.. sound:..]",
+        syntax_hint: "bg theme|#HEX · view W H · bpm N · readout \"..\" · slider NAME MIN..MAX = VAL · shape ID KIND [r:.. fill:.. grad:#a->#b] · repeat ID SRC count:N layout:fan|ring|spiral|row|grid [angle:137.5] · bars ID [3,1,4] · motion ID KIND [every:4s stagger:.. trail:N] · react ID on:TRIGGER [do:.. sound:..]",
         example: "bg #080a14\nview 480 270\nbpm 120\nslider spread 4..18 = 10 label:\"Spread\"\nshape dot circle r:6 grad:#38bdf8->#a78bfa glow:8\nrepeat seeds dot count:96 layout:spiral spacing:10 hue_from:190 hue_to:310\nmotion seeds pulse every:4s to:1.28 ease:sine stagger:0.03\nreact seeds on:slider:spread do:scale amount:1.2",
     },
     fn compile_to_ir(&self, block: &Block<'_>, ir: &mut Ir) {
@@ -379,6 +385,7 @@ crate::form!(
         let mut bg = "#080a14".to_string();
         let mut bpm = 120.0_f64;
         let mut grain = false;
+        let mut readout: Option<String> = None;
         let mut sliders: Vec<Slider> = Vec::new();
         let mut shapes: Vec<Shape> = Vec::new();
         let mut repeats: Vec<(u32, Repeat)> = Vec::new();
@@ -390,6 +397,7 @@ crate::form!(
         let mut preset_count: usize = 180;
         let mut preset_spread: f64 = 6.2;
         let mut preset_pulse: f64 = 0.35;
+        let mut preset_angle: Option<f64> = None;
 
         for (n, raw_line) in block.lines() {
             let toks = words(raw_line);
@@ -399,14 +407,34 @@ crate::form!(
             match verb.as_str() {
                 "bg" => {
                     let Some(color) = toks.get(1) else {
-                        ir.warn(n, "bg expects a color, e.g. bg #080a14.");
+                        ir.warn(n, "bg expects a color or theme, e.g. bg theme or bg #080a14.");
                         continue;
                     };
                     if is_safe_color(color) {
-                        bg = color.clone();
+                        bg = if color.eq_ignore_ascii_case("theme") {
+                            "theme".to_string()
+                        } else {
+                            color.clone()
+                        };
                         has_content = true;
                     } else {
                         ir.error(n, format!("Invalid bg color \"{color}\"."));
+                    }
+                }
+                "readout" => {
+                    let text = if toks.len() == 2 {
+                        toks[1].clone()
+                    } else if toks.len() > 2 {
+                        toks[1..].join(" ")
+                    } else {
+                        String::new()
+                    };
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        ir.warn(n, "readout expects text, e.g. readout \"Golden angle 137.5°\".");
+                    } else {
+                        readout = Some(trimmed.chars().take(160).collect());
+                        has_content = true;
                     }
                 }
                 "view" => {
@@ -604,6 +632,9 @@ crate::form!(
                             hue_from: option(&toks, "hue_from").and_then(|v| parse_clamped_f64(v, -360.0, 720.0)),
                             hue_to: option(&toks, "hue_to").and_then(|v| parse_clamped_f64(v, -360.0, 720.0)),
                             scale_step: option(&toks, "scale_step").and_then(|v| parse_clamped_f64(v, 0.1, 2.0)),
+                            angle_deg: option(&toks, "angle")
+                                .or_else(|| option(&toks, "angle_deg"))
+                                .and_then(|v| parse_clamped_f64(v, -360.0, 360.0)),
                         },
                     ));
                     has_content = true;
@@ -809,7 +840,13 @@ crate::form!(
                         has_content = true;
                     }
                 }
-                "angle" | "title" => {
+                "angle" => {
+                    if let Some(a) = toks.get(1).and_then(|v| parse_clamped_f64(v, -360.0, 360.0)) {
+                        preset_angle = Some(a);
+                    }
+                    has_content = true;
+                }
+                "title" => {
                     has_content = true;
                 }
                 _ => {
@@ -862,6 +899,7 @@ crate::form!(
                                 hue_from: Some(38.0),
                                 hue_to: Some(285.0),
                                 scale_step: Some(0.004),
+                                angle_deg: preset_angle,
                             },
                         ));
                         motions.push((
@@ -963,6 +1001,7 @@ crate::form!(
                                 hue_from: Some(190.0),
                                 hue_to: Some(320.0),
                                 scale_step: None,
+                                angle_deg: None,
                             },
                         ));
                         motions.push((
@@ -1090,6 +1129,7 @@ crate::form!(
             bg,
             bpm,
             grain,
+            readout,
             sliders,
             shapes,
             repeats: clamped_repeats,

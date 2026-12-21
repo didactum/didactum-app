@@ -6,7 +6,7 @@
  * Study Kit bundle stays within its gzip ceiling.
  */
 
-import { AudioMasterClock } from './living-sheet/audio_clock.js';
+import { AudioMasterClock, type AudioContextLike } from './living-sheet/audio_clock.js';
 import {
   hasKineticAudio,
   mountKinetic,
@@ -346,6 +346,7 @@ export interface StageSceneState {
   /** Internal lie state — `why` is NEVER written to DOM before reveal. */
   lies: Map<string, LieMeta>;
   misses: Set<string>;
+  hasSoundOps: boolean;
 }
 
 export interface StageContextEmit {
@@ -920,6 +921,7 @@ export function createEmptyState(stageId = ''): StageSceneState {
     nextOrder: 0,
     lies: new Map(),
     misses: new Set(),
+    hasSoundOps: false,
   };
 }
 
@@ -1188,6 +1190,10 @@ export function applyDeltaToState(state: StageSceneState, delta: StageDelta): Ap
         };
         state.notes.set(id, note);
         effects.notes.push(note);
+        break;
+      }
+      case 'sound': {
+        state.hasSoundOps = true;
         break;
       }
       case 'field': {
@@ -1518,8 +1524,11 @@ export class DidactumStage extends BASE_ELEMENT {
   private _fieldEls = new Map<string, HTMLElement>();
   private _kineticMounts = new Map<string, KineticController>();
   private _stackMounts = new Map<string, StackController>();
+  private _pausedKineticIds = new Set<string>();
+  private _pausedStackIds = new Set<string>();
   private _embedJsonRefs = new Map<string, unknown>();
   private _hasEmbedAudio = false;
+  private _audioCtx: AudioContextLike | null = null;
   private _cueUnsubs: (() => void)[] = [];
   private _gatedOps: StageDelta[] = [];
   private _audioEnabled = true;
@@ -1532,11 +1541,122 @@ export class DidactumStage extends BASE_ELEMENT {
         muted: opts?.muted ?? false,
         onPulse: (kind) => this._emitPulse(kind),
       });
-    this.clock = opts?.clock ?? new StageClock();
-    this.audioClock = new AudioMasterClock({ muted: opts?.muted ?? false });
+    this.clock =
+      opts?.clock ??
+      new StageClock({
+        onTime: (ms, dur) => {
+          if (dur > 0 && ms >= dur && this._beatTimer === null && !this.clock.playing) {
+            this._syncPlayButton(false);
+          }
+        },
+      });
+    this.audioClock = new AudioMasterClock({
+      muted: opts?.muted ?? false,
+      audioContext: () => {
+        if (this._audioCtx) return this._audioCtx;
+        if (typeof window === 'undefined') return null;
+        const Ctor =
+          (window as unknown as { AudioContext?: new () => AudioContextLike; webkitAudioContext?: new () => AudioContextLike })
+            .AudioContext ??
+          (window as unknown as { webkitAudioContext?: new () => AudioContextLike }).webkitAudioContext;
+        if (!Ctor) return null;
+        try {
+          this._audioCtx = new Ctor();
+          return this._audioCtx;
+        } catch {
+          return null;
+        }
+      },
+    });
     this._onContext = opts?.onContext;
     this._audioEnabled = opts?.audioEnabled ?? true;
     if (opts?.port) this.attachPort(opts.port);
+  }
+
+  private _unlockAudio(): void {
+    try {
+      if (!this._audioCtx && typeof window !== 'undefined') {
+        const Ctor =
+          (window as unknown as { AudioContext?: new () => AudioContextLike; webkitAudioContext?: new () => AudioContextLike })
+            .AudioContext ??
+          (window as unknown as { webkitAudioContext?: new () => AudioContextLike }).webkitAudioContext;
+        if (Ctor) this._audioCtx = new Ctor();
+      }
+      if (this._audioCtx?.state === 'suspended') {
+        void this._audioCtx.resume?.();
+      }
+    } catch {
+      // Ignore restricted AudioContext errors.
+    }
+  }
+
+  private _cancelSpeech(): void {
+    try {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis?.cancel?.();
+      }
+    } catch {
+      // Ignore speechSynthesis errors in headless environments.
+    }
+  }
+
+  private _speakCurrentSay(): void {
+    if (this.haptics.muted) return;
+    const text = this._sayEl?.textContent?.trim();
+    if (!text) return;
+    try {
+      if (
+        typeof window !== 'undefined' &&
+        'speechSynthesis' in window &&
+        typeof SpeechSynthesisUtterance === 'function'
+      ) {
+        window.speechSynthesis.cancel?.();
+        const utter = new SpeechSynthesisUtterance(text);
+        window.speechSynthesis.speak(utter);
+      }
+    } catch {
+      // Ignore speechSynthesis errors in headless environments.
+    }
+  }
+
+  private _syncPlayButton(playing: boolean): void {
+    if (!this._playBtn) return;
+    this._playBtn.textContent = playing ? 'Pause' : 'Play';
+    this._playBtn.setAttribute('aria-pressed', String(playing));
+  }
+
+  private _pauseCanvasMounts(): void {
+    for (const [id, ctrl] of this._kineticMounts) {
+      if (!ctrl.isPaused()) {
+        this._pausedKineticIds.add(id);
+        ctrl.setPaused(true);
+      }
+    }
+    for (const [id, ctrl] of this._stackMounts) {
+      if (ctrl.isSpinning()) {
+        this._pausedStackIds.add(id);
+        ctrl.setSpinning(false);
+      }
+    }
+  }
+
+  private _resumeCanvasMounts(): void {
+    if (this._pausedKineticIds.size > 0) {
+      for (const id of this._pausedKineticIds) {
+        this._kineticMounts.get(id)?.setPaused(false);
+      }
+      this._pausedKineticIds.clear();
+    } else {
+      for (const ctrl of this._kineticMounts.values()) {
+        if (ctrl.isPaused()) ctrl.setPaused(false);
+      }
+    }
+    if (this._pausedStackIds.size > 0) {
+      for (const id of this._pausedStackIds) {
+        this._stackMounts.get(id)?.setSpinning(true);
+      }
+      this._pausedStackIds.clear();
+    }
   }
 
   private _emitPulse(kind: HapticKind): void {
@@ -1591,6 +1711,7 @@ export class DidactumStage extends BASE_ELEMENT {
   disconnectedCallback(): void {
     this._stopBeatPlayback();
     this._stopWaveformLoop();
+    this._cancelSpeech();
     this._hydrateObserver?.disconnect();
     this._hydrateObserver = null;
     if (this._onDomReady && typeof document !== 'undefined') {
@@ -1938,16 +2059,20 @@ export class DidactumStage extends BASE_ELEMENT {
   destroy(): void {
     this._stopBeatPlayback();
     this._stopWaveformLoop();
+    this._cancelSpeech();
     for (const ctrl of this._kineticMounts.values()) ctrl.destroy();
     this._kineticMounts.clear();
     for (const ctrl of this._stackMounts.values()) ctrl.destroy();
     this._stackMounts.clear();
+    this._pausedKineticIds.clear();
+    this._pausedStackIds.clear();
     this._embedJsonRefs.clear();
     this._detachWindowListeners();
     this.detachPort();
     for (const unsub of this._cueUnsubs.splice(0)) unsub();
     this.clock.destroy();
     this.audioClock.destroy();
+    this._audioCtx = null;
     this.haptics.destroy();
   }
 
@@ -1995,32 +2120,40 @@ export class DidactumStage extends BASE_ELEMENT {
     this._waitEl = htmlEl('div', { class: 'ds-wait', role: 'region', 'aria-label': 'Check point', hidden: '' });
 
     this._barEl = htmlEl('div', { class: 'ds-bar', hidden: '' });
-    this._playBtn = htmlEl('button', { type: 'button', class: 'ds-btn', 'aria-label': 'Play or pause' }, 'Play');
+    this._playBtn = htmlEl('button', { type: 'button', class: 'ds-btn', 'aria-label': 'Play or pause', 'aria-pressed': 'false' }, 'Play');
     this._playBtn.addEventListener('click', () => {
       if (this._beatTimer !== null || this.clock.playing) {
         this._stopBeatPlayback();
         this.clock.pause();
-        this._playBtn.textContent = 'Play';
+        this._cancelSpeech();
+        this._pauseCanvasMounts();
+        this._syncPlayButton(false);
         return;
       }
-      if (this.clock.durationMs > 0) {
-        this.clock.play();
-        this._playBtn.textContent = 'Pause';
-        return;
-      }
-      if (this._state.maxBeat > 0) {
-        let next = this.viewBeat >= this._state.maxBeat ? 1 : this.viewBeat + 1;
-        this.scrubToBeat(next);
-        this._playBtn.textContent = 'Pause';
-        this._beatTimer = setInterval(() => {
-          next += 1;
-          if (next > this._state.maxBeat) {
-            this._stopBeatPlayback();
-            this._playBtn.textContent = 'Play';
-            return;
-          }
+      if (this._state.maxBeat >= 2 || this.clock.durationMs > 0) {
+        this._resumeCanvasMounts();
+        if (this.clock.durationMs > 0) {
+          this.clock.play();
+        }
+        if (this._state.maxBeat >= 2) {
+          let next = this.viewBeat >= this._state.maxBeat || this.viewBeat <= 0 ? 1 : this.viewBeat + 1;
           this.scrubToBeat(next);
-        }, 900);
+          this._speakCurrentSay();
+          this._syncPlayButton(true);
+          this._beatTimer = setInterval(() => {
+            next += 1;
+            if (next > this._state.maxBeat) {
+              this._stopBeatPlayback();
+              this._syncPlayButton(false);
+              return;
+            }
+            this.scrubToBeat(next);
+            this._speakCurrentSay();
+          }, 900);
+          return;
+        }
+        this._speakCurrentSay();
+        this._syncPlayButton(true);
       }
     });
 
@@ -2035,7 +2168,8 @@ export class DidactumStage extends BASE_ELEMENT {
     });
     this._scrubberEl.addEventListener('input', () => {
       this._stopBeatPlayback();
-      this._playBtn.textContent = 'Play';
+      this._cancelSpeech();
+      this._syncPlayButton(false);
       this.scrubToBeat(Number(this._scrubberEl.value));
     });
 
@@ -2047,10 +2181,15 @@ export class DidactumStage extends BASE_ELEMENT {
       'aria-hidden': 'true',
       hidden: '',
     }) as HTMLCanvasElement;
-    this._muteBtn = htmlEl('button', { type: 'button', class: 'ds-btn ds-btn-quiet', 'aria-pressed': String(this.haptics.muted) }, this.haptics.muted ? 'Muted' : 'Sound');
+    this._muteBtn = htmlEl('button', { type: 'button', class: 'ds-btn ds-btn-quiet', 'aria-pressed': String(this.haptics.muted), hidden: '' }, this.haptics.muted ? 'Muted' : 'Sound');
     this._muteBtn.addEventListener('click', () => {
       this.haptics.muted = !this.haptics.muted;
       this.audioClock.setMuted(this.haptics.muted);
+      if (this.haptics.muted) {
+        this._cancelSpeech();
+      } else {
+        this._unlockAudio();
+      }
       this._muteBtn.setAttribute('aria-pressed', String(this.haptics.muted));
       this._muteBtn.textContent = this.haptics.muted ? 'Muted' : 'Sound';
       this._syncWaveformStrip();
@@ -2476,6 +2615,9 @@ export class DidactumStage extends BASE_ELEMENT {
   }
 
   private _handleCanvasInteract(embedId: string, ev: KineticInteractEvent | StackInteractEvent): void {
+    if (!this.haptics.muted && (ev.kind === 'click' || ev.kind === 'slider' || ev.kind === 'key')) {
+      this._unlockAudio();
+    }
     const paramsPatch: Record<string, number> = { ...this._state.params };
     let detail: string = ev.kind;
     if (ev.kind === 'slider' && typeof ev.value === 'number') {
@@ -2488,6 +2630,9 @@ export class DidactumStage extends BASE_ELEMENT {
     } else if (ev.kind === 'explode' && typeof ev.explode === 'number') {
       paramsPatch[`${embedId}_explode`] = ev.explode;
       detail = `explode=${round2(ev.explode)}`;
+    } else if (ev.kind === 'slices' && typeof ev.slices === 'number') {
+      paramsPatch[`${embedId}_slices`] = ev.slices;
+      detail = `slices=${Math.round(ev.slices)}`;
     } else if (ev.kind === 'spin' && typeof ev.spinning === 'boolean') {
       detail = `spin=${ev.spinning ? 'on' : 'off'}`;
     } else if (ev.kind === 'click' || ev.kind === 'hover' || ev.kind === 'key') {
@@ -2532,9 +2677,7 @@ export class DidactumStage extends BASE_ELEMENT {
 
   private _syncWaveformStrip(): void {
     if (!this._waveCanvasEl) return;
-    const active =
-      !this.haptics.muted &&
-      (this._state.notes.size > 0 || this._hasEmbedAudio || this.audioClock.hasActiveAudio());
+    const active = !this.haptics.muted && this.audioClock.hasActiveAudio();
     this._waveCanvasEl.toggleAttribute('hidden', !active);
     if (!active) {
       this._stopWaveformLoop();
@@ -2543,7 +2686,8 @@ export class DidactumStage extends BASE_ELEMENT {
     this._drawWaveformStrip();
     if (this._waveRafId === null && typeof requestAnimationFrame === 'function') {
       const tick = () => {
-        if (this._waveCanvasEl.hasAttribute('hidden') || this.haptics.muted) {
+        if (this._waveCanvasEl.hasAttribute('hidden') || this.haptics.muted || !this.audioClock.hasActiveAudio()) {
+          this._waveCanvasEl.setAttribute('hidden', '');
           this._waveRafId = null;
           return;
         }
@@ -2642,15 +2786,24 @@ export class DidactumStage extends BASE_ELEMENT {
     const current = this.viewBeat;
     this._scrubberEl.max = String(maxBeat);
     this._scrubberEl.value = String(current);
-    this._scrubberEl.disabled = maxBeat === 0;
+    this._scrubberEl.disabled = maxBeat < 2;
     this._beatReadoutEl.textContent = `${current}/${maxBeat}`;
     this._syncWaveformStrip();
-    const hasTimeline = maxBeat > 0 || this.clock.durationMs > 0;
-    this._playBtn.toggleAttribute('hidden', !hasTimeline);
-    this._scrubberEl.toggleAttribute('hidden', !hasTimeline);
-    this._beatReadoutEl.toggleAttribute('hidden', !hasTimeline);
-    const hasAudio = this._state.notes.size > 0 || this._hasEmbedAudio || this.audioClock.hasActiveAudio();
-    this._barEl.toggleAttribute('hidden', !hasTimeline && !hasAudio);
+    const hasMultiBeat = maxBeat >= 2;
+    const hasTimedPlayback =
+      hasMultiBeat ||
+      this._state.notes.size > 0 ||
+      this._state.sayHistory.some((s) => s.anchors.length > 0);
+    this._playBtn.toggleAttribute('hidden', !hasTimedPlayback);
+    this._scrubberEl.toggleAttribute('hidden', !hasMultiBeat);
+    this._beatReadoutEl.toggleAttribute('hidden', !hasMultiBeat);
+    const hasAudio =
+      this._state.notes.size > 0 ||
+      this._hasEmbedAudio ||
+      this.audioClock.hasActiveAudio() ||
+      this._state.hasSoundOps;
+    this._muteBtn.toggleAttribute('hidden', !hasAudio);
+    this._barEl.toggleAttribute('hidden', !hasTimedPlayback && !hasAudio);
   }
 
   private _emitContext(summary: string, extra: Partial<Omit<StageContextEmit, 'stage'>>): void {
@@ -2680,9 +2833,144 @@ export class DidactumStage extends BASE_ELEMENT {
   }
 }
 
+/* ---- Standalone `<didactum-kinetic>` and `<didactum-stack>` Custom Elements ---- */
+
+interface RefreshableController {
+  destroy: () => void;
+  refresh: () => void;
+}
+
+abstract class StandaloneCanvasElement<TSpec, TCtrl extends RefreshableController> extends BASE_ELEMENT {
+  protected abstract readonly hostClassName: string;
+  protected abstract mountController(host: HTMLElement, spec: TSpec): TCtrl;
+
+  private _hostEl: HTMLElement | null = null;
+  private _ctrl: TCtrl | null = null;
+  private _spec: TSpec | null = null;
+  private _hydrateObserver: MutationObserver | null = null;
+  private _themeObserver: MutationObserver | null = null;
+  private _onDomReady: (() => void) | null = null;
+
+  get controller(): TCtrl | null {
+    return this._ctrl;
+  }
+
+  connectedCallback(): void {
+    if (!this._hostEl) {
+      this._hostEl = htmlEl('div', { class: this.hostClassName });
+      this.append(this._hostEl);
+    }
+    this._attachThemeObserver();
+    if (this._spec && !this._ctrl) {
+      this._ctrl = this.mountController(this._hostEl, this._spec);
+      return;
+    }
+    this._hydrateEmbeddedSpec();
+    if (!this._spec) {
+      if (typeof queueMicrotask === 'function') {
+        queueMicrotask(() => {
+          this._hydrateEmbeddedSpec();
+          if (this._spec || (typeof document !== 'undefined' && document.readyState !== 'loading')) {
+            this._disconnectHydrateObserver();
+          }
+        });
+      }
+      if (typeof MutationObserver !== 'undefined' && !this._hydrateObserver) {
+        this._hydrateObserver = new MutationObserver(() => {
+          this._hydrateEmbeddedSpec();
+          if (this._spec) this._disconnectHydrateObserver();
+        });
+        this._hydrateObserver.observe(this, { childList: true, subtree: true, characterData: true });
+      }
+      if (typeof document !== 'undefined' && document.readyState === 'loading' && !this._onDomReady) {
+        this._onDomReady = () => {
+          this._hydrateEmbeddedSpec();
+          this._disconnectHydrateObserver();
+        };
+        document.addEventListener('DOMContentLoaded', this._onDomReady, { once: true });
+      }
+    }
+  }
+
+  disconnectedCallback(): void {
+    this._disconnectHydrateObserver();
+    if (this._onDomReady && typeof document !== 'undefined') {
+      document.removeEventListener('DOMContentLoaded', this._onDomReady);
+      this._onDomReady = null;
+    }
+    this._themeObserver?.disconnect();
+    this._themeObserver = null;
+    this._ctrl?.destroy();
+    this._ctrl = null;
+  }
+
+  private _disconnectHydrateObserver(): void {
+    this._hydrateObserver?.disconnect();
+    this._hydrateObserver = null;
+  }
+
+  private _attachThemeObserver(): void {
+    if (
+      this._themeObserver ||
+      typeof MutationObserver === 'undefined' ||
+      typeof document === 'undefined' ||
+      !document.documentElement
+    ) {
+      return;
+    }
+    this._themeObserver = new MutationObserver(() => {
+      this._ctrl?.refresh();
+    });
+    this._themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme', 'data-skin'],
+    });
+  }
+
+  private _hydrateEmbeddedSpec(): void {
+    if (this._spec || !this._hostEl) return;
+    const jsonScript = this.querySelector(':scope > script[type="application/json"]');
+    const raw = jsonScript?.textContent?.trim();
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+      this._spec = parsed as TSpec;
+      this._ctrl?.destroy();
+      this._ctrl = this.mountController(this._hostEl, this._spec);
+    } catch {
+      // Ignore malformed embedded spec safely.
+    }
+  }
+}
+
+export class DidactumKineticElement extends StandaloneCanvasElement<KineticSpec, KineticController> {
+  protected readonly hostClassName = 'stage-kinetic-host';
+
+  protected mountController(host: HTMLElement, spec: KineticSpec): KineticController {
+    return mountKinetic(host, spec);
+  }
+}
+
+export class DidactumStackElement extends StandaloneCanvasElement<StackSpec, StackController> {
+  protected readonly hostClassName = 'stage-stack-host';
+
+  protected mountController(host: HTMLElement, spec: StackSpec): StackController {
+    return mountStack(host, spec);
+  }
+}
+
 export function registerStageElement(): void {
-  if (typeof customElements !== 'undefined' && !customElements.get('didactum-stage')) {
-    customElements.define('didactum-stage', DidactumStage);
+  if (typeof customElements !== 'undefined') {
+    if (!customElements.get('didactum-stage')) {
+      customElements.define('didactum-stage', DidactumStage);
+    }
+    if (!customElements.get('didactum-kinetic')) {
+      customElements.define('didactum-kinetic', DidactumKineticElement);
+    }
+    if (!customElements.get('didactum-stack')) {
+      customElements.define('didactum-stack', DidactumStackElement);
+    }
   }
 }
 
@@ -2696,5 +2984,8 @@ export function mountStage(container: Element, opts?: StageOptions): DidactumSta
 registerStageElement();
 
 if (typeof window !== 'undefined') {
-  (window as unknown as Record<string, unknown>).DidactumStage = DidactumStage;
+  const win = window as unknown as Record<string, unknown>;
+  win.DidactumStage = DidactumStage;
+  win.DidactumKineticElement = DidactumKineticElement;
+  win.DidactumStackElement = DidactumStackElement;
 }

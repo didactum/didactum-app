@@ -27,6 +27,7 @@ STORY FIRST
 
 BACK-ROW DIAGRAMS & TYPE
 - Inline `<svg viewBox="0 0 640 420">` with >= 10% edge margins, labels >= 20px (`text-anchor="middle"`), strokes >= 3px, and `--dk-*` tokens. Label directly on the drawing; no scripts, handlers, external links, or `<foreignObject>`.
+- `diagram` / `split` slides may also embed live `<didactum-kinetic>` (60fps procedural motion, `"bg":"theme"`) or `<didactum-stack>` (2.5D rotatable/explodable solids, `"bg":"theme"`, `"revolve":{...}`) via validated `<script type="application/json">` payloads alongside SVG diagrams and quizzes (see `kit` for copy-paste shapes).
 - Headlines <= 8 words, cues <= 12 words; split crowded slides instead of shrinking text. Write every visible word in the learner's language.
 
 BUILDS & SURGICAL EDITS

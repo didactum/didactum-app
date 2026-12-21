@@ -16,32 +16,39 @@ triggers:
   - minigame
   - boss battle
   - interactive lab
+  - visualize
+  - phyllotaxis
+  - kinetic
+  - 2.5d
+  - volume of revolution
+  - cross-section
+  - teach me
 ---
 OFFLINE STUDY KIT CRAFT
-Use `create_explainer`/`patch_explainer` for offline HTML lessons, labs, games, quizzes, or cheatsheets.
+Use `create_explainer`/`patch_explainer` for multi-act offline HTML lessons, labs, games, quizzes, or cheatsheets. Match the active skin; never ship a bare black box. Vary rhythm: editorial hero, interactive experiment, guided derivation, quick check.
 
-1. OFFLINE, THEME & LOCALIZATION
-- Complete `<!doctype html>`, ZERO network: no CDNs, fonts, `http(s)://`, `//`, or `<iframe>` (`connect-src 'none'`).
-- Open `<html lang="{code}" dir="{dir}">` in the learner's language; localize visible text. Keep JSON keys, `data-fn`, math, code Latin/LTR. RTL: logical CSS + `<bdi dir="ltr">` for inline math/code.
-- Tokens: `--dk-bg/surface/fg/muted/accent/on-accent/line/good/bad` (>=7:1 Dark/Light); read `state.colors` or `getComputedStyle` on `<canvas>`.
-- File as `kind: "lesson"` (`"explainer"` for brief demos, `"cheatsheet"` for reference). Call `get_explainer` before `patch_explainer`; patch instead of duplicating.
+1. OFFLINE, THEME & FILING
+- `<!doctype html>`, zero network (no CDNs, `http(s)://`, `//`, `<iframe>`).
+- `<html lang="{code}" dir="{dir}">`; localize prose, keep JSON keys/`data-fn`/math/code LTR (RTL: logical CSS + `<bdi dir="ltr">`).
+- Tokens: `--dk-bg/surface/fg/muted/accent/on-accent/line/good/bad` (>=7:1); read `state.colors`/`getComputedStyle` on `<canvas>`.
+- File as `kind: "lesson"` (`"explainer"` brief demo, `"cheatsheet"` ref). Call `get_explainer` before `patch_explainer`.
 
-2. STUDY KIT ELEMENTS (bare JSON array in `<script type="application/json">`)
+2. STUDY KIT ELEMENTS (JSON in `<script type="application/json">`)
 <didactum-quiz><script type="application/json">[{"q":"Slope of x(t)?","options":["Velocity","Mass"],"answer":0,"explanation":"Rise over run.","concept":"velocity"}]</script></didactum-quiz>
 <didactum-flashcards><script type="application/json">[{"front":"d/dx sin(x)","back":"cos(x)","hint":"Slope at 0."}]</script></didactum-flashcards>
 <didactum-stepper><section data-title="Set up">Given.</section><section data-title="Solve">Algebra.</section></didactum-stepper>
 <didactum-plot data-fn="a*sin(b*x)" data-params='{"a":{"min":0,"max":5,"value":1},"b":{"min":0.5,"max":4,"value":1}}' data-xmin="-6.28" data-xmax="6.28"></didactum-plot>
-- `data-fn`: `x`, params, `+ - * / ^ ( )`, `sin cos tan sqrt abs log ln exp floor ceil round min max`, `pi`, `e` (no `Math.`, no `**`).
-- `<didactum-solve data-answer="3.14" data-tolerance="0.01" data-hint="C/d" data-traps='{"3.1":"Hundredths?"}'>Pi?</didactum-solve>` (symbolic, `data-traps`, `<section>` steps; hide answer).
-- `<didactum-scratchpad data-prompt="Check my working?"></didactum-scratchpad>`
-- `<didactum-perspectives><section data-label="Intuition">...</section><section data-label="Formal">...</section></didactum-perspectives>`
-- `<didactum-lab type="physics|trace|reaction|nodes">` (optional `sabotage:[{"part","with","why"}]`):
-<didactum-lab type="physics"><script type="application/json">{"params":{"v":{"min":5,"max":30,"value":18}},"x":"v*0.7*t","y":"v*0.7*t-4.9*t^2","duration":"v*0.7/4.9","readouts":[{"label":"H","expr":"y"}]}</script></didactum-lab>
-<didactum-lab type="trace"><script type="application/json">{"code":["a=[3]","a.append(4)"],"steps":[{"line":1,"vars":{"a":"@h"},"heap":{"h":[3]}},{"line":2,"vars":{"a":"@h"},"heap":{"h":[3,4]}}]}</script></didactum-lab>
-<didactum-lab type="reaction"><script type="application/json">{"reactants":["H2","O2"],"products":["H2O"],"available":{"H2":6,"O2":2}}</script></didactum-lab>
-<didactum-lab type="nodes"><script type="application/json">{"nodes":[{"id":"l","label":"Light","min":0,"max":10,"value":6},{"id":"c","label":"CO2","min":0,"max":10,"value":3},{"id":"s","label":"Sugar","expr":"min(l,c)"}]}</script></didactum-lab>
+- `data-fn`: `x`, params, `+ - * / ^ ( )`, `sin cos tan sqrt abs log ln exp floor ceil round min max`, `pi`, `e`.
+- `<didactum-solve data-answer="3.14" data-tolerance="0.01" data-hint="C/d" data-traps='{"3.1":"Hundredths?"}'>Pi?</didactum-solve>`
+- `<didactum-scratchpad data-prompt="Check?"></didactum-scratchpad>`, `<didactum-perspectives><section data-label="Intuition">...</section></didactum-perspectives>`
+- `<didactum-lab type="physics|trace|reaction|nodes">` (e.g. `params`+`x`/`y`/`duration`, `code`/`steps`/`heap`, `reactants`/`available`, `nodes`+`expr`).
 
-3. MINI-VIDEOS & GAMES (zero overflow)
-- `.dk-player` + `DidactumKit.animate(canvas, draw, {duration, loop:true, captions})`; settled under `prefers-reduced-motion`.
-- Game: `<section class="dk-wide dk-lab dk-game">`, `.dk-game-hud` over `<canvas class="dk-canvas" tabindex="0">`, `ResizeObserver` (`clientWidth`), `requestAnimationFrame` (`dt<=0.05`), DPR, keys+pointer (`touch-action:none`, `preventDefault`), click-gated SFX+Mute, 1-line counterexample on miss.
-- Overflow: `minmax(0,1fr)`, `min-width:0; overflow-wrap:break-word`, >=10% SVG margins, `ctx.measureText`.
+3. LIVE `<didactum-kinetic>` & `<didactum-stack>` (mix with prose, plots, steppers, quizzes)
+- `"bg":"theme"` inherits `--dk-surface` (Dark/Light).
+<didactum-kinetic><script type="application/json">{"bg":"theme","view":[480,270],"sliders":[{"name":"ang","min":130,"max":145,"value":137.5,"label":"Angle °"}],"shapes":[{"id":"d","kind":"circle","r":4.5,"fill":"#f59e0b"}],"repeats":[{"id":"s","source":"d","count":140,"layout":"spiral","angleDeg":137.5,"spacing":8,"hueFrom":36,"hueTo":155}],"motions":[{"target":"s","kind":"pulse","every":4,"to":1.18,"ease":"sine","stagger":0.02}],"reacts":[{"target":"s","on":"slider","slider":"ang","doKind":"angle"}],"readout":"137.5° golden angle"}</script></didactum-kinetic>
+<didactum-stack><script type="application/json">{"bg":"theme","view":[420,320],"angle":35,"tilt":0.55,"step":6,"explode":0.15,"depthShade":true,"spin":12,"revolve":{"expr":"sqrt(x)","from":0,"to":4,"slices":16,"color":"#38bdf8"},"slices":[]}</script></didactum-stack>
+
+4. MINI-VIDEOS & GAMES (zero overflow)
+- `.dk-player` + `DidactumKit.animate(canvas, draw, {duration, loop:true, captions})`; honor `prefers-reduced-motion`.
+- Game: `<section class="dk-wide dk-lab dk-game">`, `.dk-game-hud` over `<canvas class="dk-canvas" tabindex="0">`, `ResizeObserver`, `requestAnimationFrame` (`dt<=0.05`), DPR, keys+pointer (`touch-action:none`), Mute, 1-line counterexample.
+- Layout: `minmax(0,1fr)`, `min-width:0; overflow-wrap:break-word`, >=10% SVG margins.

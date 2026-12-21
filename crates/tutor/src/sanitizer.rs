@@ -928,6 +928,7 @@ pub fn sanitize_fragment(fragment: &str) -> CleanFragment {
     let len = bytes.len();
     let mut out = String::with_capacity(len);
     let mut stripped = 0usize;
+    let mut embed_stack: Vec<&'static str> = Vec::new();
     let mut i = 0usize;
     while i < len {
         if bytes[i] != b'<' {
@@ -948,6 +949,11 @@ pub fn sanitize_fragment(fragment: &str) -> CleanFragment {
         let tag = &html[i..tag_end];
         if let Some(closed) = closing_tag_name(tag) {
             let name = closed.to_ascii_lowercase();
+            if name == "didactum-kinetic" || name == "didactum-stack" {
+                if let Some(pos) = embed_stack.iter().rposition(|t| *t == name) {
+                    embed_stack.truncate(pos);
+                }
+            }
             if !(DROP_TAG.contains(&name.as_str()) || DROP_WITH_CONTENT.contains(&name.as_str())) {
                 out.push_str(tag);
             }
@@ -961,6 +967,36 @@ pub fn sanitize_fragment(fragment: &str) -> CleanFragment {
             continue;
         };
         let lower = name.to_ascii_lowercase();
+        if (lower == "didactum-kinetic" || lower == "didactum-stack") && !self_closing {
+            embed_stack.push(if lower == "didactum-kinetic" {
+                "didactum-kinetic"
+            } else {
+                "didactum-stack"
+            });
+        }
+        // Preserve strictly validated <script type="application/json"> data blocks inside
+        // <didactum-kinetic> / <didactum-stack> so slides can embed live animations and 2.5D solids
+        // while all executable or external <script> tags remain stripped.
+        if lower == "script" && !embed_stack.is_empty() && !self_closing {
+            let script_attrs = parse_attrs(attrs_str);
+            let only_json_type = script_attrs.len() == 1
+                && script_attrs[0].name.eq_ignore_ascii_case("type")
+                && script_attrs[0]
+                    .value
+                    .as_deref()
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+            if only_json_type {
+                if let Some((content_end, raw_end)) =
+                    find_closing_raw_tag_positions(html, tag_end, "script")
+                {
+                    if parse_json(&html[tag_end..content_end]).is_ok() {
+                        out.push_str(&html[i..raw_end]);
+                        i = raw_end;
+                        continue;
+                    }
+                }
+            }
+        }
         if DROP_WITH_CONTENT.contains(&lower.as_str()) {
             stripped += 1;
             i = if self_closing {
@@ -1184,5 +1220,71 @@ mod tests {
             assert!(report.errors[0].contains(expect), "{html}: {}", report.errors[0]);
             assert!(report.errors[0].contains("Fix:"), "{html}: {}", report.errors[0]);
         }
+    }
+
+    #[test]
+    fn kinetic_and_stack_survive_explainer_deck_and_fragment_sanitization_safely() {
+        let kinetic = r##"<didactum-kinetic><script type="application/json">{"bg":"theme","view":[480,270],"sliders":[{"name":"ang","min":130,"max":145,"value":137.5,"label":"Angle"}],"shapes":[{"id":"d","kind":"circle","r":4.5,"fill":"#f59e0b"}],"repeats":[{"id":"s","source":"d","count":120,"layout":"spiral","angleDeg":137.5,"spacing":8}],"reacts":[{"target":"s","on":"slider","slider":"ang","doKind":"angle"}],"readout":"137.5 deg"}</script></didactum-kinetic>"##;
+        let stack = r##"<didactum-stack><script type="application/json">{"bg":"theme","view":[420,320],"angle":35,"tilt":0.55,"step":6,"explode":0.15,"revolve":{"expr":"sqrt(x)","from":0,"to":4,"slices":16,"color":"#38bdf8"},"slices":[]}</script></didactum-stack>"##;
+
+        // 1. Standalone create_explainer HTML + external script stripped.
+        let explainer = format!(
+            "<!doctype html><html><head><script src=\"https://evil.example/x.js\"></script></head><body><article>{kinetic}{stack}</article></body></html>"
+        );
+        let exp_report = sanitize_explainer_html(&explainer);
+        assert!(exp_report.errors.is_empty(), "{:?}", exp_report.errors);
+        assert_eq!(exp_report.stripped_external_scripts, 1);
+        assert!(!exp_report.html.contains("evil.example"));
+        assert!(exp_report.html.contains(kinetic), "{}", exp_report.html);
+        assert!(exp_report.html.contains(stack), "{}", exp_report.html);
+        assert_eq!(sanitize_explainer_html(&exp_report.html).html, exp_report.html);
+
+        // 2. Nested inside <didactum-deck><didactum-slide>.
+        let deck = format!(
+            "<didactum-deck ratio=\"16:9\" theme=\"editorial\"><didactum-slide data-slide-id=\"s1\" data-title=\"Spirals\" data-layout=\"diagram\">{kinetic}</didactum-slide><didactum-slide data-slide-id=\"s2\" data-title=\"Solids\" data-layout=\"split\">{stack}</didactum-slide></didactum-deck>"
+        );
+        let deck_report = sanitize_explainer_html(&deck);
+        assert!(deck_report.errors.is_empty(), "{:?}", deck_report.errors);
+        assert!(deck_report.html.contains(kinetic), "{}", deck_report.html);
+        assert!(deck_report.html.contains(stack), "{}", deck_report.html);
+        assert_eq!(sanitize_explainer_html(&deck_report.html).html, deck_report.html);
+
+        // 3. Slide fragments (create_slideshow body_html / patch_explainer slide_html):
+        //    valid JSON inside kinetic/stack survives, while hostile <script> is blocked.
+        let frag = format!(
+            "{kinetic}{stack}<script>alert(1)</script><script type=\"application/json\">{{\"outside\":true}}</script>"
+        );
+        let clean = sanitize_fragment(&frag);
+        assert!(clean.html.contains(kinetic), "{}", clean.html);
+        assert!(clean.html.contains(stack), "{}", clean.html);
+        assert!(!clean.html.contains("alert(1)"), "{}", clean.html);
+        assert!(!clean.html.contains("outside"), "{}", clean.html);
+        assert_eq!(clean.stripped, 2);
+
+        // Hostile variants nested inside <didactum-kinetic> / <didactum-stack> are still blocked.
+        let nested_hostile = concat!(
+            r#"<didactum-kinetic onclick="alert(0)">"#,
+            r#"<script type="application/json">{"bg":"theme"}</script>"#,
+            r#"<script>alert(1)</script>"#,
+            r#"<script type="application/json" src="https://evil.example/x.json">{}</script>"#,
+            r#"<script type="application/json" onload="alert(2)">{}</script>"#,
+            r#"<script type="application/json">not valid json</script>"#,
+            r#"</didactum-kinetic>"#,
+        );
+        let clean_nested = sanitize_fragment(nested_hostile);
+        assert!(clean_nested.html.contains(r#"<script type="application/json">{"bg":"theme"}</script>"#), "{}", clean_nested.html);
+        for bad in ["alert(", "evil.example", "onload", "onclick", "not valid json"] {
+            assert!(!clean_nested.html.contains(bad), "{bad} leaked: {}", clean_nested.html);
+        }
+        assert_eq!(clean_nested.stripped, 5, "{}", clean_nested.html);
+
+        // Unclosed <script type="application/json"> inside <didactum-kinetic> is stripped.
+        let unclosed = sanitize_fragment(r#"<didactum-kinetic><script type="application/json">{"bg":"theme"}"#);
+        assert!(!unclosed.html.contains("<script"), "{}", unclosed.html);
+        assert_eq!(unclosed.stripped, 1);
+
+        // Idempotent.
+        let again = sanitize_fragment(&clean.html);
+        assert_eq!((again.html.as_str(), again.stripped), (clean.html.as_str(), 0));
     }
 }

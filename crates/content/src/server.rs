@@ -635,9 +635,7 @@ fn html_page(context: &Context, host: &str, showing: Showing, blob: &StoredBlob)
         .map(|ov| ov.version)
         .unwrap_or_else(|| RUNTIME_VERSION.to_string());
     let mut tags = build_bootstrap_tags(&bootstrap, &active_version, &content_origin);
-    if !STAGE_JS.is_empty()
-        && protocol::markup::contains_start_tag(&String::from_utf8_lossy(&blob.bytes), "didactum-stage")
-    {
+    if !STAGE_JS.is_empty() && needs_stage_bundle(&String::from_utf8_lossy(&blob.bytes)) {
         let origin = protocol::escape::escape_html(&content_origin);
         let safe_ver = sanitize_runtime_version(&active_version);
         let base = format!("{origin}{}", brand::RUNTIME_PATH_PREFIX);
@@ -654,6 +652,12 @@ fn html_page(context: &Context, host: &str, showing: Showing, blob: &StoredBlob)
             "Content-Security-Policy",
             page_csp(&content_origin, &context.app_origins),
         )
+}
+
+fn needs_stage_bundle(html: &str) -> bool {
+    protocol::markup::contains_start_tag(html, "didactum-stage")
+        || protocol::markup::contains_start_tag(html, "didactum-kinetic")
+        || protocol::markup::contains_start_tag(html, "didactum-stack")
 }
 
 fn asset_file(request: &Request, app_origins: &[String], blob: StoredBlob) -> Response {
@@ -689,4 +693,18 @@ fn asset_file(request: &Request, app_origins: &[String], blob: StoredBlob) -> Re
         // module scripts fail the CORS check.
         .with("Access-Control-Allow-Origin", "null")
         .with("Content-Security-Policy", fallback_sandbox_csp(app_origins))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_stage_bundle;
+
+    #[test]
+    fn injects_stage_bundle_for_stage_kinetic_and_stack_tags() {
+        assert!(needs_stage_bundle("<didactum-stage></didactum-stage>"));
+        assert!(needs_stage_bundle("<didactum-kinetic><script type=\"application/json\">{}</script></didactum-kinetic>"));
+        assert!(needs_stage_bundle("<didactum-stack data-x=\"1\"></didactum-stack>"));
+        assert!(!needs_stage_bundle("<didactum-quiz></didactum-quiz>"));
+        assert!(!needs_stage_bundle("<p>didactum-kinetic mentioned in prose</p>"));
+    }
 }

@@ -7,7 +7,12 @@
  * Strictly zero `eval`, zero `new Function`, zero `innerHTML`, zero external URLs.
  */
 
-import { AudioMasterClock, clampAudioVisualDrift, type AudioBands } from './audio_clock.js';
+import {
+  AudioMasterClock,
+  clampAudioVisualDrift,
+  type AudioBands,
+  type AudioContextLike,
+} from './audio_clock.js';
 
 export const GOLDEN_ANGLE_DEG = 137.507764;
 export const MAX_KINETIC_INSTANCES = 1200;
@@ -52,7 +57,17 @@ export type KineticMotionKind =
 
 export type KineticEaseKind = 'linear' | 'sine' | 'in_out' | 'bounce';
 
-export type KineticReactAction = 'pulse' | 'spin' | 'sway' | 'scale' | 'drift' | 'flash' | 'bounce';
+export type KineticReactAction =
+  | 'pulse'
+  | 'spin'
+  | 'sway'
+  | 'scale'
+  | 'drift'
+  | 'flash'
+  | 'bounce'
+  | 'angle'
+  | 'spacing'
+  | 'count';
 
 export interface KineticSliderSpec {
   id: string;
@@ -108,6 +123,8 @@ export interface KineticRepeatSpec {
   cols?: number;
   spread?: number;
   startAngle?: number;
+  angleDeg?: number;
+  angle?: number;
   facingOut?: boolean;
   hueFrom?: number;
   hueTo?: number;
@@ -165,6 +182,7 @@ export interface KineticSpec {
   bg?: string;
   bpm?: number;
   grain?: boolean | 'on' | 'off';
+  readout?: boolean | string;
   sliders?: Array<Record<string, unknown> | KineticSliderSpec>;
   shapes?: Array<Record<string, unknown> | KineticShapeSpec>;
   nodes?: Array<Record<string, unknown>>;
@@ -181,6 +199,7 @@ export interface NormalizedKineticSpec {
   bg: string;
   bpm: number;
   grain: boolean;
+  readout?: boolean | string;
   sliders: KineticSliderSpec[];
   shapes: KineticShapeSpec[];
   repeats: KineticRepeatSpec[];
@@ -228,11 +247,17 @@ export interface KineticController {
   update: (spec: KineticSpec) => void;
   destroy: () => void;
   renderFrame: (timeSec: number) => void;
+  setPaused: (paused: boolean) => void;
+  isPaused: () => boolean;
+  refresh: () => void;
 }
 
 const DEFAULT_VIEW: [number, number] = [480, 270];
-const DEFAULT_BG = '#080a14';
+const DEFAULT_BG = '#15251f';
+const THEME_BG_TOKEN = 'theme';
 const SAFE_COLOR_RE = /^(#[0-9a-fA-F]{3,8}|rgba?\([0-9.,%\s/]+\)|hsla?\([0-9.,%\s/a-z]+\)|[a-zA-Z]{3,24})$/;
+const ANGLE_SLIDER_RE = /angle|deg|theta|divergence/i;
+const SPACING_SLIDER_RE = /spacing|spread|space/i;
 const VALID_SHAPES = new Set<KineticShapeKind>([
   'circle',
   'ellipse',
@@ -267,6 +292,9 @@ const VALID_ACTIONS = new Set<KineticReactAction>([
   'drift',
   'flash',
   'bounce',
+  'angle',
+  'spacing',
+  'count',
 ]);
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -288,6 +316,87 @@ function safeColor(raw: unknown, fallback?: string): string | undefined {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.toLowerCase().includes('url(')) return fallback;
   return SAFE_COLOR_RE.test(trimmed) ? trimmed : fallback;
+}
+
+function normalizeBgToken(raw: unknown): string {
+  if (typeof raw !== 'string') return THEME_BG_TOKEN;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'theme' || trimmed.toLowerCase() === 'auto') {
+    return THEME_BG_TOKEN;
+  }
+  return safeColor(trimmed, THEME_BG_TOKEN) ?? THEME_BG_TOKEN;
+}
+
+function findOpaqueAncestorBg(el: HTMLElement | null): string | null {
+  if (typeof getComputedStyle !== 'function') return null;
+  let cur: HTMLElement | null = el?.parentElement ?? null;
+  for (let depth = 0; cur && depth < 6; depth += 1) {
+    const bg = getComputedStyle(cur).backgroundColor?.trim();
+    if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') {
+      const m = /^rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*([0-9.]+)\s*\)$/i.exec(bg);
+      if (!m || Number(m[1]) >= 0.4) return bg;
+    }
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+function resolveContainerBg(container: HTMLElement, rawBg: string): string {
+  const trimmed = rawBg.trim().toLowerCase();
+  if (!trimmed || trimmed === 'theme' || trimmed === 'auto') {
+    const ancestorBg = findOpaqueAncestorBg(container);
+    if (ancestorBg) return ancestorBg;
+    if (typeof getComputedStyle === 'function') {
+      const styles = getComputedStyle(container);
+      const surf = styles.getPropertyValue('--dk-surface').trim();
+      if (surf) return surf;
+      const bg = styles.getPropertyValue('--dk-bg').trim();
+      if (bg) return bg;
+    }
+    return DEFAULT_BG;
+  }
+  return rawBg;
+}
+
+function parseColorRgb(color: string): [number, number, number] | null {
+  const s = color.trim();
+  const short = /^#([0-9a-fA-F]{3})$/.exec(s);
+  if (short) {
+    const h = short[1]!;
+    return [parseInt(h[0]! + h[0]!, 16), parseInt(h[1]! + h[1]!, 16), parseInt(h[2]! + h[2]!, 16)];
+  }
+  const long = /^#([0-9a-fA-F]{6})([0-9a-fA-F]{2})?$/.exec(s);
+  if (long) {
+    const h = long[1]!;
+    return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+  }
+  const rgb = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/i.exec(s);
+  if (rgb) {
+    return [
+      clamp(Math.round(Number(rgb[1])), 0, 255),
+      clamp(Math.round(Number(rgb[2])), 0, 255),
+      clamp(Math.round(Number(rgb[3])), 0, 255),
+    ];
+  }
+  const hsl = /^hsla?\(\s*[\d.]+\s*,\s*[\d.]+%\s*,\s*([\d.]+)%/i.exec(s);
+  if (hsl) {
+    const lum = clamp(Math.round((Number(hsl[1]) / 100) * 255), 0, 255);
+    return [lum, lum, lum];
+  }
+  return null;
+}
+
+function isLightColor(color: string): boolean {
+  const rgb = parseColorRgb(color);
+  if (!rgb) return false;
+  return (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255 > 0.58;
+}
+
+/** Formats a concise phyllotaxis divergence-angle readout label. */
+export function describeSpiralAngle(deg: number): string {
+  const val = Number.isFinite(deg) ? deg : GOLDEN_ANGLE_DEG;
+  const kind = Math.abs(val - GOLDEN_ANGLE_DEG) <= 0.15 ? 'Golden angle' : 'Radial spokes';
+  return `${val.toFixed(1)}° · ${kind}`;
 }
 
 function safeBlend(raw: unknown): GlobalCompositeOperation {
@@ -422,6 +531,7 @@ export function normalizeKineticSpec(raw: KineticSpec | unknown): NormalizedKine
         cols: optNum(r.cols),
         spread: optNum(r.spread),
         startAngle: optNum(r.startAngle ?? r.start_angle),
+        angleDeg: optNum(r.angleDeg ?? r.angle_deg ?? r.angle ?? r.divergence),
         facingOut: Boolean(r.facingOut ?? r.facing_out),
         hueFrom: optNum(r.hueFrom ?? r.hue_from),
         hueTo: optNum(r.hueTo ?? r.hue_to),
@@ -485,6 +595,7 @@ export function normalizeKineticSpec(raw: KineticSpec | unknown): NormalizedKine
           cols: optNum(n.cols),
           spread: optNum(n.spread),
           startAngle: optNum(n.startAngle ?? n.start_angle),
+          angleDeg: optNum(n.angleDeg ?? n.angle_deg ?? n.angle ?? n.divergence),
           facingOut: Boolean(n.facingOut ?? n.facing_out),
           hueFrom: optNum(n.hueFrom ?? n.hue_from),
           hueTo: optNum(n.hueTo ?? n.hue_to),
@@ -586,12 +697,20 @@ export function normalizeKineticSpec(raw: KineticSpec | unknown): NormalizedKine
     }
   }
 
+  const readout: NormalizedKineticSpec['readout'] =
+    typeof obj.readout === 'boolean'
+      ? obj.readout
+      : typeof obj.readout === 'string' && obj.readout.trim()
+        ? obj.readout.trim()
+        : undefined;
+
   return {
     version: Math.max(1, Math.round(finNum(obj.version, 1))),
     view,
-    bg: safeColor(obj.bg, DEFAULT_BG) ?? DEFAULT_BG,
+    bg: normalizeBgToken(obj.bg),
     bpm,
     grain,
+    readout,
     sliders,
     shapes,
     repeats,
@@ -649,7 +768,8 @@ export function computeRepeatInstances(repeat: KineticRepeatSpec): KineticInstan
 
     switch (repeat.layout) {
       case 'spiral': {
-        const theta = (i * GOLDEN_ANGLE_DEG * Math.PI) / 180 + startRad;
+        const stepDeg = repeat.angleDeg ?? repeat.angle ?? GOLDEN_ANGLE_DEG;
+        const theta = (i * stepDeg * Math.PI) / 180 + startRad;
         const scaleS = spacing > 0 ? spacing : radius / Math.sqrt(Math.max(1, count - 1));
         const r = scaleS * Math.sqrt(i);
         x = cx + r * Math.cos(theta);
@@ -843,6 +963,10 @@ export function applyReactToTransform(react: KineticReactSpec, magnitude: number
       out.opacity = clamp(0.65 + 0.35 * Math.min(1, Math.abs(m)), 0, 1);
       break;
     }
+    case 'angle':
+    case 'spacing':
+    case 'count':
+      break;
   }
   return out;
 }
@@ -934,6 +1058,7 @@ function drawShapePrimitive(
   baseScale: number,
   colorOverride: string | undefined,
   alphaScale: number,
+  lightBg = false,
 ): void {
   const opacity = clamp((shape.opacity ?? 1) * transform.opacity * alphaScale, 0, 1);
   if (opacity <= 0.005) return;
@@ -1076,7 +1201,7 @@ function drawShapePrimitive(
       ctx.beginPath();
       ctx.moveTo(-half, 0);
       ctx.lineTo(half, 0);
-      ctx.strokeStyle = stroke ?? (typeof fill === 'string' ? fill : '#e2e8f0');
+      ctx.strokeStyle = stroke ?? (typeof fill === 'string' ? fill : lightBg ? '#334155' : '#e2e8f0');
       ctx.lineWidth = lineWidth;
       ctx.lineCap = 'round';
       ctx.stroke();
@@ -1108,7 +1233,7 @@ function drawShapePrimitive(
       ctx.font = `600 ${fontSize}px system-ui, -apple-system, sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillStyle = fill ?? stroke ?? '#f8fafc';
+      ctx.fillStyle = fill ?? stroke ?? (lightBg ? '#0f172a' : '#f8fafc');
       ctx.fillText(content, 0, 0);
       break;
     }
@@ -1137,7 +1262,34 @@ export function mountKinetic(
 ): KineticController {
   let spec = normalizeKineticSpec(rawSpec);
   const ownsClock = !opts.audioClock;
-  const clock = opts.audioClock ?? new AudioMasterClock({ muted: opts.muted });
+  let ownedCtx: AudioContextLike | null = null;
+  const clock =
+    opts.audioClock ??
+    new AudioMasterClock({
+      muted: opts.muted,
+      audioContext: () => {
+        if (ownedCtx) return ownedCtx;
+        if (typeof window === 'undefined') return null;
+        const Ctor =
+          (window as unknown as { AudioContext?: new () => AudioContextLike; webkitAudioContext?: new () => AudioContextLike })
+            .AudioContext ??
+          (window as unknown as { webkitAudioContext?: new () => AudioContextLike }).webkitAudioContext;
+        if (!Ctor) return null;
+        try {
+          ownedCtx = new Ctor();
+          return ownedCtx;
+        } catch {
+          return null;
+        }
+      },
+    });
+  const unlockAudio = () => {
+    try {
+      ownedCtx?.resume?.();
+    } catch {
+      // Ignore suspended-context errors in restricted hosts.
+    }
+  };
   const reducedMotion = detectReducedMotion(opts.reducedMotion);
 
   const canvas = document.createElement('canvas');
@@ -1146,15 +1298,21 @@ export function mountKinetic(
   canvas.setAttribute('aria-label', 'Interactive kinetic visual');
   canvas.tabIndex = 0;
 
+  const readoutEl = document.createElement('div');
+  readoutEl.className = 'stage-kinetic-readout';
+  readoutEl.setAttribute('aria-live', 'polite');
+  readoutEl.hidden = true;
+
   const controlsEl = document.createElement('div');
   controlsEl.className = 'stage-kinetic-controls';
-  container.replaceChildren(canvas, controlsEl);
+  container.replaceChildren(canvas, readoutEl, controlsEl);
 
   const ctx = canvas.getContext('2d');
   const grainCanvas = createGrainCanvas();
   let grainPattern: CanvasPattern | null = null;
 
   const sliderValues = new Map<string, number>();
+  const lastSliderSoundMs = new Map<string, number>();
   const clickPulses = new Map<string, number>(); // target -> trigger timeSec
   let hoveredTarget: string | null = null;
   let lastBeatIdx = -1;
@@ -1162,6 +1320,7 @@ export function mountKinetic(
   let lastWallMs = 0;
   let rafId: number | null = null;
   let playing = !reducedMotion;
+  let playBtnEl: HTMLButtonElement | null = null;
   let destroyed = false;
   let viewportW = spec.view[0];
   let viewportH = spec.view[1];
@@ -1178,8 +1337,23 @@ export function mountKinetic(
     }
   };
 
+  const formatSliderVal = (s: KineticSliderSpec, val: number): string => {
+    if (s.step !== undefined && s.step > 0 && s.step < 1) {
+      const dec = clamp(Math.ceil(-Math.log10(s.step)), 1, 2);
+      return val.toFixed(dec);
+    }
+    return Number.isInteger(val) ? String(val) : val.toFixed(1);
+  };
+
+  const syncPlayBtn = () => {
+    if (!playBtnEl) return;
+    playBtnEl.textContent = playing ? 'Pause' : 'Play';
+    playBtnEl.setAttribute('aria-pressed', String(playing));
+  };
+
   const buildControls = () => {
     controlsEl.replaceChildren();
+    playBtnEl = null;
     let hasContent = false;
 
     // Render compact inline slider pills ONLY when sliders.length > 0.
@@ -1201,11 +1375,25 @@ export function mountKinetic(
       input.setAttribute('aria-label', s.label);
       const out = document.createElement('span');
       out.className = 'stage-kinetic-pill-val';
-      out.textContent = Number.isInteger(curVal) ? String(curVal) : curVal.toFixed(1);
+      out.textContent = formatSliderVal(s, curVal);
       input.addEventListener('input', () => {
         const next = clamp(finNum(input.value, s.value), s.min, s.max);
         sliderValues.set(s.id, next);
-        out.textContent = Number.isInteger(next) ? String(next) : next.toFixed(1);
+        out.textContent = formatSliderVal(s, next);
+        const sKey = `slider:${s.id.toLowerCase()}`;
+        const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        const prevMs = lastSliderSoundMs.get(s.id) ?? -Infinity;
+        if (nowMs - prevMs >= 75) {
+          let fired = false;
+          for (const r of spec.reacts) {
+            if (r.on === sKey && r.sound) {
+              unlockAudio();
+              fireTriggerSound(r);
+              fired = true;
+            }
+          }
+          if (fired) lastSliderSoundMs.set(s.id, nowMs);
+        }
         opts.onInteract?.({ kind: 'slider', id: s.id, value: next });
         renderFrame(currentTimeSec);
       });
@@ -1219,14 +1407,10 @@ export function mountKinetic(
       const playBtn = document.createElement('button');
       playBtn.type = 'button';
       playBtn.className = 'stage-kinetic-btn';
-      playBtn.textContent = playing ? 'Pause' : 'Play';
-      playBtn.setAttribute('aria-pressed', String(playing));
+      playBtnEl = playBtn;
+      syncPlayBtn();
       playBtn.addEventListener('click', () => {
-        playing = !playing;
-        playBtn.textContent = playing ? 'Pause' : 'Play';
-        playBtn.setAttribute('aria-pressed', String(playing));
-        if (playing) startLoop();
-        else stopLoop();
+        setPaused(playing);
       });
 
       const stepBtn = document.createElement('button');
@@ -1341,9 +1525,12 @@ export function mountKinetic(
 
     if (!ctx) return;
 
+    const resolvedBg = resolveContainerBg(container, spec.bg);
+    const lightBg = isLightColor(resolvedBg);
+
     const [vw, vh] = spec.view;
     ctx.save();
-    ctx.fillStyle = spec.bg;
+    ctx.fillStyle = resolvedBg;
     ctx.fillRect(0, 0, viewportW, viewportH);
 
     const scale = Math.min(viewportW / vw, viewportH / vh);
@@ -1365,6 +1552,88 @@ export function mountKinetic(
       }
     }
 
+    // Resolve live slider-driven repeat parameters (`angle`, `spacing`, `count`) + name forgiveness.
+    const resolveRepeatParams = (rep: KineticRepeatSpec): {
+      effective: KineticRepeatSpec;
+      hasActiveAngleSlider: boolean;
+    } => {
+      let nextAngle = rep.angleDeg ?? rep.angle;
+      let nextSpacing = rep.spacing;
+      let nextCount = rep.count;
+      let hasActiveAngleSlider = false;
+
+      const applySliderParam = (
+        sDef: KineticSliderSpec,
+        action: 'angle' | 'spacing' | 'count',
+        amount?: number,
+      ) => {
+        const val = sliderValues.get(sDef.id) ?? sDef.value;
+        const span = sDef.max - sDef.min || 1;
+        const norm = (val - sDef.min) / span;
+        const useScaled = amount !== undefined && sDef.min >= 0 && sDef.max <= 1;
+        if (action === 'angle') {
+          hasActiveAngleSlider = true;
+          nextAngle = useScaled ? (rep.angleDeg ?? rep.angle ?? GOLDEN_ANGLE_DEG) + amount * norm : val;
+        } else if (action === 'spacing') {
+          nextSpacing = clamp(
+            useScaled ? (rep.spacing ?? 10) + amount * norm : val,
+            0.5,
+            400,
+          );
+        } else if (action === 'count') {
+          nextCount = clamp(
+            Math.round(useScaled ? rep.count + amount * norm : val),
+            1,
+            MAX_KINETIC_INSTANCES,
+          );
+        }
+      };
+
+      const explicitAngleSliders = new Set<string>();
+      const explicitSpacingSliders = new Set<string>();
+      const anyExplicitSlider = new Set<string>();
+
+      for (const r of spec.reacts) {
+        if (!r.on.startsWith('slider:')) continue;
+        const sName = r.on.slice('slider:'.length);
+        anyExplicitSlider.add(sName);
+        if (r.do === 'angle') explicitAngleSliders.add(sName);
+        if (r.do === 'spacing') explicitSpacingSliders.add(sName);
+        if (r.target !== rep.id && r.target !== '*') continue;
+        if (r.do !== 'angle' && r.do !== 'spacing' && r.do !== 'count') continue;
+        const sDef = spec.sliders.find((s) => s.id.toLowerCase() === sName);
+        if (sDef) applySliderParam(sDef, r.do, r.amount);
+      }
+
+      for (const sDef of spec.sliders) {
+        const key = sDef.id.toLowerCase();
+        const label = `${sDef.id} ${sDef.label}`;
+        if (
+          rep.layout === 'spiral' &&
+          ANGLE_SLIDER_RE.test(label) &&
+          !explicitAngleSliders.has(key)
+        ) {
+          applySliderParam(sDef, 'angle');
+        } else if (
+          SPACING_SLIDER_RE.test(label) &&
+          !explicitSpacingSliders.has(key) &&
+          !anyExplicitSlider.has(key)
+        ) {
+          applySliderParam(sDef, 'spacing');
+        }
+      }
+
+      return {
+        effective: {
+          ...rep,
+          angleDeg: nextAngle,
+          spacing: nextSpacing,
+          count: nextCount,
+        },
+        hasActiveAngleSlider,
+      };
+    };
+
     let ghostBudget = MAX_KINETIC_TRAIL_GHOSTS;
 
     // 1. Standalone shapes (skip pure template shapes used only by repeats)
@@ -1381,15 +1650,16 @@ export function mountKinetic(
       for (let g = drawTrails; g >= 1; g--) {
         const gt = evaluateNodeTransform(shape.id, currentTimeSec - g * trailGap, 0, 1);
         const alpha = (1 - g / (drawTrails + 1)) * 0.42;
-        drawShapePrimitive(ctx, shape, gt, baseX, baseY, 0, 1, undefined, alpha);
+        drawShapePrimitive(ctx, shape, gt, baseX, baseY, 0, 1, undefined, alpha, lightBg);
       }
 
       const mainT = evaluateNodeTransform(shape.id, currentTimeSec, 0, 1);
-      drawShapePrimitive(ctx, shape, mainT, baseX, baseY, 0, 1, undefined, 1);
+      drawShapePrimitive(ctx, shape, mainT, baseX, baseY, 0, 1, undefined, 1, lightBg);
       hitTargets.push({ id: shape.id, x: baseX + mainT.dx, y: baseY + mainT.dy, r: shapeRadius(shape) * mainT.scaleX });
     }
 
     // 2. Spatial repeat combinators (`fan`, `ring`, `spiral`, `row`, `grid`)
+    let readoutSpiralAngle: number | null = null;
     let remainingInstances = MAX_KINETIC_INSTANCES;
     for (const rep of spec.repeats) {
       if (remainingInstances <= 0) break;
@@ -1397,9 +1667,17 @@ export function mountKinetic(
         typeof rep.source === 'string'
           ? shapeById.get(rep.source) ?? { id: rep.id, kind: 'circle' as KineticShapeKind, r: 8, fill: '#38bdf8' }
           : rep.source;
+      const resolved = resolveRepeatParams(rep);
+      if (
+        resolved.effective.layout === 'spiral' &&
+        (resolved.hasActiveAngleSlider || spec.readout === true || typeof spec.readout === 'string') &&
+        readoutSpiralAngle === null
+      ) {
+        readoutSpiralAngle = resolved.effective.angleDeg ?? GOLDEN_ANGLE_DEG;
+      }
       const cappedRepeat: KineticRepeatSpec = {
-        ...rep,
-        count: Math.min(rep.count, remainingInstances),
+        ...resolved.effective,
+        count: Math.min(resolved.effective.count, remainingInstances),
       };
       const instances = computeRepeatInstances(cappedRepeat);
       remainingInstances -= instances.length;
@@ -1417,12 +1695,12 @@ export function mountKinetic(
         for (let g = perTrail; g >= 1; g--) {
           const gt = evaluateNodeTransform(rep.id, currentTimeSec - g * trailGap, inst.index, instances.length);
           const alpha = (1 - g / (perTrail + 1)) * 0.35;
-          drawShapePrimitive(ctx, sourceShape, gt, inst.x, inst.y, inst.rotationRad, inst.scale, inst.colorOverride, alpha);
+          drawShapePrimitive(ctx, sourceShape, gt, inst.x, inst.y, inst.rotationRad, inst.scale, inst.colorOverride, alpha, lightBg);
         }
         ghostBudget = Math.max(0, ghostBudget - perTrail);
 
         const instT = evaluateNodeTransform(rep.id, currentTimeSec, inst.index, instances.length);
-        drawShapePrimitive(ctx, sourceShape, instT, inst.x, inst.y, inst.rotationRad, inst.scale, inst.colorOverride, 1);
+        drawShapePrimitive(ctx, sourceShape, instT, inst.x, inst.y, inst.rotationRad, inst.scale, inst.colorOverride, 1, lightBg);
       }
 
       hitTargets.push({
@@ -1432,6 +1710,31 @@ export function mountKinetic(
         r: Math.max(24, rep.radius ?? 60),
       });
     }
+
+    // Sync live readout badge (top-right corner).
+    let readoutText = '';
+    if (spec.readout !== false) {
+      if (readoutSpiralAngle !== null && Math.abs(readoutSpiralAngle - GOLDEN_ANGLE_DEG) > 0.15) {
+        readoutText = describeSpiralAngle(readoutSpiralAngle);
+      } else if (typeof spec.readout === 'string') {
+        readoutText =
+          readoutSpiralAngle !== null && !spec.readout.includes('°')
+            ? `${spec.readout} · ${describeSpiralAngle(readoutSpiralAngle)}`
+            : spec.readout;
+      } else if (readoutSpiralAngle !== null) {
+        readoutText = describeSpiralAngle(readoutSpiralAngle);
+      } else if (spec.readout === true) {
+        readoutText = `${spec.bpm} BPM`;
+      }
+    }
+    readoutEl.hidden = !readoutText;
+    if (readoutText) {
+      readoutEl.textContent = readoutText;
+      readoutEl.classList.toggle('is-light-bg', lightBg);
+      readoutEl.classList.toggle('is-dark-bg', !lightBg);
+    }
+    controlsEl.classList.toggle('is-light-bg', lightBg);
+    controlsEl.classList.toggle('is-dark-bg', !lightBg);
 
     // 3. Algorithmic bar-chart sequences (e.g. live bubble sort)
     for (const barDef of spec.bars) {
@@ -1501,6 +1804,7 @@ export function mountKinetic(
   };
 
   const onPointerDown = (ev: Event) => {
+    unlockAudio();
     const pe = ev as PointerEvent;
     const pt = pointerToWorld(pe);
     const hitId = hitTest(pt.x, pt.y) ?? spec.shapes[0]?.id ?? spec.repeats[0]?.id ?? spec.bars[0]?.id ?? null;
@@ -1548,6 +1852,7 @@ export function mountKinetic(
     for (const r of spec.reacts) {
       if (r.on === `key:${key}`) {
         matched = true;
+        unlockAudio();
         clickPulses.set(`${r.on}:${r.target}`, currentTimeSec);
         fireTriggerSound(r);
         opts.onInteract?.({ kind: 'key', id: key, target: r.target });
@@ -1586,6 +1891,21 @@ export function mountKinetic(
       cancelAnimationFrame(rafId);
     }
     rafId = null;
+    lastWallMs = 0;
+  };
+
+  const setPaused = (paused: boolean) => {
+    if (destroyed) return;
+    const nextPlaying = !paused;
+    if (nextPlaying === playing) return;
+    playing = nextPlaying;
+    syncPlayBtn();
+    if (playing) {
+      lastWallMs = 0;
+      startLoop();
+    } else {
+      stopLoop();
+    }
   };
 
   let resizeObserver: ResizeObserver | null = null;
@@ -1612,6 +1932,15 @@ export function mountKinetic(
     },
     renderFrame(timeSec: number) {
       renderFrame(timeSec);
+    },
+    setPaused(paused: boolean) {
+      setPaused(paused);
+    },
+    isPaused() {
+      return !playing;
+    },
+    refresh() {
+      renderFrame(currentTimeSec);
     },
     destroy() {
       if (destroyed) return;
