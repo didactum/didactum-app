@@ -1527,7 +1527,6 @@ export function mountKinetic(
 
     const resolvedBg = resolveContainerBg(container, spec.bg);
     const lightBg = isLightColor(resolvedBg);
-    const isThemeBg = spec.bg === THEME_BG_TOKEN;
 
     const [vw, vh] = spec.view;
     ctx.save();
