@@ -43,6 +43,55 @@ const KIT_TAGS = new Set([
   'didactum-stack',
 ]);
 
+/** Convert compact inline TeX expressions (`$\theta \approx 137.5^\circ$`) to crisp Unicode math. */
+function formatInlineMath(raw: string): string {
+  if (!raw.includes('$') && !raw.includes('\\')) return raw;
+  const subMap: Record<string, string> = {
+    '0': '₀', '1': '₁', '2': '₂', '3': '₃', '4': '₄',
+    '5': '₅', '6': '₆', '7': '₇', '8': '₈', '9': '₉',
+    n: 'ₙ', i: 'ᵢ', x: 'ₓ',
+  };
+  const supMap: Record<string, string> = {
+    '0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴',
+    '5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹',
+    '-': '⁻', '+': '⁺', n: 'ⁿ',
+  };
+  let s = raw.replace(/\$\$([\s\S]*?)\$\$/g, '$1').replace(/\$([^$]+)\$/g, '$1');
+  s = s
+    .replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, '($1)/($2)')
+    .replace(/\\sqrt\{([^{}]+)\}/g, '√($1)')
+    .replace(/\^\{\\circ\}|\^\\circ/g, '°')
+    .replace(/\\theta\b/g, 'θ')
+    .replace(/\\varphi\b|\\phi\b/g, 'φ')
+    .replace(/\\pi\b/g, 'π')
+    .replace(/\\omega\b/g, 'ω')
+    .replace(/\\lambda\b/g, 'λ')
+    .replace(/\\Delta\b/g, 'Δ')
+    .replace(/\\Sigma\b/g, 'Σ')
+    .replace(/\\alpha\b/g, 'α')
+    .replace(/\\beta\b/g, 'β')
+    .replace(/\\gamma\b/g, 'γ')
+    .replace(/\\approx\b/g, '≈')
+    .replace(/\\neq\b|\\ne\b/g, '≠')
+    .replace(/\\leq\b|\\le\b/g, '≤')
+    .replace(/\\geq\b|\\ge\b/g, '≥')
+    .replace(/\\times\b/g, '×')
+    .replace(/\\cdot\b/g, '·')
+    .replace(/\\pm\b/g, '±')
+    .replace(/\\infty\b/g, '∞')
+    .replace(/\\to\b|\\rightarrow\b/g, '→')
+    .replace(/\\int\b/g, '∫')
+    .replace(/\\,|\\;|\\:|\\!/g, ' ')
+    .replace(/\\left|\\right/g, '')
+    .replace(/_\{([^{}]+)\}/g, (_, g: string) => [...g].map((c) => subMap[c] ?? c).join(''))
+    .replace(/_([0-9nix])/g, (_, c: string) => subMap[c] ?? c)
+    .replace(/\^\{([^{}]+)\}/g, (_, g: string) => [...g].map((c) => supMap[c] ?? c).join(''))
+    .replace(/\^([0-9n+-])/g, (_, c: string) => supMap[c] ?? c)
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return s;
+}
+
 const SAFE_PATH_RE = /^[MmLlHhVvCcSsQqTtAaZz0-9.,+\-\sEe]*$/;
 const SAFE_BIND_ATTRS = new Set([
   'opacity',
@@ -2143,7 +2192,7 @@ export class DidactumStage extends BASE_ELEMENT {
 
       group.setAttribute('transform', `translate(${node.x} ${node.y})`);
       const labelEl = group.querySelector('text.ds-label');
-      if (labelEl) labelEl.textContent = node.label;
+      if (labelEl) labelEl.textContent = formatInlineMath(node.label);
 
       // Apply safe non-lie marks. NEVER expose `lie` identity before reveal!
       const lie = state.lies.get(id);
@@ -2397,11 +2446,29 @@ export class DidactumStage extends BASE_ELEMENT {
     this._hasEmbedAudio = hasEmbedAudio;
     this._embedsEl.toggleAttribute('hidden', state.embeds.size === 0);
 
-    // Full-bleed viewport when a sheet is a pure kinetic or 2.5D stack visual (zero empty SVG box).
-    const fullBleed = hasCanvasEmbed && state.nodes.size === 0 && state.links.size === 0;
+    // Full-bleed viewport when a sheet is a pure kinetic or 2.5D stack visual (ignoring text-only callouts).
+    const hasBoardDiagrams =
+      [...state.nodes.values()].some((n) => n.kind !== 'text') || state.links.size > 0;
+    const fullBleed = hasCanvasEmbed && !hasBoardDiagrams;
     this._canvasWrapEl.toggleAttribute('hidden', fullBleed);
     this._embedsEl.classList.toggle('is-full-bleed', fullBleed);
     this.classList.toggle('ds-full-bleed', fullBleed);
+    // Surface text-only callouts as a sleek compact formula/note chip above the full-bleed canvas.
+    let calloutEl = this._embedsEl.querySelector<HTMLElement>('.ds-embed-callout');
+    const textCallouts = fullBleed
+      ? [...state.nodes.values()]
+          .filter((n) => n.kind === 'text' && n.label.trim().length > 0)
+          .map((n) => formatInlineMath(n.label))
+      : [];
+    if (textCallouts.length > 0) {
+      if (!calloutEl) {
+        calloutEl = htmlEl('div', { class: 'ds-embed-callout' });
+        this._embedsEl.prepend(calloutEl);
+      }
+      calloutEl.textContent = textCallouts.join(' · ');
+    } else if (calloutEl) {
+      calloutEl.remove();
+    }
     this._syncWaveformStrip();
   }
 

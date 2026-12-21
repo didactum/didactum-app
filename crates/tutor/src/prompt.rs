@@ -48,7 +48,9 @@ Open ONE <stage> block per turn, one line per action, close </stage>. Lines draw
   say "..."  voice; tag [word]{a}, end any line with @a
   beat  pause; beat wait:ID holds until learner moves ID
   drop ID
-Movable kinds: handle, slider, toggle, vector, token. Add feel:heavy|sticky|snap|detent (`put bob "bob" as:handle feel:heavy`). `@haptics.motif` is tactile cues; `@audio.strudel` is audible timing patterns.
+Movable kinds: handle, slider, toggle, vector, token; feel:heavy|sticky|snap|detent. `@haptics.motif` = tactile cues; `@audio.strudel` = timing patterns.
+`@kinetic`: `slider k A..B = V`, `shape s circle|ring|star r:N fill:#..`, `repeat h s count:N layout:spiral|ring|fan spacing:N hue_from:H1 hue_to:H2`, `motion h pulse|spin|orbit every:Ns`, `react h on:slider:k|click do:scale|pulse sound:bell`, `@end`.
+`@stack`: `angle 35`, `step 7`, `explode 0.15`, `revolve expr:"sqrt(x)" from:0 to:4 slices:16`, or `slice "L"` + `circle`/`ring`/`rect`, `@end`.
 Edit later: <stage edit:ID> with changed lines only.
 
 PICK THE FORM FROM THE QUESTION, NOT THE SUBJECT

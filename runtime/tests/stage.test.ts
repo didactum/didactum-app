@@ -746,14 +746,14 @@ describe('<didactum-stage>', () => {
 
     // Before finding the lie: `s4` is NOT rewritten, closing caption is NOT shown, `why` is hidden.
     expect(stage2.getAttribute('data-waiting')).toBe('lie');
-    expect(stage2.querySelector('g.ds-node[data-id="s4"] text')?.textContent).toBe('$(a+b)(a-b) = b(a-b)$');
+    expect(stage2.querySelector('g.ds-node[data-id="s4"] text')?.textContent).toBe('(a+b)(a-b) = b(a-b)');
     expect(stage2.querySelector('.ds-say')?.textContent).toBe('Six steps. Each looks legal. One is not. Tap it.');
     expect(stage2.textContent).not.toContain('Reached by dividing by a - b');
 
     // Finding lie `s5` resolves `wait:lie` and flushes post-gate rewrite + closing caption.
     expect(stage2.submitLieGuess('s5')).toBe('found');
     expect(stage2.getAttribute('data-waiting')).toBeNull();
-    expect(stage2.querySelector('g.ds-node[data-id="s4"] text')?.textContent).toBe('$(a+b)\\cdot 0 = b\\cdot 0$');
+    expect(stage2.querySelector('g.ds-node[data-id="s4"] text')?.textContent).toBe('(a+b)· 0 = b· 0');
     expect(stage2.querySelector('.ds-say')?.textContent).toBe('That is what one missing rule costs.');
     expect(stage2.querySelector('.ds-hunt-note')?.textContent).toContain('Reached by dividing by a - b');
     stage2.destroy();

@@ -450,6 +450,18 @@ didactum-stage.ds-full-bleed .ds-bar {
   outline-offset: 2px;
 }
 
+.ds-embed-callout {
+  align-self: flex-start;
+  padding: 0.3rem 0.7rem;
+  border-radius: var(--dk-radius-sm, 8px);
+  background: var(--dk-surface, rgba(20, 30, 41, 0.08));
+  border: 1px solid var(--dk-line, rgba(148, 163, 184, 0.25));
+  color: var(--dk-fg, #0f172a);
+  font-size: 0.9rem;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
 .ds-wave-strip {
   display: block;
   width: 88px;

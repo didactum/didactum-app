@@ -392,6 +392,10 @@ crate::form!(
         let mut slices: Vec<Slice> = Vec::new();
         let mut active_range: Option<(usize, usize)> = None;
         let mut has_content = false;
+        let mut pending_curve: Option<String> = None;
+        let mut pending_domain: Option<(f64, f64)> = None;
+        let mut pending_disks: usize = 16;
+        let mut pending_color: String = "#38bdf8".to_string();
 
         for (n, raw_line) in block.lines() {
             let toks = words(raw_line);
@@ -774,8 +778,96 @@ crate::form!(
                     active_range = None;
                     has_content = true;
                 }
+                "yaw" => {
+                    if let Some(v) = toks.get(1).and_then(|v| parse_clamped_f64(v, -360.0, 360.0)) {
+                        angle = v;
+                        has_content = true;
+                    }
+                }
+                "pitch" => {
+                    if let Some(v) = toks.get(1).and_then(|v| parse_clamped_f64(v, 5.0, 85.0)) {
+                        tilt = (v.to_radians().sin()).clamp(0.15, 0.95);
+                        has_content = true;
+                    }
+                }
+                "curve" | "expr" => {
+                    if let Some(expr) = toks.get(1) {
+                        pending_curve = Some(expr.clone());
+                        has_content = true;
+                    }
+                }
+                "domain" => {
+                    if let Some((a, b)) = toks.get(1).and_then(|s| s.split_once("..")) {
+                        if let (Some(lo), Some(hi)) = (
+                            parse_clamped_f64(a, -1000.0, 1000.0),
+                            parse_clamped_f64(b, -1000.0, 1000.0),
+                        ) {
+                            pending_domain = Some((lo, hi));
+                            has_content = true;
+                        }
+                    }
+                }
+                "disks" | "slices" => {
+                    if let Some(c) = toks.get(1).and_then(|v| v.parse::<usize>().ok()) {
+                        pending_disks = c.clamp(2, MAX_SLICES);
+                        has_content = true;
+                    }
+                }
+                "color" => {
+                    if let Some(c) = toks.get(1).filter(|c| is_safe_color(c)) {
+                        pending_color = c.clone();
+                        has_content = true;
+                    }
+                }
+                "mode" | "title" | "axis" => {
+                    has_content = true;
+                }
                 _ => {
                     ir.warn(n, format!("Skipped \"{raw_line}\"."));
+                }
+            }
+        }
+
+        // Synthesize slices if the author used shorthand `curve`/`domain`/`disks` lines.
+        if slices.is_empty() {
+            if let Some(expr) = pending_curve.as_deref() {
+                let (from, to) = pending_domain.unwrap_or((0.0, 4.0));
+                if (to - from).abs() >= 1e-6 {
+                    let count = pending_disks.clamp(2, MAX_SLICES);
+                    let mut samples = Vec::with_capacity(count);
+                    for i in 0..count {
+                        let t = (i as f64 + 0.5) / count as f64;
+                        let x = from + t * (to - from);
+                        if let Ok(y) = eval_expr(expr, x) {
+                            samples.push((x, y.abs()));
+                        }
+                    }
+                    let max_r = samples.iter().map(|(_, r)| *r).fold(0.0_f64, f64::max);
+                    let scale = if max_r > 1e-6 { (view[0].min(view[1]) * 0.34) / max_r } else { 1.0 };
+                    for (i, (x, raw_r)) in samples.into_iter().enumerate() {
+                        let r = (raw_r * scale).clamp(1.0, 1000.0);
+                        slices.push(Slice {
+                            label: format!("x={x:.2}"),
+                            z: i as f64,
+                            color: pending_color.clone(),
+                            opacity: 0.92,
+                            shapes: vec![SliceShape {
+                                kind: "circle".to_string(),
+                                x: Some(0.0),
+                                y: Some(0.0),
+                                r: Some(r),
+                                inner: None,
+                                w: None,
+                                h: None,
+                                rx: None,
+                                ry: None,
+                                pts: None,
+                                color: Some(pending_color.clone()),
+                                stroke: None,
+                                label: None,
+                            }],
+                        });
+                    }
                 }
             }
         }

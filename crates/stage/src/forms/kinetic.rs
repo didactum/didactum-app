@@ -386,6 +386,10 @@ crate::form!(
         let mut motions: Vec<(u32, RawEvery, Motion)> = Vec::new();
         let mut reacts: Vec<React> = Vec::new();
         let mut has_content = false;
+        let mut preset_mode: Option<String> = None;
+        let mut preset_count: usize = 180;
+        let mut preset_spread: f64 = 6.2;
+        let mut preset_pulse: f64 = 0.35;
 
         for (n, raw_line) in block.lines() {
             let toks = words(raw_line);
@@ -781,8 +785,206 @@ crate::form!(
                     });
                     has_content = true;
                 }
+                "mode" => {
+                    if let Some(m) = toks.get(1) {
+                        preset_mode = Some(m.to_ascii_lowercase());
+                        has_content = true;
+                    }
+                }
+                "count" => {
+                    if let Some(c) = toks.get(1).and_then(|v| v.parse::<usize>().ok()) {
+                        preset_count = c.clamp(4, MAX_PRIMITIVES);
+                        has_content = true;
+                    }
+                }
+                "spread" | "spacing" => {
+                    if let Some(s) = toks.get(1).and_then(|v| parse_clamped_f64(v, 1.0, 60.0)) {
+                        preset_spread = s;
+                        has_content = true;
+                    }
+                }
+                "pulse" => {
+                    if let Some(p) = toks.get(1).and_then(|v| parse_clamped_f64(v, 0.0, 3.0)) {
+                        preset_pulse = p;
+                        has_content = true;
+                    }
+                }
+                "angle" | "title" => {
+                    has_content = true;
+                }
                 _ => {
                     ir.warn(n, format!("Skipped \"{raw_line}\"."));
+                }
+            }
+        }
+
+        if shapes.is_empty() && repeats.is_empty() && bars.is_empty() {
+            if let Some(mode) = preset_mode.as_deref() {
+                match mode {
+                    "phyllotaxis" | "spiral" | "sunflower" => {
+                        shapes.push(Shape {
+                            id: "seed".into(),
+                            kind: "circle".into(),
+                            r: Some(4.2),
+                            w: None,
+                            h: None,
+                            sides: None,
+                            points: None,
+                            inner: None,
+                            thickness: None,
+                            from_deg: None,
+                            to_deg: None,
+                            waves: None,
+                            text: None,
+                            x: None,
+                            y: None,
+                            fill: Some("#f59e0b".into()),
+                            grad_from: None,
+                            grad_to: None,
+                            stroke: None,
+                            sw: None,
+                            glow: Some(5.0),
+                            blend: None,
+                            opacity: Some(0.95),
+                        });
+                        repeats.push((
+                            1,
+                            Repeat {
+                                id: "head".into(),
+                                source: "seed".into(),
+                                count: preset_count,
+                                layout: "spiral".into(),
+                                radius: None,
+                                spacing: Some(preset_spread),
+                                gap: None,
+                                cols: None,
+                                facing_out: Some(false),
+                                hue_from: Some(38.0),
+                                hue_to: Some(285.0),
+                                scale_step: Some(0.004),
+                            },
+                        ));
+                        motions.push((
+                            1,
+                            RawEvery::Seconds(3.2),
+                            Motion {
+                                target: "head".into(),
+                                kind: "pulse".into(),
+                                every: 3.2,
+                                to: Some((1.0 + preset_pulse * 0.6).clamp(1.05, 1.8)),
+                                by: None,
+                                radius: None,
+                                dx: None,
+                                dy: None,
+                                ease: "sine".into(),
+                                stagger: Some(0.015),
+                                one_by_one: Some(true),
+                                trail: None,
+                                trail_gap: None,
+                            },
+                        ));
+                        motions.push((
+                            1,
+                            RawEvery::Seconds(28.0),
+                            Motion {
+                                target: "head".into(),
+                                kind: "spin".into(),
+                                every: 28.0,
+                                to: None,
+                                by: None,
+                                radius: None,
+                                dx: None,
+                                dy: None,
+                                ease: "linear".into(),
+                                stagger: None,
+                                one_by_one: Some(false),
+                                trail: None,
+                                trail_gap: None,
+                            },
+                        ));
+                        if sliders.is_empty() {
+                            sliders.push(Slider {
+                                name: "spread".into(),
+                                min: 3.0,
+                                max: 11.0,
+                                value: preset_spread.clamp(3.0, 11.0),
+                                label: "Spread".into(),
+                            });
+                            reacts.push(React {
+                                target: "head".into(),
+                                on: "slider".into(),
+                                key: None,
+                                slider: Some("spread".into()),
+                                band: None,
+                                do_kind: Some("scale".into()),
+                                amount: Some(1.35),
+                                sound: None,
+                            });
+                        }
+                    }
+                    _ => {
+                        shapes.push(Shape {
+                            id: "orb".into(),
+                            kind: "circle".into(),
+                            r: Some(7.0),
+                            w: None,
+                            h: None,
+                            sides: None,
+                            points: None,
+                            inner: None,
+                            thickness: None,
+                            from_deg: None,
+                            to_deg: None,
+                            waves: None,
+                            text: None,
+                            x: None,
+                            y: None,
+                            fill: Some("#38bdf8".into()),
+                            grad_from: None,
+                            grad_to: None,
+                            stroke: None,
+                            sw: None,
+                            glow: Some(8.0),
+                            blend: None,
+                            opacity: Some(0.95),
+                        });
+                        repeats.push((
+                            1,
+                            Repeat {
+                                id: "ring".into(),
+                                source: "orb".into(),
+                                count: preset_count.min(48),
+                                layout: "ring".into(),
+                                radius: Some(85.0),
+                                spacing: None,
+                                gap: None,
+                                cols: None,
+                                facing_out: Some(true),
+                                hue_from: Some(190.0),
+                                hue_to: Some(320.0),
+                                scale_step: None,
+                            },
+                        ));
+                        motions.push((
+                            1,
+                            RawEvery::Seconds(6.0),
+                            Motion {
+                                target: "ring".into(),
+                                kind: "spin".into(),
+                                every: 6.0,
+                                to: None,
+                                by: None,
+                                radius: None,
+                                dx: None,
+                                dy: None,
+                                ease: "linear".into(),
+                                stagger: None,
+                                one_by_one: Some(false),
+                                trail: None,
+                                trail_gap: None,
+                            },
+                        ));
+                    }
                 }
             }
         }
