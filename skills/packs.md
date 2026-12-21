@@ -10,6 +10,11 @@ triggers:
   - kubernetes diagram
   - shader wave
   - study quiz
+  - kinetic animation
+  - 2.5d stack
+  - cross section
+  - volume of revolution
+  - phyllotaxis
 ---
 STAGE PACKS & REGISTERED FORMS
 Bare lines in `<stage>` draw on `board` (`put`, `link`, `write`, `mark`, `set`, `sound`, `say`, `drop`). Switch forms with `@<form-id>` and return to the board with `@end` (or `scene`). Only use the 14 registered forms below.

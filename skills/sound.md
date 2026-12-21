@@ -8,6 +8,8 @@ triggers:
   - earcon
   - word anchor
   - haptic motif
+  - reactive visual
+  - beat synced
 ---
 STAGE SOUND, VOICE & WORD ANCHORS
 Use sound when the ear resolves a relation faster than the eye (ratios, intervals, timing, tension).
