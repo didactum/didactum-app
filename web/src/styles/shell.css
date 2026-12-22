@@ -362,6 +362,63 @@ body,
   display: none;
 }
 
+.stage-col {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.stage-col > :last-child {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+}
+
+.trail-bar {
+  flex: none;
+  padding-block: 8px 0;
+  padding-inline: 8px 12px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+.trail-bar ul {
+  display: flex;
+  gap: 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.trail-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-inline-size: 24ch;
+  min-block-size: 28px;
+  color: var(--ink-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.trail-item[aria-current='true'],
+.trail-item:hover {
+  color: var(--ink);
+}
+
+.trail-item[aria-current='true'] {
+  font-weight: 600;
+}
+
+.trail-new {
+  flex: none;
+  color: var(--ink);
+  font-weight: 600;
+}
+
 .splitter {
   cursor: col-resize;
   background: linear-gradient(to right, transparent 2px, var(--line) 2px, var(--line) 3px, transparent 3px);

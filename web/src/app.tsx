@@ -21,11 +21,13 @@ import { routeHit, SearchPalette } from './components/SearchPalette';
 import { deriveStageCrafting, StageCraftingOverlay } from './components/StageCraftingOverlay';
 import { SourceWorkbench } from './components/SourceWorkbench';
 import { StudioMenu } from './components/StudioMenu';
+import { TrailBar } from './components/TrailBar';
 import { IconButton, notify, Toasts } from './components/ui';
 import { loadCheckpoints, takeRestored, useCheckpoint } from './lib/checkpoint';
 import { adaptLiveStageOps, buildPinnedExplainerArtifact } from './lib/livingSheetAdapter';
 import { consumeHotReloadState, useAppUpdate, useHotUpdateReload } from './hooks/useAppUpdate';
 import { useChat } from './hooks/useChat';
+import { useTrail } from './hooks/useTrail';
 import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLocale, t, tn, useLocale } from './i18n';
 import {
   activeCli,
@@ -201,6 +203,7 @@ function Studio(props: StudioProps) {
   const [libraryReady, setLibraryReady] = useState(false);
   const [stats, setStats] = useState<StudyStats | null>(null);
   const [revision, setRevision] = useState(0);
+  const trail = useTrail(chat.activeId, revision);
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [progress, setProgress] = useState<InstallProgress | null>(null);
   const [mode, setMode] = useState<Mode>('studio');
@@ -1366,6 +1369,15 @@ function Studio(props: StudioProps) {
   const onStage =
     mode === 'studio' && !source && target && explainer && (explainer.id === target.idOrSlug || explainer.slug === target.idOrSlug) ? explainer : null;
 
+  useEffect(() => {
+    if (onStage) trail.markSeen(onStage.id);
+  }, [onStage?.id, trail.markSeen]);
+
+  const openFromTrail = (id: string) => {
+    openExplainer(id);
+    if (chat.activeId) void Promise.resolve(call('trail_visit', { conversationId: chat.activeId, explainerId: id })).catch(() => {});
+  };
+
   const hasLiveSheetOps = (chat.liveStageOps?.length ?? 0) > 0;
   const adaptedSheet = useMemo(
     () => adaptLiveStageOps(chat.liveStageOps ?? [], { title: onStage?.title ?? 'Living Sheet' }),
@@ -1615,7 +1627,16 @@ function Studio(props: StudioProps) {
                 setChatWidth(clampChat(rtl ? rect.right - e.clientX : e.clientX - rect.left));
               }}
             />
-            {mode === 'review' ? (
+            <div class="stage-col">
+              {mode === 'studio' && (
+                <TrailBar
+                  items={trail.items}
+                  currentId={onStage?.id ?? null}
+                  rtl={rtl}
+                  onOpen={openFromTrail}
+                />
+              )}
+              {mode === 'review' ? (
               <ReviewDeck
                 key={sideScope ? 'side' : 'main'}
                 {...(reviewing ?? {})}
@@ -1797,6 +1818,7 @@ function Studio(props: StudioProps) {
                 tutorName={tutorName}
               />
             )}
+            </div>
           </div>
       </main>
 

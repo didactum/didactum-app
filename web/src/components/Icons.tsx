@@ -53,6 +53,9 @@ const PATHS = {
 
 export type IconName = keyof typeof PATHS;
 
+export const hasIcon = (name: string): name is IconName =>
+  Object.prototype.hasOwnProperty.call(PATHS, name);
+
 export function Icon({ name, size = 16, class: className }: { name: IconName; size?: number; class?: string }) {
   return (
     <svg
