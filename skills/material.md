@@ -27,6 +27,6 @@ Turn uploaded lecture slides, PDFs, notes, or cast snapshots into a grounded stu
 - Rewrite rather than transcribing bullet walls: one idea per beat, keeping the lecturer's notation.
 
 3. DELIVER THE SEQUENCE
-- Build on the Stage, via `create_slideshow` (`<didactum-deck>`, `kind: "lesson"`), or `create_explainer` (`kind: "lesson"`, load `kit` for HTML). Cite source slide/page numbers in notes or callouts.
-- When assessment or spaced review fits, pair with `create_quiz` on high-yield claims and `create_flashcards` (SM-2) for key definitions/formulas, linked via `link_concepts` (`next_step`).
+- Build a slideshow (`make`, `kind: "slideshow"`) or a lesson; cite source slide and page numbers in notes.
+- Follow it with a quiz on the high-yield claims and flashcards for definitions and formulas, linked with `link_concepts` (`next_step`).
 - Keep chat concise and plain (no praise or recap).

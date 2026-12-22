@@ -17,7 +17,7 @@ triggers:
   - powerpoint
 ---
 SLIDESHOW CRAFT (adapted from slideshow-skill by Eduardo De Bastiani, MIT License)
-Fastest path: call `create_slideshow` with structured slides; it saves as `kind: "lesson"` and compiles a verified, offline 16:9 `<didactum-deck>`. Without it, write `<didactum-deck>` inside `create_explainer` with `kind: "lesson"`.
+Call `make` with `kind: "slideshow"` and structured `slides`; it compiles a verified, offline 16:9 deck.
 
 STORY FIRST
 - Write each slide's one-sentence takeaway first. One main idea per slide; merge slides that repeat a point. Open with a hook, close with a synthesis.
@@ -32,5 +32,5 @@ BACK-ROW DIAGRAMS & TYPE
 
 BUILDS & SURGICAL EDITS
 - Show title and context on entry; reveal `builds` / `data-build="1"`, `"2"`... one beat per advance (label with its object, evidence before conclusion, connector after both ends).
-- Keep stable kebab-case `data-slide-id` on every slide. Revise one slide surgically via `patch_explainer` (`slide_id` + replacement `slide_html`) instead of resending the deck.
+- Keep stable kebab-case `data-slide-id` on every slide. Revise one slide with `make`, `update` and that slide alone, by `id`.
 - Present with Left/Right, Space, PageUp/PageDown, Home/End, G (grid), N (notes), F (fullscreen); exports as one offline `.html` file.
