@@ -631,6 +631,7 @@ struct StageInfo {
     stage_rect: Option<CssRect>,
     iframe_rect: Option<CssRect>,
     src: Option<String>,
+    covered: bool,
 }
 
 fn parse_css_rect(val: &Value) -> Option<CssRect> {
@@ -654,11 +655,28 @@ fn parse_stage_info(val: &Value) -> StageInfo {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let covered = val
+        .get("covered")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     StageInfo {
         stage_rect,
         iframe_rect,
         src,
+        covered,
     }
+}
+
+fn stage_snapshot_target(level: Level, stage: &StageInfo) -> (Option<CssRect>, Option<String>) {
+    let rect = stage.stage_rect.or(stage.iframe_rect);
+    let note = if rect.is_none() {
+        Some("none (no stage)".to_string())
+    } else if level == Level::Tutor && stage.covered {
+        Some("none (covered)".to_string())
+    } else {
+        None
+    };
+    (rect, note)
 }
 
 fn is_lesson_ref(r: &str) -> bool {
@@ -815,16 +833,8 @@ async fn exec_control_see(
             } else {
                 "(empty stage)".to_string()
             };
-            let rect = stage
-                .stage_rect
-                .or(stage.iframe_rect)
-                .map(|r| (r.x, r.y, r.w, r.h));
-            let note = if rect.is_none() {
-                Some("none (no stage)".to_string())
-            } else {
-                None
-            };
-            (outline, rect, note)
+            let (rect, note) = stage_snapshot_target(level, &stage);
+            (outline, rect.map(|r| (r.x, r.y, r.w, r.h)), note)
         }
         "window" => {
             let app_val = crate::control::native::eval(app, 0, "outline", json!({})).await?;
@@ -1075,49 +1085,80 @@ async fn resolve_target_point(
     Ok((cx, cy, frame))
 }
 
-async fn check_point_guard(
-    app: &tauri::AppHandle,
-    x: f64,
-    y: f64,
-    stage: &StageInfo,
-) -> Result<(), String> {
-    let g = crate::control::native::eval(app, 0, "guard", json!({ "x": x, "y": y })).await?;
+fn interpret_guard_value(g: &Value) -> Result<(), String> {
     if g.get("chrome").and_then(Value::as_bool) == Some(true) {
         return Err("that control belongs to the learner".to_string());
     }
     if g.get("external").and_then(Value::as_bool) == Some(true) {
         return Err("links out of Didactum are the learner's".to_string());
     }
+    Ok(())
+}
+
+async fn check_point_guard_with<F, Fut>(
+    x: f64,
+    y: f64,
+    stage: &StageInfo,
+    mut eval_guard: F,
+) -> Result<(), String>
+where
+    F: FnMut(i32, Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    let g = eval_guard(0, json!({ "x": x, "y": y })).await?;
+    interpret_guard_value(&g)?;
     if stage.src.is_some() {
         if let Some(ir) = stage.iframe_rect {
             if x >= ir.x && x <= ir.x + ir.w && y >= ir.y && y <= ir.y + ir.h {
-                if let Ok(lg) = crate::control::native::eval(
-                    app,
-                    1,
-                    "guard",
-                    json!({ "x": x - ir.x, "y": y - ir.y }),
-                )
-                .await
-                {
-                    if lg.get("chrome").and_then(Value::as_bool) == Some(true) {
-                        return Err("that control belongs to the learner".to_string());
-                    }
-                    if lg.get("external").and_then(Value::as_bool) == Some(true) {
-                        return Err("links out of Didactum are the learner's".to_string());
-                    }
-                }
+                let lg = eval_guard(1, json!({ "x": x - ir.x, "y": y - ir.y }))
+                    .await
+                    .map_err(|err| format!("lesson guard unavailable: {err}"))?;
+                interpret_guard_value(&lg)?;
             }
         }
     }
     Ok(())
 }
 
-async fn check_active_element_guard(app: &tauri::AppHandle) -> Result<(), String> {
-    let g = crate::control::native::eval(app, 0, "guard", json!({})).await?;
-    if g.get("chrome").and_then(Value::as_bool) == Some(true) {
-        return Err("that control belongs to the learner".to_string());
+async fn check_point_guard(
+    app: &tauri::AppHandle,
+    x: f64,
+    y: f64,
+    stage: &StageInfo,
+) -> Result<(), String> {
+    check_point_guard_with(x, y, stage, |frame, args| {
+        crate::control::native::eval(app, frame, "guard", args)
+    })
+    .await
+}
+
+async fn check_active_element_guard_with<F, Fut>(
+    stage: &StageInfo,
+    mut eval_guard: F,
+) -> Result<(), String>
+where
+    F: FnMut(i32, Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    let g = eval_guard(0, json!({})).await?;
+    interpret_guard_value(&g)?;
+    if stage.src.is_some() {
+        let lg = eval_guard(1, json!({}))
+            .await
+            .map_err(|err| format!("lesson focus guard unavailable: {err}"))?;
+        interpret_guard_value(&lg)?;
     }
     Ok(())
+}
+
+async fn check_active_element_guard(
+    app: &tauri::AppHandle,
+    stage: &StageInfo,
+) -> Result<(), String> {
+    check_active_element_guard_with(stage, |frame, args| {
+        crate::control::native::eval(app, frame, "guard", args)
+    })
+    .await
 }
 
 fn diff_state_lines(before: &str, after: &str) -> String {
@@ -1198,7 +1239,7 @@ async fn exec_control_act(
                     ctx.state.control.emit_pointer("act", cx, cy, None, None);
                     crate::control::native::mouse(app, cx, cy, 0).await?;
                     tokio::time::sleep(Duration::from_millis(25)).await;
-                    check_active_element_guard(app).await?;
+                    check_active_element_guard(app, &stage).await?;
                     crate::control::native::text(app, text).await?;
                     if args.submit == Some(true) {
                         tokio::time::sleep(Duration::from_millis(15)).await;
@@ -1219,7 +1260,7 @@ async fn exec_control_act(
                         crate::control::native::mouse(app, cx, cy, 0).await?;
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
-                    check_active_element_guard(app).await?;
+                    check_active_element_guard(app, &stage).await?;
                     crate::control::native::key(app, &key_name, modifiers).await?;
                 }
                 "scroll" => {
@@ -1944,5 +1985,142 @@ async fn dispatch_control_sock_rpc(
             }
         }
         other => ControlRpcResponse::err(format!("unknown control.sock method '{other}'")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_stage(covered: bool) -> StageInfo {
+        StageInfo {
+            stage_rect: Some(CssRect {
+                x: 0.0,
+                y: 40.0,
+                w: 600.0,
+                h: 360.0,
+            }),
+            iframe_rect: Some(CssRect {
+                x: 0.0,
+                y: 40.0,
+                w: 600.0,
+                h: 360.0,
+            }),
+            src: Some("http://127.0.0.1:9999/lesson.html".to_string()),
+            covered,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_point_guard_refuses_when_lesson_guard_errors() {
+        let stage = sample_stage(false);
+
+        // Lesson frame guard error MUST fail closed (refuse the action).
+        let err = check_point_guard_with(100.0, 120.0, &stage, |frame, _args| async move {
+            if frame == 0 {
+                Ok(json!({ "chrome": false, "external": false }))
+            } else {
+                Err("lesson frame dropped".to_string())
+            }
+        })
+        .await
+        .expect_err("point guard must refuse when lesson guard errors");
+        assert!(err.contains("lesson guard unavailable"), "unexpected err: {err}");
+
+        // Lesson frame reporting external link is refused.
+        let ext = check_point_guard_with(100.0, 120.0, &stage, |frame, _args| async move {
+            if frame == 0 {
+                Ok(json!({ "chrome": false, "external": false }))
+            } else {
+                Ok(json!({ "chrome": false, "external": true }))
+            }
+        })
+        .await
+        .expect_err("external link in lesson must be refused");
+        assert!(ext.contains("links out of Didactum"), "unexpected err: {ext}");
+
+        // Clean point in both frames is allowed.
+        check_point_guard_with(100.0, 120.0, &stage, |_frame, _args| async move {
+            Ok(json!({ "chrome": false, "external": false }))
+        })
+        .await
+        .expect("safe point in both frames should pass");
+    }
+
+    #[tokio::test]
+    async fn test_active_element_guard_refuses_external_chrome_and_errors_in_both_frames() {
+        let stage = sample_stage(false);
+
+        // App frame focused external link is refused (Enter/Space cannot activate it).
+        let app_ext = check_active_element_guard_with(&stage, |frame, _args| async move {
+            if frame == 0 {
+                Ok(json!({ "chrome": false, "external": true }))
+            } else {
+                Ok(json!({ "chrome": false, "external": false }))
+            }
+        })
+        .await
+        .expect_err("focused external link in app frame must be refused");
+        assert!(app_ext.contains("links out of Didactum"));
+
+        // Lesson frame focused external link is refused.
+        let lesson_ext = check_active_element_guard_with(&stage, |frame, _args| async move {
+            if frame == 0 {
+                Ok(json!({ "chrome": false, "external": false }))
+            } else {
+                Ok(json!({ "chrome": false, "external": true }))
+            }
+        })
+        .await
+        .expect_err("focused external link in lesson frame must be refused");
+        assert!(lesson_ext.contains("links out of Didactum"));
+
+        // Lesson frame focused control chrome is refused.
+        let lesson_chrome = check_active_element_guard_with(&stage, |frame, _args| async move {
+            if frame == 0 {
+                Ok(json!({ "chrome": false, "external": false }))
+            } else {
+                Ok(json!({ "chrome": true, "external": false }))
+            }
+        })
+        .await
+        .expect_err("focused chrome in lesson frame must be refused");
+        assert!(lesson_chrome.contains("belongs to the learner"));
+
+        // Unreadable lesson focus guard fails closed.
+        let lesson_err = check_active_element_guard_with(&stage, |frame, _args| async move {
+            if frame == 0 {
+                Ok(json!({ "chrome": false, "external": false }))
+            } else {
+                Err("frame gone".to_string())
+            }
+        })
+        .await
+        .expect_err("unreadable lesson focus guard must refuse");
+        assert!(lesson_err.contains("lesson focus guard unavailable"));
+
+        // Clean focus in both frames passes.
+        check_active_element_guard_with(&stage, |_frame, _args| async move {
+            Ok(json!({ "chrome": false, "external": false }))
+        })
+        .await
+        .expect("safe focused element in both frames should pass");
+    }
+
+    #[test]
+    fn test_tutor_see_withholds_image_when_stage_covered() {
+        let covered_stage = sample_stage(true);
+        let (_, tutor_note) = stage_snapshot_target(Level::Tutor, &covered_stage);
+        assert_eq!(tutor_note.as_deref(), Some("none (covered)"));
+
+        // Full control is not restricted from seeing overlays above the stage.
+        let (_, full_note) = stage_snapshot_target(Level::Full, &covered_stage);
+        assert_eq!(full_note, None);
+
+        // Uncovered stage at tutor reach takes the snapshot normally.
+        let clear_stage = sample_stage(false);
+        let (rect, clear_note) = stage_snapshot_target(Level::Tutor, &clear_stage);
+        assert!(rect.is_some());
+        assert_eq!(clear_note, None);
     }
 }

@@ -474,8 +474,10 @@
   function cmdGuard(args) {
     const active = document.activeElement;
     const activeChrome = Boolean(active && active.closest && active.closest("[data-control-chrome]"));
+    const activeLink = active && active.closest ? active.closest("a[href], area[href]") : null;
+    const activeExternal = Boolean(activeLink && isExternalHref(activeLink.getAttribute("href")));
     if (!args || typeof args.x !== "number" || typeof args.y !== "number") {
-      return { chrome: activeChrome, external: false };
+      return { chrome: activeChrome, external: activeExternal };
     }
     const hit = document.elementFromPoint(args.x, args.y);
     const chrome = Boolean(hit && hit.closest && hit.closest("[data-control-chrome]"));
@@ -534,10 +536,39 @@
     });
   }
 
+  function isStageCovered(stage, rect) {
+    if (!stage || !rect || rect.width <= 0 || rect.height <= 0) return false;
+    const rawLeft = Math.max(0, rect.left);
+    const rawTop = Math.max(0, rect.top);
+    const rawRight = Math.min(window.innerWidth, rect.right);
+    const rawBottom = Math.min(window.innerHeight, rect.bottom);
+    const rawW = rawRight - rawLeft;
+    const rawH = rawBottom - rawTop;
+    if (rawW <= 0 || rawH <= 0) return false;
+    const left = rawW > 4 ? rawLeft + 2 : rawLeft;
+    const right = rawW > 4 ? rawRight - 2 : rawRight;
+    const top = rawH > 4 ? rawTop + 2 : rawTop;
+    const bottom = rawH > 4 ? rawBottom - 2 : rawBottom;
+    const w = right - left;
+    const h = bottom - top;
+    const stops = [0.02, 0.15, 0.3, 0.5, 0.7, 0.85, 0.98];
+    for (const fy of stops) {
+      const py = top + h * fy;
+      for (const fx of stops) {
+        const px = left + w * fx;
+        const hit = document.elementFromPoint(px, py);
+        if (hit && hit !== stage && !stage.contains(hit)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   function cmdStage() {
     const stage = document.querySelector("section.stage");
     if (!stage) {
-      return { x: 0, y: 0, w: 0, h: 0, src: null, iframe: null, hasStage: false };
+      return { x: 0, y: 0, w: 0, h: 0, src: null, iframe: null, hasStage: false, covered: false };
     }
     const sr = stage.getBoundingClientRect();
     const iframe = stage.querySelector("iframe");
@@ -551,6 +582,7 @@
         src = iframe.src || rawSrc.trim();
       }
     }
+    const covered = isStageCovered(stage, sr);
     return {
       x: sr.left,
       y: sr.top,
@@ -559,6 +591,7 @@
       src,
       iframe: ir,
       hasStage: true,
+      covered,
     };
   }
 

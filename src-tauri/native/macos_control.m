@@ -769,7 +769,9 @@ static void *selftest_http_thread(void *arg) {
         "<section class='stage' aria-label='Lesson stage'>"
         "<iframe sandbox='allow-scripts allow-forms allow-modals allow-downloads' "
         "src='http://127.0.0.1:%u/lesson.html'></iframe>"
-        "</section></body></html>",
+        "</section>"
+        "<div id='stage-overlay' style='display:none;position:fixed;top:90px;left:120px;width:200px;height:140px;background:#222;z-index:999;'>Settings</div>"
+        "</body></html>",
         (unsigned)srv->port);
 
     const char *lesson_html =
@@ -786,6 +788,11 @@ static void *selftest_http_thread(void *arg) {
         "style='position:fixed;top:20px;left:20px;width:160px;height:44px;'>Answer B</button>"
         "<input id='ans-input' type='text' placeholder='Type here' "
         "style='position:fixed;top:84px;left:20px;width:160px;height:32px;' />"
+        "<a id='lesson-ext-link' href='https://example.com' "
+        "style='position:fixed;top:20px;left:220px;width:140px;height:28px;color:#fff;display:inline-block;'>Lesson External</a>"
+        "<div data-control-chrome style='position:fixed;top:60px;left:220px;width:140px;height:28px;'>"
+        "<button id='lesson-chrome-btn' style='width:130px;height:26px;'>Lesson Chrome</button>"
+        "</div>"
         "<p id='status' style='position:fixed;top:134px;left:20px;color:#fff;'>idle</p>"
         "<script>"
         "const btn = document.getElementById('ans-btn');"
@@ -1189,6 +1196,93 @@ int32_t didactum_control_selftest(const char *filter) {
                 fprintf(stderr,
                         "FAIL test_control_chrome_is_refused: okChrome=%d okExt=%d okStage=%d err=%s\n",
                         okChrome, okExt, okStage, err ? err.UTF8String : "none");
+                failures++;
+            }
+        }
+
+        /* Check 5: test_keyboard_guard_catches_focused_external_and_chrome */
+        if (should_run_check(filter, "test_keyboard_guard_catches_focused_external_and_chrome")) {
+            ran++;
+            NSString *err = nil;
+            (void)selftest_eval_sync(wk, 0, "locate", "{\"text\":\"External\",\"focus\":true}", &err);
+            pump_runloop_ms(30);
+            id gAppExt = selftest_eval_sync(wk, 0, "guard", "{}", &err);
+            BOOL okAppExt = [gAppExt isKindOfClass:[NSDictionary class]] &&
+                            [gAppExt[@"external"] boolValue] == YES;
+
+            (void)selftest_eval_sync(wk, 0, "locate", "{\"text\":\"Allow\",\"focus\":true}", &err);
+            pump_runloop_ms(30);
+            id gAppChrome = selftest_eval_sync(wk, 0, "guard", "{}", &err);
+            BOOL okAppChrome = [gAppChrome isKindOfClass:[NSDictionary class]] &&
+                               [gAppChrome[@"chrome"] boolValue] == YES;
+
+            (void)selftest_eval_sync(wk, 1, "locate", "{\"text\":\"Lesson External\",\"focus\":true}", &err);
+            pump_runloop_ms(30);
+            id gLessonExt = selftest_eval_sync(wk, 1, "guard", "{}", &err);
+            BOOL okLessonExt = [gLessonExt isKindOfClass:[NSDictionary class]] &&
+                               [gLessonExt[@"external"] boolValue] == YES;
+
+            (void)selftest_eval_sync(wk, 1, "locate", "{\"text\":\"Lesson Chrome\",\"focus\":true}", &err);
+            pump_runloop_ms(30);
+            id gLessonChrome = selftest_eval_sync(wk, 1, "guard", "{}", &err);
+            BOOL okLessonChrome = [gLessonChrome isKindOfClass:[NSDictionary class]] &&
+                                  [gLessonChrome[@"chrome"] boolValue] == YES;
+
+            if (okAppExt && okAppChrome && okLessonExt && okLessonChrome) {
+                printf("ok test_keyboard_guard_catches_focused_external_and_chrome\n");
+            } else {
+                fprintf(stderr,
+                        "FAIL test_keyboard_guard_catches_focused_external_and_chrome: appExt=%d appChrome=%d lessonExt=%d lessonChrome=%d err=%s\n",
+                        okAppExt, okAppChrome, okLessonExt, okLessonChrome,
+                        err ? err.UTF8String : "none");
+                failures++;
+            }
+        }
+
+        /* Check 6: test_stage_covered_detects_overlay */
+        if (should_run_check(filter, "test_stage_covered_detects_overlay")) {
+            ran++;
+            NSString *err = nil;
+            id stBefore = selftest_eval_sync(wk, 0, "stage", "{}", &err);
+            BOOL clearBefore = [stBefore isKindOfClass:[NSDictionary class]] &&
+                               [stBefore[@"covered"] boolValue] == NO;
+
+            __block BOOL shown = NO;
+            [wk evaluateJavaScript:@"document.getElementById('stage-overlay').style.display='block'; true;"
+                 completionHandler:^(id _Nullable res, NSError * _Nullable e) {
+                     (void)res;
+                     (void)e;
+                     shown = YES;
+                 }];
+            NSDate *d1 = [NSDate dateWithTimeIntervalSinceNow:2.0];
+            while (!shown && [d1 timeIntervalSinceNow] > 0) pump_runloop_ms(10);
+            pump_runloop_ms(30);
+
+            id stOver = selftest_eval_sync(wk, 0, "stage", "{}", &err);
+            BOOL coveredOver = [stOver isKindOfClass:[NSDictionary class]] &&
+                               [stOver[@"covered"] boolValue] == YES;
+
+            __block BOOL hidden = NO;
+            [wk evaluateJavaScript:@"document.getElementById('stage-overlay').style.display='none'; true;"
+                 completionHandler:^(id _Nullable res, NSError * _Nullable e) {
+                     (void)res;
+                     (void)e;
+                     hidden = YES;
+                 }];
+            NSDate *d2 = [NSDate dateWithTimeIntervalSinceNow:2.0];
+            while (!hidden && [d2 timeIntervalSinceNow] > 0) pump_runloop_ms(10);
+            pump_runloop_ms(30);
+
+            id stAfter = selftest_eval_sync(wk, 0, "stage", "{}", &err);
+            BOOL clearAfter = [stAfter isKindOfClass:[NSDictionary class]] &&
+                              [stAfter[@"covered"] boolValue] == NO;
+
+            if (clearBefore && coveredOver && clearAfter) {
+                printf("ok test_stage_covered_detects_overlay\n");
+            } else {
+                fprintf(stderr,
+                        "FAIL test_stage_covered_detects_overlay: clearBefore=%d coveredOver=%d clearAfter=%d err=%s\n",
+                        clearBefore, coveredOver, clearAfter, err ? err.UTF8String : "none");
                 failures++;
             }
         }
