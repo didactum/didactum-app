@@ -4,6 +4,7 @@ import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ControlEventPayload } from '../src/api';
+import { stubDom } from './appHarness';
 
 const call = vi.hoisted(() => vi.fn());
 let onControl: ((event: ControlEventPayload) => void) | undefined;
@@ -30,14 +31,12 @@ afterEach(() => {
 const settle = () => act(async () => void (await new Promise((r) => setTimeout(r, 80))));
 
 async function boot() {
-  HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
-  HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); };
+  stubDom();
   const store = new Map<string, string>();
   vi.stubGlobal('localStorage', {
     getItem: (k: string) => store.get(k) ?? null,
     setItem: (k: string, v: string) => void store.set(k, v),
   });
-  Element.prototype.scrollTo = vi.fn() as never;
   window.matchMedia ??= (() => ({ matches: false, addEventListener() {}, removeEventListener() {} })) as never;
 
   const answers: Record<string, unknown> = {
