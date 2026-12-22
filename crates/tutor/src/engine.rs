@@ -454,6 +454,7 @@ impl TutorEngine {
             // math lies, molecular formulas, unbalanced equations, or mismatched SI units with
             // line-numbered repair guidance instead of persisting them to the learner's sheet.
             let mut stage_truth_repair: Option<String> = None;
+            let mut saved_stage_id: Option<String> = None;
             if let Some(capture) = stage_capture {
                 if !capture.truth_errors.is_empty() {
                     let details = capture
@@ -480,6 +481,7 @@ impl TutorEngine {
                     )
                     .await
                     {
+                        saved_stage_id = Some(saved_id.clone());
                         updated_explainer_ids.push(saved_id);
                     }
                 }
@@ -689,6 +691,17 @@ impl TutorEngine {
                         )
                     }
                 };
+
+                if tool_name == TOOL_PLAN && outcome.record.ok {
+                    if let (Some(board_id), Some(arc_ref)) = (saved_stage_id.as_deref(), arc.as_mut()) {
+                        if let Some(step_idx) = arc_ref.next_unmade() {
+                            if arc_ref.steps[step_idx].kind == "board" {
+                                arc_ref.mark_made(step_idx, board_id);
+                                host.save_arc(arc_ref).await;
+                            }
+                        }
+                    }
+                }
 
                 publish_tool_outcome(event_tx, &conv_id, &outcome, &mut all_tool_records, &mut updated_explainer_ids);
 
@@ -3979,5 +3992,136 @@ mark s2 lie why:\"bad\"";
             }
             other => panic!("expected Drafting event, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn run_turn_counts_board_as_made_step_when_stage_and_plan_arrive_together() {
+        #[derive(Default)]
+        struct BoardPlanHost {
+            created_ids: Mutex<Vec<String>>,
+            arc: Mutex<Option<LessonArc>>,
+        }
+
+        impl TutorHost for BoardPlanHost {
+            fn list_library_outline(&self) -> BoxFuture<'_, Result<LibraryOutline, TutorError>> {
+                Box::pin(async { Ok(LibraryOutline::default()) })
+            }
+            fn save_stage_session(
+                &self,
+                req: SaveStageSessionRequest,
+            ) -> BoxFuture<'_, Result<Option<ExplainerWriteResult>, TutorError>> {
+                let mut ids = self.created_ids.lock().unwrap();
+                let id = format!("board-{}", ids.len() + 1);
+                ids.push(id.clone());
+                let title = req.title;
+                Box::pin(async move {
+                    Ok(Some(ExplainerWriteResult {
+                        explainer_id: id,
+                        slug: "wave-setup".into(),
+                        title,
+                        version: 1,
+                        subject_name: None,
+                        topic_name: None,
+                        rerouted: None,
+                    }))
+                })
+            }
+            fn create_explainer(&self, _: CreateExplainerRequest) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> { unused() }
+            fn patch_explainer(&self, _: PatchExplainerRequest) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> { unused() }
+            fn create_quiz(&self, _: CreateQuizRequest) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> { unused() }
+            fn create_flashcards(&self, _: CreateFlashcardsRequest) -> BoxFuture<'_, Result<FlashcardsWriteResult, TutorError>> { unused() }
+            fn organize_library(&self, _: OrganizeLibraryRequest) -> BoxFuture<'_, Result<OrganizeLibraryResult, TutorError>> { unused() }
+            fn link_concepts(&self, _: LinkConceptsRequest) -> BoxFuture<'_, Result<LinkConceptsResult, TutorError>> { unused() }
+            fn search_library(&self, _: SearchQuery) -> BoxFuture<'_, Result<Vec<SearchHit>, TutorError>> { unused() }
+            fn get_explainer(&self, _: &str) -> BoxFuture<'_, Result<ExplainerReadResult, TutorError>> { unused() }
+            fn log_mastery(&self, _: LogMasteryRequest) -> BoxFuture<'_, Result<LogMasteryResult, TutorError>> { unused() }
+            fn load_arc(&self) -> BoxFuture<'_, Option<LessonArc>> {
+                let current = self.arc.lock().unwrap().clone();
+                Box::pin(async move { current })
+            }
+            fn save_arc(&self, arc: &LessonArc) -> BoxFuture<'_, ()> {
+                *self.arc.lock().unwrap() = Some(arc.clone());
+                Box::pin(async {})
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let plan_args = json!({
+                "goal": "Understand wave speed",
+                "steps": [
+                    { "purpose": "explore", "kind": "board", "title": "Wave Setup" },
+                    { "purpose": "check", "kind": "quiz", "title": "Wave Check" }
+                ]
+            })
+            .to_string();
+            let events = [
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "content": "<stage>\nscene \"Wave Setup\"\nwrite s1 \"$v = f\\\\lambda$\"\n</stage>\n",
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_plan_1",
+                                "type": "function",
+                                "function": {
+                                    "name": TOOL_PLAN,
+                                    "arguments": plan_args
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                }),
+                json!({
+                    "choices": [{
+                        "delta": { "content": "Board is up." },
+                        "finish_reason": "stop"
+                    }]
+                }),
+            ];
+            for event in events {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {event}\n\ndata: [DONE]\n\n"
+                );
+                sock.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+
+        let host = BoardPlanHost::default();
+        let engine = TutorEngine::new(InklingClient::new(InklingClientConfig::new(url, "", "m")));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let out = engine
+            .run_turn(
+                TurnRequest {
+                    conversation_id: "c-stage-plan".into(),
+                    history: Vec::new(),
+                    user_text: "teach me wave speed".into(),
+                    attachments: Vec::new(),
+                    active_explainer: None,
+                    trail: Vec::new(),
+                    cancel: CancelToken::new(),
+                },
+                &host,
+                &tx,
+            )
+            .await
+            .unwrap();
+
+        let created = host.created_ids.lock().unwrap().clone();
+        assert_eq!(created, vec!["board-1".to_string()], "stage capture must save one board");
+        assert!(out.tool_calls.iter().any(|tc| tc.name == TOOL_PLAN && tc.ok));
+        let saved_arc = host.arc.lock().unwrap().clone().expect("plan must save an arc");
+        assert_eq!(saved_arc.steps[0].kind, "board");
+        assert_eq!(
+            saved_arc.steps[0].artifact_id.as_deref(),
+            Some("board-1"),
+            "board saved in the same completion as `plan` must mark step 1 made"
+        );
+        assert_eq!(saved_arc.steps[1].artifact_id, None);
     }
 }
