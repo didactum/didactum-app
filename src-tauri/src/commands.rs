@@ -5111,6 +5111,7 @@ impl PartialReply {
                 if std::mem::take(&mut self.tool_since_text)
                     && !self.content.is_empty()
                     && !self.content.ends_with('\n')
+                    && !delta.starts_with('\n')
                 {
                     self.content.push_str("\n\n");
                 }
