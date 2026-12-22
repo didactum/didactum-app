@@ -316,9 +316,15 @@ export const ar: Messages = {
   'review.askTutorHook': 'اطلب من {tutor} رابطًا للذاكرة',
   'review.hookPrompt': 'أكرّر نسيان هذه البطاقة ({n} مرات في هذه الجلسة).\n\nالوجه: {front}\n\nالظهر: {back}\n\nأعطني رابطًا سريعًا للذاكرة أو نموذجًا ذهنيًا لتثبيتها.',
   'review.hookHintPrompt': 'أكرّر نسيان هذه البطاقة ({n} مرات في هذه الجلسة).\n\nالوجه: {front}\n\nأعطني رابطًا سريعًا للذاكرة أو تلميحًا دون كشف الإجابة.',
-  'review.openLesson': 'افتح الدرس',
   'review.drillMissed.one': 'تدرّب على {n} مفهوم فائت',
   'review.drillMissed.other': 'تدرّب على {n} مفاهيم فائتة',
+
+  'live.ready': 'جاهز: {title}',
+  'live.open': 'فتح',
+  'live.opened': 'تم فتح {title}',
+  'live.newVersion': 'نسخة جديدة من {title}',
+  'live.show': 'عرض',
+  'live.more': '+{n} أخرى',
 
   'search.label': 'البحث في مكتبتك',
   'search.placeholder': 'ابحث في الدروس والبطاقات والمحادثات والملفات',

@@ -314,9 +314,15 @@ export const pt: Messages = {
   'review.askTutorHook': 'Pedir dica de memória a {tutor}',
   'review.hookPrompt': 'Continuo errando este flashcard ({n} vezes nesta sessão).\n\nFrente: {front}\n\nVerso: {back}\n\nMe dê um gancho de memória breve ou modelo mental para fixá-lo.',
   'review.hookHintPrompt': 'Continuo errando este flashcard ({n} vezes nesta sessão).\n\nFrente: {front}\n\nMe dê um gancho de memória breve ou uma pista sem entregar a resposta.',
-  'review.openLesson': 'Abrir aula',
   'review.drillMissed.one': 'Praticar {n} conceito errado',
   'review.drillMissed.other': 'Praticar {n} conceitos errados',
+
+  'live.ready': 'Pronto: {title}',
+  'live.open': 'Abrir',
+  'live.opened': '{title} aberto',
+  'live.newVersion': 'Nova versão de {title}',
+  'live.show': 'Mostrar',
+  'live.more': '+{n} mais',
 
   'search.label': 'Buscar na sua biblioteca',
   'search.placeholder': 'Busque aulas, cartões, chats e arquivos',

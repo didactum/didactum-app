@@ -314,9 +314,15 @@ export const zhHans: Messages = {
   'review.askTutorHook': '请 {tutor} 给一个记忆技巧',
   'review.hookPrompt': '这张卡片我总是答错（本次已错 {n} 次）。\n\n正面：{front}\n\n背面：{back}\n\n请给我一个简短的记忆钩子或心智模型，帮我记住它。',
   'review.hookHintPrompt': '这张卡片我总是答错（本次已错 {n} 次）。\n\n正面：{front}\n\n请不要直接透露答案，给我一个简短的记忆钩子或提示。',
-  'review.openLesson': '打开课程',
   'review.drillMissed.one': '强化练习 {n} 个错题概念',
   'review.drillMissed.other': '强化练习 {n} 个错题概念',
+
+  'live.ready': '已就绪：{title}',
+  'live.open': '打开',
+  'live.opened': '已打开{title}',
+  'live.newVersion': '{title}的新版本',
+  'live.show': '显示',
+  'live.more': '另有 {n} 项',
 
   'search.label': '搜索你的资料库',
   'search.placeholder': '搜索课程、卡片、对话和文件',

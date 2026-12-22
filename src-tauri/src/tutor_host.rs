@@ -25,7 +25,7 @@ use tutor::{
 };
 
 use crate::profiles::ActiveProfile;
-use crate::state::{AppEvent, AppState};
+use crate::state::{AppEvent, AppState, LibraryChangedPayload};
 
 /// Minimum cooldown between host `stage_pulse` semantic haptic callbacks (per P0 spec: >= 40 ms).
 pub const STAGE_PULSE_MIN_INTERVAL_MS: u64 = 40;
@@ -1061,7 +1061,7 @@ impl TutorHost for AppTutorHost {
                 })
                 .collect();
 
-            let (explainer_id, slug, version, deck_created) =
+            let (explainer_id, slug, version, deck_created, title) =
                 if let Some(target_id) = req.explainer_id.as_deref() {
                     let detail = self
                         .profile
@@ -1073,6 +1073,7 @@ impl TutorHost for AppTutorHost {
                         Some(detail.summary.slug),
                         Some(detail.summary.current_version),
                         false,
+                        detail.summary.title,
                     )
                 } else {
                     let title = req
@@ -1127,6 +1128,7 @@ impl TutorHost for AppTutorHost {
                         Some(detail.summary.slug),
                         Some(detail.summary.current_version),
                         true,
+                        detail.summary.title,
                     )
                 };
 
@@ -1137,11 +1139,15 @@ impl TutorHost for AppTutorHost {
                 .map_err(|e| TutorError::Host(e.to_string()))?;
 
             self.link_sources_to_explainer(&explainer_id);
-            self.state.emit(AppEvent::library_changed(
-                Some(explainer_id.clone()),
-                slug.clone(),
+            self.state.emit(AppEvent::LibraryChanged(LibraryChangedPayload {
+                explainer_id: Some(explainer_id.clone()),
+                slug: slug.clone(),
                 version,
-            ));
+                cast_recap: false,
+                fresh: true,
+                title: Some(title),
+                kind: Some("flashcards".into()),
+            }));
 
             Ok(FlashcardsWriteResult {
                 explainer_id,

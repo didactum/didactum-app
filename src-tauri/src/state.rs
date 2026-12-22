@@ -74,6 +74,13 @@ pub struct LibraryChangedPayload {
     /// The explainer is the recap of a Cast session that just ended.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cast_recap: bool,
+    /// True only when new work arrived (new lesson, new version, or flashcards).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 /// Unified event envelope broadcast to both Tauri windows and headless SSE subscribers.
@@ -260,6 +267,21 @@ impl AppEvent {
             slug,
             version,
             cast_recap: false,
+            fresh: false,
+            title: None,
+            kind: None,
+        })
+    }
+
+    pub fn arrived(detail: &ExplainerDetail) -> Self {
+        Self::LibraryChanged(LibraryChangedPayload {
+            explainer_id: Some(detail.summary.id.clone()),
+            slug: Some(detail.summary.slug.clone()),
+            version: Some(detail.summary.current_version),
+            cast_recap: false,
+            fresh: true,
+            title: Some(detail.summary.title.clone()),
+            kind: Some(detail.summary.kind.as_str().to_string()),
         })
     }
 
@@ -269,6 +291,9 @@ impl AppEvent {
             slug: Some(slug),
             version: None,
             cast_recap: true,
+            fresh: false,
+            title: None,
+            kind: None,
         })
     }
 }
@@ -1569,11 +1594,7 @@ impl AppState {
 
     /// Tells open Library views a lesson was written.
     pub fn announce_lesson(&self, detail: &ExplainerDetail) {
-        self.emit(AppEvent::library_changed(
-            Some(detail.summary.id.clone()),
-            Some(detail.summary.slug.clone()),
-            Some(detail.summary.current_version),
-        ));
+        self.emit(AppEvent::arrived(detail));
     }
 
     /// Updates bootstrap state/store/version for all active showings of an explainer.
