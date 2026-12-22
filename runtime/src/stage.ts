@@ -1584,7 +1584,7 @@ export class DidactumStage extends BASE_ELEMENT {
   private _state: StageSceneState = createEmptyState();
   private _log: StageDelta[] = [];
   private _applied: StageDelta[] = [];
-  private _seenSeq = new Set<string>();
+  private _seenSeq = new Map<string, string>();
   private _viewBeat: number | null = null;
   private _beatHashes = new Map<number, string>();
   private _port: MessagePort | null = null;
@@ -1917,13 +1917,51 @@ export class DidactumStage extends BASE_ELEMENT {
     return undefined;
   }
 
+  private _resetScene(stageId = ''): void {
+    this._stopBeatPlayback();
+    this._cancelSpeech();
+    for (const unsub of this._cueUnsubs.splice(0)) unsub();
+    this._state = createEmptyState(stageId);
+    this._log = [];
+    this._applied = [];
+    this._seenSeq.clear();
+    this._beatHashes.clear();
+    this._gatedOps = [];
+    this._viewBeat = null;
+    this.removeAttribute('data-waiting');
+    if (this._sayEl) {
+      this._sayEl.replaceChildren();
+      this._sayEl.setAttribute('hidden', '');
+    }
+    if (this._waitEl) {
+      this._waitEl.replaceChildren();
+      this._waitEl.setAttribute('hidden', '');
+    }
+    if (this._huntEl) {
+      this._huntEl.replaceChildren();
+      this._huntEl.setAttribute('hidden', '');
+    }
+  }
+
   /** Applies one streaming `StageDelta` immediately, buffering post-gate ops until the gate resolves. */
   applyDelta(delta: StageDelta): void {
     if (!this._mounted) this._mountDom();
     const sid = delta.stageId ?? delta.stage_id ?? '';
     const dedupKey = `${sid}:${delta.seq}:${delta.frame}`;
-    if (delta.seq > 0 && this._seenSeq.has(dedupKey)) return;
-    if (delta.seq > 0) this._seenSeq.add(dedupKey);
+    const ops = delta.ops ?? [];
+    const startsScene = ops.some((op) => op.op === 'scene');
+    const opsSig = delta.seq > 0 ? JSON.stringify(ops) : '';
+
+    if (delta.seq > 0) {
+      const prevSig = this._seenSeq.get(dedupKey);
+      if (prevSig !== undefined && (!startsScene || prevSig === opsSig)) return;
+    }
+
+    if (startsScene && this._log.length > 0) {
+      this._resetScene(sid);
+    }
+
+    if (delta.seq > 0) this._seenSeq.set(dedupKey, opsSig);
 
     this._log.push(delta);
     this._applyOrBuffer(delta);

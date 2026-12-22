@@ -1288,17 +1288,68 @@ fn is_decidable_math_step(step: &str) -> bool {
     }
 }
 
+/// Verify a single standalone mathematical equation marked as `lie` on a mixed board
+/// (where other nodes on the board are non-mathematical prose).
+///
+/// Refutes the mark whenever the equation is decidably true (constant arithmetic equality or
+/// algebraic identity). Confirms genuinely false constant arithmetic, and leaves non-math or
+/// non-identity symbolic formulas (such as `$F = ma$` beside prose) undecided.
+pub fn verify_standalone_math_lie(step: &str) -> TruthVerdict {
+    if !is_decidable_math_step(step) {
+        return TruthVerdict::Unverified {
+            reason: format!(
+                "marked lie step (`{step}`) is not a decidable mathematical equation; leaving undecided"
+            ),
+        };
+    }
+    if let Some((lhs, rhs)) = split_equation(step) {
+        match verify_equivalence(lhs, rhs).with_line(1) {
+            TruthVerdict::Verified { .. } => TruthVerdict::Refuted {
+                line: 1,
+                reason: format!(
+                    "step (`{step}`) was marked as the lie, but it is mathematically valid"
+                ),
+                expected: "a mathematically false equation".into(),
+                got: format!("valid equation `{step}` marked as lie"),
+                fix_hint: format!(
+                    "Step (`{step}`) is mathematically VALID; introduce a genuine mathematical error at the marked step or mark a false step instead."
+                ),
+            },
+            TruthVerdict::Refuted { .. }
+                if eval_constant_complex(lhs).is_some()
+                    && eval_constant_complex(rhs).is_some() =>
+            {
+                TruthVerdict::Verified {
+                    computed: Value::Bool(true),
+                    latex: None,
+                    summary: format!("Confirmed standalone mathematical lie: `{step}`"),
+                }
+            }
+            _ => TruthVerdict::Unverified {
+                reason: format!(
+                    "could not mathematically decide standalone marked lie step (`{step}`)"
+                ),
+            },
+        }
+    } else {
+        TruthVerdict::Unverified {
+            reason: format!("marked lie step (`{step}`) is not an equation; leaving undecided"),
+        }
+    }
+}
+
 /// Verify a "spot the lie" math proof (`hunt_sqrt_lie` killer!).
 ///
 /// Asserts BOTH:
 /// 1. The step at `lie_index` (0-based) IS genuinely mathematically invalid, AND
-/// 2. Every other step (`j != lie_index`) IS mathematically valid!
+/// 2. Every other decidable step (`j != lie_index`) IS mathematically valid!
 ///
-/// Returns `TruthVerdict::Unverified` when the steps are not a decidable mathematical derivation
-/// (for example prose claims in biology, history, physics, or source code) or when the marked
-/// step cannot be decided by the kernel. Returns `TruthVerdict::Refuted` with an exact 1-indexed
-/// line number and actionable `fix_hint` if a valid mathematical step was mistakenly flagged as
-/// the lie OR if an unflagged mathematical step is broken.
+/// Returns `TruthVerdict::Unverified` when the marked step itself is not a decidable mathematical
+/// claim (for example prose claims in biology, history, physics, or source code) or cannot be
+/// decided by the kernel. Annotated or non-math sibling steps are left undecided rather than
+/// suppressing verification of a decidable marked step. Returns `TruthVerdict::Refuted` with an
+/// exact 1-indexed line number and actionable `fix_hint` if a valid mathematical step was
+/// mistakenly flagged as the lie OR if an unflagged decidable mathematical step is broken.
 pub fn verify_math_lie(steps: &[&str], lie_index: usize) -> TruthVerdict {
     if steps.len() < 2 {
         return TruthVerdict::Refuted {
@@ -1322,45 +1373,81 @@ pub fn verify_math_lie(steps: &[&str], lie_index: usize) -> TruthVerdict {
         };
     }
 
-    if !steps.iter().all(|s| is_decidable_math_step(s)) {
+    if !is_decidable_math_step(steps[lie_index]) {
         return TruthVerdict::Unverified {
-            reason: "lie-hunt steps are not a decidable mathematical derivation; leaving undecided"
-                .into(),
+            reason: format!(
+                "marked lie step {} (`{}`) is not a decidable mathematical step; leaving undecided",
+                lie_index + 1,
+                steps[lie_index]
+            ),
         };
     }
+
+    let decidable: Vec<bool> = steps.iter().map(|s| is_decidable_math_step(s)).collect();
 
     // Track simple premises like `a = b` from step 0 so later legitimate substitutions (`a + b = b => 2*b = b`) pass.
     let mut assumptions: Vec<(String, String)> = Vec::new();
     let mut step_verdicts: Vec<TruthVerdict> = Vec::with_capacity(steps.len());
 
-    // Step 0 check: if constant equation, verify truth; if symbolic equation, it is a premise.
-    let s0_verdict = if let Some((l0, r0)) = split_equation(steps[0]) {
-        if eval_constant_complex(l0).is_some() && eval_constant_complex(r0).is_some() {
-            verify_equivalence(l0, r0).with_line(1)
-        } else {
-            if let Some(premise) = extract_simple_premise(steps[0]) {
-                assumptions.push(premise);
-            }
-            TruthVerdict::Verified {
-                computed: Value::Bool(true),
-                latex: None,
-                summary: format!("Initial premise accepted: `{}`", steps[0]),
-            }
+    for i in 0..steps.len() {
+        if !decidable[i] {
+            step_verdicts.push(TruthVerdict::Unverified {
+                reason: format!("step {} is not a decidable mathematical step", i + 1),
+            });
+            continue;
         }
-    } else {
-        TruthVerdict::Verified {
-            computed: Value::Bool(true),
-            latex: None,
-            summary: format!("Initial expression accepted: `{}`", steps[0]),
-        }
-    };
-    step_verdicts.push(s0_verdict);
 
-    // Steps 1..N
-    for i in 1..steps.len() {
-        let v = verify_derivation_step_with_assumptions(steps[i - 1], steps[i], &assumptions)
-            .with_line(i + 1);
-        step_verdicts.push(v);
+        // Any standalone constant equation (e.g. `$3 \times 4 = 12$` or `$17 - 9 = 8$`) can be
+        // decided directly regardless of whether sibling steps carry prose annotations.
+        if let Some((l, r)) = split_equation(steps[i]) {
+            if eval_constant_complex(l).is_some() && eval_constant_complex(r).is_some() {
+                step_verdicts.push(verify_equivalence(l, r).with_line(i + 1));
+                continue;
+            }
+        }
+
+        if i == 0 {
+            let v = if split_equation(steps[0]).is_some() {
+                if let Some(premise) = extract_simple_premise(steps[0]) {
+                    assumptions.push(premise);
+                }
+                TruthVerdict::Verified {
+                    computed: Value::Bool(true),
+                    latex: None,
+                    summary: format!("Initial premise accepted: `{}`", steps[0]),
+                }
+            } else {
+                TruthVerdict::Verified {
+                    computed: Value::Bool(true),
+                    latex: None,
+                    summary: format!("Initial expression accepted: `{}`", steps[0]),
+                }
+            };
+            step_verdicts.push(v);
+        } else if decidable[i - 1] {
+            let v = verify_derivation_step_with_assumptions(steps[i - 1], steps[i], &assumptions)
+                .with_line(i + 1);
+            step_verdicts.push(v);
+        } else if let Some((l, r)) = split_equation(steps[i]) {
+            match verify_equivalence(l, r).with_line(i + 1) {
+                v @ TruthVerdict::Verified { .. } => step_verdicts.push(v),
+                _ => step_verdicts.push(TruthVerdict::Unverified {
+                    reason: format!(
+                        "preceding step {} is not decidable; leaving step {} undecided",
+                        i,
+                        i + 1
+                    ),
+                }),
+            }
+        } else {
+            step_verdicts.push(TruthVerdict::Unverified {
+                reason: format!(
+                    "preceding step {} is not decidable; leaving step {} undecided",
+                    i,
+                    i + 1
+                ),
+            });
+        }
     }
 
     if step_verdicts[lie_index].is_unverified() {

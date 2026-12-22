@@ -376,39 +376,35 @@ pub fn verify_batch(lines: &[&str]) -> BatchReport {
                 match target_id {
                     Some(tid) => {
                         if let Some(pos) = recorded_steps.iter().position(|s| s.id == tid) {
-                            if !non_math_nodes.is_empty() && recorded_steps.len() < 2 {
-                                TruthVerdict::Unverified {
-                                    reason: format!(
-                                        "`mark {tid} lie` is part of a non-mathematical board; leaving undecided"
-                                    ),
-                                }
+                            let raw_v = if !non_math_nodes.is_empty() && recorded_steps.len() < 2 {
+                                cas::verify_standalone_math_lie(&recorded_steps[pos].expr)
                             } else {
                                 let step_refs: Vec<&str> =
                                     recorded_steps.iter().map(|s| s.expr.as_str()).collect();
-                                let raw_v = cas::verify_math_lie(&step_refs, pos);
-                                // Map step index line back to actual batch line number
-                                match raw_v {
+                                cas::verify_math_lie(&step_refs, pos)
+                            };
+                            // Map step index line back to actual batch line number
+                            match raw_v {
+                                TruthVerdict::Refuted {
+                                    line: step_1idx,
+                                    reason,
+                                    expected,
+                                    got,
+                                    fix_hint,
+                                } => {
+                                    let mapped_line = step_1idx
+                                        .checked_sub(1)
+                                        .and_then(|i| recorded_steps.get(i))
+                                        .map_or(line_no, |s| s.line);
                                     TruthVerdict::Refuted {
-                                        line: step_1idx,
+                                        line: mapped_line,
                                         reason,
                                         expected,
                                         got,
                                         fix_hint,
-                                    } => {
-                                        let mapped_line = step_1idx
-                                            .checked_sub(1)
-                                            .and_then(|i| recorded_steps.get(i))
-                                            .map_or(line_no, |s| s.line);
-                                        TruthVerdict::Refuted {
-                                            line: mapped_line,
-                                            reason,
-                                            expected,
-                                            got,
-                                            fix_hint,
-                                        }
                                     }
-                                    other => other,
                                 }
+                                other => other,
                             }
                         } else if non_math_nodes.iter().any(|id| id == &tid) {
                             TruthVerdict::Unverified {

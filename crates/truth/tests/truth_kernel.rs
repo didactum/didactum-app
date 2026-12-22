@@ -822,4 +822,67 @@ fn verify_math_lie_leaves_non_math_and_undecidable_claims_unverified() {
     let math_wrong_flag = ["a = b", "a^2 = a*b", "a^2 - b^2 = a*b - b^2", "a + b = b"];
     assert!(verify_math_lie(&math_wrong_flag, 2).is_refuted());
     assert!(verify_math_lie(&math_wrong_flag, 3).is_verified());
+
+    // Mixed / annotated math lie boards: a decidably true marked line must STILL be refuted
+    // even when another step carries prose annotations, commas, colons, or non-math siblings.
+    let annotated_board = [
+        "scene \"Arithmetic\"",
+        "write s1 \"3 * 4 = 12\"",
+        "write s2 \"12 + 5 = 17 (add five)\" below s1",
+        "write s3 \"17 - 9 = 8\" below s2",
+        "mark s1 lie why:\"valid\"",
+    ];
+    let r_annot = verify_batch(&annotated_board);
+    assert!(
+        !r_annot.refutations.is_empty(),
+        "true marked math step with annotated sibling must be refuted"
+    );
+
+    let comma_colon_board = [
+        "scene \"Check\"",
+        "write s1 \"Step 1: 12 + 5 = 17, add five\"",
+        "write s2 \"3 * 4 = 12\" below s1",
+        "mark s2 lie why:\"valid\"",
+    ];
+    assert!(
+        !verify_batch(&comma_colon_board).refutations.is_empty(),
+        "true marked math step beside comma/colon annotated step must be refuted"
+    );
+
+    let genuine_lie_with_annot = [
+        "scene \"Arithmetic lie\"",
+        "write s1 \"3 * 4 = 12\"",
+        "write s2 \"12 + 5 = 17 (add five)\" below s1",
+        "write s3 \"17 - 9 = 9\" below s2",
+        "mark s3 lie why:\"17 - 9 is 8\"",
+    ];
+    assert!(
+        verify_batch(&genuine_lie_with_annot).refutations.is_empty(),
+        "genuine math lie with annotated sibling must pass: {:?}",
+        verify_batch(&genuine_lie_with_annot).refutations
+    );
+
+    // Single decidable true equation beside prose nodes must still be refuted when marked as lie.
+    let math_beside_prose = [
+        "scene \"Mixed\"",
+        "write s1 \"3 * 4 = 12\"",
+        "write s2 \"Water boils at 100 degrees Celsius\" below s1",
+        "mark s1 lie why:\"valid\"",
+    ];
+    assert!(
+        !verify_batch(&math_beside_prose).refutations.is_empty(),
+        "true math step beside prose must be refuted when marked as lie"
+    );
+
+    let false_math_beside_prose = [
+        "scene \"Mixed false\"",
+        "write s1 \"3 * 4 = 14\"",
+        "write s2 \"Water boils at 100 degrees Celsius\" below s1",
+        "mark s1 lie why:\"3 times 4 is 12\"",
+    ];
+    assert!(
+        verify_batch(&false_math_beside_prose).refutations.is_empty(),
+        "genuinely false math step beside prose must pass: {:?}",
+        verify_batch(&false_math_beside_prose).refutations
+    );
 }

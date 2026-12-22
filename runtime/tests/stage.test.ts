@@ -1240,4 +1240,51 @@ describe('<didactum-stage>', () => {
     stage.destroy();
     document.documentElement.removeAttribute('lang');
   });
+
+  it('replaces a refuted scene when a retried board arrives under the same or a fresh stageId', () => {
+    const stage = new DidactumStage({ muted: true });
+    document.body.append(stage);
+    const base = { stageId: 'stage-conv-ext', seq: 1, ir: 1, frame: '' };
+    const first = {
+      ...base,
+      ops: [
+        { op: 'scene', title: 'Bad' },
+        { op: 'text', id: 's1', text: 'refuted board' },
+        { op: 'text', id: 'stale', text: 'stale line' },
+      ],
+    };
+    stage.applyDelta(first as any);
+    // Exact duplicate replay must still be deduplicated.
+    stage.applyDelta(first as any);
+    expect(stage.deltas).toHaveLength(1);
+
+    // Retried board with same stageId/seq=1 replaces the refuted scene and clears stale nodes.
+    stage.applyDelta({
+      ...base,
+      ops: [
+        { op: 'scene', title: 'Fixed' },
+        { op: 'text', id: 's1', text: 'repaired board' },
+      ],
+    } as any);
+    let svgText = stage.querySelector('svg')?.textContent ?? '';
+    expect(svgText).toContain('repaired board');
+    expect(svgText).not.toContain('refuted board');
+    expect(svgText).not.toContain('stale line');
+
+    // Retried board arriving under a fresh stageId also replaces the prior scene cleanly.
+    stage.applyDelta({
+      stageId: 'stage-conv-ext-r1',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'scene', title: 'Retry Fresh ID' },
+        { op: 'text', id: 'r1', text: 'fresh stage id board' },
+      ],
+    } as any);
+    svgText = stage.querySelector('svg')?.textContent ?? '';
+    expect(svgText).toContain('fresh stage id board');
+    expect(svgText).not.toContain('repaired board');
+    stage.destroy();
+  });
 });

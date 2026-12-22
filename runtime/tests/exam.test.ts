@@ -253,4 +253,15 @@ describe('didactum-test exam conditions, persistence, timer, and concept breakdo
     expect(promptEl).not.toBeNull();
     expect(promptEl?.textContent).toContain('Explain why α matters.');
   });
+
+  it('does not duplicate a notebook explain prompt that contains math or bold markup', async () => {
+    document.body.innerHTML =
+      '<p>Explain why <span class="math">\\alpha</span> matters.</p>\n' +
+      '<didactum-scratchpad id="pad-math" data-prompt="Explain why $\\alpha$ matters."></didactum-scratchpad>\n' +
+      '<p>Explain <strong>why</strong> <code>x</code> changes.</p>\n' +
+      '<didactum-scratchpad id="pad-bold" data-prompt="Explain **why** `x` changes."></didactum-scratchpad>';
+    await new Promise((r) => setTimeout(r, 0));
+    expect(document.querySelector('#pad-math .dk-prompt')).toBeNull();
+    expect(document.querySelector('#pad-bold .dk-prompt')).toBeNull();
+  });
 });

@@ -196,6 +196,31 @@ describe('adaptLiveStageOps', () => {
     // Real human-readable headings stay intact.
     expect(res.liveOps[3]).toMatchObject({ id: 'math.named', label: 'Quadratic Formula', altLabel: 'Quadratic Formula', svgKind: 'math' });
   });
+
+  it('clears stale ops when a retried board emits a new scene', () => {
+    const res = adaptLiveStageOps([
+      {
+        stageId: 'stage-conv-ext',
+        ops: [
+          { op: 'scene', title: 'Bad' },
+          { op: 'text', id: 's1', text: 'refuted board' },
+          { op: 'text', id: 'stale', text: 'stale line' },
+        ],
+      },
+      {
+        stageId: 'stage-conv-ext-r1',
+        ops: [
+          { op: 'scene', title: 'Fixed' },
+          { op: 'text', id: 'r1', text: 'repaired board' },
+        ],
+      },
+    ]);
+    expect(res.title).toBe('Fixed');
+    expect(res.sheetId).toBe('stage-conv-ext-r1');
+    expect(res.liveOps.map((o) => ({ id: o.id, body: o.body }))).toEqual([
+      { id: 'r1', body: 'repaired board' },
+    ]);
+  });
 });
 
 describe('buildPinnedExplainerArtifact', () => {

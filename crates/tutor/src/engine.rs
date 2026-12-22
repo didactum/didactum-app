@@ -3015,26 +3015,33 @@ where
     .await
 }
 
-fn points_at_missing_board(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    [
-        "on the board",
-        "the board",
-        "on the canvas",
-        "on screen",
-        "tap the",
-        "tap it",
-        "click the",
-        "drag the",
-        "slider",
-        "stage",
-        "find it on",
-        "spot the lie",
-        "illegal step",
-        "false claim",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+fn board_unavailable_fallback(locale: protocol::locale::Locale, next_step_title: Option<&str>) -> String {
+    match (locale.code, next_step_title) {
+        ("es", Some(t)) => format!("Pasemos directamente a \"{t}\" aquí en el chat. Dime cuando quieras seguir."),
+        ("zh-Hans", Some(t)) => format!("我们直接在对话里进入「{t}」吧。准备好了告诉我。"),
+        ("hi", Some(t)) => format!("चलिए सीधे चैट में \"{t}\" पर चलते हैं। तैयार हों तो बताएं।"),
+        ("ar", Some(t)) => format!("لننتقل مباشرة إلى \"{t}\" هنا في المحادثة. أخبرني عندما تكون مستعداً."),
+        ("fr", Some(t)) => format!("Passons directement à « {t} » ici dans la discussion. Dis-moi quand tu es prêt."),
+        ("pt", Some(t)) => format!("Vamos direto para \"{t}\" aqui no chat. Avise quando estiver pronto."),
+        ("de", Some(t)) => format!("Gehen wir hier im Chat direkt weiter zu „{t}“. Sag Bescheid, wenn du bereit bist."),
+        ("ja", Some(t)) => format!("このままチャットで「{t}」に進みましょう。準備ができたら教えてください。"),
+        ("ko", Some(t)) => format!("채팅에서 바로 \"{t}\"(으)로 넘어갈게요. 준비되면 말씀해 주세요."),
+        ("ru", Some(t)) => format!("Перейдём сразу к «{t}» прямо здесь в чате. Скажите, когда будете готовы."),
+        ("id", Some(t)) => format!("Mari langsung lanjut ke \"{t}\" di obrolan ini. Beri tahu kalau sudah siap."),
+        (_, Some(t)) => format!("Let's move straight to \"{t}\" here in chat. Tell me when you're ready."),
+        ("es", None) => "Trabajémoslo paso a paso aquí en el chat. ¿Qué crees que ocurre primero?".to_string(),
+        ("zh-Hans", None) => "我们直接在对话里一步步推演吧。你觉得第一步会发生什么？".to_string(),
+        ("hi", None) => "आइए इसे चैट में चरण-दर-चरण समझते हैं। आपके हिसाब से पहले क्या होता है?".to_string(),
+        ("ar", None) => "لنتناول هذا خطوة بخطوة هنا في المحادثة. ماذا تعتقد أنه يحدث أولاً؟".to_string(),
+        ("fr", None) => "Avançons étape par étape ici dans la discussion. Que penses-tu qu'il se passe en premier ?".to_string(),
+        ("pt", None) => "Vamos resolver isso passo a passo aqui no chat. O que você acha que acontece primeiro?".to_string(),
+        ("de", None) => "Gehen wir das Schritt für Schritt hier im Chat durch. Was glaubst du, passiert zuerst?".to_string(),
+        ("ja", None) => "このままチャットで一歩ずつ考えていきましょう。最初に何が起こると思いますか？".to_string(),
+        ("ko", None) => "채팅에서 차근차근 함께 살펴볼게요. 가장 먼저 어떤 일이 일어날 것 같나요?".to_string(),
+        ("ru", None) => "Разберём это шаг за шагом прямо в чате. Как вы думаете, что происходит сначала?".to_string(),
+        ("id", None) => "Mari kita bahas langkah demi langkah di obrolan ini. Menurutmu apa yang terjadi pertama kali?".to_string(),
+        (_, None) => "Let's work through this step by step here in chat instead. What do you think happens first?".to_string(),
+    }
 }
 
 /// Executes a multimodal tutor turn through an external CLI provider, passing normalized visual
@@ -3143,8 +3150,13 @@ where
         let mut attempt = 0usize;
         loop {
             turns_used += 1;
+            let attempt_stage_id = if attempt == 0 {
+                format!("stage-{conv_id}-ext")
+            } else {
+                format!("stage-{conv_id}-ext-r{attempt}")
+            };
             let filter = std::sync::Arc::new(std::sync::Mutex::new(
-                ExternalActionFilter::with_stage_id(format!("stage-{conv_id}-ext"))
+                ExternalActionFilter::with_stage_id(attempt_stage_id)
                     .with_conversation(&conv_id)
                     .with_prior_stage(active_prior_stage.clone()),
             ));
@@ -3461,17 +3473,12 @@ where
                 }
             }
         }
-        if content.is_empty() || points_at_missing_board(&content) {
-            content = if let Some(next_title) = arc
-                .as_ref()
-                .and_then(|a| a.next_unmade().map(|idx| a.steps[idx].title.clone()))
-            {
-                format!("We'll skip straight to \"{next_title}\". Say \"ok\" when you're ready.")
-            } else {
-                "Let's work through this directly in chat instead—what do you think happens first?"
-                    .to_string()
-            };
-        }
+        // Any chat text written alongside a dropped `<stage>` block assumes that board is on
+        // screen (in any language or phrasing). Always replace it with a clean localized handoff.
+        let next_title = arc
+            .as_ref()
+            .and_then(|a| a.next_unmade().map(|idx| a.steps[idx].title.as_str()));
+        content = board_unavailable_fallback(locale, next_title);
     }
     if let Some(arc_ref) = arc.as_mut() {
         if arc_ref.mark_closed_if_finished() {
@@ -4371,6 +4378,27 @@ mark s2 lie why:"Actually valid!""#;
             !verify_stage_truth(bad_math_board).is_empty(),
             "marking a valid math step as a lie must still be refuted"
         );
+
+        let annotated_true_lie_board = r#"scene "Arithmetic"
+write s1 "$3 \times 4 = 12$"
+write s2 "$12 + 5 = 17$ (add five)" below s1
+write s3 "$17 - 9 = 8$" below s2
+mark s1 lie why:"valid"
+beat wait:lie"#;
+        assert!(
+            !verify_stage_truth(annotated_true_lie_board).is_empty(),
+            "true math step marked as lie must still be refuted when a sibling step carries annotations"
+        );
+
+        let single_math_beside_prose = r#"scene "Mixed"
+write s1 "$3 \times 4 = 12$"
+write s2 "Water boils at 100 degrees Celsius" below s1
+mark s1 lie why:"valid"
+beat wait:lie"#;
+        assert!(
+            !verify_stage_truth(single_math_beside_prose).is_empty(),
+            "true math step marked as lie beside prose must still be refuted"
+        );
     }
 
     #[tokio::test]
@@ -4378,18 +4406,32 @@ mark s2 lie why:"Actually valid!""#;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct RecordingBoardHost {
+            language: String,
             saved_boards: Mutex<Vec<String>>,
             saved_arc: Mutex<Option<crate::arc::Arc>>,
         }
         impl RecordingBoardHost {
             fn new() -> Self {
+                Self::with_language("en")
+            }
+            fn with_language(lang: &str) -> Self {
                 Self {
+                    language: lang.to_string(),
                     saved_boards: Mutex::new(Vec::new()),
                     saved_arc: Mutex::new(None),
                 }
             }
         }
         impl TutorHost for RecordingBoardHost {
+            fn get_learner_profile(
+                &self,
+            ) -> BoxFuture<'_, Result<Option<protocol::types::LearnerProfile>, String>> {
+                let profile = protocol::types::LearnerProfile {
+                    language: self.language.clone(),
+                    ..Default::default()
+                };
+                Box::pin(async move { Ok(Some(profile)) })
+            }
             fn list_library_outline(&self) -> BoxFuture<'_, Result<LibraryOutline, TutorError>> {
                 Box::pin(async { Ok(LibraryOutline::default()) })
             }
@@ -4483,7 +4525,7 @@ mark s2 lie why:"Actually valid!""#;
 
         // Case 1: first attempt fails truth check, retry succeeds with corrected board.
         let host1 = RecordingBoardHost::new();
-        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
         let calls1 = Arc::new(AtomicUsize::new(0));
         let retry_prompts1 = Arc::new(Mutex::new(Vec::<String>::new()));
         let calls1_cb = Arc::clone(&calls1);
@@ -4526,6 +4568,20 @@ mark s2 lie why:"Actually valid!""#;
         assert!(out1.content.contains("Find the illegal step on the board."));
         let arc1 = host1.saved_arc.lock().unwrap().clone().expect("arc saved");
         assert!(arc1.steps[0].artifact_id.is_some(), "repaired board must mark step 1 made");
+        let mut seen_stage_ids: Vec<String> = Vec::new();
+        while let Ok(ev) = rx1.try_recv() {
+            if let TutorStreamEvent::StageOps { delta, .. } = ev {
+                if let Some(sid) = delta.get("stageId").and_then(Value::as_str) {
+                    if !seen_stage_ids.iter().any(|s| s == sid) {
+                        seen_stage_ids.push(sid.to_string());
+                    }
+                }
+            }
+        }
+        assert!(
+            seen_stage_ids.len() >= 2,
+            "repaired retry must stream under a fresh stage_id so live <didactum-stage> does not dedup it, saw: {seen_stage_ids:?}"
+        );
 
         // Case 2: both attempts fail board verification -> never point at missing board and advance arc.
         let host2 = RecordingBoardHost::new();
@@ -4573,6 +4629,65 @@ mark s2 lie why:"Actually valid!""#;
             Some(1),
             "arc must continue past the unbuildable board step"
         );
+
+        // Case 3: non-English (Spanish) and unlisted English phrasings on double failure are also
+        // replaced cleanly in the learner's locale instead of relying on an English needle list.
+        for (lang, trailing_chat, forbidden, expected_sub) in [
+            ("es", "Toca la mentira en el tablero.", "tablero", "Pasemos directamente"),
+            ("ja", "ボードの間違いをタップしてください。", "ボード", "チャット"),
+            ("en", "Which of these steps is wrong?", "which of these steps", "Why it fails"),
+        ] {
+            let host_l = RecordingBoardHost::with_language(lang);
+            let (tx_l, _rx_l) = mpsc::unbounded_channel();
+            let calls_l = Arc::new(AtomicUsize::new(0));
+            let calls_l_cb = Arc::clone(&calls_l);
+            let bad_local = format!(
+                "<stage>\nscene \"Bad math lie\"\nwrite s1 \"$2x = 10$\"\nwrite s2 \"$x = 5$\" below s1\nmark s2 lie why:\"Valid step\"\n</stage>\n{trailing_chat}"
+            );
+            let out_l = run_external_turn_multimodal(
+                TurnRequest {
+                    conversation_id: format!("conv-retry-fail-{lang}"),
+                    history: Vec::new(),
+                    user_text: "teach me".into(),
+                    attachments: Vec::new(),
+                    active_explainer: None,
+                    trail: Vec::new(),
+                    cancel: CancelToken::new(),
+                },
+                &host_l,
+                &tx_l,
+                move |_sys, _usr, _imgs, mut on_ev| {
+                    let n = calls_l_cb.fetch_add(1, Ordering::SeqCst);
+                    let reply = if n == 0 {
+                        format!("{plan_tag}\n{bad_local}")
+                    } else {
+                        bad_local.clone()
+                    };
+                    async move {
+                        on_ev(ExternalDelta::Text(reply));
+                        Ok(ExternalTurnResult::default())
+                    }
+                },
+            )
+            .await
+            .expect("localized double-failed turn recovers cleanly");
+            assert!(
+                !out_l.content.to_lowercase().contains(forbidden),
+                "locale={lang}: dropped-board prompt leaked `{forbidden}` in: {}",
+                out_l.content
+            );
+            assert!(
+                out_l.content.contains(expected_sub),
+                "locale={lang}: expected localized handoff containing `{expected_sub}`, got: {}",
+                out_l.content
+            );
+        }
+
+        // All 12 shipped locales have dedicated non-empty fallback messages.
+        for loc in protocol::locale::LOCALES {
+            assert!(!board_unavailable_fallback(loc, Some("Step 2")).is_empty());
+            assert!(!board_unavailable_fallback(loc, None).is_empty());
+        }
     }
 
     #[tokio::test]

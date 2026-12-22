@@ -562,6 +562,18 @@ export function adaptLiveStageOps(
       }
 
       if (norm === 'scene') {
+        // A new scene op (e.g. a repaired board on retry) replaces any prior scene's ops so
+        // stale nodes from a refuted attempt never linger alongside the repaired scene.
+        if (liveOpOrder.length > 0 || fieldOrder.length > 0 || controlOps.length > 0) {
+          liveOpOrder.length = 0;
+          liveOpMap.clear();
+          fieldOrder.length = 0;
+          fieldMap.clear();
+          controlOps.length = 0;
+          controlIds.clear();
+          lastNumericControlId = null;
+          hasBetGate = false;
+        }
         const sceneTitle = asString(op.title);
         if (sceneTitle) title = sceneTitle;
         const sceneId = asString(op.sheetId) ?? asString(op.id);
