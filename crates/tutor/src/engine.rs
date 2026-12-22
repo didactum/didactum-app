@@ -3842,7 +3842,15 @@ where
     if board_unavailable {
         content.clear();
     }
-    if board_unavailable && turn_made.new_artifacts == 0 && !req.cancel.is_cancelled() {
+    if board_unavailable && turn_made.new_artifacts == 0 {
+        // Stop pressed with nothing left to show is a stop, not an empty reply.
+        if req.cancel.is_cancelled() {
+            let _ = event_tx.send(TutorStreamEvent::Error {
+                conversation_id: conv_id,
+                message: TutorError::Cancelled.to_string(),
+            });
+            return Err(TutorError::Cancelled);
+        }
         let sys_fb = system_part.clone();
         let usr_fb = current_user_part.clone();
         let imgs_fb = external_images.clone();
