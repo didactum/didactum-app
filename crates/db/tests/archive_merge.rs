@@ -51,15 +51,16 @@ fn diverged_copies_merge_to_the_same_archive_in_either_order_with_nothing_lost()
     // Home: three reviews of one card, a quiz, a rewritten lesson, a new lesson.
     let wl = card_id(&home, "Define wavelength");
     let freq = card_id(&home, "Define frequency");
+    // School's reviews come first: the newest review wins, and review times are whole seconds.
+    school.rate_flashcard(&wl, Good).unwrap();
+    school.rate_flashcard(&freq, Again).unwrap();
     for r in [Good, Good, Easy] {
         home.rate_flashcard(&wl, r).unwrap();
     }
     home.record_quiz_attempt("waves", 3, 4, vec!["amplitude".into()]).unwrap();
     home.record_explainer_version("waves", "<p>Waves, rewritten at home.</p>", "home", None, None).unwrap();
     home.create_explainer(CreateExplainerInput { title: "Optics".into(), subject: Some("Physics".into()), html_body: "<p>Lenses</p>".into(), ..Default::default() }).unwrap();
-    // School: one review of the same card, a lapse on the other, its own quiz and version 2.
-    school.rate_flashcard(&wl, Good).unwrap();
-    school.rate_flashcard(&freq, Again).unwrap();
+    // School: beside its reviews above, its own quiz and version 2.
     school.record_quiz_attempt("waves", 1, 4, vec![]).unwrap();
     school.record_explainer_version("waves", "<p>Waves, rewritten at school.</p>", "school", None, None).unwrap();
 
@@ -248,7 +249,6 @@ fn a_quiz_attempt_on_one_mac_never_reverts_a_rewrite_on_the_other() {
     let (_, base) = origin();
     let (home, school) = (copy_of(&base), copy_of(&base));
     home.record_explainer_version("waves", "<p>Rewritten at home.</p>", "home", None, None).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(1100));
     school.record_quiz_attempt("waves", 1, 1, vec![]).unwrap();
     let (ha, sa) = (home.export_archive("Maya", None).unwrap(), school.export_archive("Maya", None).unwrap());
     home.merge_archive(&sa, None, None).unwrap();
@@ -284,14 +284,12 @@ fn version_numbers_do_not_depend_on_merge_order() {
 fn a_deleted_lesson_stays_deleted_and_a_later_restore_wins() {
     let (_, base) = origin();
     let (home, school) = (copy_of(&base), copy_of(&base));
-    std::thread::sleep(std::time::Duration::from_millis(1100));
     home.delete_explainer("waves").unwrap();
     school.merge_archive(&home.export_archive("Maya", None).unwrap(), None, None).unwrap();
     assert!(school.get_explainer("waves").is_err(), "deleted lessons stay in Recently Deleted");
     let fresh = DidactumDb::open_in_memory().unwrap();
     fresh.merge_archive(&home.export_archive("Maya", None).unwrap(), None, None).unwrap();
     assert!(fresh.get_explainer("waves").is_err());
-    std::thread::sleep(std::time::Duration::from_millis(1100));
     home.restore_explainer("waves").unwrap();
     school.merge_archive(&home.export_archive("Maya", None).unwrap(), None, None).unwrap();
     assert!(school.get_explainer("waves").is_ok(), "a restore after the delete wins");
