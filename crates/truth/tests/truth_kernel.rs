@@ -985,3 +985,17 @@ fn verify_math_lie_leaves_non_math_and_undecidable_claims_unverified() {
         verify_batch(&plain_annotated_false).refutations
     );
 }
+
+/// A note on an unmarked line can change its meaning; a correct board must not be refused for it.
+#[test]
+fn unmarked_line_with_a_note_is_not_called_wrong() {
+    for noted in [
+        "7 + 5 = 0 (mod 12)",
+        "22 / 7 = 3.14 (approx)",
+        "$22 / 7 = 3.14$ (approx)",
+        "1 + 1 = 10 (in binary)",
+    ] {
+        let verdict = verify_math_lie(&[noted, "3 * 4 = 13", "17 - 9 = 8"], 1);
+        assert!(!verdict.is_refuted(), "{noted}: {verdict:?}");
+    }
+}

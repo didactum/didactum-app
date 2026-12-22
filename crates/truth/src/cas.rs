@@ -1375,6 +1375,11 @@ fn strip_trailing_prose_note(s: &str) -> &str {
     }
 }
 
+fn has_trailing_prose_note(step: &str) -> bool {
+    let bare = step.replace('$', "");
+    strip_trailing_prose_note(&bare).len() < bare.trim().len()
+}
+
 fn normalize_latex_mul(raw: &str) -> Cow<'_, str> {
     if raw.contains("\\cdot") || raw.contains("\\times") {
         Cow::Owned(raw.replace("\\cdot", "*").replace("\\times", "*"))
@@ -1540,7 +1545,14 @@ pub fn verify_math_lie(steps: &[&str], lie_index: usize) -> TruthVerdict {
         };
     }
 
-    let decidable: Vec<bool> = claim_refs.iter().map(|s| is_decidable_math_step(s)).collect();
+    // A note can change what an unmarked line means (`7 + 5 = 0 (mod 12)`, `22 / 7 = 3.14
+    // (approx)`), so such a line is left undecided instead of being called wrong.
+    let decidable: Vec<bool> = (0..steps.len())
+        .map(|i| {
+            is_decidable_math_step(claim_refs[i])
+                && (i == lie_index || !has_trailing_prose_note(steps[i]))
+        })
+        .collect();
     let decidable_count = decidable.iter().filter(|&&d| d).count();
 
     // If the marked line is the sole decidable math line on a mixed board, decide it on its own

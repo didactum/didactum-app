@@ -679,6 +679,9 @@ impl TutorEngine {
                         )
                         .await?;
                         recovered_from_refused_board = true;
+                    } else if !req.cancel.is_cancelled() {
+                        // The turn already made something: say so rather than reply with nothing.
+                        accumulated_text = TOOLS_ONLY_NOTE.to_string();
                     }
                 }
                 if truncated && !recovered_from_refused_board {
