@@ -162,7 +162,9 @@ verify_mcp() {
   run "build didactum_headless + didactum-mcp" \
     cargo build -p didactum-desktop --bin didactum_headless -p didactum-mcp --bin didactum-mcp --locked
   run "live MCP harness" node scripts/verify-live-mcp.mjs "$@"
-  run "lesson through MCP" node scripts/lesson-through-mcp.mjs
+  if [[ $# -eq 0 ]]; then
+    run "lesson through MCP" node scripts/lesson-through-mcp.mjs
+  fi
   echo "VERIFY-MCP PASSED"
 }
 
