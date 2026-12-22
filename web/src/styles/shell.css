@@ -1263,6 +1263,10 @@ button.tool-pill:hover {
   gap: 0;
 }
 
+.stage-head .crumbs > .stage-back {
+  flex: none;
+}
+
 .stage-head .crumbs > .stage-back,
 .stage-head .crumbs > .stage-back + .icon,
 .crumbs-path > .icon:last-child {
@@ -1273,7 +1277,7 @@ button.tool-pill:hover {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  flex: 0 1 auto;
+  flex: 0 10000 auto;
   min-width: 0;
   overflow: hidden;
 }
@@ -1300,7 +1304,7 @@ button.tool-pill:hover {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  flex: 1 0 auto;
+  flex: 1 1 auto;
   max-width: 100%;
   min-width: 0;
 }
