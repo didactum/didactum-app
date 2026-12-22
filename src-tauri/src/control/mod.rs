@@ -29,7 +29,20 @@ const SHOW_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SLIDE_STEPS: usize = 40;
 const MAX_LABEL_CHARS: usize = 40;
 const ACTIVITY_RING_CAP: usize = 256;
+const RENDER_TELEMETRY_CAP: usize = 32;
+const RENDER_TELEMETRY_MAX_AGE: Duration = Duration::from_secs(5);
+const RENDER_FAULT_GRACE: Duration = Duration::from_millis(120);
+const RENDER_OUTLINE_TIMEOUT: Duration = Duration::from_millis(500);
+const RENDER_FIRST_TEXT_MAX_CHARS: usize = 400;
 const AGENT_SHOW_GRACE: Duration = Duration::from_millis(800);
+
+#[derive(Debug, Clone)]
+struct RenderTelemetryEntry {
+    at: Instant,
+    explainer_id: String,
+    version: i64,
+    fault: Option<String>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +71,10 @@ pub struct ControlView {
     pub busy: bool,
     #[serde(default)]
     pub focus: Option<String>,
+    #[serde(default)]
+    pub answered: Option<u32>,
+    #[serde(default)]
+    pub total: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -87,7 +104,8 @@ struct ActivityState {
     ring: VecDeque<ActivityEntry>,
     last_learner_at: Instant,
     last_deck_slide: Option<usize>,
-    last_quiz_picks: HashMap<String, Vec<Vec<usize>>>,
+    quiz_touch_seq: u64,
+    last_quiz_picks: HashMap<String, (u64, Vec<Vec<usize>>)>,
 }
 
 impl ActivityState {
@@ -97,6 +115,7 @@ impl ActivityState {
             ring: VecDeque::with_capacity(ACTIVITY_RING_CAP),
             last_learner_at: Instant::now(),
             last_deck_slide: None,
+            quiz_touch_seq: 0,
             last_quiz_picks: HashMap::new(),
         }
     }
@@ -214,8 +233,12 @@ struct HubInner {
     view: Mutex<Option<ControlView>>,
     activity: Mutex<ActivityState>,
     activity_notify: Arc<Notify>,
+    render_telemetry: Mutex<VecDeque<RenderTelemetryEntry>>,
+    render_notify: Arc<Notify>,
     turn_running: AtomicBool,
+    has_internal_tap: AtomicBool,
     agent_show_until: Mutex<Option<Instant>>,
+    app_handle: Mutex<Option<tauri::AppHandle>>,
     event_tx: broadcast::Sender<AppEvent>,
     env_full: bool,
     idle_timeout: Duration,
@@ -244,8 +267,12 @@ impl ControlHub {
                 view: Mutex::new(None),
                 activity: Mutex::new(ActivityState::new()),
                 activity_notify: Arc::new(Notify::new()),
+                render_telemetry: Mutex::new(VecDeque::with_capacity(RENDER_TELEMETRY_CAP)),
+                render_notify: Arc::new(Notify::new()),
                 turn_running: AtomicBool::new(false),
+                has_internal_tap: AtomicBool::new(false),
                 agent_show_until: Mutex::new(None),
+                app_handle: Mutex::new(None),
                 event_tx,
                 env_full,
                 idle_timeout: GRANT_IDLE_TIMEOUT,
@@ -274,8 +301,12 @@ impl ControlHub {
                 view: Mutex::new(None),
                 activity: Mutex::new(ActivityState::new()),
                 activity_notify: Arc::new(Notify::new()),
+                render_telemetry: Mutex::new(VecDeque::with_capacity(RENDER_TELEMETRY_CAP)),
+                render_notify: Arc::new(Notify::new()),
                 turn_running: AtomicBool::new(false),
+                has_internal_tap: AtomicBool::new(false),
                 agent_show_until: Mutex::new(None),
+                app_handle: Mutex::new(None),
                 event_tx,
                 env_full,
                 idle_timeout: GRANT_IDLE_TIMEOUT,
@@ -292,6 +323,7 @@ impl ControlHub {
         };
         let inner = Arc::clone(&self.inner);
         let mut rx = self.inner.event_tx.subscribe();
+        self.inner.has_internal_tap.store(true, Ordering::SeqCst);
         handle.spawn(async move {
             loop {
                 match rx.recv().await {
@@ -320,6 +352,22 @@ impl ControlHub {
 
     pub fn env_full(&self) -> bool {
         self.inner.env_full
+    }
+
+    pub fn set_app_handle(&self, app: tauri::AppHandle) {
+        *self
+            .inner
+            .app_handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(app);
+    }
+
+    pub fn app_handle(&self) -> Option<tauri::AppHandle> {
+        self.inner
+            .app_handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<AppEvent> {
@@ -363,11 +411,81 @@ impl ControlHub {
     }
 
     pub fn current_view(&self) -> Option<ControlView> {
-        self.inner
+        let mut view = self
+            .inner
             .view
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .clone()?;
+        if view.answered.is_none() || view.total.is_none() {
+            if let Some(id) = view.explainer_id.as_deref() {
+                if let Some((answered, total)) = self.quiz_progress_for(id) {
+                    view.answered = Some(answered as u32);
+                    view.total = Some(total as u32);
+                }
+            }
+        }
+        Some(view)
+    }
+
+    pub fn last_learner_activity(&self) -> Option<ActivityEntry> {
+        let guard = self
+            .inner
+            .activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .ring
+            .iter()
+            .rev()
+            .find(|e| {
+                !e.by_agent
+                    && !matches!(e.kind.as_str(), "turn_started" | "turn_done" | "said" | "opened")
+            })
+            .cloned()
+    }
+
+    fn quiz_progress_for(&self, explainer_id: &str) -> Option<(usize, usize)> {
+        let prefix = format!("{explainer_id}:");
+        let guard = self
+            .inner
+            .activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let rows = guard
+            .last_quiz_picks
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .max_by_key(|(_, (seq, _))| *seq)
+            .map(|(_, (_, rows))| rows)?;
+        if rows.is_empty() {
+            return None;
+        }
+        let answered = rows.iter().filter(|r| !r.is_empty()).count();
+        Some((answered, rows.len()))
+    }
+
+    /// Returns `true` when a live UI (desktop window or connected headless SSE frontend) is
+    /// present and not switched away from Studio, so an announced artifact can actually render.
+    pub fn can_render(&self) -> bool {
+        let in_non_studio_view = self
+            .inner
+            .view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|v| {
+                let m = v.mode.trim();
+                !m.is_empty() && !m.eq_ignore_ascii_case("studio")
+            });
+        if in_non_studio_view {
+            return false;
+        }
+        if self.app_handle().is_some() {
+            return true;
+        }
+        let internal = usize::from(self.inner.has_internal_tap.load(Ordering::SeqCst));
+        self.inner.event_tx.receiver_count() > internal
     }
 
     pub fn current_seq(&self) -> u64 {
@@ -376,6 +494,111 @@ impl ControlHub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .next_seq
+    }
+
+    /// Drops stale render telemetry for this exact `(explainer_id, version)` right before
+    /// announcing it so `await_render` only consumes telemetry from the newly announced render.
+    pub fn begin_render_watch(&self, explainer_id: &str, version: i64) {
+        let mut queue = self
+            .inner
+            .render_telemetry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        queue.retain(|e| !(e.explainer_id == explainer_id && e.version == version));
+    }
+
+    fn take_matching_render_telemetry(
+        &self,
+        explainer_id: &str,
+        version: i64,
+    ) -> Option<RenderTelemetryEntry> {
+        let mut queue = self
+            .inner
+            .render_telemetry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        queue.retain(|e| e.at.elapsed() <= RENDER_TELEMETRY_MAX_AGE);
+        let pos = queue
+            .iter()
+            .position(|e| e.explainer_id == explainer_id && e.version == version)?;
+        queue.remove(pos)
+    }
+
+    /// Waits up to `within` for `telemetry_record_explainer` (`renderMs` or `kitFaultKind`) for
+    /// the newly announced artifact, and when a desktop window exists reads the lesson-frame
+    /// outline for `clipped` count and the first 400 chars of visible text.
+    ///
+    /// Because the web stage emits `renderMs` at the `onReady` handshake and flushes buffered
+    /// load-time faults over the newly opened MessagePort right afterwards, seeing `renderMs`
+    /// alone opens a short grace window (`RENDER_FAULT_GRACE`, bounded by `within`) so any
+    /// immediately following `kitFaultKind` is caught instead of returning a false `ok: true`.
+    pub async fn await_render(
+        &self,
+        explainer_id: &str,
+        version: i64,
+        within: Duration,
+    ) -> Option<tutor::RenderReceipt> {
+        let deadline = tokio::time::Instant::now() + within;
+        let mut saw_render = false;
+        let mut fault_deadline: Option<tokio::time::Instant> = None;
+        let mut fault: Option<String> = None;
+
+        loop {
+            let notified = self.inner.render_notify.notified();
+            while let Some(found) = self.take_matching_render_telemetry(explainer_id, version) {
+                saw_render = true;
+                if let Some(kind) = found.fault {
+                    fault = Some(kind);
+                    break;
+                }
+                if fault_deadline.is_none() {
+                    let grace_end = tokio::time::Instant::now() + RENDER_FAULT_GRACE;
+                    fault_deadline = Some(grace_end.min(deadline));
+                }
+            }
+            if fault.is_some() {
+                break;
+            }
+            let wait_until = fault_deadline.unwrap_or(deadline);
+            let rem = wait_until.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                if !saw_render {
+                    return None;
+                }
+                break;
+            }
+            let _ = tokio::time::timeout(rem, notified).await;
+        }
+
+        let (clipped, first_text) = if let Some(app) = self.app_handle() {
+            match tokio::time::timeout(
+                RENDER_OUTLINE_TIMEOUT,
+                native::eval(&app, 1, "outline", serde_json::json!({})),
+            )
+            .await
+            {
+                Ok(Ok(val)) => summarize_outline_for_receipt(&val),
+                _ => (0, String::new()),
+            }
+        } else {
+            (0, String::new())
+        };
+
+        if fault.is_none() {
+            while let Some(late) = self.take_matching_render_telemetry(explainer_id, version) {
+                if let Some(kind) = late.fault {
+                    fault = Some(kind);
+                    break;
+                }
+            }
+        }
+
+        Some(tutor::RenderReceipt {
+            ok: fault.is_none(),
+            fault,
+            clipped,
+            first_text,
+        })
     }
 
     pub fn turn_running(&self) -> bool {
@@ -1254,12 +1477,58 @@ impl ControlHub {
                 }
             }
             "send_chat_message" => {
-                self.inner
-                    .record_activity("said", explicit_agent, "sent a message");
+                let auto_continue = args
+                    .get("continueArc")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !auto_continue {
+                    self.inner
+                        .record_activity("said", explicit_agent, "sent a message");
+                }
             }
             "submit_subject_exam" => {
                 self.inner
                     .record_activity("submitted", explicit_agent, "submitted exam");
+            }
+            "telemetry_record_explainer" => {
+                let has_render_ms = args
+                    .get("renderMs")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|ms| ms.is_finite() && ms >= 0.0);
+                let fault = args
+                    .get("kitFaultKind")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let explainer_id = args
+                    .get("explainerId")
+                    .or_else(|| args.get("explainer_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let version = args.get("version").and_then(Value::as_i64).filter(|v| *v >= 1);
+                if has_render_ms || fault.is_some() {
+                    if let (Some(explainer_id), Some(version)) = (explainer_id, version) {
+                        let mut queue = self
+                            .inner
+                            .render_telemetry
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if queue.len() >= RENDER_TELEMETRY_CAP {
+                            queue.pop_front();
+                        }
+                        queue.push_back(RenderTelemetryEntry {
+                            at: Instant::now(),
+                            explainer_id,
+                            version,
+                            fault,
+                        });
+                        drop(queue);
+                        self.inner.render_notify.notify_waiters();
+                    }
+                }
             }
             _ => {}
         }
@@ -1304,7 +1573,11 @@ impl ControlHub {
                 .activity
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let prev = act.last_quiz_picks.get(&cache_key).cloned().unwrap_or_default();
+            let prev = act
+                .last_quiz_picks
+                .get(&cache_key)
+                .map(|(_, rows)| rows.clone())
+                .unwrap_or_default();
             let mut chosen: Option<(usize, usize)> = None;
             for (q_idx, row) in parsed.iter().enumerate() {
                 let prev_len = prev.get(q_idx).map_or(0, Vec::len);
@@ -1314,7 +1587,9 @@ impl ControlHub {
                     }
                 }
             }
-            act.last_quiz_picks.insert(cache_key, parsed);
+            act.quiz_touch_seq += 1;
+            let touch = act.quiz_touch_seq;
+            act.last_quiz_picks.insert(cache_key, (touch, parsed));
             if let Some((q_idx, choice_idx)) = chosen {
                 let letter = choice_label(choice_idx);
                 return Some(format!("answered question {} with {letter}", q_idx + 1));
@@ -1416,6 +1691,111 @@ pub fn format_mode_label(mode: &str) -> &'static str {
         "graph" => "Graph",
         _ => "Studio",
     }
+}
+
+pub fn format_state_line(state: &crate::state::AppState, level: Level) -> String {
+    let kiosk_active = state.kiosk.is_active();
+    let profiles = state.list_profiles();
+    let profile_name = profiles
+        .profiles
+        .iter()
+        .find(|p| p.id == profiles.active_profile_id)
+        .map(|p| p.name.as_str())
+        .unwrap_or(profiles.active_profile_id.as_str());
+    let mut parts = vec![
+        format!("Didactum {}", env!("CARGO_PKG_VERSION")),
+        format!("profile \"{profile_name}\""),
+    ];
+    let view = state.control.current_view();
+    let deck = state.cast.deck_state().filter(|d| d.slide_count > 0);
+    if let Some(ref v) = view {
+        parts.push(format_mode_label(&v.mode).to_string());
+        if let Some(conv_title) = v
+            .conversation_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("conversation \"{conv_title}\""));
+        }
+    }
+    let showing_title = view
+        .as_ref()
+        .and_then(|v| v.title.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_string)
+        .or_else(|| state.control.current_showing().map(|s| s.title));
+    let showing_version = view
+        .as_ref()
+        .and_then(|v| v.version)
+        .or_else(|| state.control.current_showing().map(|s| s.version));
+    let slide_pair = deck
+        .map(|d| (d.slide_index + 1, d.slide_count))
+        .or_else(|| {
+            view.as_ref().and_then(|v| match (v.slide, v.slide_count) {
+                (Some(s), Some(c)) if c > 0 => Some((s as usize, c as usize)),
+                _ => None,
+            })
+        });
+
+    if let Some(title) = showing_title {
+        let mut seg = format!("showing \"{title}\" v{}", showing_version.unwrap_or(1));
+        if let Some((s, c)) = slide_pair {
+            seg.push_str(&format!(" slide {s}/{c}"));
+        }
+        parts.push(seg);
+    } else if let Some((s, c)) = slide_pair {
+        parts.push(format!("slide {s}/{c}"));
+    }
+    if let Some(ref v) = view {
+        let tutor_busy = v.busy || state.control.turn_running();
+        parts.push(format!("tutor {}", if tutor_busy { "working" } else { "idle" }));
+    }
+    parts.push(format!("kiosk {}", if kiosk_active { "on" } else { "off" }));
+    parts.push(format!("you: {}", level.state_label()));
+    parts.join(" · ")
+}
+
+fn has_clipped_state(line: &str) -> bool {
+    let Some(open) = line.rfind('(') else {
+        return false;
+    };
+    let Some(close_rel) = line[open + 1..].find(')') else {
+        return false;
+    };
+    line[open + 1..open + 1 + close_rel]
+        .split(',')
+        .any(|tok| tok.trim() == "clipped")
+}
+
+fn extract_quoted_outline_text(line: &str) -> Option<&str> {
+    let start = line.find('"')? + 1;
+    let rest = &line[start..];
+    let end = rest.rfind('"')?;
+    let text = rest[..end].trim();
+    (!text.is_empty()).then_some(text)
+}
+
+fn summarize_outline_for_receipt(val: &Value) -> (u32, String) {
+    let Some(lines) = val.get("lines").and_then(Value::as_array) else {
+        return (0, String::new());
+    };
+    let mut clipped = 0u32;
+    let mut text = String::new();
+    for line in lines.iter().filter_map(Value::as_str) {
+        if has_clipped_state(line) {
+            clipped = clipped.saturating_add(1);
+        }
+        if text.chars().count() < RENDER_FIRST_TEXT_MAX_CHARS {
+            if let Some(snippet) = extract_quoted_outline_text(line) {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(snippet);
+            }
+        }
+    }
+    let first_text: String = text.chars().take(RENDER_FIRST_TEXT_MAX_CHARS).collect();
+    (clipped, first_text)
 }
 
 fn choice_label(index: usize) -> String {
@@ -1740,5 +2120,213 @@ mod tests {
             decline_task.await.expect("decline join"),
             Err(Refusal::Declined)
         );
+    }
+
+    #[tokio::test]
+    async fn test_render_receipt() {
+        let hub = Arc::new(ControlHub::with_env_full(false));
+
+        // 0. Without a desktop window or external event subscriber, `can_render()` is false;
+        //    once a UI/SSE subscriber attaches, `can_render()` is true unless outside Studio.
+        assert!(!hub.can_render());
+        let _ui_sub = hub.subscribe_events();
+        assert!(hub.can_render());
+        hub.update_view(
+            ControlView {
+                mode: "review".to_string(),
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(!hub.can_render());
+        hub.update_view(
+            ControlView {
+                mode: "studio".to_string(),
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(hub.can_render());
+
+        // 1. Telemetry from another page/version or without id/version is ignored;
+        //    real web handshake order (`renderMs` then buffered `kitFaultKind`) for the matching
+        //    `(explainerId, version)` resolves `ok: false`.
+        let hub_web = Arc::clone(&hub);
+        tokio::spawn(async move {
+            let _ = hub_web.on_command(
+                "telemetry_record_explainer",
+                &json!({
+                    "explainerKind": "lesson",
+                    "renderMs": 12,
+                }),
+            );
+            let _ = hub_web.on_command(
+                "telemetry_record_explainer",
+                &json!({
+                    "explainerKind": "lesson",
+                    "explainerId": "other-exp",
+                    "version": 1,
+                    "renderMs": 15,
+                }),
+            );
+            let _ = hub_web.on_command(
+                "telemetry_record_explainer",
+                &json!({
+                    "explainerKind": "lesson",
+                    "explainerId": "exp-1",
+                    "version": 2,
+                    "renderMs": 18,
+                }),
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = hub_web.on_command(
+                "telemetry_record_explainer",
+                &json!({
+                    "explainerKind": "lesson",
+                    "explainerId": "exp-1",
+                    "version": 1,
+                    "renderMs": 28,
+                }),
+            );
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            let _ = hub_web.on_command(
+                "telemetry_record_explainer",
+                &json!({
+                    "explainerKind": "lesson",
+                    "explainerId": "exp-1",
+                    "version": 1,
+                    "kitFaultKind": "type_error",
+                }),
+            );
+        });
+        let web_order_receipt = hub
+            .await_render("exp-1", 1, Duration::from_millis(450))
+            .await
+            .expect("web-order fault receipt must resolve");
+        assert!(
+            !web_order_receipt.ok,
+            "load-time fault arriving after renderMs must not report ok=true"
+        );
+        assert_eq!(web_order_receipt.fault.as_deref(), Some("type_error"));
+        assert_eq!(web_order_receipt.clipped, 0);
+
+        // 2. A fault arriving alone also yields ok=false immediately.
+        hub.on_command(
+            "telemetry_record_explainer",
+            &json!({
+                "explainerKind": "lesson",
+                "explainerId": "exp-1",
+                "version": 3,
+                "kitFaultKind": "reference_error",
+            }),
+        )
+        .expect("record fault telemetry");
+        let fault_receipt = hub
+            .await_render("exp-1", 3, Duration::from_millis(100))
+            .await
+            .expect("fault receipt must resolve");
+        assert!(!fault_receipt.ok);
+        assert_eq!(fault_receipt.fault.as_deref(), Some("reference_error"));
+
+        // 3. A clean render telemetry with no following fault resolves ok=true.
+        let hub_bg = Arc::clone(&hub);
+        tokio::spawn(async move {
+            // Faults of another page, another version and an unnamed page must not be taken.
+            for page in [
+                json!({ "explainerId": "other-exp", "version": 4 }),
+                json!({ "explainerId": "exp-1", "version": 5 }),
+                json!({}),
+            ] {
+                let mut fault = page;
+                fault["explainerKind"] = json!("lesson");
+                fault["kitFaultKind"] = json!("type_error");
+                let _ = hub_bg.on_command("telemetry_record_explainer", &fault);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = hub_bg.on_command(
+                "telemetry_record_explainer",
+                &json!({
+                    "explainerKind": "lesson",
+                    "explainerId": "exp-1",
+                    "version": 4,
+                    "renderMs": 42,
+                }),
+            );
+        });
+        let ok_receipt = hub
+            .await_render("exp-1", 4, Duration::from_millis(450))
+            .await
+            .expect("ok receipt must resolve");
+        assert!(ok_receipt.ok);
+        assert_eq!(ok_receipt.fault, None);
+
+        // 4. Nothing recorded for this page within the window yields None (even though `other-exp`
+        //    and `exp-1` v2 are still queued).
+        let none_receipt = hub
+            .await_render("exp-2", 1, Duration::from_millis(40))
+            .await;
+        assert_eq!(none_receipt, None);
+
+        // 5. Outline helper counts clipped lines and caps first_text at 400 chars.
+        let (clipped, first_text) = summarize_outline_for_receipt(&json!({
+            "lines": [
+                "s1 heading \"Photosynthesis\"",
+                "s2 button \"Submit\" (clipped)",
+                "s3 text \"Chloroplasts absorb light\" (disabled, clipped)"
+            ]
+        }));
+        assert_eq!(clipped, 2);
+        assert_eq!(first_text, "Photosynthesis Submit Chloroplasts absorb light");
+    }
+
+    #[test]
+    fn test_quiz_progress_picks_newest_quiz_on_page() {
+        let hub = ControlHub::with_env_full(false);
+        hub.update_view(
+            ControlView {
+                mode: "studio".to_string(),
+                explainer_id: Some("exp-two-quizzes".to_string()),
+                title: Some("Two Quizzes".to_string()),
+                version: Some(1),
+                ..Default::default()
+            },
+            false,
+        );
+
+        // First quiz touched: 1 of 3 answered.
+        hub.on_command(
+            "explainer_store_patch",
+            &json!({
+                "explainerId": "exp-two-quizzes",
+                "changes": [["quiz-a", [[0], [], []]]],
+            }),
+        )
+        .expect("quiz-a update");
+        let v1 = hub.current_view().expect("view 1");
+        assert_eq!((v1.answered, v1.total), (Some(1), Some(3)));
+
+        // Second quiz touched later: 2 of 5 answered -> must take the newest quiz.
+        hub.on_command(
+            "explainer_store_patch",
+            &json!({
+                "explainerId": "exp-two-quizzes",
+                "changes": [["quiz-b", [[1], [0], [], [], []]]],
+            }),
+        )
+        .expect("quiz-b update");
+        let v2 = hub.current_view().expect("view 2");
+        assert_eq!((v2.answered, v2.total), (Some(2), Some(5)));
+
+        // Returning to quiz-a makes quiz-a the newest again: 2 of 3 answered.
+        hub.on_command(
+            "explainer_store_patch",
+            &json!({
+                "explainerId": "exp-two-quizzes",
+                "changes": [["quiz-a", [[0], [2], []]]],
+            }),
+        )
+        .expect("quiz-a second update");
+        let v3 = hub.current_view().expect("view 3");
+        assert_eq!((v3.answered, v3.total), (Some(2), Some(3)));
     }
 }

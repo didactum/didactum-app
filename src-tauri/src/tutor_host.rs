@@ -802,6 +802,20 @@ impl AppTutorHost {
         let inferred = infer_stage_category(title, summary, syllabus.as_ref(), &library);
         Ok((inferred.subject, inferred.topic))
     }
+
+    async fn maybe_await_render(
+        &self,
+        explainer_id: &str,
+        version: i64,
+    ) -> Option<tutor::RenderReceipt> {
+        if !self.state.control.can_render() {
+            return None;
+        }
+        self.state
+            .control
+            .await_render(explainer_id, version, std::time::Duration::from_millis(450))
+            .await
+    }
 }
 
 impl TutorHost for AppTutorHost {
@@ -914,7 +928,13 @@ impl TutorHost for AppTutorHost {
                 )
                 .map_err(TutorError::Host)?;
             self.link_sources_to_explainer(&detail.summary.id);
+            self.state
+                .control
+                .begin_render_watch(&detail.summary.id, detail.summary.current_version);
             self.state.announce_lesson(&detail);
+            let rendered = self
+                .maybe_await_render(&detail.summary.id, detail.summary.current_version)
+                .await;
 
             Ok(ExplainerWriteResult {
                 explainer_id: detail.summary.id,
@@ -924,6 +944,7 @@ impl TutorHost for AppTutorHost {
                 subject_name: detail.summary.subject_name,
                 topic_name: detail.summary.topic_name,
                 rerouted: None,
+                rendered,
             })
         })
     }
@@ -964,7 +985,13 @@ impl TutorHost for AppTutorHost {
                 )
                 .map_err(TutorError::Host)?;
             self.link_sources_to_explainer(&detail.summary.id);
+            self.state
+                .control
+                .begin_render_watch(&detail.summary.id, detail.summary.current_version);
             self.state.announce_lesson(&detail);
+            let rendered = self
+                .maybe_await_render(&detail.summary.id, detail.summary.current_version)
+                .await;
 
             Ok(ExplainerWriteResult {
                 explainer_id: detail.summary.id,
@@ -974,6 +1001,7 @@ impl TutorHost for AppTutorHost {
                 subject_name: detail.summary.subject_name,
                 topic_name: detail.summary.topic_name,
                 rerouted: None,
+                rendered,
             })
         })
     }
@@ -1043,7 +1071,13 @@ impl TutorHost for AppTutorHost {
             }
 
             self.link_sources_to_explainer(&detail.summary.id);
+            self.state
+                .control
+                .begin_render_watch(&detail.summary.id, detail.summary.current_version);
             self.state.announce_lesson(&detail);
+            let rendered = self
+                .maybe_await_render(&detail.summary.id, detail.summary.current_version)
+                .await;
 
             Ok(ExplainerWriteResult {
                 explainer_id: detail.summary.id,
@@ -1053,6 +1087,7 @@ impl TutorHost for AppTutorHost {
                 subject_name: detail.summary.subject_name,
                 topic_name: detail.summary.topic_name,
                 rerouted: None,
+                rendered,
             })
         })
     }
@@ -1790,6 +1825,7 @@ impl TutorHost for AppTutorHost {
                 subject_name: detail.summary.subject_name,
                 topic_name: detail.summary.topic_name,
                 rerouted: None,
+                rendered: None,
             }))
         })
     }
@@ -1861,6 +1897,35 @@ impl TutorHost for AppTutorHost {
                     tutor::WriteCheckVerdict::AsAsked
                 }
             }
+        })
+    }
+
+    fn show(
+        &self,
+        req: tutor::ShowRequest,
+    ) -> BoxFuture<'_, Result<tutor::ShowResult, String>> {
+        Box::pin(async move {
+            let ctrl_req = crate::control::ShowRequest {
+                artifact: req.artifact,
+                version: None,
+                slide: req.slide,
+                view: req.view,
+                point: req.point,
+                conversation: None,
+                source: None,
+            };
+            let app = self.state.control.app_handle();
+            let res = self
+                .state
+                .control
+                .show(&self.state, app.as_ref(), crate::control::Level::Tutor, ctrl_req)
+                .await?;
+            let state =
+                crate::control::format_state_line(&self.state, crate::control::Level::Tutor);
+            Ok(tutor::ShowResult {
+                state,
+                outcome: res.outcome,
+            })
         })
     }
 }
@@ -2512,6 +2577,41 @@ mod tests {
         );
         assert_eq!(upd_json["version"], json!(2));
         assert!(rerouted_upd.record.summary.starts_with("Updated"));
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn app_tutor_host_show_forwards_to_control_hub_at_tutor_reach() {
+        let (dir, state) = init_trail_test_state("didactum-tutor-show").await;
+        let mut rx = state.control.subscribe_events();
+        let reply_state = Arc::clone(&state);
+        let responder = tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                if let AppEvent::Control(crate::control::ControlEvent::Show { id, level, op }) = ev
+                {
+                    assert_eq!(level, "tutor");
+                    assert_eq!(op["view"], serde_json::json!("review"));
+                    assert!(reply_state
+                        .control
+                        .reply_show(&id, true, Some("opened".to_string()), None));
+                    break;
+                }
+            }
+        });
+
+        let host = AppTutorHost::new(Arc::clone(&state));
+        let res = host
+            .show(tutor::ShowRequest {
+                view: Some("review".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("show succeeds");
+        responder.await.expect("responder joined");
+        assert_eq!(res.outcome, "opened");
+        assert!(res.state.contains("you: tutor reach"), "state={}", res.state);
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

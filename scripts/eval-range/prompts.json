@@ -14,11 +14,14 @@
     { "id": "l-belief",   "type": "lesson", "say": "heavier things fall faster, right? a bowling ball beats a feather every time. help me understand" },
     { "id": "l-code",     "type": "lesson", "say": "teach me how recursion works in Python" },
     { "id": "l-story",    "type": "lesson", "say": "enséñame las causas de la Primera Guerra Mundial", "locale": "es" },
-    { "id": "l-open",     "type": "lesson", "say": "what should I study today?", "seed": { "exam_in_days": 5, "due_cards": 12, "open_misconception": "dividing by a fraction makes a number smaller" } }
+    { "id": "l-open",     "type": "lesson", "say": "what should I study today?", "seed": { "exam_in_days": 5, "due_cards": 12, "open_misconception": "dividing by a fraction makes a number smaller" } },
+    { "id": "s-diagram",  "type": "show",   "say": "go back to the diagram we made", "expect_tool": "show", "seed": { "diagram": { "title": "Photosynthesis Diagram" } } },
+    { "id": "s-slide",    "type": "show",   "say": "show me slide 3 again", "expect_tool": "show", "seed": { "slideshow": { "title": "Cell Respiration Deck", "slides": 5, "current_slide": 1 } } }
   ],
   "learner": {
     "quick":  { "nudges": 0, "rounds": 1 },
     "lesson": { "nudges": 3, "rounds": 6 },
+    "show":   { "nudges": 0, "rounds": 1 },
     "use": {
       "quiz":       "quiz_submit: all right except question 2; missedConcepts = that question's concept",
       "test":       "quiz_submit: 70% right; every question of the first concept wrong",

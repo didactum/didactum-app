@@ -403,7 +403,53 @@ function extractArcContinue(res) {
 }
 
 async function applySeed(baseUrl, seed) {
-  if (!seed) return;
+  if (!seed) return null;
+  const seeded = {};
+  if (seed.diagram) {
+    const title = seed.diagram.title || 'Photosynthesis Diagram';
+    const deck = await cmdCall(baseUrl, 'import_flashcard_deck', {
+      filename: 'seed-diagram.tsv',
+      title,
+      text: 'Sunlight\tDrives the light reactions inside the chloroplast\n',
+    });
+    const diagramId = deck?.id || deck?.summary?.id;
+    if (diagramId) {
+      await cmdCall(baseUrl, 'organize_explainer', {
+        explainerId: diagramId,
+        title,
+        kind: 'explainer',
+      });
+      seeded.diagramId = diagramId;
+      seeded.diagramSlug = deck?.slug || deck?.summary?.slug || diagramId;
+    }
+    await cmdCall(baseUrl, 'control_view', {
+      mode: 'studio',
+      title: 'Follow-up Notes',
+      version: 1,
+    });
+  }
+  if (seed.slideshow) {
+    const title = seed.slideshow.title || 'Cell Respiration Deck';
+    const slideCount = Number(seed.slideshow.slides) || 5;
+    const currentSlide = Math.max(1, Math.min(slideCount, Number(seed.slideshow.current_slide) || 1));
+    const deckState = {
+      slideIndex: currentSlide - 1,
+      slideCount,
+      buildStep: 0,
+      buildCount: 0,
+      title,
+      notes: '',
+    };
+    seeded.deckState = deckState;
+    await cmdCall(baseUrl, 'cast_update_deck_state', { deckState });
+    await cmdCall(baseUrl, 'control_view', {
+      mode: 'studio',
+      title,
+      version: 1,
+      slide: currentSlide,
+      slideCount,
+    });
+  }
   if (typeof seed.exam_in_days === 'number') {
     const targetDate = new Date(Date.now() + seed.exam_in_days * 86400000).toISOString().slice(0, 10);
     await cmdCall(baseUrl, 'syllabus_import_text', {
@@ -447,6 +493,7 @@ async function applySeed(baseUrl, seed) {
       });
     }
   }
+  return seeded;
 }
 
 async function useArtifact(baseUrl, conversationId, item, detail, html) {
@@ -580,6 +627,7 @@ async function runPromptRep(opts, prompt, rep, promptsData) {
 
   const server = await spawnHeadless(opts.bin, dataDir);
   const sse = connectSse(server.baseUrl);
+  let unsubControl = () => {};
   try {
     await sse.ready;
     await configureEngine(server.baseUrl, opts);
@@ -587,7 +635,27 @@ async function runPromptRep(opts, prompt, rep, promptsData) {
       configured: true,
       ...(prompt.locale ? { language: prompt.locale } : {}),
     });
-    await applySeed(server.baseUrl, prompt.seed);
+    const seeded = await applySeed(server.baseUrl, prompt.seed);
+
+    if (prompt.type === 'show') {
+      let deckState = seeded?.deckState ? { ...seeded.deckState } : null;
+      unsubControl = sse.onEvent((eventName, data) => {
+        if (eventName === 'didactum:control' && data && data.kind === 'show' && data.id) {
+          void cmdCall(server.baseUrl, 'control_reply', {
+            id: data.id,
+            ok: true,
+            outcome: 'opened',
+          }).catch(() => {});
+        } else if (eventName === 'didactum:deck-command' && deckState && data && typeof data.action === 'string') {
+          if (data.action === 'next' && deckState.slideIndex + 1 < deckState.slideCount) {
+            deckState = { ...deckState, slideIndex: deckState.slideIndex + 1 };
+          } else if (data.action === 'prev' && deckState.slideIndex > 0) {
+            deckState = { ...deckState, slideIndex: deckState.slideIndex - 1 };
+          }
+          void cmdCall(server.baseUrl, 'cast_update_deck_state', { deckState }).catch(() => {});
+        }
+      });
+    }
 
     const preExisting = await cmdCall(server.baseUrl, 'list_explainers', {});
     const preExistingIds = new Set(preExisting.map((e) => e.id));
@@ -705,6 +773,7 @@ async function runPromptRep(opts, prompt, rep, promptsData) {
     console.log(`[eval-range] ${opts.arm} ${opts.engine} ${prompt.id}#${rep}: ${secondsPerTurn.length} turns, ${artifacts.length} artifacts (${artifacts.map((a) => a.kind_norm).join(', ') || 'none'})`);
     return { fatalCode: 0 };
   } finally {
+    unsubControl();
     sse.close();
     await server.stop();
   }
@@ -726,8 +795,8 @@ async function main() {
 
   const promptsData = JSON.parse(fs.readFileSync(PROMPTS_PATH, 'utf8'));
   const selected = opts.only
-    ? promptsData.prompts.filter((p) => opts.only.has(p.id))
-    : promptsData.prompts;
+    ? promptsData.prompts.filter((p) => opts.only.has(p.id) || opts.only.has(p.type))
+    : promptsData.prompts.filter((p) => p.type !== 'show');
   if (selected.length === 0) {
     console.error('No prompts matched --only filter');
     process.exit(2);

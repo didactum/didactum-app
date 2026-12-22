@@ -691,6 +691,7 @@ async fn finish_desktop_setup(
     // Zero-config local Unix-domain socket (`<data_dir>/control.sock`, `0700` dir, `0600` sock)
     // active by default on desktop launch, peer-authenticated via macOS `LOCAL_PEERTOKEN` +
     // `SecCodeCopyGuestWithAttributes` + `SecCodeCheckValidity`.
+    state.control.set_app_handle(app_handle.clone());
     let sock_cfg = mcp_control::ControlSockConfig::default_tutor_live(&state.data_dir);
     match mcp_control::ControlSockServer::spawn(
         Arc::clone(&state),

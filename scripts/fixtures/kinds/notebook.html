@@ -9,37 +9,12 @@
   :root { color-scheme: dark light; }
   .dk-page { max-width: 46rem; margin: 0 auto; }
   .dk-hero {
-    position: relative;
-    overflow: hidden;
     margin-bottom: 1.4rem;
     padding: 1.5rem 1.6rem;
     border: 1px solid var(--dk-line, #3a4f46);
     border-radius: 18px;
     background: linear-gradient(135deg, var(--dk-surface, #1d312a), var(--dk-bg, #15251f));
     color: var(--dk-fg, #f5f1e8);
-  }
-  .dk-hero::after {
-    content: '';
-    position: absolute;
-    right: -12%;
-    bottom: -70%;
-    width: 55%;
-    aspect-ratio: 1;
-    border-radius: 50%;
-    background: radial-gradient(closest-side, var(--dk-accent, #f7d16c), transparent);
-    opacity: 0.16;
-    pointer-events: none;
-  }
-  .dk-badge {
-    display: inline-block;
-    margin-bottom: 0.6rem;
-    padding: 0.15rem 0.7rem;
-    border: 1px solid var(--dk-accent, #f7d16c);
-    border-radius: 99px;
-    color: var(--dk-accent, #f7d16c);
-    font-size: 0.75rem;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
   }
   .dk-hero h1 { margin: 0 0 0.3rem; font-size: 1.7rem; color: var(--dk-fg, #f5f1e8); }
   .dk-hero p { margin: 0; color: var(--dk-muted, #bcc7bd); }
@@ -56,7 +31,6 @@
   .dk-code-notes li { margin-block: 0.25rem; }
 </style>
 <header class="dk-hero">
-<span class="dk-badge">Notebook</span>
 <h1>Completing the Square</h1>
 <p>Worked derivation, interactive parabola, faded practice, and check.</p>
 </header>
@@ -67,9 +41,9 @@
 <p class="dk-cell-label">Worked example</p>
 <h2>Solve x² + 6x + 5 = 0</h2>
 <didactum-stepper>
-<section data-title="Worked example 1"><p>Move the constant: x² + 6x = -5</p></section>
-<section data-title="Worked example 2"><p>Add (6/2)² = 9 to both sides: (x + 3)² = 4</p></section>
-<section data-title="Worked example 3"><p>Take square roots: x + 3 = ±2, so x = -1 or x = -5</p></section>
+<section data-title="Step 1"><p>Move the constant: x² + 6x = -5</p></section>
+<section data-title="Step 2"><p>Add (6/2)² = 9 to both sides: (x + 3)² = 4</p></section>
+<section data-title="Step 3"><p>Take square roots: x + 3 = ±2, so x = -1 or x = -5</p></section>
 </didactum-stepper>
 </section>
 <section class="dk-cell" id="try-1">
