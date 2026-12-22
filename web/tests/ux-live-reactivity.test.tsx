@@ -581,4 +581,46 @@ describe('UX live reactivity', () => {
     expect(root.querySelector('.studio .chat')).not.toBeNull();
     expect(root.querySelector('.studio .graph')).not.toBeNull();
   });
+
+  it('an older library answer never replaces a newer one', async () => {
+    await act(() => void render(<App />, root));
+    await settle();
+
+    const base = call.getMockImplementation()!;
+    let listCalls = 0;
+    call.mockImplementation(async (cmd: string, args: Record<string, unknown> = {}) => {
+      if (cmd === 'list_subjects_tree') {
+        const snap = subjectsDb.map((s) => ({ ...s, topics: [...s.topics] }));
+        if (++listCalls === 1) {
+          await new Promise((r) => setTimeout(r, 300));
+        }
+        return snap;
+      }
+      return base(cmd, args);
+    });
+
+    await emitLibraryChanged({});
+    await new Promise((r) => setTimeout(r, 150));
+
+    subjectsDb = [
+      {
+        id: 'sub-astro',
+        slug: 'astronomy',
+        name: 'Astronomy',
+        color: '#F7D16C',
+        icon: 'book',
+        sortOrder: 0,
+        explainerCount: 0,
+        topics: [],
+      },
+    ];
+    await emitLibraryChanged({});
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 600));
+    });
+    await settle();
+
+    expect(root.querySelector('.rail')?.textContent).toContain('Astronomy');
+  });
 });

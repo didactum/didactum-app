@@ -669,3 +669,76 @@ async fn native_macos_export_sheet_mp4_produces_valid_mp4_without_ffmpeg() {
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn control_sock_record_organize_updates_subject_and_topic() {
+    let dir = TestDir::new("record-organize");
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let sock_dir = PathBuf::from(format!("/tmp/didactum-cs-{short_id}"));
+    std::fs::create_dir_all(&sock_dir).expect("create short sock dir");
+    let _sock_dir_cleanup = TestDir(sock_dir.clone());
+
+    let state = Arc::new(
+        AppState::init(test_state_config(dir.path()))
+            .await
+            .expect("init state"),
+    );
+
+    let detail = state
+        .persist_new_lesson(
+            &state.db(),
+            &state.blobs(),
+            db::CreateExplainerInput {
+                title: "Kepler's Laws".to_string(),
+                slug: Some("keplers-laws".to_string()),
+                kind: protocol::ExplainerKind::Lesson,
+                difficulty: protocol::Difficulty::Intermediate,
+                summary: "Planetary motion".to_string(),
+                subject: None,
+                topic: None,
+                tags: vec![],
+                pinned: false,
+                html_body: "<!doctype html><html><body><h1>Kepler</h1></body></html>".to_string(),
+                version_note: None,
+                state: None,
+                store: None,
+            },
+            "test HTML",
+        )
+        .expect("create explainer");
+
+    let sock_server = ControlSockServer::spawn(
+        Arc::clone(&state),
+        ControlSockConfig::default_tutor_live(&sock_dir),
+        None,
+    )
+    .await
+    .expect("spawn control.sock server");
+    let client = didactum_mcp::ipc::ControlSockClient::new(sock_server.socket_path().to_path_buf());
+
+    let resp = client
+        .call(
+            "record",
+            json!({
+                "kind": "organize",
+                "id": detail.summary.id,
+                "subject": "Astronomy",
+                "topic": "Orbits"
+            }),
+        )
+        .await
+        .expect("record(kind=organize) must succeed over control.sock");
+
+    assert_eq!(resp["subjectName"], "Astronomy");
+    assert_eq!(resp["topicName"], "Orbits");
+
+    let updated = state
+        .db()
+        .get_explainer(&detail.summary.id)
+        .expect("read updated explainer");
+    assert_eq!(updated.summary.subject_name.as_deref(), Some("Astronomy"));
+    assert_eq!(updated.summary.topic_name.as_deref(), Some("Orbits"));
+
+    sock_server.shutdown().await;
+    state.shutdown().await;
+}
