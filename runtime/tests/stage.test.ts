@@ -1158,4 +1158,45 @@ describe('<didactum-stage>', () => {
     expect(single.querySelector('.ds-btn-quiet')?.hasAttribute('hidden')).toBe(true);
     single.destroy();
   });
+
+  it('renders inline LaTeX including \\stackrel on board nodes and syncs handle label and bounds', () => {
+    const stage = new DidactumStage({ muted: true });
+    document.body.append(stage);
+    stage.applyDelta({
+      stageId: 'math-and-handle',
+      seq: 1,
+      ir: 1,
+      frame: 'main',
+      ops: [
+        { op: 'scene', title: 'Checking fractions' },
+        { op: 'text', id: 'eq', text: '$\\dfrac{3}{4} + \\frac{2}{3} \\stackrel{?}{=} \\frac{5}{7}$' },
+        { op: 'text', id: 'stat', text: '$\\bar{x} \\neq \\mu, \\hat{p} \\implies z$' },
+        { op: 'handle', id: 'bet', param: 'bet', min: 0, max: 1, value: 0.5, label: 'Soil lost (kg)' },
+      ],
+    });
+    stage.applyDelta({
+      stageId: 'math-and-handle',
+      seq: 2,
+      ir: 1,
+      frame: 'main',
+      ops: [
+        { op: 'handle', id: 'bet', param: 'bet', min: 0, max: 74, value: 37, label: 'Soil lost (kg)' },
+      ],
+    });
+
+    const svgText = stage.querySelector('svg')?.textContent ?? '';
+    expect(svgText).toContain('3/4 + 2/3 =? 5/7');
+    expect(svgText).not.toContain('\\stackrel');
+    expect(svgText).not.toContain('\\dfrac');
+    expect(svgText).toContain('x\u0304 ≠ μ');
+    expect(svgText).toContain('p\u0302 ⇒ z');
+
+    const handleName = stage.querySelector('.ds-handle-name')?.textContent;
+    const handleInput = stage.querySelector('.ds-handle input') as HTMLInputElement | null;
+    expect(handleName).toBe('Soil lost (kg)');
+    expect(handleInput?.min).toBe('0');
+    expect(handleInput?.max).toBe('74');
+    expect(handleInput?.value).toBe('37');
+    stage.destroy();
+  });
 });

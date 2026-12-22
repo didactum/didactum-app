@@ -62,6 +62,7 @@ function formatInlineMath(raw: string): string {
   s = s
     .replace(/\\stackrel\{\?\}\{=\}/g, '=?')
     .replace(/\\stackrel\{([^{}]+)\}\{([^{}]+)\}/g, '$2($1)')
+    .replace(/\\[dt]?frac\{([a-zA-Z0-9]+)\}\{([a-zA-Z0-9]+)\}/g, '$1/$2')
     .replace(/\\[dt]?frac\{([^{}]+)\}\{([^{}]+)\}/g, '($1)/($2)')
     .replace(/\\bar\{([^{}])\}/g, '$1\u0304')
     .replace(/\\hat\{([^{}])\}/g, '$1\u0302')
@@ -269,6 +270,7 @@ export interface StageHandle {
   id: string;
   frame: string;
   param: string;
+  label?: string;
   min: number;
   max: number;
   value: number;
@@ -1168,12 +1170,13 @@ export function applyDeltaToState(state: StageSceneState, delta: StageDelta): Ap
         const max = fin(Number(op.max)) ? Number(op.max) : 1;
         const value = clamp(fin(Number(op.value)) ? Number(op.value) : min, min, max);
         const param = String(op.param ?? id);
+        const label = typeof op.label === 'string' && op.label.trim().length > 0 ? op.label.trim() : undefined;
         const feel =
           op.feel === 'heavy' || op.feel === 'sticky' || op.feel === 'snap' || op.feel === 'detent'
             ? op.feel
             : undefined;
         const detent = typeof op.detent === 'number' && fin(op.detent) ? op.detent : undefined;
-        state.handles.set(id, { id, frame, param, min, max, value, feel, detent });
+        state.handles.set(id, { id, frame, param, label, min, max, value, feel, detent });
         state.params[param] = value;
         break;
       }
@@ -2472,7 +2475,7 @@ export class DidactumStage extends BASE_ELEMENT {
       let row = this._handleEls.get(id);
       if (!row) {
         row = htmlEl('label', { class: 'ds-handle', 'data-id': id });
-        const name = htmlEl('span', { class: 'ds-handle-name' }, h.param);
+        const name = htmlEl('span', { class: 'ds-handle-name' }, h.label || h.param);
         const input = htmlEl('input', {
           type: 'range',
           min: String(h.min),
@@ -2493,9 +2496,16 @@ export class DidactumStage extends BASE_ELEMENT {
         this._handlesEl.append(row);
         this._handleEls.set(id, row);
       } else {
+        const name = row.querySelector('.ds-handle-name');
         const inp = row.querySelector('input');
         const out = row.querySelector('.ds-handle-val');
-        if (inp) inp.value = String(h.value);
+        if (name) name.textContent = h.label || h.param;
+        if (inp) {
+          inp.min = String(h.min);
+          inp.max = String(h.max);
+          inp.step = String((h.max - h.min) / 100 || 0.01);
+          inp.value = String(h.value);
+        }
         if (out) out.textContent = String(h.value);
       }
     }

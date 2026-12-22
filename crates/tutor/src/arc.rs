@@ -39,6 +39,8 @@ pub struct Arc {
     pub paused: bool,
     #[serde(default)]
     pub continued: u8,
+    #[serde(default)]
+    pub closed: bool,
 }
 
 impl Arc {
@@ -140,6 +142,7 @@ impl Arc {
             steps,
             paused: false,
             continued,
+            closed: false,
         })
     }
 
@@ -208,6 +211,21 @@ impl Arc {
         Some(prev)
     }
 
+    /// True when every planned step has completion evidence recorded.
+    pub fn is_finished(&self) -> bool {
+        !self.steps.is_empty() && self.steps.iter().all(|s| s.done.is_some())
+    }
+
+    /// Marks a finished arc as closed once its closing turn has been delivered so subsequent
+    /// acknowledgements do not trigger a duplicate closing summary.
+    pub fn mark_closed_if_finished(&mut self) -> bool {
+        if self.is_finished() && !self.closed {
+            self.closed = true;
+            return true;
+        }
+        false
+    }
+
     /// Computes the single imperative `NOW:` line for this arc state (T11).
     pub fn now_line(&self) -> String {
         if self.paused {
@@ -220,8 +238,12 @@ impl Arc {
             );
         }
 
-        if !self.steps.is_empty() && self.steps.iter().all(|s| s.done.is_some()) {
-            return "NOW: The arc is finished. Say in one line what they can do now. Make nothing."
+        if self.is_finished() {
+            if self.closed {
+                return "NOW: This arc is already closed. Do not repeat the closing summary. Briefly ask what they want to tackle next or answer their question. Make nothing."
+                    .to_string();
+            }
+            return "NOW: The arc is finished. In one line, note only what they practised or passed — never claim mastery of anything untested or missed. Make nothing."
                 .to_string();
         }
 
@@ -537,5 +559,35 @@ mod tests {
         arc.mark_made(3, "qz-4");
         assert!(!arc.complete_passive_step_on_go_on("ok", |_| None));
         assert!(arc.steps[3].done.is_none());
+    }
+
+    #[test]
+    fn test_finished_arc_closes_once_without_unearned_mastery_or_duplicate_summary() {
+        let mut arc = Arc::from_plan(
+            &json!({
+                "goal": "Prepare for statistics exam",
+                "steps": [
+                    { "purpose": "check", "kind": "test", "title": "Diagnostic" },
+                    { "purpose": "keep", "kind": "flashcards", "title": "Key formulas" }
+                ]
+            }),
+            None,
+        )
+        .expect("valid arc");
+
+        arc.mark_made(0, "t-1");
+        arc.mark_done("t-1", "scored 1/2, missed: hypothesis testing");
+        arc.mark_made(1, "fc-2");
+        assert!(!arc.mark_closed_if_finished());
+        arc.mark_done("fc-2", "rated 8 cards, 1 again");
+
+        let first_close = arc.now_line();
+        assert!(first_close.contains("never claim mastery"));
+        assert!(!first_close.contains("Say in one line what they can do now"));
+        assert!(arc.mark_closed_if_finished());
+        assert!(!arc.mark_closed_if_finished());
+
+        let after_close = arc.now_line();
+        assert!(after_close.contains("Do not repeat the closing summary"));
     }
 }

@@ -771,7 +771,7 @@ fn p0_empirical_normalizations_overlay_ops_dedup_and_offline_page() {
         "@form board\n",
         "put pivot \"Pivot\" as:anchor\n",
         "put d1 as:box below:pivot\n",
-        "put t1 as:token below:pivot\n",
+        "put t1 as:handle below:pivot\n",
         "put dr \"DR\" below-right-of pivot\n",
         "put dl \"DL\" below-left-of pivot\n",
         "put ar \"AR\" above-right-of pivot\n",
@@ -1585,4 +1585,35 @@ fn look_onion_diff_prev_scene_and_pre_reveal_redaction() {
     );
     assert!(d3.text.contains("added: z") && d3.text.contains("removed: a, b, c"), "{}", d3.text);
     assert!(!d3.text.contains(secret));
+}
+
+#[test]
+fn put_as_token_compiles_to_diagram_node_not_slider() {
+    let mut s = Session::new("token-node");
+    s.feed(concat!(
+        "scene \"Where does a tree come from?\"\n",
+        "write q \"A willow grows in a pot for 5 years.\"\n",
+        "put start \"Start: 2 kg\" as:token below q\n",
+        "put end \"End: 77 kg\" as:token right-of start\n",
+        "link start -> end \"5 years\"\n",
+        "put bet \"Soil lost (kg)\" as:slider below start\n",
+        "set bet min:0 max:74 start:37\n",
+    ));
+    let scene = s.scene();
+    assert!(
+        scene.iter().any(|(_, op)| matches!(op, Op::Put { id, label, .. } if id == "start" && label == "Start: 2 kg")),
+        "as:token without bounds must compile to a diagram Put node, not a slider: {scene:?}"
+    );
+    assert!(
+        scene.iter().any(|(_, op)| matches!(op, Op::Put { id, label, .. } if id == "end" && label == "End: 77 kg")),
+        "as:token without bounds must compile to a diagram Put node, not a slider: {scene:?}"
+    );
+    assert!(
+        !scene.iter().any(|(_, op)| matches!(op, Op::Handle { id, .. } if id == "start" || id == "end")),
+        "as:token diagram nodes must never leak as Op::Handle sliders: {scene:?}"
+    );
+    assert!(
+        scene.iter().any(|(_, op)| matches!(op, Op::Handle { id, min, max, value, label, .. } if id == "bet" && *min == 0.0 && *max == 74.0 && *value == 37.0 && label == "Soil lost (kg)")),
+        "explicit slider handle must keep its bounds and label: {scene:?}"
+    );
 }

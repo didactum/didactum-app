@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EVAL_SCRIPT = path.resolve(__dirname, '..', 'eval-range.mjs');
 const SCORE_SCRIPT = path.join(__dirname, 'score.mjs');
+import { summarizeBreakdown } from './judge.mjs';
 
 test('eval-range refuses to start when didactum-mcp is missing beside didactum_headless', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eval-r4-34c-bin-'));
@@ -69,4 +70,21 @@ test('score.mjs reports tool_violations and fails --gate new when tool_violation
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('judge.mjs summarizeBreakdown separates lessons and quick questions per engine', () => {
+  const b = summarizeBreakdown([
+    { id: 'agy/l-exam/1', winner: 'b' },
+    { id: 'agy/l-open/1', winner: 'a' },
+    { id: 'agy/q-fact/1', winner: 'undecided' },
+    { id: 'claude/l-exam/1', winner: 'b' },
+    { id: 'claude/q-fact/1', winner: 'b' },
+  ]);
+  assert.equal(b.by_type.lesson.b_wins, 2);
+  assert.equal(b.by_type.lesson.total_pairs, 3);
+  assert.equal(b.by_type.quick.b_wins, 1);
+  assert.equal(b.by_type.quick.total_pairs, 2);
+  assert.equal(b.by_engine_type.agy.lesson.b_preference, 0.5);
+  assert.equal(b.by_engine_type.claude.lesson.b_preference, 1);
+  assert.equal(b.by_engine_type.agy.quick.undecided, 1);
 });

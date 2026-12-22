@@ -84,7 +84,14 @@ fn parse_feel_opt(n: u32, tokens: &[String], ir: &mut Ir) -> Option<Option<Feel>
 }
 
 fn is_interactive_kind(kind: &str) -> bool {
-    matches!(kind, "handle" | "slider" | "toggle" | "vector" | "token")
+    matches!(kind, "handle" | "slider" | "toggle" | "vector")
+}
+
+fn has_handle_bounds(tokens: &[String]) -> bool {
+    option(tokens, "min").is_some()
+        || option(tokens, "max").is_some()
+        || option(tokens, "start").is_some()
+        || option(tokens, "value").is_some()
 }
 
 crate::form!(
@@ -118,7 +125,7 @@ crate::form!(
                         continue;
                     };
                     if let Some(kind) = option(rest_toks, "as") {
-                        if is_interactive_kind(kind) {
+                        if is_interactive_kind(kind) || (kind == "token" && has_handle_bounds(rest_toks)) {
                             let min = option(rest_toks, "min").and_then(|v| v.parse().ok()).unwrap_or(0.0);
                             let max = option(rest_toks, "max").and_then(|v| v.parse().ok()).unwrap_or(1.0);
                             let value = option(rest_toks, "value")
@@ -162,7 +169,7 @@ crate::form!(
                         continue;
                     };
                     if let Some(kind) = option(rest_toks, "as") {
-                        if is_interactive_kind(kind) {
+                        if is_interactive_kind(kind) || (kind == "token" && has_handle_bounds(rest_toks)) {
                             let min = option(rest_toks, "min").and_then(|v| v.parse().ok()).unwrap_or(0.0);
                             let max = option(rest_toks, "max").and_then(|v| v.parse().ok()).unwrap_or(1.0);
                             let value = option(rest_toks, "value")

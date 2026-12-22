@@ -606,6 +606,11 @@ impl TutorEngine {
                 if accumulated_text.trim().is_empty() {
                     accumulated_text.clear();
                 }
+                if let Some(arc_ref) = arc.as_mut() {
+                    if arc_ref.mark_closed_if_finished() {
+                        host.save_arc(arc_ref).await;
+                    }
+                }
                 let mut output = finalize_turn(
                     Uuid::new_v4().to_string(),
                     accumulated_text,
@@ -3466,6 +3471,11 @@ where
                 "Let's work through this directly in chat instead—what do you think happens first?"
                     .to_string()
             };
+        }
+    }
+    if let Some(arc_ref) = arc.as_mut() {
+        if arc_ref.mark_closed_if_finished() {
+            host.save_arc(arc_ref).await;
         }
     }
     if content.is_empty() && !emitted_stage_ops {

@@ -5,6 +5,7 @@ import http from 'node:http';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const AGY_BIN = '/opt/homebrew/bin/agy';
 const USAGE = [
@@ -455,6 +456,56 @@ function buildPairs(opts) {
   return pairs;
 }
 
+export function summarizeSlice(pairs) {
+  const total = pairs.length;
+  const aWins = pairs.filter((p) => p.winner === 'a').length;
+  const bWins = pairs.filter((p) => p.winner === 'b').length;
+  const undecided = pairs.filter((p) => p.winner !== 'a' && p.winner !== 'b').length;
+  const bPref = total > 0 ? Number((bWins / total).toFixed(4)) : 0;
+  return {
+    total_pairs: total,
+    a_wins: aWins,
+    b_wins: bWins,
+    undecided,
+    b_preference: bPref,
+    wilson_95: wilson95(bWins, total),
+  };
+}
+
+export function summarizeBreakdown(pairs) {
+  const parseMeta = (id) => {
+    const parts = String(id || '').split('/');
+    const engine = parts[0] || 'unknown';
+    const promptId = parts[1] || '';
+    const promptType = promptId.startsWith('q-') ? 'quick' : promptId.startsWith('l-') ? 'lesson' : 'other';
+    return { engine, promptType };
+  };
+  const engines = [...new Set(pairs.map((p) => parseMeta(p.id).engine))].sort();
+  const types = [...new Set(pairs.map((p) => parseMeta(p.id).promptType))].sort();
+  const byEngine = {};
+  const byType = {};
+  const byEngineType = {};
+  for (const eng of engines) {
+    byEngine[eng] = summarizeSlice(pairs.filter((p) => parseMeta(p.id).engine === eng));
+    byEngineType[eng] = {};
+    for (const pt of types) {
+      const subset = pairs.filter((p) => {
+        const m = parseMeta(p.id);
+        return m.engine === eng && m.promptType === pt;
+      });
+      if (subset.length > 0) byEngineType[eng][pt] = summarizeSlice(subset);
+    }
+  }
+  for (const pt of types) {
+    byType[pt] = summarizeSlice(pairs.filter((p) => parseMeta(p.id).promptType === pt));
+  }
+  return { by_engine: byEngine, by_type: byType, by_engine_type: byEngineType };
+}
+
+function formatSliceLine(label, s) {
+  return `  ${label}: pairs=${s.total_pairs} a=${s.a_wins} b=${s.b_wins} undecided=${s.undecided} b_pref=${(s.b_preference * 100).toFixed(1)}% CI95=[${(s.wilson_95.low * 100).toFixed(1)}%, ${(s.wilson_95.high * 100).toFixed(1)}%]`;
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   fs.mkdirSync(opts.out, { recursive: true });
@@ -615,6 +666,7 @@ async function main() {
   const noVotes = Object.fromEntries(opts.judges.map((j) => [j, judgeStats[j].no_vote]));
   const totalNoVotes = Object.values(noVotes).reduce((sum, n) => sum + n, 0);
 
+  const breakdown = summarizeBreakdown(pairResults);
   const summary = {
     mode: opts.aa ? 'aa' : opts.gut ? 'gut' : 'ab',
     judges: opts.judges,
@@ -628,12 +680,22 @@ async function main() {
     b_preference: bPref,
     wilson_95: ci,
     order_consistency: consistency,
+    ...breakdown,
     pairs: pairResults,
   };
 
   fs.writeFileSync(path.join(opts.out, 'judge.json'), `${JSON.stringify(summary, null, 2)}\n`);
   const noVoteSummary = opts.judges.map((j) => `${j}:${noVotes[j]}`).join(',');
   console.log(`mode=${summary.mode} pairs=${total} a=${aWins} b=${bWins} undecided=${undecided} no_votes=${noVoteSummary} b_pref=${(bPref * 100).toFixed(1)}% CI95=[${(ci.low * 100).toFixed(1)}%, ${(ci.high * 100).toFixed(1)}%] order_consistency=${(consistency * 100).toFixed(1)}%`);
+  for (const [pt, slice] of Object.entries(breakdown.by_type)) {
+    console.log(formatSliceLine(`type=${pt}`, slice));
+  }
+  for (const [eng, typesMap] of Object.entries(breakdown.by_engine_type)) {
+    console.log(formatSliceLine(`engine=${eng}`, breakdown.by_engine[eng]));
+    for (const [pt, slice] of Object.entries(typesMap)) {
+      console.log(formatSliceLine(`engine=${eng} type=${pt}`, slice));
+    }
+  }
 
   const silentJudges = opts.judges.filter((j) => judgeStats[j].valid === 0);
   if (silentJudges.length > 0) {
@@ -642,7 +704,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error('[judge] ERROR:', err);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main().catch((err) => {
+    console.error('[judge] ERROR:', err);
+    process.exit(1);
+  });
+}

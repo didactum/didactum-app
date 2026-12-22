@@ -1654,7 +1654,8 @@ pub fn compile_quiz_html(
 ) -> String {
     let items: Vec<quiz::QuizQuestion> = questions.iter().map(canon_question).collect();
     let esc_title = escape_html(title);
-    let esc_summary = escape_html(summary);
+    let rich_title = format_inline_rich_escaped(&esc_title);
+    let rich_summary = format_inline_rich_escaped(&escape_html(summary));
     let text = kit_page_text(locale);
     let level = match difficulty {
         Difficulty::Introductory => text.levels[0],
@@ -1666,10 +1667,10 @@ pub fn compile_quiz_html(
     let subline = if summary.trim().is_empty() {
         esc_level
     } else {
-        format!("{esc_level} · {esc_summary}")
+        format!("{esc_level} · {rich_summary}")
     };
     let body = format!(
-        "<header class=\"dk-hero\">\n<h1>{esc_title}</h1>\n<p>{subline}</p>\n</header>\n<didactum-quiz data-title=\"{esc_title}\" data-difficulty=\"{esc_diff}\">\n{}\n</didactum-quiz>",
+        "<header class=\"dk-hero\">\n<h1>{rich_title}</h1>\n<p>{subline}</p>\n</header>\n<didactum-quiz data-title=\"{esc_title}\" data-difficulty=\"{esc_diff}\">\n{}\n</didactum-quiz>",
         quiz::quiz_json_script(&items)
     );
     kit_page(title, &body, locale)
@@ -1686,11 +1687,12 @@ pub fn compile_flashcards_html(title: &str, cards: &[FlashcardInput], locale: Lo
         })
         .collect();
     let esc_title = escape_html(title);
+    let rich_title = format_inline_rich_escaped(&esc_title);
     let text = kit_page_text(locale);
     let count = text.cards.replace("{n}", &cards.len().to_string());
     let (flip, keys) = (text.flip, text.keys);
     let body = format!(
-        "<header class=\"dk-hero\">\n<h1>{esc_title}</h1>\n<p>{count} · {flip}</p>\n</header>\n<didactum-flashcards data-title=\"{esc_title}\">\n{}\n</didactum-flashcards>\n<p class=\"dk-tip\">{keys}</p>",
+        "<header class=\"dk-hero\">\n<h1>{rich_title}</h1>\n<p>{count} · {flip}</p>\n</header>\n<didactum-flashcards data-title=\"{esc_title}\">\n{}\n</didactum-flashcards>\n<p class=\"dk-tip\">{keys}</p>",
         quiz::json_script(&items)
     );
     kit_page(title, &body, locale)
@@ -1733,7 +1735,7 @@ fn notes_html(notes: &str) -> String {
         .split("\n\n")
         .map(str::trim)
         .filter(|p| !p.is_empty())
-        .map(|p| format!("<p>{}</p>", escape_html(p)))
+        .map(|p| format!("<p>{}</p>", format_inline_rich_escaped(&escape_html(p))))
         .collect()
 }
 
@@ -1754,15 +1756,19 @@ pub fn compile_slideshow_html(title: &str, theme: Option<&str>, slides: &[SlideI
             .map(|l| format!(" data-layout=\"{l}\""))
             .unwrap_or_default();
         let esc_title = escape_html(&slide.title);
+        let rich_title = format_inline_rich_escaped(&esc_title);
         deck.push_str(&format!(
             "<didactum-slide data-slide-id=\"{}\" data-title=\"{esc_title}\"{layout}>\n<header>",
             escape_html(&slide.id)
         ));
         if let Some(eyebrow) = slide.eyebrow.as_deref().filter(|e| !e.trim().is_empty()) {
-            deck.push_str(&format!("<p class=\"dk-eyebrow\">{}</p>", escape_html(eyebrow.trim())));
+            deck.push_str(&format!(
+                "<p class=\"dk-eyebrow\">{}</p>",
+                format_inline_rich_escaped(&escape_html(eyebrow.trim()))
+            ));
         }
         let heading = if index == 0 || slide.layout.as_deref() == Some("hero") { "h1" } else { "h2" };
-        deck.push_str(&format!("<{heading}>{esc_title}</{heading}></header>\n"));
+        deck.push_str(&format!("<{heading}>{rich_title}</{heading}></header>\n"));
 
         let body = slide.body_html.as_deref().map(|b| sanitize_fragment(b).html).unwrap_or_default();
         if !body.trim().is_empty() || !slide.builds.is_empty() {
@@ -1775,7 +1781,11 @@ pub fn compile_slideshow_html(title: &str, theme: Option<&str>, slides: &[SlideI
             }
             for (n, cue) in slide.builds.iter().enumerate() {
                 let tag = if side_by_side { "p" } else { "li" };
-                deck.push_str(&format!("<{tag} data-build=\"{}\">{}</{tag}>", n + 1, escape_html(cue)));
+                deck.push_str(&format!(
+                    "<{tag} data-build=\"{}\">{}</{tag}>",
+                    n + 1,
+                    format_inline_rich_escaped(&escape_html(cue))
+                ));
             }
             if !slide.builds.is_empty() && !side_by_side {
                 deck.push_str("</ul>");
@@ -4101,6 +4111,45 @@ mod tests {
             DEFAULT_LOCALE,
         );
 
+        let deck = compile_slideshow_html(
+            "Testing $H_0$",
+            Some("parchment"),
+            &[SlideInput {
+                id: "s1".into(),
+                title: "Why $\\alpha = 0.05$?".into(),
+                layout: Some("hero".into()),
+                eyebrow: Some("Unit **$1$**".into()),
+                body_html: None,
+                visual_svg: None,
+                builds: vec!["Compare **$p \\le \\alpha$** against $\\bar{x}$ <script>x()</script>.".into()],
+                notes: Some("Recall $H_0: \\mu = \\mu_0$ in **every** test.".into()),
+                quiz: None,
+            }],
+            DEFAULT_LOCALE,
+        );
+        let quiz_html = compile_quiz_html(
+            "Check $H_0$",
+            "Practice **$p$-values**",
+            Difficulty::Introductory,
+            &[QuizQuestionInput {
+                prompt: "What is $\\frac{3}{4}$?".into(),
+                choices: vec!["$0.75$".into(), "$0.5$".into()],
+                correct_index: 0,
+                explanation: "Divide $3$ by $4$.".into(),
+                concept: None,
+            }],
+            DEFAULT_LOCALE,
+        );
+        let cards_html = compile_flashcards_html(
+            "Keep $\\mu$ and $\\sigma$",
+            &[FlashcardInput {
+                front: "Formula for $\\bar{x}$".into(),
+                back: "$\\frac{\\sum x}{n}$".into(),
+                hint: None,
+            }],
+            DEFAULT_LOCALE,
+        );
+
         assert!(notebook.contains("<span class=\"math\">\\left(\\frac{b}{2}\\right)^2</span>"));
         assert!(notebook.contains("<strong>half squared</strong>"));
         assert!(notebook.contains("$50"));
@@ -4112,5 +4161,12 @@ mod tests {
         assert!(sheet.contains("$10"));
         assert!(sheet.contains("<span class=\"math\">\\bar{x}</span>"));
         assert!(!sheet.contains("<script>bad()</script>"));
+        assert!(deck.contains("<h1>Why <span class=\"math\">\\alpha = 0.05</span>?</h1>"));
+        assert!(deck.contains("<strong><span class=\"math\">p \\le \\alpha</span></strong>"));
+        assert!(deck.contains("<span class=\"math\">H_0: \\mu = \\mu_0</span>"));
+        assert!(!deck.contains("<script>x()</script>"));
+        assert!(quiz_html.contains("<h1>Check <span class=\"math\">H_0</span></h1>"));
+        assert!(quiz_html.contains("<strong><span class=\"math\">p</span>-values</strong>"));
+        assert!(cards_html.contains("<h1>Keep <span class=\"math\">\\mu</span> and <span class=\"math\">\\sigma</span></h1>"));
     }
 }
