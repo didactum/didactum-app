@@ -83,7 +83,13 @@ stable_gate() {
 
 publish() {
   local dist="$1" key="$2" file channel version sha tag="" rolling assets
-  file="$(ls "$dist"/{nightly,beta,stable}.json 2>/dev/null)" && [[ "$(wc -l <<<"$file")" -eq 1 ]] || die "need exactly one channel manifest in $dist"
+  file=""
+  for channel in nightly beta stable; do
+    [[ -f "$dist/$channel.json" ]] || continue
+    [[ -z "$file" ]] || die "more than one channel manifest in $dist"
+    file="$dist/$channel.json"
+  done
+  [[ -n "$file" ]] || die "no channel manifest in $dist"
   channel="$(basename "$file" .json)"
   sha="$(cat "$dist/commit")"
   [[ ! -f "$dist/tag" ]] || tag="$(cat "$dist/tag")"
