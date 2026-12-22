@@ -22,6 +22,7 @@ const STUDY_SESSIONS_SQL: &str = include_str!("../migrations/012_study_sessions.
 const FLASHCARDS_EXPLAINER_DUE_INDEX_SQL: &str =
     include_str!("../migrations/013_flashcards_explainer_due.sql");
 const OPEN_KINDS_SQL: &str = include_str!("../migrations/014_open_kinds.sql");
+const TRAIL_SQL: &str = include_str!("../migrations/015_trail.sql");
 
 /// Thread-safe handle to Didactum's local SQLite + FTS5 knowledge database.
 ///
@@ -197,6 +198,7 @@ fn apply_migrations(conn: &Connection) -> Result<(), DbError> {
         STUDY_SESSIONS_SQL,
         FLASHCARDS_EXPLAINER_DUE_INDEX_SQL,
         OPEN_KINDS_SQL,
+        TRAIL_SQL,
     ];
     for (version, sql) in (1_i64..).zip(steps) {
         if user_version(conn)? >= version {
@@ -212,6 +214,9 @@ fn apply_migrations(conn: &Connection) -> Result<(), DbError> {
             if version == 14 {
                 crate::trail::open_explainer_kinds(&tx)?;
                 crate::trail::relabel_legacy_kinds(&tx)?;
+            }
+            if version == 15 {
+                crate::trail::backfill(&tx)?;
             }
             tx.pragma_update(None, "user_version", version)?;
         }
