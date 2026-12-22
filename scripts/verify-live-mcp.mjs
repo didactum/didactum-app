@@ -470,10 +470,11 @@ async function main() {
         id: 'verify-mcp-sheet',
         form: 'board',
         source: [
-          'scene "Optics Check"',
-          'put s1 "Incident Ray"',
-          'put s2 "Normal Line"',
-          `mark s2 lie why:"${secretWhy}"`,
+          'scene "Proof Check"',
+          'write s1 "$a = b$"',
+          'write s2 "$a^2 = ab$" below s1',
+          'write s3 "$a + b = b$" below s2',
+          `mark s3 lie why:"${secretWhy}"`,
         ].join('\n'),
         wait_for_learner: false,
       });
@@ -504,9 +505,9 @@ async function main() {
 
       if (!opts.attach) {
         const recorded = await client.callTool('record', {
-          kind: 'mastery',
-          concept: 'snell-law-verify',
-          mastery: 0.75,
+          kind: 'profile',
+          learner_name: 'Verify Learner',
+          level: 'undergrad',
         });
         assert.equal(recorded.isError, false, recorded.text);
       }
