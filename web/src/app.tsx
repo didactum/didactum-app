@@ -1429,6 +1429,9 @@ function Studio(props: StudioProps) {
     if (chat.activeId) void Promise.resolve(call('trail_visit', { conversationId: chat.activeId, explainerId: id })).catch(() => {});
   };
 
+  const trailCurrentId = onStage?.id ?? null;
+  const trailVisible = mode === 'studio' && trail.items.some((item) => item.explainerId !== trailCurrentId);
+
   shortcutRef.current = (shortcut) => {
     if (shortcut === 'search') setSearching((open) => !open);
     else if (shortcut === 'newChat') newChat();
@@ -1693,21 +1696,24 @@ function Studio(props: StudioProps) {
               }}
             />
             <div class="stage-col">
-              {mode === 'studio' && (
-                <TrailBar
-                  items={trail.items}
-                  currentId={onStage?.id ?? null}
-                  rtl={rtl}
-                  onOpen={openFromTrail}
+              <div class={trailVisible ? 'stage-bar' : 'stage-bar-absent'}>
+                {trailVisible && (
+                  <TrailBar
+                    items={trail.items}
+                    currentId={trailCurrentId}
+                    rtl={rtl}
+                    onOpen={openFromTrail}
+                  />
+                )}
+                <PaneLine
+                  inline={trailVisible}
+                  arrivals={paneArrivals}
+                  openId={target ? (explainer?.id ?? target.idOrSlug) : null}
+                  said={paneSaid}
+                  onOpen={openArrival}
+                  onDismiss={(a) => setPaneArrivals((prev) => prev.filter((item) => item.id !== a.id))}
                 />
-              )}
-              <PaneLine
-                arrivals={paneArrivals}
-                openId={target ? (explainer?.id ?? target.idOrSlug) : null}
-                said={paneSaid}
-                onOpen={openArrival}
-                onDismiss={(a) => setPaneArrivals((prev) => prev.filter((item) => item.id !== a.id))}
-              />
+              </div>
               {mode === 'review' ? (
               <ReviewDeck
                 key={sideScope ? 'side' : 'main'}

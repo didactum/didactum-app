@@ -205,6 +205,7 @@ describe('App handover', () => {
   let explainersDb: Map<string, ExplainerDetail>;
   let conversationsDb: Conversation[];
   let messagesDb: Map<string, ChatMessage[]>;
+  let trailDb: Map<string, unknown[]>;
   let kioskState: KioskStatus;
 
   const settle = () =>
@@ -270,6 +271,7 @@ describe('App handover', () => {
         ],
       ],
     ]);
+    trailDb = new Map();
     kioskState = {
       active: false,
       hasPassword: true,
@@ -323,6 +325,8 @@ describe('App handover', () => {
           return [...explainersDb.values()];
         case 'list_conversations':
           return [...conversationsDb];
+        case 'list_conversation_trail':
+          return [...(trailDb.get(String(args.conversationId)) ?? [])];
         case 'list_messages':
           return [...(messagesDb.get(String(args.conversationId)) ?? [])];
         case 'get_explainer': {
@@ -420,6 +424,7 @@ describe('App handover', () => {
     );
     const paneLine = root.querySelector('.pane-line');
     expect(paneLine).not.toBeNull();
+    expect(root.querySelector('.pane-line-wrap')?.classList.contains('inline')).toBe(false);
     expect(paneLine!.textContent).toContain('Ready: Gravity & Orbits');
     const status = root.querySelector('.pane-line-wrap [role="status"]');
     expect(status?.textContent).toBe('Ready: Gravity & Orbits');
@@ -486,5 +491,76 @@ describe('App handover', () => {
     expect(root.querySelector<HTMLIFrameElement>('iframe')?.src).toBe(
       'http://127.0.0.1:4123/s/tok-exp-1-v2/v/2/',
     );
+  });
+
+  it('places the arrival announcement inline in the trail bar row when the trail bar is visible', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    trailDb.set('conv-1', [
+      {
+        id: 't1',
+        conversationId: 'conv-1',
+        seq: 1,
+        explainerId: 'exp-2',
+        slug: 'photosynthesis',
+        title: 'Photosynthesis',
+        kind: 'lesson',
+        version: 1,
+        currentVersion: 1,
+        origin: 'made',
+        messageId: 'm1',
+        deleted: false,
+        createdAt: nowSec,
+      },
+      {
+        id: 't2',
+        conversationId: 'conv-1',
+        seq: 2,
+        explainerId: 'exp-1',
+        slug: 'gravity',
+        title: 'Gravity & Orbits',
+        kind: 'quiz',
+        version: 1,
+        currentVersion: 1,
+        origin: 'made',
+        messageId: 'm1',
+        deleted: false,
+        createdAt: nowSec + 1,
+      },
+    ]);
+
+    await act(() => void render(<App />, root));
+    await settle();
+
+    const chatBtn = [...root.querySelectorAll<HTMLButtonElement>('.rail-section.chats button')].find((b) =>
+      b.textContent?.includes('Physics Study'),
+    )!;
+    await act(() => void chatBtn.click());
+    await settle();
+
+    await emitLibraryChanged({
+      explainerId: 'exp-2',
+      slug: 'photosynthesis',
+      version: 1,
+      fresh: true,
+      title: 'Photosynthesis',
+    });
+    const frame = root.querySelector<HTMLIFrameElement>('iframe')!;
+    await act(() => {
+      frame.focus();
+      window.dispatchEvent(new Event('blur'));
+    });
+
+    await emitLibraryChanged({
+      explainerId: 'exp-1',
+      slug: 'gravity',
+      version: 1,
+      fresh: true,
+      title: 'Gravity & Orbits',
+    });
+
+    const stageBar = root.querySelector('.stage-bar');
+    expect(stageBar).not.toBeNull();
+    expect(stageBar!.querySelector('.trail-bar')).not.toBeNull();
+    expect(stageBar!.querySelector('.pane-line-wrap.inline .pane-line')).not.toBeNull();
   });
 });

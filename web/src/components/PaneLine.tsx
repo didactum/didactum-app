@@ -7,6 +7,7 @@ export function PaneLine(props: {
   arrivals: Arrival[];
   openId: string | null;
   said: string;
+  inline?: boolean;
   onOpen: (a: Arrival) => void;
   onDismiss: (a: Arrival) => void;
 }) {
@@ -22,8 +23,14 @@ export function PaneLine(props: {
     return t(a.id === props.openId ? 'live.newVersion' : 'live.ready', { title });
   };
 
+  const wrapClass = props.inline
+    ? first
+      ? 'pane-line-wrap inline'
+      : 'pane-line-wrap inline empty'
+    : 'pane-line-wrap';
+
   return (
-    <div class="pane-line-wrap">
+    <div class={wrapClass}>
       <span class="pane-line-sr" role="status" aria-live="polite">
         {props.said}
       </span>
