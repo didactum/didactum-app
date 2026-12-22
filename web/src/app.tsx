@@ -13,6 +13,7 @@ import { LibraryView } from './components/LibraryView';
 import { LivingSheet } from './components/LivingSheet';
 import { type LibraryFilter, NavRail } from './components/NavRail';
 import { OmlxSetupModal } from './components/OmlxSetupModal';
+import { PaneLine } from './components/PaneLine';
 import { SyllabusModal } from './components/SyllabusModal';
 import { DECK_STARTER_SLUG, FLAGSHIP_STARTER_SLUG, GAME_STARTER_SLUG, LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from './lib/starters';
 import { ProfileSwitcher } from './components/ProfileSwitcher';
@@ -219,6 +220,7 @@ function Studio(props: StudioProps) {
   fromGraphRef.current = fromGraph;
   const graphMemory = useRef<GraphMemory | null>(null);
   const [paneArrivals, setPaneArrivals] = useState<Arrival[]>([]);
+  const [paneSaid, setPaneSaid] = useState('');
   const [target, setTarget] = useState<StageTarget | null>(null);
   const [explainer, setExplainer] = useState<ExplainerDetail | null>(null);
   /** A learner's file on the Stage; never beside a lesson. */
@@ -441,10 +443,11 @@ function Studio(props: StudioProps) {
         active instanceof HTMLElement &&
         Boolean(active.closest('.stage-col')) &&
         active.matches('input, textarea, [contenteditable]:not([contenteditable="false"])');
+      const openId = currentTarget ? (loaded?.id ?? currentTarget.idOrSlug) : null;
       const decision = decideHandover(
         {
           view,
-          openId: currentTarget ? (loaded?.id ?? currentTarget.idOrSlug) : null,
+          openId,
           openSlug: currentTarget ? (loaded?.slug ?? currentTarget.idOrSlug) : null,
           inUse: stageUsedRef.current,
           casting: castRunningRef.current,
@@ -453,6 +456,7 @@ function Studio(props: StudioProps) {
         },
         a,
       );
+      const title = a.title || a.slug || a.id;
       if (decision === 'follow') {
         if (modeRef.current === 'graph') {
           setFromGraph(true);
@@ -461,8 +465,10 @@ function Studio(props: StudioProps) {
         if (a.fromTurn) {
           followedInTurnRef.current = a.id;
         }
+        setPaneSaid(t('live.opened', { title }));
         return;
       }
+      setPaneSaid(t(a.id === openId ? 'live.newVersion' : 'live.ready', { title }));
       setPaneArrivals((prev) => [a, ...prev.filter((item) => item.id !== a.id)].slice(0, 6));
     },
     [openExplainer],
@@ -1476,8 +1482,6 @@ function Studio(props: StudioProps) {
   showLivingSheetRef.current = showLivingSheet;
   viewingCastStageRef.current = viewingCastStage;
   draftViewRef.current = Boolean(crafting && !craftingDismissed);
-  void paneArrivals;
-  void openArrival;
 
   useEffect(() => {
     if (viewingCastStage && unreadCoachNotes > 0) {
@@ -1668,7 +1672,15 @@ function Studio(props: StudioProps) {
                 setChatWidth(clampChat(rtl ? rect.right - e.clientX : e.clientX - rect.left));
               }}
             />
-            {mode === 'review' ? (
+            <div class="stage-col">
+              <PaneLine
+                arrivals={paneArrivals}
+                openId={target ? (explainer?.id ?? target.idOrSlug) : null}
+                said={paneSaid}
+                onOpen={openArrival}
+                onDismiss={(a) => setPaneArrivals((prev) => prev.filter((item) => item.id !== a.id))}
+              />
+              {mode === 'review' ? (
               <ReviewDeck
                 key={sideScope ? 'side' : 'main'}
                 {...(reviewing ?? {})}
@@ -1848,7 +1860,8 @@ function Studio(props: StudioProps) {
                 onConversationsChanged={() => void chat.refreshConversations()}
                 tutorName={tutorName}
               />
-            )}
+              )}
+            </div>
           </div>
       </main>
 
