@@ -2279,14 +2279,20 @@ async fn dispatch_control_sock_rpc(
                     .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
                 }
                 RecordKind::Organize => {
+                    let mut params = serde_json::Map::new();
+                    if let Some(id) = args.id {
+                        params.insert("explainerId".to_string(), json!(id));
+                    }
+                    if let Some(subject) = args.subject {
+                        params.insert("subject".to_string(), json!(subject));
+                    }
+                    if let Some(topic) = args.topic {
+                        params.insert("topic".to_string(), json!(topic));
+                    }
                     commands::dispatch_command(
                         &ctx.state,
                         "organize_explainer",
-                        json!({
-                            "id": args.id,
-                            "subject": args.subject,
-                            "topic": args.topic,
-                        }),
+                        Value::Object(params),
                     )
                     .await
                     .map_err(|e| e.to_string())

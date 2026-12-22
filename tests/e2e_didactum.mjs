@@ -37,6 +37,8 @@ function findHeadlessBinary() {
 
 function startMockOmlx(expectedKey) {
   let turn = 0;
+  let lessonId = null;
+  let filedAt = 0;
   const seenRequests = [];
 
   const lessonHtml = `<!doctype html>
@@ -156,16 +158,73 @@ function startMockOmlx(expectedKey) {
           res.write('data: [DONE]\n\n');
           res.end();
         } else {
-          // Assert compact tool results — full lesson HTML must NOT be echoed back in tool role messages
-          const toolMsgs = parsed.messages.filter((m) => m.role === 'tool');
-          assert.ok(toolMsgs.length >= 2, 'Expected compact tool results on turn 2');
-          for (const tm of toolMsgs) {
-            assert.ok(!String(tm.content).includes('<didactum-stepper>'), 'Tool results must be compact, not raw HTML');
+          if (!lessonId) {
+            const lessonTool = parsed.messages.find((m) => m.role === 'tool' && m.tool_call_id === 'call_lesson_1');
+            if (lessonTool) {
+              try {
+                const parsedTool = JSON.parse(String(lessonTool.content));
+                if (parsedTool.explainerId) lessonId = parsedTool.explainerId;
+              } catch {}
+            }
           }
-          sendChunk({ content: 'I turned your notes into an interactive **de Broglie Matter Waves** lesson and a **2-card SM-2 deck**, organized under **Physics › Quantum Mechanics**.' });
-          sendChunk({}, 'stop');
-          res.write('data: [DONE]\n\n');
-          res.end();
+          const lastMsg = parsed.messages[parsed.messages.length - 1];
+          const lastUser = [...parsed.messages].reverse().find((m) => m.role === 'user');
+          const lastUserText = typeof lastUser?.content === 'string'
+            ? lastUser.content
+            : JSON.stringify(lastUser?.content ?? '');
+
+          if (lastMsg?.role === 'user' && lastUserText.includes('File this under Astronomy')) {
+            sendChunk({
+              tool_calls: [
+                {
+                  index: 0,
+                  id: 'call_org_sub_1',
+                  type: 'function',
+                  function: {
+                    name: 'organize_library',
+                    arguments: JSON.stringify({
+                      action: 'create_subject',
+                      subject: 'Astronomy',
+                      topic: 'Orbits',
+                    }),
+                  },
+                },
+                {
+                  index: 1,
+                  id: 'call_org_item_1',
+                  type: 'function',
+                  function: {
+                    name: 'organize_library',
+                    arguments: JSON.stringify({
+                      action: 'update_item',
+                      explainer_id: lessonId || 'de-broglie-matter-waves',
+                      subject: 'Astronomy',
+                      topic: 'Orbits',
+                    }),
+                  },
+                },
+              ],
+            }, 'tool_calls');
+            res.write('data: [DONE]\n\n');
+            res.end();
+            filedAt = Date.now();
+          } else if (lastUserText.includes('File this under Astronomy')) {
+            sendChunk({ content: 'Filed **de Broglie Matter Waves** under **Astronomy › Orbits**.' });
+            sendChunk({}, 'stop');
+            res.write('data: [DONE]\n\n');
+            res.end();
+          } else {
+            // Assert compact tool results — full lesson HTML must NOT be echoed back in tool role messages
+            const toolMsgs = parsed.messages.filter((m) => m.role === 'tool');
+            assert.ok(toolMsgs.length >= 2, 'Expected compact tool results on turn 2');
+            for (const tm of toolMsgs) {
+              assert.ok(!String(tm.content).includes('<didactum-stepper>'), 'Tool results must be compact, not raw HTML');
+            }
+            sendChunk({ content: 'I turned your notes into an interactive **de Broglie Matter Waves** lesson and a **2-card SM-2 deck**, organized under **Physics › Quantum Mechanics**.' });
+            sendChunk({}, 'stop');
+            res.write('data: [DONE]\n\n');
+            res.end();
+          }
         }
       });
       return;
@@ -180,6 +239,7 @@ function startMockOmlx(expectedKey) {
       resolve({
         url: `http://127.0.0.1:${addr.port}`,
         seenRequests,
+        get filedAt() { return filedAt; },
         close: () => new Promise((r) => server.close(r)),
       });
     });
@@ -733,6 +793,33 @@ async function main() {
         && document.querySelectorAll('[data-testid="studio-menu-trigger"]').length === 1
     `, sessionId));
     console.log('[e2e] Learner profiles: Leo starts empty, Learner 1 gets', chatsBefore, 'chats back');
+
+    // 10b. Filing a lesson under a new category updates the left rail within 1s without a page reload.
+    await cdp.eval(`(() => {
+      const ta = document.querySelector('textarea');
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(ta, 'File this under Astronomy');
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`, sessionId);
+    await waitFor('Send button enabled for filing turn', () => cdp.eval(`
+      Boolean(document.querySelector('button[type="submit"]:not([disabled])'))
+    `, sessionId));
+    await cdp.eval(`
+      document.querySelector('button[type="submit"]').click();
+    `, sessionId);
+    const navCount = await waitFor('Astronomy and Orbits visible in rail', () => cdp.eval(`(() => {
+      const railText = document.querySelector('.rail')?.textContent || '';
+      if (!railText.includes('Astronomy') || !railText.includes('Orbits')) return null;
+      return performance.getEntriesByType('navigation').length;
+    })()`, sessionId));
+    const filingElapsedMs = Date.now() - mockOmlx.filedAt;
+    assert.ok(mockOmlx.filedAt > 0 && filingElapsedMs < 1000, `Expected Astronomy & Orbits in rail <1000ms after filing, got ${filingElapsedMs}ms`);
+    assert.equal(navCount, 1, 'Expected zero page reloads when filing under a new category');
+    await waitFor('filing turn completion', () => cdp.eval(`
+      !document.querySelector('.msg-tutor[aria-busy="true"]') &&
+      document.body.textContent.includes('Astronomy')
+    `, sessionId), 15000);
+    console.log('[e2e] Filing under new category Astronomy > Orbits updated rail in', filingElapsedMs, 'ms without reload');
 
     // 11. Hard zero-defect assertions
     assert.deepEqual(externalRequests, [], `Forbidden external network requests: ${externalRequests.join(', ')}`);

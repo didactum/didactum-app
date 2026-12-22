@@ -291,6 +291,7 @@ function Studio(props: StudioProps) {
   }, []);
 
   const timer = useRef<ReturnType<typeof setTimeout>>();
+  const librarySeq = useRef(0);
   const pendingLibraryReload = useRef(false);
   /** When the app itself last took a click or key. Input inside the explainer frame never lands here. */
   const ownInput = useRef(-Infinity);
@@ -312,8 +313,10 @@ function Studio(props: StudioProps) {
   const libraryAsked = useRef(false);
   const loadLibrary = useCallback(() => {
     libraryAsked.current = true;
+    const seq = ++librarySeq.current;
     Promise.all([call<Subject[]>('list_subjects_tree'), call<StudyStats>('get_study_stats')]).then(
       ([tree, numbers]) => {
+        if (seq !== librarySeq.current) return;
         setSubjects(tree);
         setStats(numbers);
         setLibraryReady(true);

@@ -164,9 +164,12 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
     [patchTurns],
   );
 
+  const conversationsSeq = useRef(0);
   const refreshConversations = useCallback(async () => {
+    const seq = ++conversationsSeq.current;
     try {
-      setConversations(await call<Conversation[]>('list_conversations'));
+      const list = await call<Conversation[]>('list_conversations');
+      if (seq === conversationsSeq.current) setConversations(list);
     } catch (error) {
       notify(errorText(error), 'bad');
     }
@@ -179,7 +182,9 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
     if (id && !turnActive(turnsRef.current[id])) {
       tasks.push(
         call<ChatMessage[]>('list_messages', { conversationId: id }).then(
-          (list) => setMessages((all) => ({ ...all, [id]: list })),
+          (list) => {
+            if (!turnActive(turnsRef.current[id])) setMessages((all) => ({ ...all, [id]: list }));
+          },
           (error) => notify(errorText(error), 'bad'),
         ),
       );
