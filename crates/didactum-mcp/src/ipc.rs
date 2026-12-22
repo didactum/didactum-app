@@ -63,6 +63,8 @@ pub struct ControlRpcRequest {
     pub method: String,
     #[serde(default)]
     pub params: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<String>,
 }
 
 /// NDJSON response envelope returned over `control.sock`.
@@ -127,6 +129,7 @@ impl std::error::Error for IpcError {}
 pub struct ControlSockClient {
     socket_path: PathBuf,
     timeout: Duration,
+    reach: Option<String>,
 }
 
 impl ControlSockClient {
@@ -138,11 +141,17 @@ impl ControlSockClient {
         Self {
             socket_path,
             timeout: DEFAULT_RPC_TIMEOUT,
+            reach: None,
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    pub fn with_reach(mut self, reach: Option<String>) -> Self {
+        self.reach = reach;
         self
     }
 
@@ -162,6 +171,7 @@ impl ControlSockClient {
         let req = ControlRpcRequest {
             method: method.to_string(),
             params,
+            reach: self.reach.clone(),
         };
         let encoded = serde_json::to_string(&req)
             .map_err(|e| IpcError::Protocol(format!("serialize request: {e}")))?;

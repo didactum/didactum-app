@@ -13,6 +13,7 @@
 pub mod argstream;
 pub mod backend;
 pub mod cli;
+pub mod control_surface;
 pub mod eyes;
 #[cfg(feature = "http")]
 pub mod http;
@@ -21,7 +22,6 @@ pub mod pedagogy;
 pub mod peer_auth;
 pub mod playbooks;
 pub mod primitives;
-pub mod scopes;
 pub mod server;
 pub mod spoilers;
 pub mod tools;
@@ -49,11 +49,10 @@ pub use primitives::{
     get_prompt, list_prompts, render_sheet_preview_html, resource_templates, static_resources,
     SHEET_PREVIEW_URI,
 };
-pub use scopes::{Scope, ScopeSet};
+pub use control_surface::{control_tools, SeeArgs, SEE_DESC};
 pub use server::DidactumMcpServer;
 pub use spoilers::{strip_spoilers, stripped, SPOILER_KEYS};
 pub use tools::{
-    tools_for_scopes, ExpressArgs, ExpressEdit, FindArgs, FlashcardInput, LookArgs,
-    QuizQuestionInput, ReadArgs, ReadView, RecordArgs, RecordKind, APP_CONTROL_TOOL_NAMES,
-    KIOSK_ADMIN_TOOL_NAMES, T5_TOOL_NAMES,
+    tools, ExpressArgs, ExpressEdit, FindArgs, FlashcardInput, LookArgs, QuizQuestionInput,
+    ReadArgs, ReadView, RecordArgs, RecordKind, T5_TOOL_NAMES,
 };

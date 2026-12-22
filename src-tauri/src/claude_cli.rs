@@ -91,7 +91,7 @@ pub fn resolve_didactum_mcp_binary() -> Option<PathBuf> {
 }
 
 /// Writes an ephemeral per-turn MCP config JSON inside `work_dir` (`TempWorkDir`) pointing
-/// strictly to `didactum-mcp --stdio --scope tutor` (and `--socket <control.sock>` when present).
+/// strictly to `didactum-mcp --stdio --reach tutor` (and `--socket <control.sock>` when present).
 pub fn write_ephemeral_mcp_config(
     work_dir: &Path,
     mcp_bin: &Path,
@@ -99,7 +99,7 @@ pub fn write_ephemeral_mcp_config(
 ) -> Result<PathBuf, String> {
     let mut mcp_args = vec![
         "--stdio".to_string(),
-        "--scope".to_string(),
+        "--reach".to_string(),
         "tutor".to_string(),
     ];
     if let Some(sock) = control_sock {
@@ -1254,7 +1254,7 @@ echo escaped > {}
             .collect();
         assert_eq!(
             mcp_args,
-            vec!["--stdio", "--scope", "tutor", "--socket", sock.to_str().unwrap()]
+            vec!["--stdio", "--reach", "tutor", "--socket", sock.to_str().unwrap()]
         );
 
         // CLI args carry --mcp-config + --strict-mcp-config + --tools "" + --allowedTools + --permission-prompts none + --include-partial-messages.

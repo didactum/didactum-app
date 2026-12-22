@@ -36,20 +36,22 @@ async fn run() -> Result<(), String> {
     let backend: Arc<dyn SheetHostBackend> = match &config.backend {
         BackendMode::Standalone(Some(path)) => Arc::new(InMemoryBackend::with_persistence(path.clone())),
         BackendMode::Standalone(None) => Arc::new(InMemoryBackend::new()),
-        BackendMode::ControlSock(path) => {
-            Arc::new(ControlSockBackend::new(ControlSockClient::new(path.clone())))
-        }
+        BackendMode::ControlSock(path) => Arc::new(ControlSockBackend::new(
+            ControlSockClient::new(path.clone()).with_reach(config.reach.clone()),
+        )),
         BackendMode::Auto => {
             let sock = canonical_control_sock_path();
             if sock.exists() {
-                Arc::new(ControlSockBackend::new(ControlSockClient::new(sock)))
+                Arc::new(ControlSockBackend::new(
+                    ControlSockClient::new(sock).with_reach(config.reach.clone()),
+                ))
             } else {
                 Arc::new(InMemoryBackend::new())
             }
         }
     };
 
-    let server = DidactumMcpServer::new(backend, config.scopes);
+    let server = DidactumMcpServer::new(backend);
 
     match config.transport {
         Transport::Stdio => serve_stdio(server).await,

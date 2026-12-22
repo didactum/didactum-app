@@ -2273,7 +2273,7 @@ mod tests {
             clock_ms.store(base_ms + day * 86_400_000 + i * 1_000, Ordering::SeqCst);
             let clk = Arc::clone(&clock_ms);
             protocol::clock::with_source(move || clk.load(Ordering::SeqCst), || {
-                telemetry.record_inference("mlx-community/Inkling-2-Mini-4bit", false, &InferenceSample::default());
+                telemetry.record_inference_sync("mlx-community/Inkling-2-Mini-4bit", false, &InferenceSample::default());
             });
         }
         for i in 0..200_i64 {
