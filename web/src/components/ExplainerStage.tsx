@@ -564,10 +564,11 @@ export function ExplainerStage(props: ExplainerStageProps) {
   const [listening, setListening] = useState(false);
   const [deckPlaying, setDeckPlaying] = useState(false);
   const [deckHasNotes, setDeckHasNotes] = useState(false);
+  const [deckSlideCount, setDeckSlideCount] = useState(0);
   const [hasSpeechVoice, setHasSpeechVoice] = useState(() => {
-    if (typeof window === 'undefined' || !window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') {
-      return false;
-    }
+    if (typeof window === 'undefined') return false;
+    if ('__TAURI_INTERNALS__' in window) return true;
+    if (!window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') return false;
     return window.speechSynthesis.getVoices().length > 0;
   });
   const [teachBackOpen, setTeachBackOpen] = useState(false);
@@ -784,6 +785,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
         live.current.deck = deckState;
         publishFocus();
         void call('cast_update_deck_state', { deckState, explainerId: explainer.id }).catch(() => {});
+        setDeckSlideCount(deckState?.slideCount ?? 0);
         if (deckState?.notes.trim()) setDeckHasNotes(true);
         if (deckPlayingRef.current) {
           if (!deckState) {
@@ -818,6 +820,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
     host.current = created;
     sentStageOpsRef.current = 0;
     setDeckHasNotes(false);
+    setDeckSlideCount(0);
     live.current = { deck: null, widgets: {}, readable: '' };
     window.addEventListener('message', created.handleWindowMessage);
     const unsubDeckCmd = subscribeEvents({
@@ -1013,17 +1016,21 @@ export function ExplainerStage(props: ExplainerStageProps) {
       } catch {
         // Ignore unavailable speech synthesis during teardown.
       }
+      if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+        void stopSpeech();
+      }
     }
   }, []);
   stopDeckPlaybackRef.current = stopDeckPlayback;
 
   useEffect(() => {
+    const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
     const synth = typeof window !== 'undefined' ? window.speechSynthesis : undefined;
     if (!synth || typeof SpeechSynthesisUtterance === 'undefined') {
-      setHasSpeechVoice(false);
+      setHasSpeechVoice(isTauri);
       return;
     }
-    const updateVoices = () => setHasSpeechVoice(synth.getVoices().length > 0);
+    const updateVoices = () => setHasSpeechVoice(isTauri || synth.getVoices().length > 0);
     updateVoices();
     synth.addEventListener?.('voiceschanged', updateVoices);
     return () => synth.removeEventListener?.('voiceschanged', updateVoices);
@@ -1058,18 +1065,30 @@ export function ExplainerStage(props: ExplainerStageProps) {
     }
     const synth = typeof window !== 'undefined' ? window.speechSynthesis : undefined;
     const Utterance = typeof SpeechSynthesisUtterance !== 'undefined' ? SpeechSynthesisUtterance : undefined;
-    if (!synth || !Utterance || synth.getVoices().length === 0) {
-      stopDeckPlayback();
+    if (synth && Utterance && synth.getVoices().length > 0) {
+      if (synth.speaking) synth.cancel();
+      const utterance = new Utterance(notes);
+      utterance.lang = locale;
+      utterance.onend = advanceOrStop;
+      utterance.onerror = () => {
+        if (myGen === deckSpeechGenRef.current) stopDeckPlayback();
+      };
+      synth.speak(utterance);
       return;
     }
-    if (synth.speaking) synth.cancel();
-    const utterance = new Utterance(notes);
-    utterance.lang = locale;
-    utterance.onend = advanceOrStop;
-    utterance.onerror = () => {
-      if (myGen === deckSpeechGenRef.current) stopDeckPlayback();
-    };
-    synth.speak(utterance);
+    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+      void speakText(notes, {
+        lang: locale,
+        onEnd: advanceOrStop,
+        onCancel: () => {
+          if (myGen === deckSpeechGenRef.current) stopDeckPlayback();
+        },
+      }).then((started) => {
+        if (!started && myGen === deckSpeechGenRef.current) stopDeckPlayback();
+      });
+      return;
+    }
+    stopDeckPlayback();
   };
 
   const toggleDeckPlay = () => {
@@ -1079,6 +1098,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
     }
     const deck = live.current.deck;
     if (!deck || !hasSpeechVoice) return;
+    if (listeningRef.current) stopNarration();
     deckPlayingRef.current = true;
     deckAdvancingRef.current = false;
     setDeckPlaying(true);
@@ -1197,6 +1217,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
       stopNarration();
       return;
     }
+    stopDeckPlayback();
     listeningRef.current = true;
     setListening(true);
     markUsed();
@@ -1317,25 +1338,22 @@ export function ExplainerStage(props: ExplainerStageProps) {
                   {linkLabel(jump)}
                 </button>
               )}
-              {detail.kind === 'slideshow' ? (
-                deckHasNotes && hasSpeechVoice && (
-                  <IconButton
-                    icon={deckPlaying ? 'pause' : 'play'}
-                    class="stage-deck-play"
-                    label={deckPlaying ? t('stage.deckPause') : t('stage.deckPlay')}
-                    pressed={deckPlaying}
-                    onClick={toggleDeckPlay}
-                  />
-                )
-              ) : (
+              {detail.kind === 'slideshow' && hasSpeechVoice && (deckHasNotes || deckSlideCount > 1) && (
                 <IconButton
-                  icon={listening ? 'stop' : 'volume'}
-                  class="stage-listen"
-                  label={listening ? t('stage.stopListen') : t('stage.listen')}
-                  pressed={listening}
-                  onClick={toggleListen}
+                  icon={deckPlaying ? 'pause' : 'play'}
+                  class="stage-deck-play"
+                  label={deckPlaying ? t('stage.deckPause') : t('stage.deckPlay')}
+                  pressed={deckPlaying}
+                  onClick={toggleDeckPlay}
                 />
               )}
+              <IconButton
+                icon={listening ? 'stop' : 'volume'}
+                class="stage-listen"
+                label={listening ? t('stage.stopListen') : t('stage.listen')}
+                pressed={listening}
+                onClick={toggleListen}
+              />
               <span class="share-anchor">
                 <IconButton icon="cast" label={t('stage.shareLive')} pressed={sharing} onClick={() => void shareLive()} />
                 {props.study && props.shareOpen && (
