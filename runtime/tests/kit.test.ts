@@ -1,11 +1,18 @@
+// @ts-expect-error no @types/node in runtime package; vitest runs on Node
 import { execFileSync } from 'node:child_process';
+// @ts-expect-error no @types/node in runtime package; vitest runs on Node
 import { readFileSync } from 'node:fs';
+// @ts-expect-error no @types/node in runtime package; vitest runs on Node
 import { createServer } from 'node:http';
+// @ts-expect-error no @types/node in runtime package; vitest runs on Node
 import { resolve } from 'node:path';
+// @ts-expect-error no @types/node in runtime package; vitest runs on Node
 import { gzipSync } from 'node:zlib';
+// @ts-expect-error no @types/jsdom in runtime package
 import { JSDOM, ResourceLoader, VirtualConsole } from 'jsdom';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { compileExpression } from '../src/expression.js';
+import { parseSafeSvg } from '../src/svgSafe.js';
 import { validateStoreKey } from '../src/utils.js';
 
 describe('study kit', () => {
@@ -97,9 +104,11 @@ describe('study kit', () => {
     expect(asked[0].context).toEqual({ missedConcepts: ['doubling'] });
 
     press(quiz, 'Try again');
+    expect(quiz.querySelectorAll('.is-correct, .is-wrong, .dk-summary > *')).toHaveLength(0);
     expect(quiz.querySelectorAll('button:disabled')).toHaveLength(0);
-    // Perfect score omits the Review missed button.
     press(quiz, '2');
+    expect(Object.values(stored)).toEqual([[[0], []]]);
+    // Perfect score omits the Review missed button.
     press(quiz, '4');
     expect(quiz.querySelector('.dk-summary .dk-ask')).toBeNull();
   });
@@ -879,6 +888,15 @@ describe('study kit', () => {
     });
   });
 
+  it('keeps only safe SVG from model-written markup', () => {
+    const svg = (body: string, ns = 'http://www.w3.org/2000/svg') => `<svg xmlns="${ns}">${body}</svg>`;
+    expect(parseSafeSvg(svg('<rect/>', 'http://www.w3.org/1999/xhtml'))).toBeNull();
+    const root = parseSafeSvg(
+      svg('<rect xmlns="http://www.w3.org/1999/xhtml"/><circle r="1" fill="image(https://x.test/y.png)" style="fill: -webkit-cross-fade(red, blue)"/>'),
+    )!;
+    expect([...root.children].map((c) => [c.localName, c.getAttributeNames()])).toEqual([['circle', ['r']]]);
+  });
+
   it('formats math as elements, never as markup', () => {
     const span = mount('<span></span>');
     span.textContent = '\\frac{-b \\pm \\sqrt{\\Delta}}{2a} \\le x_1^{2} <img src=x>';
@@ -900,6 +918,7 @@ describe('study kit', () => {
   describe('headless DOM execution under strict CSP', () => {
     // 24 KiB ceiling absorbs Node 22 vs Node 26 zlib variance (~220 B) while guarding real bundle growth.
     const CORE_GZIP_BUDGET_BYTES = 26_624;
+    // @ts-expect-error no @types/node in runtime package; vitest runs on Node
     const runtimeDir = resolve(__dirname, '..');
     const assetsDir = resolve(runtimeDir, '..', 'assets');
 

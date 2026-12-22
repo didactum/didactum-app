@@ -73,7 +73,7 @@ export const KIT_STRINGS = /*#__PURE__*/ (() => {
       const parts = rows[j].split('|');
       return [loc, Object.fromEntries(keys.map((k, i) => [k, parts[i]]))];
     }),
-  ) as Record<Locale, KitStrings>;
+  ) as unknown as Record<Locale, KitStrings>;
 })();
 
 /** The page's locale: its `<html lang>`, else the bootstrap's, else English. */
@@ -130,7 +130,7 @@ export const TEST_STRINGS = /*#__PURE__*/ (() => {
       const parts = rows[j].split('|');
       return [loc, Object.fromEntries(keys.map((k, i) => [k, parts[i]]))];
     }),
-  ) as Record<Locale, TestStrings>;
+  ) as unknown as Record<Locale, TestStrings>;
 })();
 
 /** A `<didactum-test>` string in the page's language (tree-shaken out of core `kit.js`). */
