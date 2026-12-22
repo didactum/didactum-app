@@ -2063,8 +2063,8 @@ mod silent_updates {
 async fn tutor_host_organize_library_full_lifecycle_emits_events_and_cleans_blobs() {
     use didactum_desktop_lib::tutor_host::AppTutorHost;
     use protocol::{Difficulty, ExplainerKind};
-    use tutor::tools::{parse_organize_library_args, OrganizeLibraryResult};
-    use tutor::{CreateExplainerRequest, TutorHost};
+    use tutor::tools::{parse_organize_library_args, FlashcardInput, OrganizeLibraryResult};
+    use tutor::{CreateExplainerRequest, CreateFlashcardsRequest, TutorHost};
 
     let dir = TestDir::new("org-lib-mgmt");
     let state = Arc::new(
@@ -2418,6 +2418,29 @@ async fn tutor_host_organize_library_full_lifecycle_emits_events_and_cleans_blob
     assert!(created_events[0].fresh);
     assert_eq!(created_events[0].title.as_deref(), Some("Orbital Mechanics"));
     assert_eq!(created_events[0].kind.as_deref(), Some("lesson"));
+
+    // A new flashcard deck announces fresh == true with kind == "flashcards".
+    host.create_flashcards(CreateFlashcardsRequest {
+        explainer_id: None,
+        title: Some("Orbital Terms".to_string()),
+        slug: Some("orbital-terms".to_string()),
+        subject_name: None,
+        topic_name: None,
+        tags: vec![],
+        cards: vec![FlashcardInput {
+            front: "Perihelion".to_string(),
+            back: "Closest point in an orbit to the Sun".to_string(),
+            hint: None,
+        }],
+        deck_html: None,
+    })
+    .await
+    .expect("create flashcards deck");
+    let deck_events = drain_library_events(&mut events_rx);
+    assert_eq!(deck_events.len(), 1);
+    assert!(deck_events[0].fresh);
+    assert_eq!(deck_events[0].title.as_deref(), Some("Orbital Terms"));
+    assert_eq!(deck_events[0].kind.as_deref(), Some("flashcards"));
 
     state.shutdown().await;
 }
