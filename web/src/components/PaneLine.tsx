@@ -19,16 +19,17 @@ export interface PaneWork {
 
 /** Single mapping from incoming artifact kind to progress copy and item counter. */
 const WORK_KINDS: Record<string, { label: () => string; itemsKey?: WorkItemsKey }> = {
-  lesson: { label: () => t('chat.tool.create_explainer') },
-  explainer: { label: () => t('chat.tool.create_explainer') },
-  cheatsheet: { label: () => t('chat.tool.create_explainer') },
-  notebook: { label: () => t('chat.tool.create_explainer') },
-  lab: { label: () => t('chat.tool.create_explainer') },
-  board: { label: () => t('chat.tool.create_explainer') },
-  slideshow: { label: () => t('chat.tool.create_slideshow'), itemsKey: 'slides' },
-  quiz: { label: () => t('chat.tool.create_quiz'), itemsKey: 'questions' },
-  flashcards: { label: () => t('chat.tool.create_flashcards'), itemsKey: 'cards' },
-  patch: { label: () => t('chat.tool.patch_explainer') },
+  lesson: { label: () => t('chat.tool.make.lesson') },
+  explainer: { label: () => t('chat.tool.make.explainer') },
+  cheatsheet: { label: () => t('chat.tool.make.cheatsheet') },
+  notebook: { label: () => t('chat.tool.make.notebook') },
+  lab: { label: () => t('chat.tool.make.explainer') },
+  board: { label: () => t('chat.tool.make.lesson') },
+  slideshow: { label: () => t('chat.tool.make.slideshow'), itemsKey: 'slides' },
+  quiz: { label: () => t('chat.tool.make.quiz'), itemsKey: 'questions' },
+  test: { label: () => t('chat.tool.make.test'), itemsKey: 'questions' },
+  flashcards: { label: () => t('chat.tool.make.flashcards'), itemsKey: 'cards' },
+  patch: { label: () => t('chat.tool.make.lesson') },
   plan: { label: () => t('chat.toolRunning') },
   working: { label: () => t('chat.toolRunning') },
 };
@@ -46,6 +47,12 @@ const TOOL_DEFAULT_KIND: Record<string, string> = {
   express: 'board',
   record: 'lesson',
 };
+
+const PREP_TOOLS = new Set(['load_skill', 'plan']);
+
+function isArtifactBuildTool(tool: string): boolean {
+  return tool !== 'plan' && tool !== 'working' && tool in TOOL_DEFAULT_KIND;
+}
 
 function normalizeWorkKind(kind?: string): string | null {
   if (!kind) return null;
@@ -89,23 +96,23 @@ export function deriveWork(input: { turn: LiveTurn | null; chatHidden: boolean; 
   for (let i = turn.tools.length - 1; i >= 0; i--) {
     const tool = turn.tools[i]!;
     if (!tool.running) continue;
-    const meta = resolveWorkMeta(tool.name);
+    const meta = resolveWorkMeta(tool.name, tool.kind);
     if (meta) {
       return { label: meta.label, items: 0, itemsKey: meta.itemsKey, since };
     }
   }
 
-  let lastSkillIndex = -1;
+  let lastPrepIndex = -1;
   for (let i = turn.tools.length - 1; i >= 0; i--) {
-    if (turn.tools[i]!.name === 'load_skill' && !turn.tools[i]!.running) {
-      lastSkillIndex = i;
+    if (PREP_TOOLS.has(turn.tools[i]!.name)) {
+      lastPrepIndex = i;
       break;
     }
   }
-  if (lastSkillIndex >= 0) {
+  if (lastPrepIndex >= 0) {
     const builtAfter = turn.tools
-      .slice(lastSkillIndex + 1)
-      .some((tool) => !tool.running && resolveWorkMeta(tool.name) !== null);
+      .slice(lastPrepIndex + 1)
+      .some((tool) => !tool.running && isArtifactBuildTool(tool.name));
     if (!builtAfter) {
       return { label: t('chat.toolRunning'), items: 0, since };
     }

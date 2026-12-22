@@ -140,6 +140,8 @@ pub struct ExplainerDetail {
 pub struct ExplainerVersion {
     pub version: i64,
     pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub created_at: i64,
 }
 
@@ -640,6 +642,8 @@ pub enum TutorStreamEvent {
         conversation_id: String,
         tool_id: String,
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
     },
     ToolFinished {
         conversation_id: String,

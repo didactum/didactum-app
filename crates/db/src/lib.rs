@@ -47,6 +47,7 @@ pub use syllabus::{
     SyllabusSummary, SyllabusTopic, MAX_SYLLABUS_TEXT_BYTES, STANDARD_SYLLABUS_NAME,
 };
 pub use telemetry::{DailyCounterRow, TelemetryRow, TELEMETRY_QUEUE_CAP};
+pub use trail::{Draft, WriteIntent, WriteVerdict};
 pub use sm2::{
     compute_sm2, DueScope, FlashcardSnapshot, NewFlashcard, PreExamSprintItem,
     RecordStudySessionInput, Sm2Step, EASE_FLOOR, MAX_INTERVAL_DAYS, SECONDS_PER_DAY,

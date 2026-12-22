@@ -64,7 +64,7 @@ fn the_registry_ships_builtin_skills_with_lookup_by_id() {
     assert!(find_skill("list").is_none() && find_skill("nope").is_none());
     let slideshow = find_skill("slideshow").unwrap();
     assert!(slideshow.instructions.contains("Eduardo De Bastiani"), "MIT attribution travels with the guide");
-    for needle in ["One dominant element per slide", "data-build", "data-slide-id", "patch_explainer", "create_slideshow"] {
+    for needle in ["One dominant element per slide", "data-build", "data-slide-id", "make", "update"] {
         assert!(slideshow.instructions.contains(needle), "slideshow guide misses {needle}");
     }
     let kit = find_skill("learning-game").unwrap();
@@ -358,6 +358,7 @@ impl TutorHost for DeckHost {
                 version: 1,
                 subject_name: req.subject_name.clone(),
                 topic_name: req.topic_name.clone(),
+                rerouted: None,
             };
             state.lock().unwrap().created.push(req);
             Ok(res)
@@ -373,6 +374,7 @@ impl TutorHost for DeckHost {
                 version: 2,
                 subject_name: None,
                 topic_name: None,
+                rerouted: None,
             };
             state.lock().unwrap().patched.push(req);
             Ok(res)
@@ -470,16 +472,27 @@ async fn a_slideshow_turn_auto_loads_the_skill_compiles_the_deck_and_patches_one
     let addr = listener.local_addr().unwrap();
     let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
     let sink = bodies.clone();
-    let new_slide = r#"<didactum-slide data-title="Burns, drawn" data-layout="diagram"><header><h2>Burns, drawn</h2></header><figure class="dk-visual"><svg viewBox="0 0 10 10"><circle r="3"/></svg></figure></didactum-slide>"#;
-
     let server = tokio::spawn(async move {
+        let mut deck_args = orbit_deck_args();
+        deck_args["kind"] = json!("slideshow");
         let turns = [
             (json!({ "tool_calls": [
                 call("c1", 0, "load_skill", json!({ "skill_id": "visual-explainer" })),
-                call("c2", 1, "create_slideshow", orbit_deck_args()),
+                call("c2", 1, "make", deck_args),
             ]}), "tool_calls"),
             (json!({ "tool_calls": [
-                call("c3", 0, "patch_explainer", json!({ "explainer_id": "exp_1", "version_note": "Redraw the burns", "slide_id": "two-burns", "slide_html": new_slide })),
+                call("c3", 0, "make", json!({
+                    "kind": "slideshow",
+                    "update": "exp_1",
+                    "title": "Hohmann Transfers",
+                    "version_note": "Redraw the burns",
+                    "slides": [{
+                        "id": "two-burns",
+                        "title": "Burns, drawn",
+                        "layout": "diagram",
+                        "visualSvg": "<svg viewBox=\"0 0 10 10\"><circle r=\"3\"/></svg>"
+                    }]
+                })),
             ]}), "tool_calls"),
             (json!({ "content": "Your Hohmann deck is ready: press G for the overview." }), "stop"),
         ];
@@ -502,6 +515,7 @@ async fn a_slideshow_turn_auto_loads_the_skill_compiles_the_deck_and_patches_one
                 user_text: "Build a slideshow on Hohmann transfers for my study group".into(),
                 attachments: Vec::new(),
                 active_explainer: None,
+                trail: Vec::new(),
                 cancel: CancelToken::new(),
             },
             &host,
@@ -518,7 +532,7 @@ async fn a_slideshow_turn_auto_loads_the_skill_compiles_the_deck_and_patches_one
         [
             ("Loaded skill \"kit\"", true),
             ("Created slideshow \"Hohmann Transfers\" (4 slides)", true),
-            ("Updated lesson \"Hohmann Transfers\" to v2", true),
+            ("Updated slideshow \"Hohmann Transfers\" to v2", true),
         ]
     );
     assert_eq!(output.updated_explainer_ids, ["exp_1"]);
@@ -532,7 +546,7 @@ async fn a_slideshow_turn_auto_loads_the_skill_compiles_the_deck_and_patches_one
     for body in bodies.iter() {
         assert_eq!(body["messages"][0], bodies[0]["messages"][0]);
         assert_eq!(body["tools"], bodies[0]["tools"]);
-        assert_eq!(body["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 10);
     }
     let tool_results: Vec<Value> = bodies[1]["messages"]
         .as_array()

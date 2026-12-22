@@ -259,7 +259,9 @@ export interface ExplainerStageProps {
   /** Origin key for `liveStageOps` (`rpc` vs `turn:<id>`). */
   liveStageSource?: string;
   /** Called when the learner commits on a bet/lie gate inside the Stage. */
-  onBetCommit?: () => void;
+  onBetCommit?: (context?: StageContext) => void;
+  /** Called when an artifact action completes a lesson arc step that may auto-continue. */
+  onArcStepDone?: (conversationId: string) => void;
   /** Optional non-destructive jump back to the live Living Sheet while live ops are active. */
   onReturnToLivingSheet?: () => void;
   /** Reports whether the learner has interacted with the currently loaded lesson. */
@@ -286,7 +288,7 @@ export function LiveStageView(props: {
   focus: boolean;
   onToggleFocus: () => void;
   onClose: () => void;
-  onBetCommit?: () => void;
+  onBetCommit?: (context?: StageContext) => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const stageElRef = useRef<(HTMLElement & { applyDelta: (d: Record<string, unknown>) => void; destroy?: () => void; haptics?: { setPulseSink?: (cb: (kind: string) => void) => void } }) | null>(null);
@@ -309,9 +311,9 @@ export function LiveStageView(props: {
       const mount = (mod as { mountStage?: (target: Element, opts?: Record<string, unknown>) => HTMLElement & { applyDelta: (d: Record<string, unknown>) => void; destroy?: () => void; haptics?: { setPulseSink?: (cb: (kind: string) => void) => void } } }).mountStage;
       const el = mount
         ? mount(containerRef.current, {
-            onContext: (ctx: { stage?: string }) => {
+            onContext: (ctx: StageContext) => {
               if (isBetCommitContext(ctx.stage)) {
-                onBetCommitRef.current?.();
+                onBetCommitRef.current?.(ctx);
               }
             },
           })
@@ -604,7 +606,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
     window.addEventListener('blur', onBlur);
     return () => window.removeEventListener('blur', onBlur);
   }, [markUsed]);
-  const live = useRef<{ deck: DeckState | null; widgets: StageContext; readable: string }>({
+  const live = useRef<{ deck: DeckState | null; widgets: StageContext; readable: string; missedConcepts?: string[] }>({
     deck: null,
     widgets: {},
     readable: '',
@@ -720,7 +722,16 @@ export function ExplainerStage(props: ExplainerStageProps) {
         // A page that reloads itself must boot with what it just saved.
         if (response?.store) explainer.store = response.store;
       },
-      runAction: (explainerId, name, payload) => call('explainer_action', { explainerId, name, payload }),
+      runAction: async (explainerId, name, payload) => {
+        const reply = await call<{
+          result?: unknown;
+          arc?: { conversationId?: string; continue?: boolean };
+        }>('explainer_action', { explainerId, name, payload });
+        if (reply?.arc?.continue && typeof reply.arc.conversationId === 'string' && reply.arc.conversationId) {
+          latest.current.onArcStepDone?.(reply.arc.conversationId);
+        }
+        return reply;
+      },
       onAction: (name, payload) => {
         markUsed();
         if (name === 'ask_tutor') {
@@ -743,9 +754,13 @@ export function ExplainerStage(props: ExplainerStageProps) {
       onShortcut: (shortcut) => latest.current.onShortcut(shortcut),
       onStageContext: (widgets) => {
         live.current.widgets = widgets;
+        if (widgets.missedConcepts?.length) live.current.missedConcepts = widgets.missedConcepts;
         publishFocus();
         if (isBetCommitContext(widgets.stage)) {
-          latest.current.onBetCommit?.();
+          latest.current.onBetCommit?.({
+            ...widgets,
+            missedConcepts: widgets.missedConcepts ?? live.current.missedConcepts,
+          });
         }
       },
       onStagePulse: (pulse) => {
@@ -803,7 +818,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
     sentStageOpsRef.current = 0;
     setDeckHasNotes(false);
     setDeckSlideCount(0);
-    live.current = { deck: null, widgets: {}, readable: '' };
+    live.current = { deck: null, widgets: {}, readable: '', missedConcepts: undefined };
     window.addEventListener('message', created.handleWindowMessage);
     const unsubDeckCmd = subscribeEvents({
       deckCommand: (cmd) => {

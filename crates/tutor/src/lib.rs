@@ -1,10 +1,12 @@
 #![recursion_limit = "256"]
 
 pub mod answer_guard;
+pub mod arc;
 pub mod client;
 pub mod docx;
 pub mod engine;
 pub mod error;
+pub mod make;
 pub mod media;
 pub mod pptx;
 pub mod prompt;
@@ -20,6 +22,8 @@ pub use answer_guard::{
     is_explicit_solution_request, AnswerGuardContext, AnswerSource, AnswerTarget,
     ExplainerKeyContext, GuardCheckResult,
 };
+pub use arc::{Arc, ArcStep};
+pub use make::{execute_make, execute_plan, ToolOutcome, TurnMade};
 pub use client::{
     canonicalize_json, canonicalize_schema_preserving_properties, http_status_of,
     to_canonical_json_string, AssistantToolCall, CancelToken, ChatCompletionMessage,
@@ -31,7 +35,7 @@ pub use engine::{
     clear_text_only_endpoints, extract_external_images, is_image_rejection_http_400,
     is_known_text_only_endpoint, mark_text_only_endpoint, run_external_turn,
     run_external_turn_multimodal, run_external_turn_with_callbacks, run_external_turn_with_system,
-    strip_protocol_artifacts, verify_stage_truth, ExplainerTagFilter, ExternalDelta,
+    strip_protocol_artifacts, verify_stage_truth, ExternalDelta,
     ExternalImage, ExternalTurnResult, EndpointRecovery, RecoveryCause, TurnOutput, TurnRequest,
     TutorEngine,
 };
@@ -72,6 +76,6 @@ pub use tools::{
     LinkConceptsRequest, LinkConceptsResult, LogMasteryRequest, LogMasteryResult,
     OrganizeLibraryRequest, OrganizeLibraryResult, PatchExplainerRequest, QuizQuestionInput,
     SanitizerTally, SaveLearnerProfileRequest, SaveStageSessionRequest, SlideInput, SlideshowBuild,
-    SyllabusOutline, SyllabusOutlineSubject, TurnFault, TutorHost, SLIDESHOW_TAG,
-    TOOL_CREATE_SLIDESHOW, TOOL_LOAD_SKILL,
+    SyllabusOutline, SyllabusOutlineSubject, TurnFault, TutorHost, WriteCheckVerdict, SLIDESHOW_TAG,
+    TOOL_LOAD_SKILL, TOOL_MAKE, TOOL_PLAN,
 };

@@ -88,12 +88,33 @@ pub fn refuses(any_click_grant: bool, cmd: &str, args: &Value) -> bool {
     any_click_grant && is_held(cmd, args)
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn canonical_or_literal(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
+    let normalized = normalize_lexical(path);
+    if let Ok(canon) = std::fs::canonicalize(&normalized) {
+        return canon;
+    }
     let mut missing = Vec::new();
-    let mut cur = path;
+    let mut cur = normalized.as_path();
     while let Some(name) = cur.file_name() {
         missing.push(name.to_os_string());
         match cur.parent() {
@@ -109,7 +130,7 @@ fn canonical_or_literal(path: &Path) -> PathBuf {
             _ => break,
         }
     }
-    path.to_path_buf()
+    normalized
 }
 
 pub fn same_dir(a: &Path, b: &Path) -> bool {
@@ -258,5 +279,51 @@ mod tests {
 
         // kiosk_enable is never held (S5).
         assert!(!refuses(true, "kiosk_enable", &json!({})));
+    }
+
+    #[test]
+    fn test_same_dir_resolves_symlinks_and_parent_segments() {
+        let base = std::env::temp_dir().join(format!(
+            "didactum-samedir-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let standin_real = base.join("standin-library");
+        let sibling = base.join("nested");
+        let other = base.join("throwaway-library");
+        std::fs::create_dir_all(&standin_real).expect("create standin library");
+        std::fs::create_dir_all(&sibling).expect("create nested dir");
+        std::fs::create_dir_all(&other).expect("create throwaway dir");
+
+        // `..` path resolving back to the stand-in real library.
+        let dotdot_path = sibling.join("..").join("standin-library");
+        assert!(
+            same_dir(&dotdot_path, &standin_real),
+            "parent-segment path must equal stand-in real library"
+        );
+        assert!(
+            !env_full_allowed(Some("full"), &dotdot_path, &standin_real),
+            "DIDACTUM_CONTROL=full must be ignored through a '..' path to the real library"
+        );
+
+        // Symlink pointing to the stand-in real library.
+        #[cfg(unix)]
+        {
+            let link_path = base.join("alias-library");
+            std::os::unix::fs::symlink(&standin_real, &link_path).expect("create symlink");
+            assert!(
+                same_dir(&link_path, &standin_real),
+                "symlink to real library must equal stand-in real library"
+            );
+            assert!(
+                !env_full_allowed(Some("full"), &link_path, &standin_real),
+                "DIDACTUM_CONTROL=full must be ignored through a symlink to the real library"
+            );
+        }
+
+        // A genuinely separate throwaway folder is distinct and allowed.
+        assert!(!same_dir(&other, &standin_real));
+        assert!(env_full_allowed(Some("full"), &other, &standin_real));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -119,11 +119,7 @@ export function slashMatches(draft: string): typeof SLASH_COMMANDS {
 }
 
 const TOOLS = new Set([
-  'create_explainer',
-  'patch_explainer',
-  'create_quiz',
-  'create_flashcards',
-  'create_slideshow',
+  'make',
   'create_subject',
   'inspect_attachment',
   'organize_library',
@@ -132,10 +128,33 @@ const TOOLS = new Set([
   'get_explainer',
   'log_mastery',
   'save_learner_profile',
+  'express',
+  'record',
 ]);
 
-export const runningLabel = (name: string): string =>
-  TOOLS.has(name) ? t(`chat.tool.${name}` as MessageKey) : t('chat.toolRunning');
+const MAKE_KINDS = new Set([
+  'lesson',
+  'explainer',
+  'slideshow',
+  'notebook',
+  'quiz',
+  'test',
+  'flashcards',
+  'cheatsheet',
+]);
+
+export const runningLabel = (
+  toolOrName: string | Pick<ToolActivity, 'name' | 'kind'>,
+  kind?: string,
+): string => {
+  const name = typeof toolOrName === 'string' ? toolOrName : toolOrName.name;
+  const resolvedKind = typeof toolOrName === 'string' ? kind : toolOrName.kind;
+  if (name === 'make') {
+    const k = resolvedKind && MAKE_KINDS.has(resolvedKind) ? resolvedKind : 'lesson';
+    return t(`chat.tool.make.${k}` as MessageKey);
+  }
+  return TOOLS.has(name) ? t(`chat.tool.${name}` as MessageKey) : t('chat.toolRunning');
+};
 
 function Thinking({ text, live }: { text: string; live: boolean }) {
   return (
@@ -177,7 +196,7 @@ function ToolPill({
       </button>
     );
   }
-  const label = tool.running ? runningLabel(tool.name) : tool.summary || t('chat.toolRunning');
+  const label = tool.running ? runningLabel(tool) : tool.summary || t('chat.toolRunning');
   const className = `tool-pill ${tool.running ? 'running' : 'ok'}`;
   const icon = <Icon name={tool.running ? 'tool' : 'check'} size={13} />;
   if (tool.explainerId && !tool.running) {
@@ -197,8 +216,8 @@ function ToolPill({
   );
 }
 
-/** Internal skill loading is never surfaced in chat, even while running. */
-const HIDDEN_TOOLS = new Set(['load_skill']);
+/** Internal skill loading and lesson planning are never surfaced in chat, even while running. */
+const HIDDEN_TOOLS = new Set(['load_skill', 'plan']);
 
 /** Lookups and bookkeeping the learner never asked to see: only their running state shows. */
 const PLUMBING = new Set(['search_library', 'get_explainer', 'log_mastery', 'save_learner_profile', 'inspect_attachment', 'create_subject']);

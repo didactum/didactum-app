@@ -106,4 +106,4 @@ revolve expr:"sqrt(x)" from:0 to:4 slices:18 color:#38bdf8
 @end
 </stage>
 
-Standalone `<stage>` boards tell a multi-beat story (`>= 3` beats with bets/reveals or audio); full multi-section lessons belong in `create_explainer` (`kit`). Stable IDs tween across `beat`s; vary forms across boards.
+Standalone `<stage>` boards tell a multi-beat story (`>= 3` beats with bets/reveals or audio); full multi-section lessons belong in `make` (`kit`). Stable IDs tween across `beat`s; vary forms across boards.

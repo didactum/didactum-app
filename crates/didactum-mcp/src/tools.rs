@@ -14,37 +14,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use stage::LookMode;
 
-/// Exact 5 core T5 tool names.
-pub const T5_TOOL_NAMES: &[&str] = &["express", "find", "look", "read", "record"];
+/// Core tutoring tool names (`express`, `find`, `look`, `read`, `record`, plus `plan` and `make`
+/// per Ruling 13). `tools()` also appends the typed control tools (`see`).
+pub const T5_TOOL_NAMES: &[&str] = &["express", "find", "look", "read", "record", "plan", "make"];
 
 // ---------------------------------------------------------------------------
 // Core T5 descriptions — tightened negative-constraint rubric from M0 eval
 // ---------------------------------------------------------------------------
 
 const EXPRESS_DESC: &str = "\
-Put one piece of expression on the learner's Living Sheet, or revise one already there. \
-Call it whenever seeing, hearing, feeling, or trying something teaches better than prose.\n\n\
-Choose `form` (or omit `form` to write multi-sensory `@form` blends in one sheet) by what the learner must perceive:\n\
-- how parts connect or happen in order (flow, sequence, states, classes) -> mermaid\n\
-- a shape, picture, labelled drawing, geometric argument or proof -> svg (or board)\n\
-- a derivation or formula, line by line -> math (LaTeX)\n\
+Draw on the learner's live board, or revise what is there. Use it for the explore step and whenever seeing, hearing or trying something beats prose; the board is saved as a `board` artifact.\n\n\
+Choose `form` (or omit it and blend `@form` blocks in one script) by what the learner must perceive:\n\
+- how parts connect or happen in order -> mermaid\n\
+- a shape, labelled drawing or geometric argument -> svg (or board)\n\
+- a derivation, line by line -> math (LaTeX)\n\
 - how a quantity changes or compares -> plot (Vega-Lite JSON)\n\
-- something interactive to try by hand: drag, type, bet, predict -> html (or board handles)\n\
-For these core forms and multi-sensory blends you already know, call `express` straight away; NEVER call `find` first.\n\
-- anything heard (audio/rhythm), felt (haptics/vibration), played (arcade game), rendered on GPU (live shader), \
-animated in composable motion (`kinetic`), stacked as 2.5D cross-sections (`stack`), \
-simulated in a domain runtime (Kubernetes cluster), or drawn in a field's notation (molecules, circuits, staff) -> \
-call `find` first; do NOT imitate it in `svg`, `mermaid`, or `html`.\n\n\
-Specify `id`, `edit`, `form`, and `source` (`edit` defaults to \"create\"; omit `form` for multi-sensory blends). \
-When `source` contains a `beat wait:` / `lie` / `play` gate and `wait_for_learner` is not false, waits for learner interaction atoms.";
+- something to try by hand: drag, type, bet, predict -> html (or board handles)\n\
+For these, call `express` straight away. For anything heard, felt, played, GPU-rendered, animated (`kinetic`), stacked in 2.5D (`stack`), simulated, or drawn in a field's notation, call `find` first; do not imitate it in svg, mermaid or html.\n\n\
+Pass `id`, `edit`, `form` and `source` (`edit` defaults to \"create\"). When `source` holds a `beat wait:`, `lie` or `play` gate and `wait_for_learner` is not false, the reply names the gate the learner must act on.";
 
 const FIND_DESC: &str = "\
-Find a specialized stage `@form` or craft playbook ONLY when the core forms (board, mermaid, svg, math, plot, html) do not fit: \
-composable 60 fps motion/phyllotaxis/reactive audio-visuals (`@kinetic`), 2.5D rotatable/explodable cross-sections & volumes of revolution (`@stack`), \
-audio/rhythm playback, haptics/vibration, playable arcade games, live GPU shaders, domain cluster simulators (e.g. Kubernetes), \
-field notations (molecules, circuits, musical staff), or teaching craft playbooks (slideshow, coach, kit, material). \
-Describe what the learner needs to perceive or do; returns the best form/playbook guide and working example in 1 round trip. \
-NEVER call `find` for flowcharts, drawings, proofs, formulas, plots, drag/bet widgets, or learner memory/notes.";
+Get the syntax card and a working example for a specialised board `@form` (kinetic motion, 2.5D `stack`, audio and rhythm, haptics, arcade games, GPU shaders, Kubernetes, molecules, circuits, staff notation) or a craft playbook (kit, slideshow, coach, material, packs, sound). Say what the learner needs to perceive or do. Not for core forms, and not for the learner's memory.";
 
 const LOOK_DESC: &str = "\
 Inspect what is currently on the learner's Living Sheet: active objects, rendered PNG filmstrip (default-on with labels, shapes, \
@@ -61,10 +51,7 @@ Flashcard backs, quiz answers, and misconception corrections are stripped uncond
 Do NOT call `read` to discover stage forms or create visuals.";
 
 const RECORD_DESC: &str = "\
-Record newly observed pedagogical evidence or study artifacts to learner memory using flat typed fields: \
-mastery/misconception updates, flashcards, quizzes, explainers, patches, links, organization, or learner profile updates. \
-Call ONLY when recording new evidence produced by the learner or saving explicit study material; \
-NEVER call `record` to read memory, search notes, or display stage pieces.";
+Save evidence you observed about the learner: a mastery update, a misconception with its correction, a link between two artifacts, where an artifact is filed, the learner profile, or a find-and-replace `patch` to one passage of a lesson. Artifacts are made with `make`; memory is read with `read`.";
 
 /// Builds the full `Vec<rmcp::model::Tool>` exposed by `didactum-mcp`:
 /// the 5 sheet/memory tools plus the typed control tools from [`crate::control_surface`].
@@ -78,7 +65,7 @@ pub fn tools() -> Vec<Tool> {
 }
 
 fn t5_tool_specs() -> Vec<Value> {
-    vec![
+    let mut specs = vec![
         json!({
             "name": "express",
             "description": EXPRESS_DESC,
@@ -217,18 +204,15 @@ fn t5_tool_specs() -> Vec<Value> {
                         "type": "string",
                         "enum": [
                             "mastery",
-                            "flashcards",
-                            "quiz",
-                            "explainer",
                             "patch",
                             "link",
                             "organize",
                             "profile"
                         ],
-                        "description": "Type of pedagogical evidence or study artifact to save."
+                        "description": "Type of pedagogical evidence to save. Artifacts are made with `make`."
                     },
                     "id": { "type": "string", "description": "Target explainer/item id (required for 'patch', 'link', 'organize'; optional for others)." },
-                    "title": { "type": "string", "description": "Title for a new explainer, quiz, or deck." },
+                    "title": { "type": "string", "description": "Optional updated title." },
                     "subject": { "type": "string", "description": "Subject name (e.g. 'Physics', 'Calculus')." },
                     "topic": { "type": "string", "description": "Topic or concept slug." },
                     "concept": { "type": "string", "description": "Concept being assessed (required for 'mastery')." },
@@ -236,37 +220,8 @@ fn t5_tool_specs() -> Vec<Value> {
                     "correction": { "type": "string", "description": "Private ground-truth correction stored for future probing (never leaked by `read`)." },
                     "mastery": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Estimated mastery score in 0.0..=1.0." },
                     "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Confidence in 0.0..=1.0." },
-                    "summary": { "type": "string", "description": "Concise summary for an explainer." },
-                    "content": { "type": "string", "description": "Body content for an explainer or study note." },
-                    "cards": {
-                        "type": "array",
-                        "description": "Flashcards to save (required for kind='flashcards').",
-                        "items": {
-                            "type": "object",
-                            "required": ["front", "back"],
-                            "additionalProperties": false,
-                            "properties": {
-                                "front": { "type": "string" },
-                                "back": { "type": "string" },
-                                "hint": { "type": "string" }
-                            }
-                        }
-                    },
-                    "questions": {
-                        "type": "array",
-                        "description": "Quiz questions to save (required for kind='quiz').",
-                        "items": {
-                            "type": "object",
-                            "required": ["prompt", "choices", "correct_index"],
-                            "additionalProperties": false,
-                            "properties": {
-                                "prompt": { "type": "string" },
-                                "choices": { "type": "array", "items": { "type": "string" }, "minItems": 2 },
-                                "correct_index": { "type": "integer", "minimum": 0 },
-                                "explanation": { "type": "string" }
-                            }
-                        }
-                    },
+                    "summary": { "type": "string", "description": "Optional summary note." },
+                    "content": { "type": "string", "description": "Optional note body." },
                     "target_id": { "type": "string", "description": "Destination explainer/concept id (required for kind='link')." },
                     "relation": { "type": "string", "description": "Link relationship such as 'prerequisite', 'related', or 'builds_on' (required for kind='link')." },
                     "patch_find": { "type": "string", "description": "Exact snippet to replace inside an existing explainer (required for kind='patch')." },
@@ -280,7 +235,15 @@ fn t5_tool_specs() -> Vec<Value> {
                 }
             }
         }),
-    ]
+    ];
+    for (name, description, input_schema) in crate::pedagogy::artifact_tools() {
+        specs.push(json!({
+            "name": name,
+            "description": description,
+            "inputSchema": input_schema,
+        }));
+    }
+    specs
 }
 
 // ---------------------------------------------------------------------------
@@ -471,9 +434,6 @@ impl ReadArgs {
 #[serde(rename_all = "snake_case")]
 pub enum RecordKind {
     Mastery,
-    Flashcards,
-    Quiz,
-    Explainer,
     Patch,
     Link,
     Organize,
@@ -484,9 +444,6 @@ impl RecordKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Mastery => "mastery",
-            Self::Flashcards => "flashcards",
-            Self::Quiz => "quiz",
-            Self::Explainer => "explainer",
             Self::Patch => "patch",
             Self::Link => "link",
             Self::Organize => "organize",
@@ -540,10 +497,6 @@ pub struct RecordArgs {
     #[serde(default)]
     pub content: Option<String>,
     #[serde(default)]
-    pub cards: Option<Vec<FlashcardInput>>,
-    #[serde(default)]
-    pub questions: Option<Vec<QuizQuestionInput>>,
-    #[serde(default)]
     pub target_id: Option<String>,
     #[serde(default)]
     pub relation: Option<String>,
@@ -589,52 +542,6 @@ impl RecordArgs {
                 if non_empty(&self.concept).is_none() && non_empty(&self.topic).is_none() {
                     return Err(
                         "Repair: record(kind=\"mastery\") requires `concept` (plus optional `belief`, `correction`, `mastery`). Example: {\"kind\":\"mastery\",\"concept\":\"chain_rule\",\"belief\":\"...\",\"correction\":\"...\"}".into(),
-                    );
-                }
-            }
-            RecordKind::Flashcards => {
-                let cards = self.cards.as_deref().unwrap_or(&[]);
-                if cards.is_empty() {
-                    return Err(
-                        "Repair: record(kind=\"flashcards\") requires non-empty `cards` ([{\"front\":\"...\",\"back\":\"...\"}]).".into(),
-                    );
-                }
-                for (i, c) in cards.iter().enumerate() {
-                    if c.front.trim().is_empty() || c.back.trim().is_empty() {
-                        return Err(format!(
-                            "Repair: record(kind=\"flashcards\") card[{i}] requires non-empty `front` and `back`."
-                        ));
-                    }
-                }
-            }
-            RecordKind::Quiz => {
-                let qs = self.questions.as_deref().unwrap_or(&[]);
-                if qs.is_empty() {
-                    return Err(
-                        "Repair: record(kind=\"quiz\") requires non-empty `questions` ([{\"prompt\":\"...\",\"choices\":[\"A\",\"B\"],\"correct_index\":0}]).".into(),
-                    );
-                }
-                for (i, q) in qs.iter().enumerate() {
-                    if q.prompt.trim().is_empty() || q.choices.len() < 2 {
-                        return Err(format!(
-                            "Repair: record(kind=\"quiz\") question[{i}] requires non-empty `prompt` and at least 2 `choices`."
-                        ));
-                    }
-                    if q.correct_index >= q.choices.len() {
-                        return Err(format!(
-                            "Repair: record(kind=\"quiz\") question[{i}] `correct_index` ({}) must be < choices.len() ({}).",
-                            q.correct_index,
-                            q.choices.len()
-                        ));
-                    }
-                }
-            }
-            RecordKind::Explainer => {
-                if non_empty(&self.title).is_none()
-                    || (non_empty(&self.content).is_none() && non_empty(&self.summary).is_none())
-                {
-                    return Err(
-                        "Repair: record(kind=\"explainer\") requires `title` and `content` (or `summary`). Example: {\"kind\":\"explainer\",\"title\":\"Chain Rule\",\"content\":\"...\"}".into(),
                     );
                 }
             }

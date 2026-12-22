@@ -288,7 +288,7 @@ echo "ran" > "{}"
 echo '{{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}}'
 echo '{{"type":"stream_event","event":{{"type":"content_block_start","index":0,"content_block":{{"type":"text","text":""}}}}}}'
 echo '{{"type":"stream_event","event":{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"Here is a quick gravity guide! "}}}}}}'
-echo '{{"type":"stream_event","event":{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"<explainer_json>{{\"title\":\"Gravity Lab\",\"kind\":\"lesson\",\"difficulty\":\"introductory\",\"summary\":\"F = G m1 m2 / r^2\",\"subject\":\"Physics\",\"topic\":\"Classical Mechanics\",\"tags\":[\"gravity\"],\"html\":\"<section><h1>Gravity</h1><p>Objects attract.</p></section>\"}}</explainer_json>"}}}}}}'
+echo '{{"type":"stream_event","event":{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"<didactum_tool>{{\"name\":\"make\",\"arguments\":{{\"kind\":\"lesson\",\"title\":\"Gravity Lab\",\"difficulty\":\"introductory\",\"summary\":\"F = G m1 m2 / r^2\",\"subject\":\"Physics\",\"topic\":\"Classical Mechanics\",\"tags\":[\"gravity\"],\"html\":\"<section><h1>Gravity</h1><p>Objects attract.</p></section>\"}}}}</didactum_tool>"}}}}}}'
 echo '{{"type":"stream_event","event":{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"Try varying the distance."}}}}}}'
 echo '{{"type":"result","subtype":"success","is_error":false,"result":"done","usage":{{"input_tokens":12,"cache_creation_input_tokens":400,"cache_read_input_tokens":100,"output_tokens":75,"output_tokens_details":{{"thinking_tokens":10}}}}}}'
 "#,
@@ -387,7 +387,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"done","us
         streamed_text,
         "Here is a quick gravity guide! Try varying the distance."
     );
-    assert!(!streamed_text.contains("<explainer_json>"));
+    assert!(!streamed_text.contains("<didactum_tool>"));
     assert!(created_explainer_id.is_some());
 
     // Verify Layer 1 lockdown flags were passed.

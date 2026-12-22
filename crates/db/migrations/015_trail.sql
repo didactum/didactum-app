@@ -14,3 +14,11 @@ CREATE TABLE conversation_trail (
 CREATE INDEX idx_conversation_trail_explainer ON conversation_trail(explainer_id);
 
 ALTER TABLE conversations ADD COLUMN arc_json TEXT;
+ALTER TABLE explainer_versions ADD COLUMN title TEXT;
+UPDATE explainer_versions
+SET title = (SELECT e.title FROM explainers e WHERE e.id = explainer_versions.explainer_id)
+WHERE EXISTS (
+    SELECT 1 FROM explainers e
+    WHERE e.id = explainer_versions.explainer_id
+      AND e.current_version = explainer_versions.version
+);

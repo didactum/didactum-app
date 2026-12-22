@@ -839,7 +839,7 @@ impl CliEngine for AgyEngine {
         })
     }
 
-    fn parse_line(&self, line: &str) -> Option<CliEvent<AgyUsage>> {
+    fn parse_line(&mut self, line: &str) -> Option<CliEvent<AgyUsage>> {
         Some(match parse_ndjson_line_with_allowed_reads(line, &self.allowed_reads)? {
             AgyStreamEvent::ToolViolation { tool_name } => CliEvent::ToolViolation(tool_name),
             AgyStreamEvent::ThinkingDelta(d) => CliEvent::Thinking(d),
@@ -1242,6 +1242,7 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"Force = mass * 
             |ev| match ev {
                 ExternalDelta::Thinking(t) => thinking_chunks.push(t),
                 ExternalDelta::Text(t) => text_chunks.push(t),
+                ExternalDelta::Draft { .. } => {}
             },
         )
         .await

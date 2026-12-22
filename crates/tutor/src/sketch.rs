@@ -37,6 +37,8 @@ struct Frame {
     key: String,
     last_string: String,
     expecting_value: bool,
+    cell_type: Option<String>,
+    pending_cell_heading: Option<String>,
 }
 
 impl Frame {
@@ -46,6 +48,8 @@ impl Frame {
             key: String::new(),
             last_string: String::new(),
             expecting_value: false,
+            cell_type: None,
+            pending_cell_heading: None,
         }
     }
 }
@@ -64,7 +68,9 @@ enum StringMode {
     Kind,
     Title,
     HtmlBody,
-    SlideTitle,
+    OutlineTitle,
+    CellType,
+    CellText,
     Skip,
 }
 
@@ -444,7 +450,7 @@ impl SketchScanner {
 
         if depth == d {
             match self.key_at(d) {
-                "title" if self.sketch.title.is_none() => {
+                "title" | "goal" if self.sketch.title.is_none() => {
                     self.string_mode = StringMode::Title;
                     return;
                 }
@@ -464,9 +470,22 @@ impl SketchScanner {
         if depth == d + 2 {
             let key1 = self.key_at(d);
             let key3 = self.key_at(d + 2);
-            if key1 == "slides" && key3 == "title" {
-                self.string_mode = StringMode::SlideTitle;
+            if matches!(key1, "slides" | "sections" | "steps") && key3 == "title" {
+                self.string_mode = StringMode::OutlineTitle;
                 return;
+            }
+            if key1 == "cells" {
+                match key3 {
+                    "type" => {
+                        self.string_mode = StringMode::CellType;
+                        return;
+                    }
+                    "text" => {
+                        self.string_mode = StringMode::CellText;
+                        return;
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -475,10 +494,10 @@ impl SketchScanner {
 
     fn emit_string_char(&mut self, ch: char, changed: &mut bool) {
         match self.string_mode {
-            StringMode::Key | StringMode::ToolName | StringMode::Kind => {
+            StringMode::Key | StringMode::ToolName | StringMode::Kind | StringMode::CellType => {
                 push_capped(&mut self.string_buf, ch, MAX_KEY_CHARS);
             }
-            StringMode::Title | StringMode::SlideTitle => {
+            StringMode::Title | StringMode::OutlineTitle | StringMode::CellText => {
                 push_capped(&mut self.string_buf, ch, MAX_VALUE_CHARS);
             }
             StringMode::HtmlBody => {
@@ -527,9 +546,39 @@ impl SketchScanner {
                     *changed = true;
                 }
             }
-            StringMode::SlideTitle => {
+            StringMode::OutlineTitle => {
                 if self.push_outline(&text) {
                     *changed = true;
+                }
+            }
+            StringMode::CellType => {
+                let cleaned = clean_line(&text).to_ascii_lowercase();
+                let pending = if let Some(frame) = self.stack.last_mut() {
+                    frame.cell_type = Some(cleaned.clone());
+                    frame.pending_cell_heading.take()
+                } else {
+                    None
+                };
+                if matches!(cleaned.as_str(), "worked" | "code") {
+                    if let Some(heading) = pending {
+                        if self.push_outline(&heading) {
+                            *changed = true;
+                        }
+                    }
+                }
+            }
+            StringMode::CellText => {
+                let cell_type = self.stack.last().and_then(|f| f.cell_type.clone());
+                match cell_type.as_deref() {
+                    Some("worked" | "code") if self.push_outline(&text) => {
+                        *changed = true;
+                    }
+                    None => {
+                        if let Some(frame) = self.stack.last_mut() {
+                            frame.pending_cell_heading = Some(text);
+                        }
+                    }
+                    _ => {}
                 }
             }
             StringMode::HtmlBody | StringMode::Skip => {}
@@ -627,7 +676,10 @@ impl SketchScanner {
                                 ..
                             })
                         )
-                        && matches!(self.key_at(d), "questions" | "cards" | "slides" | "items")
+                        && matches!(
+                            self.key_at(d),
+                            "questions" | "cards" | "slides" | "items" | "cells" | "sections" | "steps"
+                        )
                     {
                         self.sketch.items = self.sketch.items.saturating_add(1);
                         changed = true;
@@ -834,5 +886,79 @@ mod tests {
                 "quiz sketch leaked {forbidden:?}: {serialized}"
             );
         }
+    }
+
+    #[test]
+    fn a_streamed_make_notebook_shows_its_kind_and_title_before_it_runs() {
+        // Stream a partial (unclosed) `make` notebook tool call through DraftTracker.
+        let mut tracker = DraftTracker::new();
+        let partial = concat!(
+            r#"{"kind":"notebook","title":"Completing the Square","cells":["#,
+            r#"{"id":"c1","type":"worked","text":"Worked: x^2 + 6x = 7","steps":["Add 9 to both sides"]},"#,
+            r#"{"id":"c2","type":"try","text":"Solve x^2 + 4x = 5","answer":"1","why":"Add 4 to both sides"},"#,
+            r#"{"id":"c3","text":"Quadratic solver","type":"code","code":"def solve(): pass""#
+        );
+        let ev = tracker
+            .push("conv-nb", "t1-c0", "make", 0, partial)
+            .expect("initial drafting event emitted before tool runs");
+        match ev {
+            TutorStreamEvent::Drafting {
+                tool,
+                kind,
+                title,
+                outline,
+                items,
+                ..
+            } => {
+                assert_eq!(tool, "make");
+                assert_eq!(kind.as_deref(), Some("notebook"));
+                assert_eq!(title.as_deref(), Some("Completing the Square"));
+                assert_eq!(
+                    outline,
+                    vec![
+                        "Worked: x^2 + 6x = 7".to_string(),
+                        "Quadratic solver".to_string(),
+                    ]
+                );
+                assert_eq!(items, 3);
+                // Try-cell prompt/answer must never leak into the outline.
+                let outline_joined = outline.join(" | ");
+                assert!(!outline_joined.contains("Solve x^2 + 4x = 5"));
+                assert!(!outline_joined.contains("Add 4"));
+            }
+            other => panic!("expected Drafting event, got {other:?}"),
+        }
+
+        // Also verify `make` cheatsheet (`sections`) and `plan` (`goal` + `steps`) in wrapped base=1 form.
+        let cheatsheet = r#"{"name":"make","arguments":{"kind":"cheatsheet","title":"Derivatives","sections":[{"title":"Core Rules","items":[{"term":"Power","text":"nx^{n-1}"}]},{"title":"Chain Rule""#;
+        let mut cs_scanner = SketchScanner::new(1);
+        for b in cheatsheet.as_bytes() {
+            cs_scanner.push(std::str::from_utf8(std::slice::from_ref(b)).unwrap());
+        }
+        assert_eq!(cs_scanner.tool(), Some("make"));
+        assert_eq!(cs_scanner.sketch().kind.as_deref(), Some("cheatsheet"));
+        assert_eq!(cs_scanner.sketch().title.as_deref(), Some("Derivatives"));
+        assert_eq!(
+            cs_scanner.sketch().outline,
+            vec!["Core Rules".to_string(), "Chain Rule".to_string()]
+        );
+        assert_eq!(cs_scanner.sketch().items, 2);
+
+        let plan = r#"{"name":"plan","arguments":{"goal":"Master recursion in Python","steps":[{"purpose":"explore","kind":"board","title":"Russian dolls"},{"purpose":"explain","kind":"notebook","title":"Base case & stack"}]}}"#;
+        let mut plan_scanner = SketchScanner::new(1);
+        for b in plan.as_bytes() {
+            plan_scanner.push(std::str::from_utf8(std::slice::from_ref(b)).unwrap());
+        }
+        assert_eq!(plan_scanner.tool(), Some("plan"));
+        assert_eq!(plan_scanner.sketch().kind, None);
+        assert_eq!(
+            plan_scanner.sketch().title.as_deref(),
+            Some("Master recursion in Python")
+        );
+        assert_eq!(
+            plan_scanner.sketch().outline,
+            vec!["Russian dolls".to_string(), "Base case & stack".to_string()]
+        );
+        assert_eq!(plan_scanner.sketch().items, 2);
     }
 }

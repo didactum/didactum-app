@@ -25,13 +25,13 @@ triggers:
   - teach me
 ---
 OFFLINE STUDY KIT CRAFT
-Use `create_explainer`/`patch_explainer` for multi-act offline HTML lessons, labs, games, quizzes, or cheatsheets. Match the active skin; never ship a bare black box. Vary rhythm: editorial hero, interactive experiment, guided derivation, quick check.
+Use `make` with `kind` `lesson` or `explainer` for offline HTML pages: lessons, labs, games. Match the active skin; never ship a bare black box. Vary rhythm: editorial hero, interactive experiment, guided derivation, quick check.
 
 1. OFFLINE, THEME & FILING
 - `<!doctype html>`, zero network (no CDNs, `http(s)://`, `//`, `<iframe>`).
 - `<html lang="{code}" dir="{dir}">`; localize prose, keep JSON keys/`data-fn`/math/code LTR (RTL: logical CSS + `<bdi dir="ltr">`).
 - Tokens: `--dk-bg/surface/fg/muted/accent/on-accent/line/good/bad` (>=7:1); read `state.colors`/`getComputedStyle` on `<canvas>`.
-- File as `kind: "lesson"` (`"explainer"` brief demo, `"cheatsheet"` ref). Call `get_explainer` before `patch_explainer`.
+- File as `kind: "lesson"` (`"explainer"` for one interactive figure). Call `get_explainer` before `make` with `update`.
 
 2. STUDY KIT ELEMENTS (JSON in `<script type="application/json">`)
 <didactum-quiz><script type="application/json">[{"q":"Slope of x(t)?","options":["Velocity","Mass"],"answer":0,"explanation":"Rise over run.","concept":"velocity"}]</script></didactum-quiz>

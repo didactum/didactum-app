@@ -25,7 +25,7 @@ use stage::Senses;
 
 use crate::argstream::parse_argstream_preview;
 use crate::backend::{ExpressOutcome, InMemoryBackend, LookOutcome, SheetHostBackend};
-use crate::control_surface::{ActArgs, SeeArgs};
+use crate::control_surface::{ActArgs, SeeArgs, ShowArgs, WaitArgs};
 use crate::pedagogy::UNIFIED_INSTRUCTIONS;
 use crate::playbooks::find_unified;
 use crate::primitives::{
@@ -112,7 +112,11 @@ impl DidactumMcpServer {
             "look" => self.handle_look(arguments).await?,
             "read" => self.handle_read(arguments).await?,
             "record" => self.handle_record(arguments).await?,
+            "plan" => self.handle_plan(arguments).await?,
+            "make" => self.handle_make(arguments).await?,
             "see" => self.handle_see(arguments).await?,
+            "show" => self.handle_show(arguments).await?,
+            "wait" => self.handle_wait(arguments).await?,
             "act" => self.handle_act(arguments).await?,
             other => {
                 return Err(McpError::invalid_params(
@@ -187,11 +191,13 @@ impl DidactumMcpServer {
                 ));
             }
         };
-        let text = find_unified(&args.need, Senses::ALL);
-        let mut res = CallToolResult::success(vec![ContentBlock::text(text.clone())]);
+        let raw_result = find_unified(&args.need, Senses::ALL);
+        let mut text = raw_result.clone();
+        self.append_tier2_tail(&mut text).await;
+        let mut res = CallToolResult::success(vec![ContentBlock::text(text)]);
         res.structured_content = Some(json!({
             "need": args.need,
-            "result": text,
+            "result": raw_result,
         }));
         Ok(res)
     }
@@ -257,7 +263,7 @@ impl DidactumMcpServer {
                 return Ok(tool_error(
                     "INVALID_RECORD_ARGS",
                     format!(
-                        "Repair: invalid `record` arguments ({e}). Pass `kind` (mastery|flashcards|quiz|explainer|patch|link|organize|profile) with flat typed fields."
+                        "Repair: invalid `record` arguments ({e}). Pass `kind` (mastery|patch|link|organize|profile) with flat typed fields. Artifacts are made with `make`."
                     ),
                 ));
             }
@@ -274,6 +280,42 @@ impl DidactumMcpServer {
                 Ok(res)
             }
             Err(err) => Ok(tool_error("RECORD_FAILED", err)),
+        }
+    }
+
+    async fn handle_plan(&self, arguments: Value) -> Result<CallToolResult, McpError> {
+        match self.backend.plan(arguments).await {
+            Ok(payload) => {
+                let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                let mut text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+                self.append_tier2_tail(&mut text).await;
+                let mut res = if ok {
+                    CallToolResult::success(vec![ContentBlock::text(text)])
+                } else {
+                    CallToolResult::error(vec![ContentBlock::text(text)])
+                };
+                res.structured_content = Some(payload);
+                Ok(res)
+            }
+            Err(err) => Ok(tool_error("PLAN_FAILED", err)),
+        }
+    }
+
+    async fn handle_make(&self, arguments: Value) -> Result<CallToolResult, McpError> {
+        match self.backend.make(arguments).await {
+            Ok(payload) => {
+                let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                let mut text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+                self.append_tier2_tail(&mut text).await;
+                let mut res = if ok {
+                    CallToolResult::success(vec![ContentBlock::text(text)])
+                } else {
+                    CallToolResult::error(vec![ContentBlock::text(text)])
+                };
+                res.structured_content = Some(payload);
+                Ok(res)
+            }
+            Err(err) => Ok(tool_error("MAKE_FAILED", err)),
         }
     }
 
@@ -305,7 +347,7 @@ impl DidactumMcpServer {
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("has_image".to_string(), Value::Bool(has_image));
                 }
-                let text = payload
+                let mut text = payload
                     .get("text")
                     .and_then(Value::as_str)
                     .or_else(|| payload.get("state").and_then(Value::as_str))
@@ -314,6 +356,7 @@ impl DidactumMcpServer {
                         serde_json::to_string_pretty(&payload)
                             .unwrap_or_else(|_| payload.to_string())
                     });
+                self.append_tier2_tail(&mut text).await;
                 let mut blocks = vec![ContentBlock::text(text)];
                 if want_image {
                     if let Some(b64) = png_b64 {
@@ -325,6 +368,79 @@ impl DidactumMcpServer {
                 Ok(res)
             }
             Err(err) => Ok(tool_error("CONTROL_SEE_FAILED", err)),
+        }
+    }
+
+    async fn handle_show(&self, arguments: Value) -> Result<CallToolResult, McpError> {
+        let args: ShowArgs = if arguments.is_null() {
+            ShowArgs::default()
+        } else {
+            match serde_json::from_value(arguments) {
+                Ok(a) => a,
+                Err(e) => {
+                    return Ok(tool_error(
+                        "INVALID_SHOW_ARGS",
+                        format!(
+                            "Repair: invalid `show` arguments ({e}). Expected optional artifact, version, slide, view, point, conversation, or source."
+                        ),
+                    ));
+                }
+            }
+        };
+        let payload_args = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
+        match self.backend.control("show", payload_args).await {
+            Ok(payload) => {
+                let text = payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| payload.get("state").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        serde_json::to_string_pretty(&payload)
+                            .unwrap_or_else(|_| payload.to_string())
+                    });
+                let mut res = CallToolResult::success(vec![ContentBlock::text(text)]);
+                res.structured_content = Some(payload);
+                Ok(res)
+            }
+            Err(err) => Ok(tool_error("CONTROL_SHOW_FAILED", err)),
+        }
+    }
+
+    async fn handle_wait(&self, arguments: Value) -> Result<CallToolResult, McpError> {
+        let args: WaitArgs = match serde_json::from_value(arguments) {
+            Ok(a) => a,
+            Err(e) => {
+                return Ok(tool_error(
+                    "INVALID_WAIT_ARGS",
+                    format!(
+                        "Repair: invalid `wait` arguments ({e}). Expected `for` ('learner'|'turn'|'idle') plus optional `since` and `timeout_s` (<= 120)."
+                    ),
+                ));
+            }
+        };
+        if !matches!(args.r#for.trim(), "learner" | "turn" | "idle") {
+            return Ok(tool_error(
+                "INVALID_WAIT_ARGS",
+                "Repair: `wait` requires `for` to be 'learner', 'turn', or 'idle'.",
+            ));
+        }
+        let payload_args = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
+        match self.backend.control("wait", payload_args).await {
+            Ok(payload) => {
+                let text = payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        serde_json::to_string_pretty(&payload)
+                            .unwrap_or_else(|_| payload.to_string())
+                    });
+                let mut res = CallToolResult::success(vec![ContentBlock::text(text)]);
+                res.structured_content = Some(payload);
+                Ok(res)
+            }
+            Err(err) => Ok(tool_error("CONTROL_WAIT_FAILED", err)),
         }
     }
 
@@ -349,7 +465,7 @@ impl DidactumMcpServer {
         let payload_args = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
         match self.backend.control("act", payload_args).await {
             Ok(payload) => {
-                let text = payload
+                let mut text = payload
                     .get("text")
                     .and_then(Value::as_str)
                     .or_else(|| payload.get("state").and_then(Value::as_str))
@@ -358,6 +474,7 @@ impl DidactumMcpServer {
                         serde_json::to_string_pretty(&payload)
                             .unwrap_or_else(|_| payload.to_string())
                     });
+                self.append_tier2_tail(&mut text).await;
                 let mut res = CallToolResult::success(vec![ContentBlock::text(text)]);
                 res.structured_content = Some(payload);
                 Ok(res)
@@ -473,7 +590,7 @@ impl DidactumMcpServer {
                 candidates.push(format!("didactum://sheet/{sid}/log"));
             }
             candidates.push(SHEET_PREVIEW_URI.to_string());
-        } else if tool_name == "record" {
+        } else if tool_name == "record" || tool_name == "make" {
             candidates.push("didactum://study/stats".to_string());
             candidates.push("didactum://study/due-cards".to_string());
             candidates.push("didactum://study/misconceptions".to_string());
@@ -522,6 +639,12 @@ impl ServerHandler for DidactumMcpServer {
         call: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        if let Some(info) = ctx.peer.peer_info() {
+            let name = info.client_info.name.trim();
+            if !name.is_empty() {
+                self.backend.set_client_name(Some(name.to_string()));
+            }
+        }
         let arguments = call.arguments.map(Value::Object).unwrap_or_default();
         let result = self
             .execute_tool_with_context(&call.name, arguments, Some(&ctx))

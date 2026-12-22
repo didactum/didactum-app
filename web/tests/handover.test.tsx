@@ -408,7 +408,8 @@ describe('App handover', () => {
       type: 'tool_started',
       conversation_id: 'conv-1',
       tool_id: 't-create',
-      name: 'create_explainer',
+      name: 'make',
+      kind: 'lesson',
     });
     await emitLibraryChanged({
       explainerId: 'exp-1',

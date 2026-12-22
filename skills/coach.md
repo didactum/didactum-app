@@ -32,4 +32,4 @@ TEACH-BACK (`/teach-back`)
 4. Ask them to state the repaired idea in one sentence, then close with a transfer question.
 
 MASTERY
-Call `log_mastery` with `explainer_id`, score, `misconceptions` (consistent wording so repeat counts rise), and `resolved_misconceptions`. Reuse `[MASTERED ANALOGY BRIDGES]`; offer `create_flashcards` (SM-2) when missed more than once.
+Call `log_mastery` with `explainer_id`, score, `misconceptions` (consistent wording so repeat counts rise), and `resolved_misconceptions`. Reuse `[MASTERED ANALOGY BRIDGES]`; make flashcards for what was missed more than once.

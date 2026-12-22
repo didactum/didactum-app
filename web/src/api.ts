@@ -4,6 +4,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { BRAND } from './brand.generated';
+import { t } from './i18n';
+import { getActiveControlAgent } from './lib/controlState';
 import type { DeckCommandAction, DeckState } from './channel';
 import type {
   AgyEffort,
@@ -80,8 +82,13 @@ export async function call<T>(cmd: string, args: Record<string, unknown> = {}): 
   return body as T;
 }
 
-export const errorText = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
+export const errorText = (error: unknown): string => {
+  const message = error instanceof Error ? error.message : String(error);
+  if (message === 'control_held') {
+    return t('control.held', { name: getActiveControlAgent() || 'Agent' });
+  }
+  return message;
+};
 
 export const getAgyStatus = (): Promise<AgyStatus> => call<AgyStatus>('agy_status');
 
@@ -222,8 +229,16 @@ export const EVENTS = {
   phoneDropAttached: `${BRAND.MSG_PREFIX}phone-drop-attached`,
   stageRpcOps: `${BRAND.MSG_PREFIX}stage-rpc-ops`,
   stagePulse: `${BRAND.MSG_PREFIX}stage-pulse`,
+  control: `${BRAND.MSG_PREFIX}control`,
   resync: `${BRAND.MSG_PREFIX}resync`,
 } as const;
+
+export type ControlEventPayload =
+  | { kind: 'request'; id: string; label: string }
+  | { kind: 'granted'; label: string }
+  | { kind: 'ended'; label: string; reason: string }
+  | { kind: 'pointer'; mode: 'act' | 'point'; x: number; y: number; w?: number; h?: number }
+  | { kind: 'show'; id: string; level: 'tutor' | 'full'; op: Record<string, unknown> };
 
 /** A native menu pick (`{ action: 'kiosk_toggle' }`) forwarded by the desktop shell; a Dock menu pick may name a lesson. */
 export interface MenuEvent {
@@ -268,9 +283,21 @@ export interface EventHandlers {
   stageRpcOps?: (event: { delta: Record<string, unknown>; betGate?: boolean }) => void;
   /** Semantic tactile/visual pulse cue emitted by the host or Living Sheet. */
   stagePulse?: (event: { kind: string; intensity?: number; durationMs?: number }) => void;
+  /** External agent control request, presence, pointer, and `show` events. */
+  control?: (event: ControlEventPayload) => void;
   /** The stream dropped and came back, so events may have been missed. */
   reconnected?: () => void;
 }
+
+interface SharedEventBus {
+  ctor: typeof EventSource;
+  source: EventSource;
+  refs: number;
+  routes: Map<string, Set<(payload: unknown) => void>>;
+  reconnects: Set<() => void>;
+}
+
+let sharedEventBus: SharedEventBus | null = null;
 
 /** Subscribes to the backend events. Returns the unsubscribe. */
 export function subscribeEvents(handlers: EventHandlers): () => void {
@@ -296,6 +323,7 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
     [EVENTS.phoneDropAttached, handlers.phoneDropAttached],
     [EVENTS.stageRpcOps, handlers.stageRpcOps],
     [EVENTS.stagePulse, handlers.stagePulse],
+    [EVENTS.control, handlers.control],
     [EVENTS.resync, handlers.reconnected && (() => handlers.reconnected?.())],
   ];
 
@@ -315,23 +343,67 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
     };
   }
 
-  const source = new EventSource('/api/events');
+  // Browser / HTTP mode shares one EventSource across subscribers so multiple
+  // hooks and views never exhaust HTTP/1.1's 6-connection-per-origin socket pool.
+  const SourceCtor = EventSource;
+  if (!sharedEventBus || sharedEventBus.ctor !== SourceCtor) {
+    sharedEventBus?.source.close();
+    const bus: SharedEventBus = {
+      ctor: SourceCtor,
+      source: new SourceCtor('/api/events'),
+      refs: 0,
+      routes: new Map(),
+      reconnects: new Set(),
+    };
+    let opened = false;
+    bus.source.onopen = () => {
+      if (opened) {
+        for (const fn of bus.reconnects) fn();
+      }
+      opened = true;
+    };
+    sharedEventBus = bus;
+  }
+
+  const bus = sharedEventBus;
+  bus.refs += 1;
+  const cleanups: (() => void)[] = [];
   for (const [name, handler] of routes) {
     if (!handler) continue;
-    source.addEventListener(name, (event) => {
-      let payload: unknown;
-      try {
-        payload = JSON.parse((event as MessageEvent<string>).data);
-      } catch {
-        return;
-      }
-      handler(payload);
-    });
+    let listeners = bus.routes.get(name);
+    if (!listeners) {
+      listeners = new Set();
+      bus.routes.set(name, listeners);
+      const bucket = listeners;
+      bus.source.addEventListener(name, (event) => {
+        let payload: unknown;
+        try {
+          payload = JSON.parse((event as MessageEvent<string>).data);
+        } catch {
+          return;
+        }
+        for (const fn of bucket) fn(payload);
+      });
+    }
+    listeners.add(handler);
+    const bucket = listeners;
+    cleanups.push(() => bucket.delete(handler));
   }
-  let opened = false;
-  source.onopen = () => {
-    if (opened) handlers.reconnected?.();
-    opened = true;
+  if (handlers.reconnected) {
+    const onReconnect = handlers.reconnected;
+    bus.reconnects.add(onReconnect);
+    cleanups.push(() => bus.reconnects.delete(onReconnect));
+  }
+
+  let unsubscribed = false;
+  return () => {
+    if (unsubscribed) return;
+    unsubscribed = true;
+    for (const cleanup of cleanups) cleanup();
+    bus.refs -= 1;
+    if (bus.refs <= 0 && sharedEventBus === bus) {
+      bus.source.close();
+      sharedEventBus = null;
+    }
   };
-  return () => source.close();
 }

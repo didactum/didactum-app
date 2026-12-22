@@ -130,6 +130,7 @@ impl TutorHost for MockHost {
                 version: 1,
                 subject_name: req.subject_name.clone(),
                 topic_name: req.topic_name.clone(),
+                rerouted: None,
             };
             guard.created_explainers.push(req);
             Ok(res)
@@ -152,6 +153,7 @@ impl TutorHost for MockHost {
                 version: 2,
                 subject_name: None,
                 topic_name: None,
+                rerouted: None,
             })
         })
     }
@@ -171,6 +173,7 @@ impl TutorHost for MockHost {
                 version: 1,
                 subject_name: req.subject_name.clone(),
                 topic_name: req.topic_name.clone(),
+                rerouted: None,
             };
             guard.created_quizzes.push(req);
             Ok(res)
@@ -353,6 +356,7 @@ impl TutorHost for MockHost {
                 version,
                 subject_name: None,
                 topic_name: None,
+                rerouted: None,
             };
             guard.saved_stages.push(req);
             Ok(Some(res))
@@ -468,8 +472,8 @@ async fn mock_omlx_sse_end_to_end_multimodal_tool_burst_compact_results_and_self
                                 "id":"call_bad_1",
                                 "type":"function",
                                 "function":{
-                                    "name":"create_explainer",
-                                    "arguments":"{\"title\":\"Standing Waves\",\"html\":\"<div>broken"
+                                    "name":"make",
+                                    "arguments":"{\"kind\":\"lesson\",\"title\":\"Standing Waves\",\"html\":\"<div>broken"
                                 }
                             }]
                         },
@@ -491,6 +495,7 @@ async fn mock_omlx_sse_end_to_end_multimodal_tool_burst_compact_results_and_self
             req_sink.lock().unwrap().push(req);
 
             let explainer_args = json!({
+                "kind": "lesson",
                 "title": "Standing Wave Harmonics",
                 "summary": "Explore nodes, antinodes, and resonant modes interactively.",
                 "subject": "Physics",
@@ -500,15 +505,14 @@ async fn mock_omlx_sse_end_to_end_multimodal_tool_burst_compact_results_and_self
             })
             .to_string();
 
-            let quiz_args = json!({
-                "title": "Harmonics Mastery Check",
+            let flashcards_args = json!({
+                "kind": "flashcards",
+                "title": "Harmonics Recall Cards",
                 "subject": "Physics",
                 "topic": "Waves",
-                "questions": [{
-                    "prompt": "How many nodes exist in the fundamental standing wave (excluding endpoints)?",
-                    "choices": ["0", "1", "2"],
-                    "correct_index": 0,
-                    "explanation": "The fundamental mode has nodes only at the fixed ends."
+                "cards": [{
+                    "front": "How many nodes exist in the fundamental standing wave (excluding endpoints)?",
+                    "back": "0 (nodes exist only at the fixed ends)."
                 }]
             })
             .to_string();
@@ -517,7 +521,7 @@ async fn mock_omlx_sse_end_to_end_multimodal_tool_burst_compact_results_and_self
             sock.write_all(resp_head.as_bytes()).await.unwrap();
             sock.write_all(b": keepalive\n\n").await.unwrap();
             sock.write_all(
-                sse_data(&json!({"choices":[{"delta":{"reasoning_content":"Fixing JSON and creating quiz."},"finish_reason":null}]})).as_bytes(),
+                sse_data(&json!({"choices":[{"delta":{"reasoning_content":"Fixing JSON and creating flashcards."},"finish_reason":null}]})).as_bytes(),
             )
             .await
             .unwrap();
@@ -530,13 +534,13 @@ async fn mock_omlx_sse_end_to_end_multimodal_tool_burst_compact_results_and_self
                                     "index":0,
                                     "id":"call_fix_2",
                                     "type":"function",
-                                    "function":{"name":"create_explainer","arguments":explainer_args}
+                                    "function":{"name":"make","arguments":explainer_args}
                                 },
                                 {
                                     "index":1,
-                                    "id":"call_quiz_3",
+                                    "id":"call_cards_3",
                                     "type":"function",
-                                    "function":{"name":"create_quiz","arguments":quiz_args}
+                                    "function":{"name":"make","arguments":flashcards_args}
                                 }
                             ]
                         },
@@ -598,6 +602,7 @@ async fn mock_omlx_sse_end_to_end_multimodal_tool_burst_compact_results_and_self
                 user_text: "Explain standing wave harmonics from this photo.".to_string(),
                 attachments: vec![image_attachment],
                 active_explainer: None,
+            trail: Vec::new(),
                 cancel: CancelToken::new(),
             },
             &host,
@@ -615,15 +620,15 @@ async fn mock_omlx_sse_end_to_end_multimodal_tool_burst_compact_results_and_self
         .contains("Your interactive explainer and quiz are ready"));
     assert_eq!(
         output.reasoning.as_deref(),
-        Some("Inspecting uploaded wave diagram. \nFixing JSON and creating quiz.")
+        Some("Inspecting uploaded wave diagram. \nFixing JSON and creating flashcards.")
     );
     assert_eq!(output.tool_calls.len(), 3);
     assert!(!output.tool_calls[0].ok);
     assert!(output.tool_calls[1].ok);
     assert!(output.tool_calls[2].ok);
-    assert_eq!(output.updated_explainer_ids, vec!["exp_1", "quiz_1"]);
+    assert_eq!(output.updated_explainer_ids, vec!["exp_1", "deck_1"]);
 
-    // 2. Verify host received sanitized explainer HTML + compiled <didactum-quiz> HTML.
+    // 2. Verify host received sanitized explainer HTML + companion flashcards deck.
     {
         let state = host.state.lock().unwrap();
         assert_eq!(state.created_explainers.len(), 1);
@@ -635,8 +640,8 @@ async fn mock_omlx_sse_end_to_end_multimodal_tool_burst_compact_results_and_self
         );
         assert!(state.created_explainers[0].html.contains("<canvas id=\"c\">"));
 
-        assert_eq!(state.created_quizzes.len(), 1);
-        assert!(state.created_quizzes[0].html.contains("<didactum-quiz"));
+        assert_eq!(state.created_flashcards.len(), 1);
+        assert!(state.created_flashcards[0].deck_html.as_deref().unwrap_or("").contains("<didactum-flashcards"));
     }
 
     // 3. Verify requests sent to mock oMLX (headers, multimodal image_url, deterministic tools, compact tool results).
@@ -793,6 +798,7 @@ async fn cancellation_aborts_stalled_sse_stream_immediately() {
                 user_text: "Teach me Fourier series".to_string(),
                 attachments: Vec::new(),
                 active_explainer: None,
+            trail: Vec::new(),
                 cancel,
             },
             &host,
@@ -834,6 +840,7 @@ async fn external_turn_executes_multiple_didactum_tool_organize_library_calls_wi
                 .to_string(),
             attachments: Vec::new(),
             active_explainer: None,
+            trail: Vec::new(),
             cancel: CancelToken::new(),
         },
         &host,
@@ -847,7 +854,7 @@ async fn external_turn_executes_multiple_didactum_tool_organize_library_calls_wi
                 r#"tool>{"name":"organize_library","arguments":{"action":"delete_item","explainer_id":"exp_dup_1"}}</didactum_"#,
                 "tool>",
                 r#"<didactum_tool>{"name":"organize_library","arguments":{"action":"update_item","explainer_id":"exp_keep","title":"Standing Waves Masterclass"}}</didactum_tool>"#,
-                r#"<didactum_tool>{"name":"update_explainer","arguments":{"explainer_id":"exp_keep","html":"<!doctype html><html><body><h1>Masterclass</h1></body></html>"}}</didactum_tool>"#,
+                r#"<didactum_tool>{"name":"make","arguments":{"kind":"lesson","update":"exp_keep","title":"Standing Waves Masterclass","html":"<!doctype html><html><body><h1>Masterclass</h1></body></html>"}}</didactum_tool>"#,
                 "Everything is tidy now.",
             ] {
                 emit(tutor::ExternalDelta::Text(chunk.to_string()));
@@ -994,6 +1001,7 @@ async fn inkling_run_turn_recovers_from_http_400_image_rejection_by_retrying_tex
                     user_text: "Summarize the whiteboard photo.".to_string(),
                     attachments: vec![attachment],
                     active_explainer: None,
+            trail: Vec::new(),
                     cancel: CancelToken::new(),
                 },
                 &host,
@@ -1113,6 +1121,7 @@ async fn run_against(
         user_text: "Explain resonance".to_string(),
         attachments: Vec::new(),
         active_explainer: None,
+            trail: Vec::new(),
         cancel: CancelToken::new(),
     };
     let host = MockHost::default();
@@ -1221,6 +1230,7 @@ async fn a_think_only_reply_is_retried_without_thinking_and_never_ends_blank() {
         user_text: "hi".to_string(),
         attachments: Vec::new(),
         active_explainer: None,
+            trail: Vec::new(),
         cancel: CancelToken::new(),
     };
     let host = MockHost::default();
@@ -1335,6 +1345,7 @@ async fn keyless_client_sends_no_authorization_header() {
                 user_text: "Hi".to_string(),
                 attachments: Vec::new(),
                 active_explainer: None,
+            trail: Vec::new(),
                 cancel: CancelToken::new(),
             },
             &host,
@@ -1498,6 +1509,7 @@ async fn live_stage_streams_ops_before_close_and_persists_self_contained_html() 
                     user_text: "Show me a pendulum".to_string(),
                     attachments: Vec::new(),
                     active_explainer: None,
+            trail: Vec::new(),
                     cancel: CancelToken::new(),
                 },
                 &host_for_task,
@@ -1601,6 +1613,7 @@ async fn mid_stage_cancel_preserves_already_emitted_ops_without_leaking_tags() {
                     user_text: "Draw a wave".to_string(),
                     attachments: Vec::new(),
                     active_explainer: None,
+            trail: Vec::new(),
                     cancel,
                 },
                 &host_for_task,
@@ -1656,6 +1669,7 @@ async fn duplicate_consecutive_stage_blocks_deduplicate_and_unclosed_stage_does_
             user_text: "Show harmonics".to_string(),
             attachments: Vec::new(),
             active_explainer: None,
+            trail: Vec::new(),
             cancel: CancelToken::new(),
         },
         &host,
@@ -1757,6 +1771,7 @@ async fn stage_only_reply_counts_as_non_empty_saves_once_and_skips_retry() {
                 user_text: "Show alpha".to_string(),
                 attachments: Vec::new(),
                 active_explainer: None,
+            trail: Vec::new(),
                 cancel: CancelToken::new(),
             },
             &host,
@@ -1806,6 +1821,7 @@ async fn stage_only_reply_counts_as_non_empty_saves_once_and_skips_retry() {
             user_text: "Show beta".to_string(),
             attachments: Vec::new(),
             active_explainer: None,
+            trail: Vec::new(),
             cancel: CancelToken::new(),
         },
         &ext_host,
@@ -1837,6 +1853,7 @@ async fn stage_edit_loads_prior_source_and_patches_existing_lesson() {
             user_text: "Draw sun and earth".to_string(),
             attachments: Vec::new(),
             active_explainer: None,
+            trail: Vec::new(),
             cancel: CancelToken::new(),
         },
         &host,
@@ -1863,6 +1880,7 @@ async fn stage_edit_loads_prior_source_and_patches_existing_lesson() {
             user_text: "Rename earth".to_string(),
             attachments: Vec::new(),
             active_explainer: None,
+            trail: Vec::new(),
             cancel: CancelToken::new(),
         },
         &host,
@@ -1908,6 +1926,7 @@ async fn stage_edit_loads_prior_source_and_patches_existing_lesson() {
             user_text: "Add moon".to_string(),
             attachments: Vec::new(),
             active_explainer: Some(active),
+            trail: Vec::new(),
             cancel: CancelToken::new(),
         },
         &host,
@@ -1987,6 +2006,7 @@ async fn stage_edit_targeting_non_stage_kit_lesson_creates_new_lesson_without_ov
             user_text: "Add a diagram".to_string(),
             attachments: Vec::new(),
             active_explainer: None,
+            trail: Vec::new(),
             cancel: CancelToken::new(),
         },
         &host,
@@ -2058,6 +2078,7 @@ async fn native_stage_only_reply_with_trailing_whitespace_saves_empty_content() 
                 user_text: "Show alpha".to_string(),
                 attachments: Vec::new(),
                 active_explainer: None,
+            trail: Vec::new(),
                 cancel: CancelToken::new(),
             },
             &host,

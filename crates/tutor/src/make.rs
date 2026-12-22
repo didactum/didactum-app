@@ -1,0 +1,2010 @@
+//! Unified `make` and `plan` tool executors shared by the in-app tutor engine and MCP.
+
+use protocol::constants::limits;
+use protocol::locale::Locale;
+use protocol::text::truncate_chars;
+use protocol::types::{Difficulty, ExplainerKind, LinkRelation, ToolCallRecord};
+use serde_json::{json, Value};
+
+use crate::arc::Arc;
+use crate::tools::{
+    compile_cheatsheet_html, compile_flashcards_html, compile_notebook_html,
+    compile_slideshow_html, compile_test_html, normalize_slug, optional_str, optional_trimmed,
+    optional_trimmed_alias, parse_create_flashcards_args, parse_create_quiz_args,
+    parse_create_slideshow_args_tallied, parse_patch_explainer_args_tallied, parse_tags,
+    required_str, sanitize_model_html, CheatSection, CreateExplainerRequest,
+    CreateFlashcardsRequest, CreateQuizRequest, ExplainerReadResult, LinkConceptsRequest,
+    NotebookCell, PatchExplainerRequest, SanitizerTally, SlideInput, TestQuestion, TutorHost,
+    WriteCheckVerdict, MAX_SLIDES, TOOL_MAKE, TOOL_PLAN,
+};
+
+/// Result of executing one tool call, used by both the tutor engine and MCP.
+#[derive(Debug, Clone)]
+pub struct ToolOutcome {
+    pub compact_json: String,
+    pub record: ToolCallRecord,
+    pub updated_explainer: Option<(String, String, i64)>,
+    pub library_changed: bool,
+}
+
+/// Counts new artifacts created in the current turn to enforce the quick-question structure guard.
+#[derive(Debug, Clone, Default)]
+pub struct TurnMade {
+    pub new_artifacts: u8,
+}
+
+impl TurnMade {
+    pub fn new() -> Self {
+        Self { new_artifacts: 0 }
+    }
+}
+
+const BODY_FIELDS: &[&str] = &["html", "slides", "cells", "questions", "cards", "sections"];
+
+fn expected_body_field(kind: ExplainerKind) -> Option<&'static str> {
+    match kind {
+        ExplainerKind::Lesson | ExplainerKind::Explainer => Some("html"),
+        ExplainerKind::Slideshow => Some("slides"),
+        ExplainerKind::Notebook => Some("cells"),
+        ExplainerKind::Quiz | ExplainerKind::Test => Some("questions"),
+        ExplainerKind::Flashcards => Some("cards"),
+        ExplainerKind::Cheatsheet => Some("sections"),
+        ExplainerKind::Board => None,
+    }
+}
+
+fn make_refusal(fix: impl Into<String>) -> ToolOutcome {
+    let fix = fix.into();
+    ToolOutcome {
+        compact_json: json!({
+            "ok": false,
+            "error": fix,
+            "fix": fix,
+        })
+        .to_string(),
+        record: ToolCallRecord {
+            id: String::new(),
+            name: TOOL_MAKE.to_string(),
+            summary: fix,
+            explainer_id: None,
+            ok: false,
+        },
+        updated_explainer: None,
+        library_changed: false,
+    }
+}
+
+fn plan_refusal(fix: impl Into<String>) -> ToolOutcome {
+    let fix = fix.into();
+    ToolOutcome {
+        compact_json: json!({
+            "ok": false,
+            "error": fix,
+            "fix": fix,
+        })
+        .to_string(),
+        record: ToolCallRecord {
+            id: String::new(),
+            name: TOOL_PLAN.to_string(),
+            summary: fix,
+            explainer_id: None,
+            ok: false,
+        },
+        updated_explainer: None,
+        library_changed: false,
+    }
+}
+
+fn tallied<T>(host: &dyn TutorHost, parse: impl FnOnce(&mut Option<SanitizerTally>) -> T) -> T {
+    let mut tally = None;
+    let parsed = parse(&mut tally);
+    if let Some(tally) = tally {
+        host.record_sanitizer(tally);
+    }
+    parsed
+}
+
+/// Execute `plan`: validate and persist the conversation's lesson arc, returning the `NOW:` line.
+pub async fn execute_plan(host: &dyn TutorHost, args: &Value) -> ToolOutcome {
+    let previous = host.load_arc().await;
+    let arc = match Arc::from_plan(args, previous.as_ref()) {
+        Ok(arc) => arc,
+        Err(fix) => return plan_refusal(fix),
+    };
+    host.save_arc(&arc).await;
+    let now = arc.now_line();
+    let step_count = arc.steps.len();
+    ToolOutcome {
+        compact_json: json!({
+            "ok": true,
+            "goal": arc.goal,
+            "stepCount": step_count,
+            "now": now,
+        })
+        .to_string(),
+        record: ToolCallRecord {
+            id: String::new(),
+            name: TOOL_PLAN.to_string(),
+            summary: format!("Planned {step_count}-step lesson: {}", arc.goal),
+            explainer_id: None,
+            ok: true,
+        },
+        updated_explainer: None,
+        library_changed: false,
+    }
+}
+
+/// Execute `make`: create or update any study artifact (except `board`), enforcing structural
+/// plan/quick-question guards and sanitizing all HTML before it reaches the host.
+pub async fn execute_make(
+    host: &dyn TutorHost,
+    args: &Value,
+    locale: Locale,
+    arc: Option<&mut Arc>,
+    turn: &mut TurnMade,
+) -> ToolOutcome {
+    let Some(raw_kind) = optional_str(args, "kind").map(str::trim).filter(|s| !s.is_empty()) else {
+        return make_refusal(
+            "Missing `kind`. Pass one of: lesson, explainer, slideshow, notebook, quiz, test, flashcards, cheatsheet.",
+        );
+    };
+    let Some(kind) = ExplainerKind::parse(raw_kind) else {
+        return make_refusal(format!(
+            "Unknown kind `{raw_kind}`. Choose one of: lesson, explainer, slideshow, notebook, quiz, test, flashcards, cheatsheet."
+        ));
+    };
+    if kind == ExplainerKind::Board {
+        return make_refusal(
+            "A board is not made with `make`: write a <stage> block (in-app) or call `express` (MCP).",
+        );
+    }
+
+    let expected_field = expected_body_field(kind).expect("non-board kind has a body field");
+    for field in BODY_FIELDS {
+        if *field != expected_field && args.get(*field).is_some_and(|v| !v.is_null()) {
+            return make_refusal(format!(
+                "Kind `{}` uses `{expected_field}`, not `{field}`.",
+                kind.as_str()
+            ));
+        }
+    }
+    if args.get(expected_field).is_none_or(Value::is_null) {
+        return make_refusal(format!(
+            "Kind `{}` requires `{expected_field}`.",
+            kind.as_str()
+        ));
+    }
+
+    let update_id = optional_trimmed_alias(args, &["update", "explainer_id", "explainerId"]);
+    let is_update = update_id.is_some();
+
+    let requested_step = args.get("step").and_then(Value::as_u64).map(|n| n as usize);
+    let companion = matches!(kind, ExplainerKind::Flashcards | ExplainerKind::Cheatsheet);
+    let mut fulfilled_step_idx: Option<usize> = None;
+
+    if !is_update {
+        if arc.is_none() && turn.new_artifacts >= 1 && !companion {
+            return make_refusal("One artifact answers a question. For a lesson, call plan first.");
+        }
+
+        if let Some(arc_ref) = arc.as_deref() {
+            let next = arc_ref.next_unmade();
+            if let Some(step_1based) = requested_step {
+                let Some(expected_idx) = next else {
+                    return make_refusal(
+                        "All steps in the plan are already made. Use `update` to revise one, or call `plan` again.",
+                    );
+                };
+                let expected_n = expected_idx + 1;
+                if step_1based != expected_n {
+                    return make_refusal(format!("Step {expected_n} comes first."));
+                }
+                if expected_idx > 0 {
+                    let prev = &arc_ref.steps[expected_idx - 1];
+                    if prev.artifact_id.is_some() && prev.done.is_none() {
+                        return make_refusal(format!(
+                            "Step {expected_n} waits until they finish step {}.",
+                            expected_idx
+                        ));
+                    }
+                }
+                fulfilled_step_idx = Some(expected_idx);
+            } else if let Some(expected_idx) = next {
+                if !companion {
+                    if expected_idx > 0 {
+                        let prev = &arc_ref.steps[expected_idx - 1];
+                        if prev.artifact_id.is_some() && prev.done.is_none() {
+                            return make_refusal(format!(
+                                "Step {} waits until they finish step {}.",
+                                expected_idx + 1,
+                                expected_idx
+                            ));
+                        }
+                    }
+                    fulfilled_step_idx = Some(expected_idx);
+                } else if arc_ref.steps[expected_idx].kind == kind.as_str() {
+                    let prev_unfinished = expected_idx > 0
+                        && arc_ref.steps[expected_idx - 1].artifact_id.is_some()
+                        && arc_ref.steps[expected_idx - 1].done.is_none();
+                    if !prev_unfinished {
+                        fulfilled_step_idx = Some(expected_idx);
+                    }
+                }
+            } else if !companion {
+                return make_refusal(
+                    "All steps in the plan are already made. Use `update` to revise one, or call `plan` again.",
+                );
+            }
+        }
+    }
+
+    let (outcome, saved_as_update) = if let Some(target_id) = update_id {
+        execute_make_update(host, &target_id, kind, args, locale).await
+    } else {
+        execute_make_new(host, kind, args, locale).await
+    };
+
+    if outcome.record.ok && !saved_as_update {
+        turn.new_artifacts = turn.new_artifacts.saturating_add(1);
+        if let (Some(arc_ref), Some(step_idx), Some(explainer_id)) =
+            (arc, fulfilled_step_idx, outcome.record.explainer_id.as_deref())
+        {
+            arc_ref.mark_made(step_idx, explainer_id);
+            host.save_arc(arc_ref).await;
+        }
+    }
+
+    outcome
+}
+
+fn rerouted_as_new_note(instead_of_title: &str) -> String {
+    format!("Saved as a new artifact: it did not match \"{instead_of_title}\", which is unchanged.")
+}
+
+fn rerouted_as_update_note(title: &str) -> String {
+    format!("Saved as the next state of \"{title}\", already in this conversation.")
+}
+
+fn with_rerouted(mut payload: Value, rerouted: Option<&str>) -> String {
+    if let (Some(note), Some(obj)) = (rerouted, payload.as_object_mut()) {
+        obj.insert("rerouted".to_string(), Value::String(note.to_string()));
+    }
+    payload.to_string()
+}
+
+fn write_summary(kind: ExplainerKind, title: &str, version: i64, detail: Option<&str>) -> String {
+    let verb = if version == 1 { "Created" } else { "Updated" };
+    match detail {
+        Some(extra) => format!("{verb} {} \"{title}\" ({extra})", kind.as_str()),
+        None if version == 1 => format!("{verb} {} \"{title}\" (v{version})", kind.as_str()),
+        None => format!("{verb} {} \"{title}\" to v{version}", kind.as_str()),
+    }
+}
+
+fn patch_from_create(explainer_id: String, req: CreateExplainerRequest) -> PatchExplainerRequest {
+    PatchExplainerRequest {
+        explainer_id,
+        title: Some(req.title),
+        summary: Some(req.summary),
+        difficulty: Some(req.difficulty),
+        tags: Some(req.tags),
+        html: req.html,
+        version_note: req.version_note,
+    }
+}
+
+fn create_from_patch(
+    existing: Option<&ExplainerReadResult>,
+    kind: ExplainerKind,
+    args: &Value,
+    req: PatchExplainerRequest,
+    instead_of_title: &str,
+) -> CreateExplainerRequest {
+    let title = req
+        .title
+        .or_else(|| optional_trimmed(args, "title").map(|s| truncate_chars(&s, limits::TITLE_MAX)))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if !instead_of_title.trim().is_empty() {
+                instead_of_title.to_string()
+            } else {
+                format!("New {}", kind.as_str())
+            }
+        });
+    let slug = normalize_slug(optional_str(args, "slug"), &title);
+    let summary = req.summary.unwrap_or_else(|| title.clone());
+    let difficulty = req
+        .difficulty
+        .or_else(|| existing.map(|e| e.detail.summary.difficulty))
+        .unwrap_or(Difficulty::Intermediate);
+    let subject_name = optional_trimmed(args, "subject")
+        .or_else(|| existing.and_then(|e| e.detail.summary.subject_name.clone()));
+    let topic_name = optional_trimmed(args, "topic")
+        .or_else(|| existing.and_then(|e| e.detail.summary.topic_name.clone()));
+    let tags = req.tags.unwrap_or_else(|| parse_tags(args.get("tags")));
+    CreateExplainerRequest {
+        title,
+        slug,
+        kind,
+        difficulty,
+        summary,
+        subject_name,
+        topic_name,
+        tags,
+        html: req.html,
+        version_note: req.version_note,
+    }
+}
+
+async fn create_explainer_outcome(
+    host: &dyn TutorHost,
+    kind: ExplainerKind,
+    req: CreateExplainerRequest,
+    warnings: Vec<String>,
+    extra_field: Option<(&str, Value)>,
+    extra_summary: Option<String>,
+    rerouted: Option<String>,
+) -> ToolOutcome {
+    match host.create_explainer(req).await {
+        Ok(res) => {
+            let reroute = rerouted.or(res.rerouted);
+            let mut payload = json!({
+                "ok": true,
+                "kind": kind.as_str(),
+                "explainerId": res.explainer_id,
+                "slug": res.slug,
+                "title": res.title,
+                "version": res.version,
+                "subject": res.subject_name,
+                "topic": res.topic_name,
+                "sanitizerWarnings": warnings,
+            });
+            if let (Some((k, v)), Some(obj)) = (extra_field, payload.as_object_mut()) {
+                obj.insert(k.to_string(), v);
+            }
+            ToolOutcome {
+                compact_json: with_rerouted(payload, reroute.as_deref()),
+                record: ToolCallRecord {
+                    id: String::new(),
+                    name: TOOL_MAKE.to_string(),
+                    summary: write_summary(kind, &res.title, res.version, extra_summary.as_deref()),
+                    explainer_id: Some(res.explainer_id.clone()),
+                    ok: true,
+                },
+                updated_explainer: Some((res.explainer_id, res.slug, res.version)),
+                library_changed: true,
+            }
+        }
+        Err(err) => make_refusal(err.to_string()),
+    }
+}
+
+async fn create_quiz_outcome(
+    host: &dyn TutorHost,
+    req: CreateQuizRequest,
+    rerouted: Option<String>,
+) -> ToolOutcome {
+    let q_count = req.questions.len();
+    match host.create_quiz(req).await {
+        Ok(res) => {
+            let reroute = rerouted.or(res.rerouted);
+            let payload = json!({
+                "ok": true,
+                "kind": "quiz",
+                "explainerId": res.explainer_id,
+                "slug": res.slug,
+                "title": res.title,
+                "version": res.version,
+                "questionCount": q_count,
+            });
+            let detail = format!("{q_count} questions");
+            ToolOutcome {
+                compact_json: with_rerouted(payload, reroute.as_deref()),
+                record: ToolCallRecord {
+                    id: String::new(),
+                    name: TOOL_MAKE.to_string(),
+                    summary: write_summary(ExplainerKind::Quiz, &res.title, res.version, Some(&detail)),
+                    explainer_id: Some(res.explainer_id.clone()),
+                    ok: true,
+                },
+                updated_explainer: Some((res.explainer_id, res.slug, res.version)),
+                library_changed: true,
+            }
+        }
+        Err(err) => make_refusal(err.to_string()),
+    }
+}
+
+async fn create_flashcards_outcome(
+    host: &dyn TutorHost,
+    req: CreateFlashcardsRequest,
+    source_id: Option<String>,
+    rerouted: Option<String>,
+) -> ToolOutcome {
+    match host.create_flashcards(req).await {
+        Ok(res) => {
+            if let Some(src) = source_id {
+                if src != res.explainer_id {
+                    let _ = host
+                        .link_concepts(LinkConceptsRequest {
+                            source_id: src,
+                            target_id: res.explainer_id.clone(),
+                            relation: LinkRelation::NextStep,
+                        })
+                        .await;
+                }
+            }
+            let count = res.card_ids.len();
+            let updated = if res.deck_created {
+                res.slug
+                    .clone()
+                    .map(|slug| (res.explainer_id.clone(), slug, res.version.unwrap_or(1)))
+            } else {
+                None
+            };
+            let payload = json!({
+                "ok": true,
+                "kind": "flashcards",
+                "explainerId": res.explainer_id,
+                "slug": res.slug,
+                "version": res.version,
+                "cardCount": count,
+                "deckCreated": res.deck_created,
+            });
+            ToolOutcome {
+                compact_json: with_rerouted(payload, rerouted.as_deref()),
+                record: ToolCallRecord {
+                    id: String::new(),
+                    name: TOOL_MAKE.to_string(),
+                    summary: format!("Created {count} flashcards"),
+                    explainer_id: Some(res.explainer_id),
+                    ok: true,
+                },
+                updated_explainer: updated,
+                library_changed: true,
+            }
+        }
+        Err(err) => make_refusal(err.to_string()),
+    }
+}
+
+async fn execute_make_new(
+    host: &dyn TutorHost,
+    kind: ExplainerKind,
+    args: &Value,
+    locale: Locale,
+) -> (ToolOutcome, bool) {
+    match kind {
+        ExplainerKind::Lesson | ExplainerKind::Explainer => {
+            match tallied(host, |t| parse_make_html_args(args, kind, t)) {
+                Ok((req, warnings)) => {
+                    if let WriteCheckVerdict::SaveAsUpdate { explainer_id, title } =
+                        host.judge_write(None, kind, Some(&req.title), &req.html).await
+                    {
+                        let note = rerouted_as_update_note(&title);
+                        let patch = patch_from_create(explainer_id, req);
+                        return (apply_patch(host, kind, patch, warnings, Some(note)).await, true);
+                    }
+                    (create_explainer_outcome(host, kind, req, warnings, None, None, None).await, false)
+                }
+                Err(msg) => (make_refusal(msg), false),
+            }
+        }
+        ExplainerKind::Slideshow => {
+            match tallied(host, |t| parse_create_slideshow_args_tallied(args, locale, t)) {
+                Ok(build) => {
+                    if let WriteCheckVerdict::SaveAsUpdate { explainer_id, title } = host
+                        .judge_write(
+                            None,
+                            ExplainerKind::Slideshow,
+                            Some(&build.request.title),
+                            &build.request.html,
+                        )
+                        .await
+                    {
+                        let note = rerouted_as_update_note(&title);
+                        let patch = patch_from_create(explainer_id, build.request);
+                        return (
+                            apply_patch(host, ExplainerKind::Slideshow, patch, build.warnings, Some(note))
+                                .await,
+                            true,
+                        );
+                    }
+                    let count = build.slide_ids.len();
+                    (
+                        create_explainer_outcome(
+                            host,
+                            ExplainerKind::Slideshow,
+                            build.request,
+                            build.warnings,
+                            Some(("slideIds", json!(build.slide_ids))),
+                            Some(format!("{count} slides")),
+                            None,
+                        )
+                        .await,
+                        false,
+                    )
+                }
+                Err(msg) => (make_refusal(msg), false),
+            }
+        }
+        ExplainerKind::Quiz => {
+            if let Err(msg) = validate_quiz_only_choice(args) {
+                return (make_refusal(msg), false);
+            }
+            let normalized = with_source_alias(args, "source_explainer_id");
+            match parse_create_quiz_args(&normalized, locale) {
+                Ok(req) => {
+                    if let WriteCheckVerdict::SaveAsUpdate { explainer_id, title } = host
+                        .judge_write(None, ExplainerKind::Quiz, Some(&req.title), &req.html)
+                        .await
+                    {
+                        let note = rerouted_as_update_note(&title);
+                        let patch = PatchExplainerRequest {
+                            explainer_id,
+                            title: Some(req.title),
+                            summary: Some(req.summary),
+                            difficulty: Some(req.difficulty),
+                            tags: Some(req.tags),
+                            html: req.html,
+                            version_note: "Updated quiz".to_string(),
+                        };
+                        return (
+                            apply_patch(host, ExplainerKind::Quiz, patch, Vec::new(), Some(note)).await,
+                            true,
+                        );
+                    }
+                    (create_quiz_outcome(host, req, None).await, false)
+                }
+                Err(msg) => (make_refusal(msg), false),
+            }
+        }
+        ExplainerKind::Flashcards => {
+            let source_id = optional_trimmed(args, "source");
+            match parse_create_flashcards_args(args, locale) {
+                Ok(mut req) => {
+                    if req.explainer_id.is_none() {
+                        if let Some(deck_html) = req.deck_html.clone() {
+                            if let WriteCheckVerdict::SaveAsUpdate { explainer_id, title } = host
+                                .judge_write(
+                                    None,
+                                    ExplainerKind::Flashcards,
+                                    req.title.as_deref(),
+                                    &deck_html,
+                                )
+                                .await
+                            {
+                                req.explainer_id = Some(explainer_id.clone());
+                                req.deck_html = None;
+                                let _ = host.create_flashcards(req).await;
+                                let patch = build_patch_request(
+                                    &explainer_id,
+                                    args,
+                                    deck_html,
+                                    "Updated flashcards",
+                                );
+                                let note = rerouted_as_update_note(&title);
+                                return (
+                                    apply_patch(
+                                        host,
+                                        ExplainerKind::Flashcards,
+                                        patch,
+                                        Vec::new(),
+                                        Some(note),
+                                    )
+                                    .await,
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                    (create_flashcards_outcome(host, req, source_id, None).await, false)
+                }
+                Err(msg) => (make_refusal(msg), false),
+            }
+        }
+        ExplainerKind::Notebook => {
+            match tallied(host, |t| parse_make_notebook_args(args, locale, t)) {
+                Ok((req, cell_count, warnings)) => {
+                    if let WriteCheckVerdict::SaveAsUpdate { explainer_id, title } = host
+                        .judge_write(None, ExplainerKind::Notebook, Some(&req.title), &req.html)
+                        .await
+                    {
+                        let note = rerouted_as_update_note(&title);
+                        let patch = patch_from_create(explainer_id, req);
+                        return (
+                            apply_patch(host, ExplainerKind::Notebook, patch, warnings, Some(note)).await,
+                            true,
+                        );
+                    }
+                    (
+                        create_explainer_outcome(
+                            host,
+                            ExplainerKind::Notebook,
+                            req,
+                            warnings,
+                            Some(("cellCount", json!(cell_count))),
+                            Some(format!("{cell_count} cells")),
+                            None,
+                        )
+                        .await,
+                        false,
+                    )
+                }
+                Err(msg) => (make_refusal(msg), false),
+            }
+        }
+        ExplainerKind::Test => {
+            let source_id = optional_trimmed(args, "source");
+            match tallied(host, |t| parse_make_test_args(args, locale, t)) {
+                Ok((req, q_count, warnings)) => {
+                    if let WriteCheckVerdict::SaveAsUpdate { explainer_id, title } = host
+                        .judge_write(None, ExplainerKind::Test, Some(&req.title), &req.html)
+                        .await
+                    {
+                        let note = rerouted_as_update_note(&title);
+                        let patch = patch_from_create(explainer_id, req);
+                        return (
+                            apply_patch(host, ExplainerKind::Test, patch, warnings, Some(note)).await,
+                            true,
+                        );
+                    }
+                    let outcome = create_explainer_outcome(
+                        host,
+                        ExplainerKind::Test,
+                        req,
+                        warnings,
+                        Some(("questionCount", json!(q_count))),
+                        Some(format!("{q_count} questions")),
+                        None,
+                    )
+                    .await;
+                    if outcome.record.ok {
+                        if let (Some(src), Some(eid)) =
+                            (source_id, outcome.record.explainer_id.as_deref())
+                        {
+                            if src != eid {
+                                let _ = host
+                                    .link_concepts(LinkConceptsRequest {
+                                        source_id: src,
+                                        target_id: eid.to_string(),
+                                        relation: LinkRelation::NextStep,
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                    (outcome, false)
+                }
+                Err(msg) => (make_refusal(msg), false),
+            }
+        }
+        ExplainerKind::Cheatsheet => {
+            match tallied(host, |t| parse_make_cheatsheet_args(args, locale, t)) {
+                Ok((req, section_count, warnings)) => {
+                    if let WriteCheckVerdict::SaveAsUpdate { explainer_id, title } = host
+                        .judge_write(None, ExplainerKind::Cheatsheet, Some(&req.title), &req.html)
+                        .await
+                    {
+                        let note = rerouted_as_update_note(&title);
+                        let patch = patch_from_create(explainer_id, req);
+                        return (
+                            apply_patch(host, ExplainerKind::Cheatsheet, patch, warnings, Some(note))
+                                .await,
+                            true,
+                        );
+                    }
+                    (
+                        create_explainer_outcome(
+                            host,
+                            ExplainerKind::Cheatsheet,
+                            req,
+                            warnings,
+                            Some(("sectionCount", json!(section_count))),
+                            None,
+                            None,
+                        )
+                        .await,
+                        false,
+                    )
+                }
+                Err(msg) => (make_refusal(msg), false),
+            }
+        }
+        ExplainerKind::Board => (make_refusal("A board is not made with `make`."), false),
+    }
+}
+
+async fn execute_make_update(
+    host: &dyn TutorHost,
+    target_id: &str,
+    kind: ExplainerKind,
+    args: &Value,
+    locale: Locale,
+) -> (ToolOutcome, bool) {
+    match kind {
+        ExplainerKind::Lesson | ExplainerKind::Explainer => {
+            let mut patch_args = args.clone();
+            if let Some(obj) = patch_args.as_object_mut() {
+                obj.insert("explainer_id".to_string(), Value::String(target_id.to_string()));
+            }
+            match tallied(host, |t| parse_patch_explainer_args_tallied(&patch_args, t)) {
+                Ok((req, warnings)) => {
+                    if let WriteCheckVerdict::SaveAsNew { instead_of_title } = host
+                        .judge_write(Some(target_id), kind, req.title.as_deref(), &req.html)
+                        .await
+                    {
+                        let existing = host.get_explainer(target_id).await.ok();
+                        let create_req =
+                            create_from_patch(existing.as_ref(), kind, args, req, &instead_of_title);
+                        let note = rerouted_as_new_note(&instead_of_title);
+                        return (
+                            create_explainer_outcome(
+                                host,
+                                kind,
+                                create_req,
+                                warnings,
+                                None,
+                                None,
+                                Some(note),
+                            )
+                            .await,
+                            false,
+                        );
+                    }
+                    (apply_patch(host, kind, req, warnings, None).await, true)
+                }
+                Err(msg) => (make_refusal(msg), true),
+            }
+        }
+        ExplainerKind::Slideshow => {
+            let existing = match host.get_explainer(target_id).await {
+                Ok(ex) => ex,
+                Err(err) => return (make_refusal(err.to_string()), true),
+            };
+            let explicit_title = optional_trimmed(args, "title")
+                .map(|s| truncate_chars(&s, limits::TITLE_MAX));
+            let title = explicit_title
+                .clone()
+                .unwrap_or_else(|| existing.detail.summary.title.clone());
+            let mut merged_args = args.clone();
+            if let Some(obj) = merged_args.as_object_mut() {
+                obj.insert("title".to_string(), Value::String(title.clone()));
+            }
+            let (html, warnings) = if existing.detail.summary.kind == ExplainerKind::Slideshow {
+                if let Some(source) = extract_dk_source(&existing.html) {
+                    if let Some(existing_slides) = source
+                        .get("slides")
+                        .and_then(|v| serde_json::from_value::<Vec<SlideInput>>(v.clone()).ok())
+                    {
+                        let incoming_build = match tallied(host, |t| {
+                            parse_create_slideshow_args_tallied(&merged_args, locale, t)
+                        }) {
+                            Ok(b) => b,
+                            Err(msg) => return (make_refusal(msg), true),
+                        };
+                        let incoming_source = extract_dk_source(&incoming_build.request.html);
+                        let incoming_slides: Vec<SlideInput> = incoming_source
+                            .as_ref()
+                            .and_then(|v| v.get("slides"))
+                            .and_then(|v| serde_json::from_value(v.clone()).ok())
+                            .unwrap_or_default();
+                        let mut merged = existing_slides;
+                        for slide in incoming_slides {
+                            if let Some(pos) = merged.iter().position(|s| s.id == slide.id) {
+                                merged[pos] = slide;
+                            } else {
+                                merged.push(slide);
+                            }
+                        }
+                        if merged.len() > MAX_SLIDES {
+                            return (
+                                make_refusal(format!(
+                                    "Merged deck has {} slides; at most {MAX_SLIDES} are allowed.",
+                                    merged.len()
+                                )),
+                                true,
+                            );
+                        }
+                        let theme = optional_trimmed(args, "theme").or_else(|| {
+                            source
+                                .get("theme")
+                                .and_then(Value::as_str)
+                                .and_then(|t| t.split('"').nth(1))
+                                .map(str::to_string)
+                        });
+                        let compiled = compile_slideshow_html(&title, theme.as_deref(), &merged, locale);
+                        match tallied(host, |t| {
+                            sanitize_model_html(&compiled, ExplainerKind::Slideshow, t)
+                        }) {
+                            Ok(s) => (s.html, s.warnings),
+                            Err(msg) => return (make_refusal(msg), true),
+                        }
+                    } else {
+                        match tallied(host, |t| {
+                            parse_create_slideshow_args_tallied(&merged_args, locale, t)
+                        }) {
+                            Ok(build) => (build.request.html, build.warnings),
+                            Err(msg) => return (make_refusal(msg), true),
+                        }
+                    }
+                } else {
+                    // Without an embedded dk-source (e.g., after a `slide_html` edit or on a pre-R1 deck),
+                    // a partial `slides` update would silently drop the other slides. Refuse and ask for
+                    // the whole `slides` array unless all slides are supplied.
+                    let existing_slide_count = count_deck_slides(&existing.html);
+                    let incoming_slide_count = args
+                        .get("slides")
+                        .and_then(Value::as_array)
+                        .map(Vec::len)
+                        .unwrap_or(0);
+                    if existing_slide_count > 0 && incoming_slide_count < existing_slide_count {
+                        return (
+                            make_refusal(format!(
+                                "This deck has {existing_slide_count} slides and no saved slide source to merge against. Pass the whole `slides` array (all {existing_slide_count} slides) so no slide is lost."
+                            )),
+                            true,
+                        );
+                    }
+                    match tallied(host, |t| {
+                        parse_create_slideshow_args_tallied(&merged_args, locale, t)
+                    }) {
+                        Ok(build) => (build.request.html, build.warnings),
+                        Err(msg) => return (make_refusal(msg), true),
+                    }
+                }
+            } else {
+                match tallied(host, |t| {
+                    parse_create_slideshow_args_tallied(&merged_args, locale, t)
+                }) {
+                    Ok(build) => (build.request.html, build.warnings),
+                    Err(msg) => return (make_refusal(msg), true),
+                }
+            };
+
+            let req = build_patch_request(target_id, args, html, "Updated slideshow");
+            if let WriteCheckVerdict::SaveAsNew { instead_of_title } = host
+                .judge_write(
+                    Some(target_id),
+                    ExplainerKind::Slideshow,
+                    explicit_title.as_deref(),
+                    &req.html,
+                )
+                .await
+            {
+                let create_req = create_from_patch(
+                    Some(&existing),
+                    ExplainerKind::Slideshow,
+                    args,
+                    req,
+                    &instead_of_title,
+                );
+                let note = rerouted_as_new_note(&instead_of_title);
+                return (
+                    create_explainer_outcome(
+                        host,
+                        ExplainerKind::Slideshow,
+                        create_req,
+                        warnings,
+                        None,
+                        None,
+                        Some(note),
+                    )
+                    .await,
+                    false,
+                );
+            }
+            (apply_patch(host, kind, req, warnings, None).await, true)
+        }
+        ExplainerKind::Notebook => {
+            let existing = match host.get_explainer(target_id).await {
+                Ok(ex) => ex,
+                Err(err) => return (make_refusal(err.to_string()), true),
+            };
+            let explicit_title = optional_trimmed(args, "title")
+                .map(|s| truncate_chars(&s, limits::TITLE_MAX));
+            let title = explicit_title
+                .clone()
+                .unwrap_or_else(|| existing.detail.summary.title.clone());
+            let summary = optional_trimmed(args, "summary")
+                .map(|s| truncate_chars(&s, limits::SUMMARY_MAX))
+                .unwrap_or_else(|| existing.detail.summary.summary.clone());
+            let incoming_cells = match parse_notebook_cells(args) {
+                Ok(c) => c,
+                Err(msg) => return (make_refusal(msg), true),
+            };
+            let merged_cells = if existing.detail.summary.kind == ExplainerKind::Notebook {
+                if let Some(source) = extract_dk_source(&existing.html) {
+                    if let Some(mut existing_cells) = source
+                        .get("cells")
+                        .and_then(|v| serde_json::from_value::<Vec<NotebookCell>>(v.clone()).ok())
+                    {
+                        for cell in incoming_cells {
+                            if !cell.id.is_empty() {
+                                if let Some(pos) = existing_cells.iter().position(|c| c.id == cell.id) {
+                                    existing_cells[pos] = cell;
+                                    continue;
+                                }
+                            }
+                            existing_cells.push(cell);
+                        }
+                        existing_cells
+                    } else {
+                        incoming_cells
+                    }
+                } else {
+                    incoming_cells
+                }
+            } else {
+                incoming_cells
+            };
+            if merged_cells.len() > MAX_SLIDES {
+                return (
+                    make_refusal(format!(
+                        "Merged notebook has {} cells; at most {MAX_SLIDES} are allowed.",
+                        merged_cells.len()
+                    )),
+                    true,
+                );
+            }
+            let html = compile_notebook_html(&title, &summary, &merged_cells, locale);
+            match tallied(host, |t| sanitize_model_html(&html, ExplainerKind::Notebook, t)) {
+                Ok(sanitized) => {
+                    let req = build_patch_request(target_id, args, sanitized.html, "Updated notebook");
+                    if let WriteCheckVerdict::SaveAsNew { instead_of_title } = host
+                        .judge_write(
+                            Some(target_id),
+                            ExplainerKind::Notebook,
+                            explicit_title.as_deref(),
+                            &req.html,
+                        )
+                        .await
+                    {
+                        let create_req = create_from_patch(
+                            Some(&existing),
+                            ExplainerKind::Notebook,
+                            args,
+                            req,
+                            &instead_of_title,
+                        );
+                        let note = rerouted_as_new_note(&instead_of_title);
+                        return (
+                            create_explainer_outcome(
+                                host,
+                                ExplainerKind::Notebook,
+                                create_req,
+                                sanitized.warnings,
+                                None,
+                                None,
+                                Some(note),
+                            )
+                            .await,
+                            false,
+                        );
+                    }
+                    (apply_patch(host, kind, req, sanitized.warnings, None).await, true)
+                }
+                Err(msg) => (make_refusal(msg), true),
+            }
+        }
+        ExplainerKind::Quiz => {
+            if let Err(msg) = validate_quiz_only_choice(args) {
+                return (make_refusal(msg), true);
+            }
+            match parse_create_quiz_args(args, locale) {
+                Ok(quiz_req) => {
+                    let explicit_title = optional_trimmed(args, "title");
+                    if let WriteCheckVerdict::SaveAsNew { instead_of_title } = host
+                        .judge_write(
+                            Some(target_id),
+                            ExplainerKind::Quiz,
+                            explicit_title.as_deref(),
+                            &quiz_req.html,
+                        )
+                        .await
+                    {
+                        let note = rerouted_as_new_note(&instead_of_title);
+                        return (create_quiz_outcome(host, quiz_req, Some(note)).await, false);
+                    }
+                    let req = build_patch_request(target_id, args, quiz_req.html, "Updated quiz");
+                    (apply_patch(host, kind, req, Vec::new(), None).await, true)
+                }
+                Err(msg) => (make_refusal(msg), true),
+            }
+        }
+        ExplainerKind::Test => match tallied(host, |t| parse_make_test_args(args, locale, t)) {
+            Ok((test_req, q_count, warnings)) => {
+                let explicit_title = optional_trimmed(args, "title");
+                if let WriteCheckVerdict::SaveAsNew { instead_of_title } = host
+                    .judge_write(
+                        Some(target_id),
+                        ExplainerKind::Test,
+                        explicit_title.as_deref(),
+                        &test_req.html,
+                    )
+                    .await
+                {
+                    let note = rerouted_as_new_note(&instead_of_title);
+                    return (
+                        create_explainer_outcome(
+                            host,
+                            ExplainerKind::Test,
+                            test_req,
+                            warnings,
+                            Some(("questionCount", json!(q_count))),
+                            Some(format!("{q_count} questions")),
+                            Some(note),
+                        )
+                        .await,
+                        false,
+                    );
+                }
+                let req = build_patch_request(target_id, args, test_req.html, "Updated test");
+                (apply_patch(host, kind, req, warnings, None).await, true)
+            }
+            Err(msg) => (make_refusal(msg), true),
+        },
+        ExplainerKind::Cheatsheet => {
+            match tallied(host, |t| parse_make_cheatsheet_args(args, locale, t)) {
+                Ok((sheet_req, section_count, warnings)) => {
+                    let explicit_title = optional_trimmed(args, "title");
+                    if let WriteCheckVerdict::SaveAsNew { instead_of_title } = host
+                        .judge_write(
+                            Some(target_id),
+                            ExplainerKind::Cheatsheet,
+                            explicit_title.as_deref(),
+                            &sheet_req.html,
+                        )
+                        .await
+                    {
+                        let note = rerouted_as_new_note(&instead_of_title);
+                        return (
+                            create_explainer_outcome(
+                                host,
+                                ExplainerKind::Cheatsheet,
+                                sheet_req,
+                                warnings,
+                                Some(("sectionCount", json!(section_count))),
+                                None,
+                                Some(note),
+                            )
+                            .await,
+                            false,
+                        );
+                    }
+                    let req =
+                        build_patch_request(target_id, args, sheet_req.html, "Updated cheatsheet");
+                    (apply_patch(host, kind, req, warnings, None).await, true)
+                }
+                Err(msg) => (make_refusal(msg), true),
+            }
+        }
+        ExplainerKind::Flashcards => match parse_create_flashcards_args(args, locale) {
+            Ok(mut fc_req) => {
+                let title = fc_req
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| "Flashcards Study Deck".to_string());
+                let compiled = compile_flashcards_html(&title, &fc_req.cards, locale);
+                let sanitized = match tallied(host, |t| {
+                    sanitize_model_html(&compiled, ExplainerKind::Flashcards, t)
+                }) {
+                    Ok(s) => s,
+                    Err(msg) => return (make_refusal(msg), true),
+                };
+                let explicit_title = optional_trimmed(args, "title");
+                if let WriteCheckVerdict::SaveAsNew { instead_of_title } = host
+                    .judge_write(
+                        Some(target_id),
+                        ExplainerKind::Flashcards,
+                        explicit_title.as_deref(),
+                        &sanitized.html,
+                    )
+                    .await
+                {
+                    fc_req.explainer_id = None;
+                    fc_req.deck_html = Some(sanitized.html);
+                    let note = rerouted_as_new_note(&instead_of_title);
+                    return (
+                        create_flashcards_outcome(host, fc_req, None, Some(note)).await,
+                        false,
+                    );
+                }
+                fc_req.explainer_id = Some(target_id.to_string());
+                fc_req.deck_html = None;
+                let _ = host.create_flashcards(fc_req).await;
+                let req = build_patch_request(target_id, args, sanitized.html, "Updated flashcards");
+                (apply_patch(host, kind, req, sanitized.warnings, None).await, true)
+            }
+            Err(msg) => (make_refusal(msg), true),
+        },
+        ExplainerKind::Board => (make_refusal("A board is not updated with `make`."), true),
+    }
+}
+
+fn build_patch_request(
+    target_id: &str,
+    args: &Value,
+    html: String,
+    default_note: &str,
+) -> PatchExplainerRequest {
+    PatchExplainerRequest {
+        explainer_id: target_id.to_string(),
+        title: optional_trimmed(args, "title").map(|s| truncate_chars(&s, limits::TITLE_MAX)),
+        summary: optional_trimmed(args, "summary").map(|s| truncate_chars(&s, limits::SUMMARY_MAX)),
+        difficulty: optional_str(args, "difficulty").map(Difficulty::parse),
+        tags: args
+            .get("tags")
+            .filter(|v| !v.is_null())
+            .map(|v| parse_tags(Some(v))),
+        html,
+        version_note: optional_trimmed_alias(args, &["version_note", "versionNote", "note"])
+            .map(|s| truncate_chars(&s, 240))
+            .unwrap_or_else(|| default_note.to_string()),
+    }
+}
+
+async fn apply_patch(
+    host: &dyn TutorHost,
+    kind: ExplainerKind,
+    req: PatchExplainerRequest,
+    warnings: Vec<String>,
+    rerouted: Option<String>,
+) -> ToolOutcome {
+    match host.patch_explainer(req).await {
+        Ok(res) => {
+            let reroute = rerouted.or(res.rerouted);
+            let payload = json!({
+                "ok": true,
+                "kind": kind.as_str(),
+                "explainerId": res.explainer_id,
+                "slug": res.slug,
+                "title": res.title,
+                "version": res.version,
+                "sanitizerWarnings": warnings,
+            });
+            ToolOutcome {
+                compact_json: with_rerouted(payload, reroute.as_deref()),
+                record: ToolCallRecord {
+                    id: String::new(),
+                    name: TOOL_MAKE.to_string(),
+                    summary: write_summary(kind, &res.title, res.version, None),
+                    explainer_id: Some(res.explainer_id.clone()),
+                    ok: true,
+                },
+                updated_explainer: Some((res.explainer_id, res.slug, res.version)),
+                library_changed: true,
+            }
+        }
+        Err(err) => make_refusal(err.to_string()),
+    }
+}
+
+fn parse_make_html_args(
+    args: &Value,
+    kind: ExplainerKind,
+    tally: &mut Option<SanitizerTally>,
+) -> Result<(CreateExplainerRequest, Vec<String>), String> {
+    let title = required_str(args, "title", limits::TITLE_MAX)?;
+    let summary = optional_trimmed(args, "summary")
+        .map(|s| truncate_chars(&s, limits::SUMMARY_MAX))
+        .unwrap_or_else(|| title.clone());
+    let raw_html = args
+        .get("html")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing required non-empty string field 'html'".to_string())?;
+    let slug = normalize_slug(optional_str(args, "slug"), &title);
+    let difficulty = optional_str(args, "difficulty")
+        .map(Difficulty::parse)
+        .unwrap_or(Difficulty::Intermediate);
+    let subject_name = optional_trimmed(args, "subject");
+    let topic_name = optional_trimmed(args, "topic");
+    let tags = parse_tags(args.get("tags"));
+    let version_note = optional_trimmed(args, "version_note")
+        .unwrap_or_else(|| format!("Initial {}", kind.as_str()));
+
+    let sanitized = sanitize_model_html(raw_html, kind, tally)?;
+    Ok((
+        CreateExplainerRequest {
+            title,
+            slug,
+            kind,
+            difficulty,
+            summary,
+            subject_name,
+            topic_name,
+            tags,
+            html: sanitized.html,
+            version_note,
+        },
+        sanitized.warnings,
+    ))
+}
+
+fn parse_notebook_cells(args: &Value) -> Result<Vec<NotebookCell>, String> {
+    let raw = args
+        .get("cells")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| "Kind `notebook` requires a non-empty `cells` array.".to_string())?;
+    if raw.len() > MAX_SLIDES {
+        return Err(format!(
+            "`cells` has {} items; keep notebooks to at most {MAX_SLIDES} cells.",
+            raw.len()
+        ));
+    }
+    let mut cells = Vec::with_capacity(raw.len());
+    for (idx, item) in raw.iter().enumerate() {
+        let mut cell: NotebookCell = serde_json::from_value(item.clone())
+            .map_err(|e| format!("cells[{idx}]: {e}"))?;
+        if cell.cell_type.trim().is_empty() {
+            return Err(format!("cells[{idx}]: missing required field `type`."));
+        }
+        if cell.id.trim().is_empty() {
+            cell.id = format!("cell-{}", idx + 1);
+        }
+        cells.push(cell);
+    }
+    Ok(cells)
+}
+
+fn parse_make_notebook_args(
+    args: &Value,
+    locale: Locale,
+    tally: &mut Option<SanitizerTally>,
+) -> Result<(CreateExplainerRequest, usize, Vec<String>), String> {
+    let title = required_str(args, "title", limits::TITLE_MAX)?;
+    let summary = optional_trimmed(args, "summary")
+        .map(|s| truncate_chars(&s, limits::SUMMARY_MAX))
+        .unwrap_or_else(|| format!("Interactive notebook on {title}"));
+    let cells = parse_notebook_cells(args)?;
+    let count = cells.len();
+    let html = compile_notebook_html(&title, &summary, &cells, locale);
+    let sanitized = sanitize_model_html(&html, ExplainerKind::Notebook, tally)?;
+    let slug = normalize_slug(optional_str(args, "slug"), &title);
+    let difficulty = optional_str(args, "difficulty")
+        .map(Difficulty::parse)
+        .unwrap_or(Difficulty::Intermediate);
+    Ok((
+        CreateExplainerRequest {
+            title,
+            slug,
+            kind: ExplainerKind::Notebook,
+            difficulty,
+            summary,
+            subject_name: optional_trimmed(args, "subject"),
+            topic_name: optional_trimmed(args, "topic"),
+            tags: parse_tags(args.get("tags")),
+            html: sanitized.html,
+            version_note: "Initial notebook".to_string(),
+        },
+        count,
+        sanitized.warnings,
+    ))
+}
+
+fn parse_make_test_args(
+    args: &Value,
+    locale: Locale,
+    tally: &mut Option<SanitizerTally>,
+) -> Result<(CreateExplainerRequest, usize, Vec<String>), String> {
+    let title = required_str(args, "title", limits::TITLE_MAX)?;
+    let summary = optional_trimmed(args, "summary")
+        .map(|s| truncate_chars(&s, limits::SUMMARY_MAX))
+        .unwrap_or_else(|| format!("Exam-style test on {title}"));
+    let raw = args
+        .get("questions")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| "Kind `test` requires a non-empty `questions` array.".to_string())?;
+    let mut questions = Vec::with_capacity(raw.len());
+    for (idx, item) in raw.iter().enumerate() {
+        let q: TestQuestion = serde_json::from_value(item.clone())
+            .map_err(|e| format!("questions[{idx}]: {e}"))?;
+        if q.prompt.trim().is_empty() {
+            return Err(format!("questions[{idx}]: missing non-empty `prompt`."));
+        }
+        let qtype = q
+            .question_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("choice");
+        match qtype {
+            "choice" => {
+                if q.choices.len() < 2 {
+                    return Err(format!("questions[{idx}]: choice question needs at least 2 `choices`."));
+                }
+                let ci = q.correct_index.ok_or_else(|| {
+                    format!("questions[{idx}]: choice question needs `correct_index`.")
+                })?;
+                if ci >= q.choices.len() {
+                    return Err(format!("questions[{idx}]: `correct_index` out of range."));
+                }
+            }
+            "multi" => {
+                if q.choices.len() < 2 || q.correct_indices.is_empty() {
+                    return Err(format!(
+                        "questions[{idx}]: multi question needs at least 2 `choices` and non-empty `correct_indices`."
+                    ));
+                }
+                if q.correct_indices.iter().any(|&i| i >= q.choices.len()) {
+                    return Err(format!("questions[{idx}]: `correct_indices` out of range."));
+                }
+            }
+            "numeric" | "short" => {
+                if q.answer.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    return Err(format!("questions[{idx}]: `{qtype}` question needs `answer`."));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "questions[{idx}]: unknown type `{other}` (use choice, multi, numeric, or short)."
+                ));
+            }
+        }
+        questions.push(q);
+    }
+    let minutes = args
+        .get("minutes")
+        .and_then(Value::as_u64)
+        .and_then(|m| u32::try_from(m).ok())
+        .filter(|m| *m > 0);
+    let count = questions.len();
+    let html = compile_test_html(&title, &summary, minutes, &questions, locale);
+    let sanitized = sanitize_model_html(&html, ExplainerKind::Test, tally)?;
+    let slug = normalize_slug(optional_str(args, "slug"), &title);
+    let difficulty = optional_str(args, "difficulty")
+        .map(Difficulty::parse)
+        .unwrap_or(Difficulty::Intermediate);
+    Ok((
+        CreateExplainerRequest {
+            title,
+            slug,
+            kind: ExplainerKind::Test,
+            difficulty,
+            summary,
+            subject_name: optional_trimmed(args, "subject"),
+            topic_name: optional_trimmed(args, "topic"),
+            tags: parse_tags(args.get("tags")),
+            html: sanitized.html,
+            version_note: "Initial test".to_string(),
+        },
+        count,
+        sanitized.warnings,
+    ))
+}
+
+fn parse_make_cheatsheet_args(
+    args: &Value,
+    locale: Locale,
+    tally: &mut Option<SanitizerTally>,
+) -> Result<(CreateExplainerRequest, usize, Vec<String>), String> {
+    let title = required_str(args, "title", limits::TITLE_MAX)?;
+    let summary = optional_trimmed(args, "summary")
+        .map(|s| truncate_chars(&s, limits::SUMMARY_MAX))
+        .unwrap_or_else(|| format!("One-page cheatsheet on {title}"));
+    let raw = args
+        .get("sections")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| "Kind `cheatsheet` requires a non-empty `sections` array.".to_string())?;
+    let mut sections = Vec::with_capacity(raw.len());
+    for (idx, item) in raw.iter().enumerate() {
+        let sec: CheatSection = serde_json::from_value(item.clone())
+            .map_err(|e| format!("sections[{idx}]: {e}"))?;
+        if sec.title.trim().is_empty() || sec.items.is_empty() {
+            return Err(format!(
+                "sections[{idx}]: requires non-empty `title` and at least one item."
+            ));
+        }
+        sections.push(sec);
+    }
+    let count = sections.len();
+    let html = compile_cheatsheet_html(&title, &summary, &sections, locale);
+    let sanitized = sanitize_model_html(&html, ExplainerKind::Cheatsheet, tally)?;
+    let slug = normalize_slug(optional_str(args, "slug"), &title);
+    let difficulty = optional_str(args, "difficulty")
+        .map(Difficulty::parse)
+        .unwrap_or(Difficulty::Intermediate);
+    Ok((
+        CreateExplainerRequest {
+            title,
+            slug,
+            kind: ExplainerKind::Cheatsheet,
+            difficulty,
+            summary,
+            subject_name: optional_trimmed(args, "subject"),
+            topic_name: optional_trimmed(args, "topic"),
+            tags: parse_tags(args.get("tags")),
+            html: sanitized.html,
+            version_note: "Initial cheatsheet".to_string(),
+        },
+        count,
+        sanitized.warnings,
+    ))
+}
+
+fn validate_quiz_only_choice(args: &Value) -> Result<(), String> {
+    let Some(qs) = args.get("questions").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    for (idx, q) in qs.iter().enumerate() {
+        if let Some(t) = q.get("type").and_then(Value::as_str).map(str::trim) {
+            if !t.is_empty() && !t.eq_ignore_ascii_case("choice") {
+                return Err(format!(
+                    "questions[{idx}]: a quiz takes only `choice` questions (use `kind: \"test\"` for `{t}`)."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn with_source_alias(args: &Value, target_key: &str) -> Value {
+    if args.get(target_key).is_some() {
+        return args.clone();
+    }
+    let Some(src) = optional_trimmed(args, "source") else {
+        return args.clone();
+    };
+    let mut cloned = args.clone();
+    if let Some(obj) = cloned.as_object_mut() {
+        obj.insert(target_key.to_string(), Value::String(src));
+    }
+    cloned
+}
+
+/// Counts `<didactum-slide>` elements in a saved slideshow HTML document.
+fn count_deck_slides(html: &str) -> usize {
+    html.match_indices("<didactum-slide")
+        .filter(|(idx, _)| {
+            html.as_bytes()
+                .get(idx + "<didactum-slide".len())
+                .is_some_and(|b| *b == b'>' || b.is_ascii_whitespace())
+        })
+        .count()
+}
+
+/// Extracts the embedded `<script type="application/json" id="dk-source">...</script>` payload
+/// from a compiled slideshow, notebook, test, or cheatsheet HTML document.
+fn extract_dk_source(html: &str) -> Option<Value> {
+    let marker = "id=\"dk-source\"";
+    let at = html.find(marker)?;
+    let open_end = html[at..].find('>')? + at + 1;
+    let close = html[open_end..].find("</script>")? + open_end;
+    let json_text = html[open_end..close].trim();
+    serde_json::from_str(json_text).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    use protocol::locale::DEFAULT_LOCALE;
+    use protocol::types::{ExplainerDetail, ExplainerSummary, SearchHit, SearchQuery};
+    use crate::error::TutorError;
+    use crate::tools::{
+        BoxFuture, CreateFlashcardsRequest, CreateQuizRequest, ExplainerReadResult,
+        ExplainerWriteResult, FlashcardsWriteResult, LibraryOutline, LinkConceptsResult,
+        LogMasteryRequest, LogMasteryResult, OrganizeLibraryRequest, OrganizeLibraryResult,
+    };
+
+    #[derive(Default)]
+    struct MockMakeHost {
+        created: Mutex<Vec<CreateExplainerRequest>>,
+        patched: Mutex<Vec<PatchExplainerRequest>>,
+        stored_html: Mutex<std::collections::HashMap<String, String>>,
+        stored_kind: Mutex<std::collections::HashMap<String, ExplainerKind>>,
+        quizzes: Mutex<Vec<CreateQuizRequest>>,
+        flashcards: Mutex<Vec<CreateFlashcardsRequest>>,
+        arc: Mutex<Option<Arc>>,
+        verdict: Mutex<Option<WriteCheckVerdict>>,
+    }
+
+    impl TutorHost for MockMakeHost {
+        fn list_library_outline(&self) -> BoxFuture<'_, Result<LibraryOutline, TutorError>> {
+            Box::pin(async { Ok(LibraryOutline::default()) })
+        }
+
+        fn create_explainer(
+            &self,
+            req: CreateExplainerRequest,
+        ) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> {
+            let mut created = self.created.lock().unwrap();
+            let id = format!("exp-{}", created.len() + 1);
+            let slug = req.slug.clone();
+            let title = req.title.clone();
+            self.stored_html
+                .lock()
+                .unwrap()
+                .insert(id.clone(), req.html.clone());
+            self.stored_kind.lock().unwrap().insert(id.clone(), req.kind);
+            created.push(req);
+            Box::pin(async move {
+                Ok(ExplainerWriteResult {
+                    explainer_id: id,
+                    slug,
+                    title,
+                    version: 1,
+                    subject_name: None,
+                    topic_name: None,
+                    rerouted: None,
+                })
+            })
+        }
+
+        fn patch_explainer(
+            &self,
+            req: PatchExplainerRequest,
+        ) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> {
+            self.stored_html
+                .lock()
+                .unwrap()
+                .insert(req.explainer_id.clone(), req.html.clone());
+            let id = req.explainer_id.clone();
+            let title = req.title.clone().unwrap_or_else(|| "Patched".into());
+            self.patched.lock().unwrap().push(req);
+            Box::pin(async move {
+                Ok(ExplainerWriteResult {
+                    explainer_id: id,
+                    slug: "patched".into(),
+                    title,
+                    version: 2,
+                    subject_name: None,
+                    topic_name: None,
+                    rerouted: None,
+                })
+            })
+        }
+
+        fn create_quiz(
+            &self,
+            req: CreateQuizRequest,
+        ) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> {
+            let mut quizzes = self.quizzes.lock().unwrap();
+            let id = format!("quiz-{}", quizzes.len() + 1);
+            let slug = req.slug.clone();
+            let title = req.title.clone();
+            quizzes.push(req);
+            Box::pin(async move {
+                Ok(ExplainerWriteResult {
+                    explainer_id: id,
+                    slug,
+                    title,
+                    version: 1,
+                    subject_name: None,
+                    topic_name: None,
+                    rerouted: None,
+                })
+            })
+        }
+
+        fn create_flashcards(
+            &self,
+            req: CreateFlashcardsRequest,
+        ) -> BoxFuture<'_, Result<FlashcardsWriteResult, TutorError>> {
+            let mut fcs = self.flashcards.lock().unwrap();
+            let id = format!("fc-{}", fcs.len() + 1);
+            let card_ids = (0..req.cards.len()).map(|i| format!("c-{i}")).collect();
+            fcs.push(req);
+            Box::pin(async move {
+                Ok(FlashcardsWriteResult {
+                    explainer_id: id,
+                    slug: Some("fc".into()),
+                    version: Some(1),
+                    card_ids,
+                    deck_created: true,
+                })
+            })
+        }
+
+        fn organize_library(
+            &self,
+            _: OrganizeLibraryRequest,
+        ) -> BoxFuture<'_, Result<OrganizeLibraryResult, TutorError>> {
+            Box::pin(async { Err(TutorError::Host("unused".into())) })
+        }
+
+        fn link_concepts(
+            &self,
+            req: LinkConceptsRequest,
+        ) -> BoxFuture<'_, Result<LinkConceptsResult, TutorError>> {
+            Box::pin(async move {
+                Ok(LinkConceptsResult {
+                    source_id: req.source_id,
+                    target_id: req.target_id,
+                    relation: req.relation,
+                })
+            })
+        }
+
+        fn search_library(
+            &self,
+            _: SearchQuery,
+        ) -> BoxFuture<'_, Result<Vec<SearchHit>, TutorError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn get_explainer(
+            &self,
+            id: &str,
+        ) -> BoxFuture<'_, Result<ExplainerReadResult, TutorError>> {
+            let id = id.to_string();
+            let html = self
+                .stored_html
+                .lock()
+                .unwrap()
+                .get(&id)
+                .cloned()
+                .unwrap_or_default();
+            let kind = self
+                .stored_kind
+                .lock()
+                .unwrap()
+                .get(&id)
+                .copied()
+                .unwrap_or(ExplainerKind::Lesson);
+            Box::pin(async move {
+                Ok(ExplainerReadResult {
+                    detail: ExplainerDetail {
+                        summary: ExplainerSummary {
+                            id,
+                            slug: "s".into(),
+                            title: "T".into(),
+                            kind,
+                            difficulty: Difficulty::Intermediate,
+                            summary: String::new(),
+                            subject_id: None,
+                            subject_name: None,
+                            subject_color: None,
+                            topic_id: None,
+                            topic_name: None,
+                            tags: vec![],
+                            pinned: false,
+                            mastery_score: 0.0,
+                            due_cards: 0,
+                            current_version: 1,
+                            created_at: 0,
+                            updated_at: 0,
+                            last_studied_at: None,
+                        },
+                        versions: vec![],
+                        state: Value::Null,
+                        state_revision: 0,
+                        store: Value::Null,
+                        flashcards: vec![],
+                        links: vec![],
+                        recent_quizzes: vec![],
+                    },
+                    html,
+                })
+            })
+        }
+
+        fn log_mastery(
+            &self,
+            req: LogMasteryRequest,
+        ) -> BoxFuture<'_, Result<LogMasteryResult, TutorError>> {
+            Box::pin(async move {
+                Ok(LogMasteryResult {
+                    explainer_id: req.explainer_id,
+                    mastery_score: req.mastery_score,
+                    misconceptions_recorded: 0,
+                    misconceptions_resolved: 0,
+                })
+            })
+        }
+
+        fn load_arc(&self) -> BoxFuture<'_, Option<Arc>> {
+            let current = self.arc.lock().unwrap().clone();
+            Box::pin(async move { current })
+        }
+
+        fn save_arc(&self, arc: &Arc) -> BoxFuture<'_, ()> {
+            *self.arc.lock().unwrap() = Some(arc.clone());
+            Box::pin(async {})
+        }
+
+        fn judge_write(
+            &self,
+            _update_target: Option<&str>,
+            _kind: ExplainerKind,
+            _title: Option<&str>,
+            _html: &str,
+        ) -> BoxFuture<'_, WriteCheckVerdict> {
+            let v = self
+                .verdict
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or(WriteCheckVerdict::AsAsked);
+            Box::pin(async move { v })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_make_sanitizes_html_and_saves_the_kind_it_was_asked_for() {
+        let host = MockMakeHost::default();
+        let mut turn = TurnMade::new();
+
+        // 1. A lesson with external <script src> and <iframe> reaches the host sanitized.
+        let lesson_out = execute_make(
+            &host,
+            &json!({
+                "kind": "lesson",
+                "title": "Ohm's Law",
+                "html": "<article><h1>Ohm's Law</h1><script src=\"https://evil.example/x.js\"></script><iframe src=\"https://evil.example/f\"></iframe><p>V = IR</p></article>"
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn,
+        )
+        .await;
+        assert!(lesson_out.record.ok, "lesson failed: {}", lesson_out.compact_json);
+
+        // 2. A notebook reaches the host as ExplainerKind::Notebook, with inline onclick stripped.
+        let mut turn2 = TurnMade::new();
+        let nb_out = execute_make(
+            &host,
+            &json!({
+                "kind": "notebook",
+                "title": "Completing the Square",
+                "cells": [
+                    { "id": "c1", "type": "text", "text": "<p onclick=\"alert(1)\">Start with x^2 + bx.</p>" },
+                    { "id": "c2", "type": "worked", "text": "Example", "steps": ["Halve b", "Square it"] }
+                ]
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn2,
+        )
+        .await;
+        assert!(nb_out.record.ok, "notebook failed: {}", nb_out.compact_json);
+
+        let created = host.created.lock().unwrap();
+        assert_eq!(created.len(), 2);
+        assert_eq!(created[0].kind, ExplainerKind::Lesson);
+        assert!(!created[0].html.contains("evil.example"), "external script was not stripped: {}", created[0].html);
+        assert!(!created[0].html.contains("<iframe"), "iframe was not stripped: {}", created[0].html);
+        assert!(created[0].html.contains("V = IR"));
+
+        assert_eq!(created[1].kind, ExplainerKind::Notebook);
+        let nb_rendered = created[1]
+            .html
+            .split("<script type=\"application/json\" id=\"dk-source\">")
+            .next()
+            .unwrap();
+        assert!(
+            !nb_rendered.contains("onclick="),
+            "inline handler was not stripped from notebook markup: {nb_rendered}"
+        );
+        assert!(nb_rendered.contains("didactum-stepper"));
+    }
+
+    #[tokio::test]
+    async fn test_without_a_plan_a_turn_makes_one_artifact() {
+        let host = MockMakeHost::default();
+        let mut turn = TurnMade::new();
+
+        let first = execute_make(
+            &host,
+            &json!({
+                "kind": "lesson",
+                "title": "Sin Derivative",
+                "html": "<article><h1>d/dx sin x</h1><p>cos x</p></article>"
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn,
+        )
+        .await;
+        assert!(first.record.ok, "first artifact should succeed: {}", first.compact_json);
+
+        // Second non-companion artifact (quiz) without a plan must be refused.
+        let second = execute_make(
+            &host,
+            &json!({
+                "kind": "quiz",
+                "title": "Sin Quiz",
+                "questions": [{
+                    "prompt": "d/dx sin x?",
+                    "choices": ["cos x", "-cos x"],
+                    "correct_index": 0
+                }]
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn,
+        )
+        .await;
+        assert!(!second.record.ok, "second quiz without a plan must be refused");
+        assert!(
+            second.compact_json.contains("One artifact answers a question"),
+            "unexpected refusal: {}",
+            second.compact_json
+        );
+
+        // Companion flashcards are allowed alongside the one artifact.
+        let cards = execute_make(
+            &host,
+            &json!({
+                "kind": "flashcards",
+                "title": "Trig Derivatives",
+                "cards": [{ "front": "d/dx sin x", "back": "cos x" }]
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn,
+        )
+        .await;
+        assert!(cards.record.ok, "companion flashcards should be allowed: {}", cards.compact_json);
+    }
+
+    #[tokio::test]
+    async fn test_deck_patched_by_slide_html_does_not_lose_patched_slide_on_one_slide_make_update() {
+        let host = MockMakeHost::default();
+        let mut turn = TurnMade::new();
+
+        // 1. Create a 3-slide deck with `make`.
+        let created = execute_make(
+            &host,
+            &json!({
+                "kind": "slideshow",
+                "title": "Wave Basics",
+                "slides": [
+                    { "id": "intro", "title": "Intro", "bodyHtml": "<p>Waves carry energy.</p>" },
+                    { "id": "middle", "title": "Middle", "bodyHtml": "<p>Original middle slide.</p>" },
+                    { "id": "recap", "title": "Recap", "bodyHtml": "<p>v = f lambda.</p>" }
+                ]
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn,
+        )
+        .await;
+        assert!(created.record.ok, "create failed: {}", created.compact_json);
+        let deck_id = created.record.explainer_id.expect("deck id");
+
+        // 2. Patch `middle` via `slide_html` (`replace_slide`), which strips `dk-source`.
+        let original_html = host.stored_html.lock().unwrap().get(&deck_id).unwrap().clone();
+        assert!(extract_dk_source(&original_html).is_some());
+        let slide_html = r#"<didactum-slide data-title="Patched Middle"><header><h2>Patched Middle</h2></header><p>Hand-tuned diagram.</p></didactum-slide>"#;
+        let patched_html = crate::sanitizer::replace_slide(&original_html, "middle", slide_html)
+            .expect("replace_slide succeeds");
+        assert!(extract_dk_source(&patched_html).is_none(), "replace_slide must drop stale dk-source");
+        assert!(patched_html.contains("Hand-tuned diagram."));
+        host.stored_html
+            .lock()
+            .unwrap()
+            .insert(deck_id.clone(), patched_html.clone());
+
+        // 3. Updating with only ONE slide via `make` must refuse and ask for the whole `slides`
+        //    array rather than silently dropping the patched slide.
+        let one_slide_update = execute_make(
+            &host,
+            &json!({
+                "kind": "slideshow",
+                "update": deck_id,
+                "title": "Wave Basics",
+                "slides": [
+                    { "id": "intro", "title": "Intro v2", "bodyHtml": "<p>Updated intro.</p>" }
+                ]
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn,
+        )
+        .await;
+        assert!(
+            !one_slide_update.record.ok,
+            "partial make update without dk-source must refuse: {}",
+            one_slide_update.compact_json
+        );
+        assert!(
+            one_slide_update.compact_json.contains("whole `slides` array"),
+            "refusal must ask for the whole slides array: {}",
+            one_slide_update.compact_json
+        );
+        assert!(
+            host.patched.lock().unwrap().is_empty(),
+            "refused update must not overwrite the deck"
+        );
+        let still_saved = host.stored_html.lock().unwrap().get(&deck_id).unwrap().clone();
+        assert!(
+            still_saved.contains("Hand-tuned diagram."),
+            "patched slide must remain intact"
+        );
+
+        // 4. Sending the whole `slides` array (all 3 slides) succeeds and restores `dk-source`.
+        let full_update = execute_make(
+            &host,
+            &json!({
+                "kind": "slideshow",
+                "update": deck_id,
+                "title": "Wave Basics",
+                "slides": [
+                    { "id": "intro", "title": "Intro v2", "bodyHtml": "<p>Updated intro.</p>" },
+                    { "id": "middle", "title": "Patched Middle", "bodyHtml": "<p>Hand-tuned diagram.</p>" },
+                    { "id": "recap", "title": "Recap", "bodyHtml": "<p>v = f lambda.</p>" }
+                ]
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn,
+        )
+        .await;
+        assert!(full_update.record.ok, "full slides array update should succeed: {}", full_update.compact_json);
+        let updated_html = host.stored_html.lock().unwrap().get(&deck_id).unwrap().clone();
+        assert!(updated_html.contains("Updated intro."));
+        assert!(updated_html.contains("Hand-tuned diagram."));
+        assert!(updated_html.contains("v = f lambda."));
+        assert!(extract_dk_source(&updated_html).is_some());
+    }
+
+    #[tokio::test]
+    async fn execute_make_honours_judge_write_reroutes_and_reports_them() {
+        // 1. Update rerouted to SaveAsNew creates a new artifact instead of patching.
+        let host = MockMakeHost::default();
+        *host.verdict.lock().unwrap() = Some(WriteCheckVerdict::SaveAsNew {
+            instead_of_title: "Photosynthesis".into(),
+        });
+        let mut turn = TurnMade::new();
+        let out = execute_make(
+            &host,
+            &json!({
+                "kind": "lesson",
+                "update": "exp-old",
+                "title": "Roman Aqueducts",
+                "html": "<article><h1>Roman Aqueducts</h1><p>Gravity channels</p></article>"
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn,
+        )
+        .await;
+        assert!(out.record.ok, "{}", out.compact_json);
+        assert_eq!(host.created.lock().unwrap().len(), 1);
+        assert!(host.patched.lock().unwrap().is_empty());
+        assert!(out.record.summary.starts_with("Created lesson"));
+        let parsed: Value = serde_json::from_str(&out.compact_json).unwrap();
+        assert_eq!(
+            parsed["rerouted"],
+            json!("Saved as a new artifact: it did not match \"Photosynthesis\", which is unchanged.")
+        );
+
+        // 2. New rerouted to SaveAsUpdate patches the existing artifact and does not consume the turn's new slot.
+        let host2 = MockMakeHost::default();
+        *host2.verdict.lock().unwrap() = Some(WriteCheckVerdict::SaveAsUpdate {
+            explainer_id: "exp-existing".into(),
+            title: "Photosynthesis".into(),
+        });
+        let mut turn2 = TurnMade::new();
+        let out2 = execute_make(
+            &host2,
+            &json!({
+                "kind": "lesson",
+                "title": "Photosynthesis Revised",
+                "html": "<article><h1>Photosynthesis</h1><p>Sunlight into glucose</p></article>"
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn2,
+        )
+        .await;
+        assert!(out2.record.ok, "{}", out2.compact_json);
+        assert!(host2.created.lock().unwrap().is_empty());
+        assert_eq!(host2.patched.lock().unwrap().len(), 1);
+        assert_eq!(host2.patched.lock().unwrap()[0].explainer_id, "exp-existing");
+        assert!(out2.record.summary.starts_with("Updated lesson"));
+        assert_eq!(turn2.new_artifacts, 0);
+        let parsed2: Value = serde_json::from_str(&out2.compact_json).unwrap();
+        assert_eq!(
+            parsed2["rerouted"],
+            json!("Saved as the next state of \"Photosynthesis\", already in this conversation.")
+        );
+    }
+}

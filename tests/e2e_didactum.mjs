@@ -116,12 +116,12 @@ function startMockOmlx(expectedKey) {
                 id: 'call_lesson_1',
                 type: 'function',
                 function: {
-                  name: 'create_explainer',
+                  name: 'make',
                   arguments: JSON.stringify({
+                    kind: 'lesson',
                     title: 'de Broglie Matter Waves',
                     subject: 'Physics',
                     topic: 'Quantum Mechanics',
-                    kind: 'lesson',
                     difficulty: 'intermediate',
                     summary: 'Interactive lesson on wave-particle duality and de Broglie wavelength lambda = h / p.',
                     tags: ['quantum', 'waves', 'de-broglie'],
@@ -134,8 +134,9 @@ function startMockOmlx(expectedKey) {
                 id: 'call_cards_1',
                 type: 'function',
                 function: {
-                  name: 'create_flashcards',
+                  name: 'make',
                   arguments: JSON.stringify({
+                    kind: 'flashcards',
                     subject: 'Physics',
                     topic: 'Quantum Mechanics',
                     title: 'Matter Waves Flashcards',

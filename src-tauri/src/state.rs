@@ -54,6 +54,7 @@ pub const EVENT_PROFILE_SWITCHED: &str = "didactum:profile-switched";
 pub const EVENT_LANGUAGE_CHANGED: &str = "didactum:language-changed";
 pub const EVENT_STAGE_PULSE: &str = "didactum:stage-pulse";
 pub const EVENT_STAGE_RPC_OPS: &str = "didactum:stage-rpc-ops";
+pub const EVENT_CONTROL: &str = "didactum:control";
 
 const DEFAULT_APP_ORIGINS: &[&str] = &[
     "tauri://localhost",
@@ -146,6 +147,8 @@ pub enum AppEvent {
         delta: Value,
         bet_gate: bool,
     },
+    /// Agent control presence, consent, pointer and `show` events.
+    Control(crate::control::ControlEvent),
     /// The event bus dropped events for a slow reader; reload everything that events keep fresh.
     Resync,
 }
@@ -173,6 +176,7 @@ impl AppEvent {
             Self::PhoneDropAttached(_) => EVENT_PHONE_DROP_ATTACHED,
             Self::StagePulse { .. } => EVENT_STAGE_PULSE,
             Self::StageRpcOps { .. } => EVENT_STAGE_RPC_OPS,
+            Self::Control(_) => EVENT_CONTROL,
             Self::Resync => EVENT_RESYNC,
         }
     }
@@ -241,6 +245,7 @@ impl AppEvent {
             Self::StageRpcOps { delta, bet_gate } => {
                 json!({ "delta": delta, "betGate": bet_gate })
             }
+            Self::Control(ev) => serde_json::to_value(ev).unwrap_or_else(|_| json!({})),
             Self::Resync => json!({}),
         }
     }
@@ -543,7 +548,10 @@ pub fn resolve_data_dir() -> PathBuf {
     std::env::var_os("DIDACTUM_DATA_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("didactum"))
+        .unwrap_or_else(|| {
+            protocol::control::default_data_dir()
+                .unwrap_or_else(|| PathBuf::from(".").join(protocol::control::DATA_DIR_NAME))
+        })
 }
 
 impl AppStateConfig {
@@ -591,6 +599,7 @@ pub struct AppState {
     pub telemetry: Telemetry,
     pub event_tx: broadcast::Sender<AppEvent>,
     pub active_turns: Mutex<HashMap<String, CancelToken>>,
+    pub active_continuation_turns: Mutex<HashMap<String, CancelToken>>,
     /// Ticks as each tutor turn starts, so background model work yields at once.
     pub(crate) turn_started: tokio::sync::watch::Sender<u64>,
     pub vision_cache: Mutex<VisionCache>,
@@ -856,7 +865,10 @@ impl AppState {
         cast.set_hot_updates(Arc::clone(&hot_updates));
         let cast_sender = Arc::new(CastSender::new(event_tx.clone()));
         let cast_sight = Arc::new(CastSightEngine::new(Arc::clone(&cast), event_tx.clone()));
-        let control = Arc::new(crate::control::ControlHub::new(&config.data_dir));
+        let control = Arc::new(crate::control::ControlHub::new(
+            &config.data_dir,
+            event_tx.clone(),
+        ));
 
         Ok(Self {
             data_dir: config.data_dir,
@@ -881,6 +893,7 @@ impl AppState {
             telemetry,
             event_tx,
             active_turns: Mutex::new(HashMap::new()),
+            active_continuation_turns: Mutex::new(HashMap::new()),
             turn_started: tokio::sync::watch::Sender::new(0),
             vision_cache: Mutex::new(VisionCache::default()),
             attachment_gates: Mutex::new(HashMap::new()),
@@ -974,6 +987,10 @@ impl AppState {
 
     /// Registers `cancel` as the conversation's live turn, cancelling any turn it replaces.
     pub fn register_turn(&self, conversation_id: &str, cancel: &CancelToken) {
+        self.active_continuation_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(conversation_id);
         let prev = self
             .active_turns
             .lock()
@@ -983,6 +1000,15 @@ impl AppState {
             prev.cancel();
         }
         self.turn_started.send_modify(|n| *n += 1);
+    }
+
+    /// Registers `cancel` as an automatic arc-continuation turn for `conversation_id`.
+    pub fn register_continuation_turn(&self, conversation_id: &str, cancel: &CancelToken) {
+        self.register_turn(conversation_id, cancel);
+        self.active_continuation_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(conversation_id.to_string(), cancel.clone());
     }
 
     /// Drops the conversation's entry only while it is still `cancel`'s own: a finishing older
@@ -997,6 +1023,16 @@ impl AppState {
             .is_some_and(|cur| cur.same_as(cancel))
         {
             turns.remove(conversation_id);
+            let mut cont_turns = self
+                .active_continuation_turns
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if cont_turns
+                .get(conversation_id)
+                .is_some_and(|cur| cur.same_as(cancel))
+            {
+                cont_turns.remove(conversation_id);
+            }
             self.steward.note_turn_finished();
         }
     }
@@ -1329,6 +1365,10 @@ impl AppState {
         &self,
         next: ActiveProfile,
     ) -> Result<(ProfileSummary, ProfileSwitchCleanup), ApiError> {
+        self.active_continuation_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         let tokens: Vec<CancelToken> = self
             .active_turns
             .lock()
@@ -1609,7 +1649,13 @@ impl AppState {
             .map_err(|e| e.to_string())?;
         let html = String::from_utf8(blob.bytes)
             .map_err(|e| format!("failed to read earlier page: {e}"))?;
-        let title = extract_html_title(&html);
+        let title = current
+            .versions
+            .iter()
+            .find(|v| v.version == version)
+            .and_then(|v| v.title.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         self.persist_lesson_version(
             db,
             blobs,
@@ -1617,7 +1663,7 @@ impl AppState {
             &html,
             LessonVersionMeta {
                 note,
-                title: title.as_deref(),
+                title,
                 summary: None,
                 what: "earlier page",
             },
@@ -1678,11 +1724,16 @@ impl AppState {
         {
             watcher.abort();
         }
+        self.control.stop();
         self.phone_drop.stop();
         self.cast_sender.stop().await;
         self.cast_sight.stop().await;
         self.steward.stop().await;
         self.cast.stop().await;
+        self.active_continuation_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         let tokens: Vec<CancelToken> = {
             let mut turns = self
                 .active_turns
@@ -1777,40 +1828,6 @@ fn write_lesson_page(
         )
         .map(|_| ())
         .map_err(|e| e.to_string())
-}
-
-fn extract_html_title(html: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
-    let mut search_from = 0usize;
-    let content_start = loop {
-        let rel = lower[search_from..].find("<title")?;
-        let tag_start = search_from + rel;
-        let after_name = tag_start + "<title".len();
-        let next = lower.as_bytes().get(after_name).copied()?;
-        if next == b'>' {
-            break after_name + 1;
-        }
-        if next.is_ascii_whitespace() {
-            let close_gt = lower[after_name..].find('>')?;
-            break after_name + close_gt + 1;
-        }
-        search_from = after_name;
-    };
-    let close_rel = lower[content_start..].find("</title>")?;
-    let raw = &html[content_start..content_start + close_rel];
-    let unescaped = raw
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&amp;", "&");
-    let trimmed = unescaped.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let clipped: String = trimmed.chars().take(200).collect();
-    let final_title = clipped.trim_end();
-    (!final_title.is_empty()).then(|| final_title.to_string())
 }
 
 #[cfg(test)]

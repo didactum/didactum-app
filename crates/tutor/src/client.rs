@@ -1268,15 +1268,15 @@ mod tests {
         assert!(agent["max_tokens"].as_u64().unwrap() >= 1536);
 
         // Cognitive parameter ordering survives into the serialized request body!
-        let explainer_props = agent_raw
-            .split("\"name\":\"create_explainer\"")
+        let make_props = agent_raw
+            .split("\"name\":\"make\"")
             .nth(1)
-            .expect("create_explainer in request body");
-        let title_pos = explainer_props.find("\"title\":{").expect("title prop");
-        let summary_pos = explainer_props.find("\"summary\":{").expect("summary prop");
-        let diff_pos = explainer_props.find("\"difficulty\":{").expect("difficulty prop");
-        let html_pos = explainer_props.find("\"html\":{").expect("html prop");
-        assert!(title_pos < html_pos && summary_pos < html_pos && diff_pos < html_pos);
+            .expect("make in request body");
+        let kind_pos = make_props.find("\"kind\":{").expect("kind prop");
+        let title_pos = make_props.find("\"title\":{").expect("title prop");
+        let summary_pos = make_props.find("\"summary\":{").expect("summary prop");
+        let html_pos = make_props.find("\"html\":{").expect("html prop");
+        assert!(kind_pos < title_pos && title_pos < html_pos && summary_pos < html_pos);
     }
 
     #[test]
@@ -1306,7 +1306,7 @@ mod tests {
             r#"data: {"choices":[{"delta":{"reasoning_content":"Plan step 1. "},"finish_reason":null}]}"#,
             r#"data: {"choices":[{"delta":{"reasoning":"Plan step 2."},"finish_reason":null}]}"#,
             r#"data: {"choices":[{"delta":{"content":"Creating explainer..."},"finish_reason":null}]}"#,
-            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"create_explainer","arguments":"{\"title\":"}}]},"finish_reason":null}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"make","arguments":"{\"title\":"}}]},"finish_reason":null}]}"#,
             r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Waves\"}"}}]},"finish_reason":"tool_calls"}]}"#,
             "data: [DONE]",
         ];
@@ -1327,7 +1327,7 @@ mod tests {
         assert_eq!(resp.finish_reason.as_deref(), Some("tool_calls"));
         assert_eq!(resp.tool_calls.len(), 1);
         assert_eq!(resp.tool_calls[0].id, "call_1");
-        assert_eq!(resp.tool_calls[0].function.name, "create_explainer");
+        assert_eq!(resp.tool_calls[0].function.name, "make");
         assert_eq!(resp.tool_calls[0].function.arguments, r#"{"title":"Waves"}"#);
         assert_eq!(
             deltas,
@@ -1337,12 +1337,12 @@ mod tests {
                 StreamDelta::Text("Creating explainer...".to_string()),
                 StreamDelta::ToolCall {
                     index: 0,
-                    name: "create_explainer".to_string(),
+                    name: "make".to_string(),
                     arguments: "{\"title\":".to_string(),
                 },
                 StreamDelta::ToolCall {
                     index: 0,
-                    name: "create_explainer".to_string(),
+                    name: "make".to_string(),
                     arguments: "\"Waves\"}".to_string(),
                 },
             ]

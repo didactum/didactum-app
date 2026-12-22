@@ -5,7 +5,7 @@ import type { ToolCallRecord } from '../types';
 export type TutorEvent = { conversationId: string } & (
   | { type: 'thinking_delta'; delta: string }
   | { type: 'text_delta'; delta: string }
-  | { type: 'tool_started'; toolId: string; name: string }
+  | { type: 'tool_started'; toolId: string; name: string; kind?: string }
   | { type: 'tool_finished'; record: ToolCallRecord }
   | { type: 'drafting'; draftId: string; tool: string; kind?: string; title?: string; outline?: string[]; items?: number }
   | { type: 'stage_ops'; delta: Record<string, unknown>; betGate?: boolean }
@@ -32,30 +32,36 @@ export function normalizeTutorEvent(raw: unknown): TutorEvent | null {
 export interface ToolActivity {
   id: string;
   name: string;
+  kind?: string;
   running: boolean;
   ok: boolean;
   summary: string;
   explainerId: string | null;
 }
 
+const MAKE_KINDS = ['quiz', 'flashcards', 'test', 'notebook', 'slideshow', 'cheatsheet', 'explainer', 'lesson'] as const;
+
 /** Mirrors `artifact_family` in the tutor engine. */
-const FAMILY: Record<string, string> = {
-  create_explainer: 'lesson',
-  patch_explainer: 'lesson',
-  create_slideshow: 'lesson',
-  create_quiz: 'quiz',
-  create_flashcards: 'flashcards',
-};
-const READ_ONLY = new Set(['search_library', 'get_explainer', 'load_skill']);
+function artifactFamily(tool: { name: string; kind?: string; summary?: string }): string | null {
+  if (tool.name !== 'make') return null;
+  if (tool.kind) return tool.kind;
+  const lower = (tool.summary ?? '').toLowerCase();
+  for (const kind of MAKE_KINDS) {
+    if (lower.includes(kind)) return kind;
+  }
+  return 'lesson';
+}
+const READ_ONLY = new Set(['search_library', 'get_explainer', 'load_skill', 'plan']);
 
 /** What the learner still has to be told about: a failure no later call made good. */
-export function unsavedWork(tools: { name: string; ok: boolean }[]): 'lesson' | 'step' | null {
+export function unsavedWork(tools: { name: string; kind?: string; summary?: string; ok: boolean }[]): 'lesson' | 'step' | null {
   let found: 'step' | null = null;
   for (const [at, tool] of tools.entries()) {
     if (tool.ok || READ_ONLY.has(tool.name)) continue;
-    const family = FAMILY[tool.name] ?? tool.name;
-    if (tools.slice(at + 1).some((t) => t.ok && (FAMILY[t.name] ?? t.name) === family)) continue;
-    if (FAMILY[tool.name]) return 'lesson';
+    const artFamily = artifactFamily(tool);
+    const family = artFamily ?? tool.name;
+    if (tools.slice(at + 1).some((t) => t.ok && (artifactFamily(t) ?? t.name) === family)) continue;
+    if (artFamily) return 'lesson';
     found = 'step';
   }
   return found;
@@ -152,20 +158,42 @@ export function reduceTurn(turn: LiveTurn, event: TutorEvent): LiveTurn {
       const existingById = turn.tools.findIndex((t) => t.id === draftToolId && t.running);
       let tools = turn.tools;
       if (existingById >= 0) {
-        tools = turn.tools.map((t, i) => (i === existingById ? { ...t, name: event.tool } : t));
+        tools = turn.tools.map((t, i) =>
+          i === existingById
+            ? { ...t, name: event.tool, ...(event.kind ? { kind: event.kind } : {}) }
+            : t,
+        );
       } else if (!turn.tools.some((t) => t.running && t.name === event.tool)) {
         tools = [
           ...turn.tools,
-          { id: draftToolId, name: event.tool, running: true, ok: true, summary: '', explainerId: null },
+          {
+            id: draftToolId,
+            name: event.tool,
+            ...(event.kind ? { kind: event.kind } : {}),
+            running: true,
+            ok: true,
+            summary: '',
+            explainerId: null,
+          },
         ];
       }
       return { ...turn, draft, tools };
     }
     case 'tool_started': {
-      const tool = { id: event.toolId, name: event.name, running: true, ok: true, summary: '', explainerId: null };
       const draftIdx = turn.tools.findIndex(
         (t) => t.running && t.id.startsWith('draft:') && (t.name === event.name || t.name === 'working'),
       );
+      const draftKind = draftIdx >= 0 ? turn.tools[draftIdx]!.kind : undefined;
+      const resolvedKind = event.kind ?? draftKind;
+      const tool: ToolActivity = {
+        id: event.toolId,
+        name: event.name,
+        ...(resolvedKind ? { kind: resolvedKind } : {}),
+        running: true,
+        ok: true,
+        summary: '',
+        explainerId: null,
+      };
       if (draftIdx >= 0) {
         const tools = turn.tools
           .map((t, i) => (i === draftIdx ? tool : t))
@@ -176,8 +204,9 @@ export function reduceTurn(turn: LiveTurn, event: TutorEvent): LiveTurn {
     }
     case 'tool_finished': {
       const { record } = event;
-      const done = { ...record, running: false };
       const at = turn.tools.findIndex((t) => t.id === record.id);
+      const prevKind = at >= 0 ? turn.tools[at]!.kind : undefined;
+      const done: ToolActivity = { ...record, ...(prevKind ? { kind: prevKind } : {}), running: false };
       const tools = at < 0 ? [...turn.tools, done] : turn.tools.map((t, i) => (i === at ? done : t));
       const clearDraft = turn.draft && (turn.draft.tool === record.name || turn.draft.tool === 'working');
       return { ...turn, tools, draft: clearDraft ? null : turn.draft };

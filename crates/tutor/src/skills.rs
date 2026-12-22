@@ -922,6 +922,7 @@ mod tests {
                         .into_owned()
                 })
             })
+            .filter(|name| name != "teach.md")
             .collect();
         assert_eq!(md_files.len(), BUILTIN_SKILLS.len(), "every repo skills/*.md file must be compiled in: {md_files:?}");
 

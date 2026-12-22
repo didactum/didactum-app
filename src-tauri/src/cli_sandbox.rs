@@ -1159,6 +1159,11 @@ pub fn build_seatbelt_profile(
 pub enum CliEvent<U> {
     Thinking(String),
     Text(String),
+    Draft {
+        key: String,
+        tool: Option<String>,
+        chunk: String,
+    },
     ToolViolation(String),
     Result(CliResult<U>),
     Skip,
@@ -1199,7 +1204,7 @@ pub trait CliEngine {
         model: &str,
         effort: &str,
     ) -> Result<CliLaunch, String>;
-    fn parse_line(&self, line: &str) -> Option<CliEvent<Self::Usage>>;
+    fn parse_line(&mut self, line: &str) -> Option<CliEvent<Self::Usage>>;
     fn limits(&self) -> StreamLimits {
         StreamLimits::default()
     }
@@ -1379,6 +1384,9 @@ where
             CliEvent::Text(delta) => {
                 acc.push_text(&delta);
                 on_event(ExternalDelta::Text(delta));
+            }
+            CliEvent::Draft { key, tool, chunk } => {
+                on_event(ExternalDelta::Draft { key, tool, chunk });
             }
             CliEvent::Result(r) => {
                 usage = r.usage;
@@ -1701,7 +1709,7 @@ mod tests {
             })
         }
 
-        fn parse_line(&self, line: &str) -> Option<CliEvent<()>> {
+        fn parse_line(&mut self, line: &str) -> Option<CliEvent<()>> {
             Some(match line {
                 "done" => CliEvent::Result(CliResult {
                     usage: (),

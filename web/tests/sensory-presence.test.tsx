@@ -357,7 +357,7 @@ describe('SensoryPresence UI', () => {
     expect(root.querySelector('.cast-presence-pill')).toBeNull();
   });
 
-  it('renders localized ChatPane labels for create_slideshow and save_learner_profile while suppressing load_skill', async () => {
+  it('renders localized ChatPane labels for make(slideshow) and save_learner_profile while suppressing load_skill and plan', async () => {
     const stubChat: Chat = {
       conversations: [],
       activeId: 'conv-1',
@@ -367,8 +367,9 @@ describe('SensoryPresence UI', () => {
         text: '',
         thinking: '',
         tools: [
-          { id: 't1', name: 'create_slideshow', summary: '', running: true, ok: true, explainerId: null },
+          { id: 't1', name: 'make', kind: 'slideshow', summary: '', running: true, ok: true, explainerId: null },
           { id: 't2', name: 'load_skill', summary: '', running: true, ok: true, explainerId: null },
+          { id: 't2b', name: 'plan', summary: '', running: true, ok: true, explainerId: null },
           { id: 't3', name: 'save_learner_profile', summary: '', running: true, ok: true, explainerId: null },
           { id: 't4', name: 'inspect_attachment', summary: '', running: true, ok: true, explainerId: null },
         ],

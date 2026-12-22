@@ -303,7 +303,10 @@ pub trait SheetHostBackend: Send + Sync {
     fn look(&self, args: LookArgs) -> BoxFuture<'_, Result<LookOutcome, String>>;
     fn read(&self, args: ReadArgs) -> BoxFuture<'_, Result<Value, String>>;
     fn record(&self, args: RecordArgs) -> BoxFuture<'_, Result<Value, String>>;
+    fn plan(&self, args: Value) -> BoxFuture<'_, Result<Value, String>>;
+    fn make(&self, args: Value) -> BoxFuture<'_, Result<Value, String>>;
     fn control(&self, method: &str, args: Value) -> BoxFuture<'_, Result<Value, String>>;
+    fn set_client_name(&self, _name: Option<String>) {}
     fn sheet_snapshot(&self, sheet_id: Option<&str>) -> BoxFuture<'_, Option<SheetSnapshot>>;
     fn list_sheet_ids(&self) -> BoxFuture<'_, Vec<String>>;
     fn tier2_context(&self) -> BoxFuture<'_, Tier2Context>;
@@ -402,10 +405,82 @@ struct MemoryStore {
     kiosk_enabled: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InMemoryArcStep {
+    purpose: String,
+    kind: String,
+    title: String,
+    artifact_id: Option<String>,
+    done: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InMemoryArc {
+    goal: String,
+    steps: Vec<InMemoryArcStep>,
+}
+
+impl InMemoryArc {
+    fn next_unmade(&self) -> Option<usize> {
+        self.steps
+            .iter()
+            .position(|s| s.artifact_id.is_none() && s.done.is_none())
+    }
+
+    fn now_line(&self) -> String {
+        if !self.steps.is_empty() && self.steps.iter().all(|s| s.done.is_some()) {
+            return "NOW: The arc is finished. Say in one line what they can do now. Make nothing."
+                .to_string();
+        }
+        if let Some(i) = self
+            .steps
+            .iter()
+            .position(|s| s.artifact_id.is_some() && s.done.is_none())
+        {
+            return format!(
+                "NOW: Step {} is on the canvas and not finished. Answer what they say. Make nothing new unless they ask.",
+                i + 1
+            );
+        }
+        if let Some(i) = self.next_unmade() {
+            let s = &self.steps[i];
+            if i == 0 {
+                return format!("NOW: Make step 1 ({}, {}): \"{}\".", s.purpose, s.kind, s.title);
+            }
+            let ev = self.steps[i - 1].done.as_deref().unwrap_or("finished");
+            return format!(
+                "NOW: Step {i} is done ({ev}). Make step {} ({}, {}): \"{}\".",
+                i + 1,
+                s.purpose,
+                s.kind,
+                s.title
+            );
+        }
+        "NOW: The arc is finished. Say in one line what they can do now. Make nothing.".to_string()
+    }
+
+    fn render_tail(&self) -> String {
+        let mut out = format!("[LESSON ARC] goal: {}\n", self.goal);
+        for (idx, s) in self.steps.iter().enumerate() {
+            let n = idx + 1;
+            if let Some(ev) = s.done.as_deref() {
+                out.push_str(&format!("{n}. {} {} \"{}\" - done: {ev}\n", s.purpose, s.kind, s.title));
+            } else if s.artifact_id.is_some() {
+                out.push_str(&format!("{n}. {} {} \"{}\" - made, not finished\n", s.purpose, s.kind, s.title));
+            } else {
+                out.push_str(&format!("{n}. {} {} \"{}\"\n", s.purpose, s.kind, s.title));
+            }
+        }
+        out.push_str(&self.now_line());
+        out
+    }
+}
+
 struct InMemoryState {
     stages: Stages,
     latest_sheet_id: Option<String>,
     memory: MemoryStore,
+    arc: Option<InMemoryArc>,
     /// Queued learner interaction atoms per sheet_id for `wait_for_learner`.
     pending_atoms: HashMap<String, Vec<LearnerAtom>>,
     next_id: u64,
@@ -437,6 +512,7 @@ impl InMemoryState {
             stages: Stages::default(),
             latest_sheet_id: None,
             memory,
+            arc: None,
             pending_atoms: HashMap::new(),
             next_id: 1,
         }
@@ -1129,70 +1205,6 @@ impl SheetHostBackend for InMemoryBackend {
                         "mastery": args.mastery
                     })
                 }
-                RecordKind::Flashcards => {
-                    let cards = args.cards.unwrap_or_default();
-                    let subject = args.subject.unwrap_or_else(|| "General".into());
-                    let topic = args.topic.unwrap_or_else(|| subject.clone());
-                    let mut saved_ids = Vec::with_capacity(cards.len());
-                    for FlashcardInput { front, back, hint } in cards {
-                        let id = guard.alloc_id("card");
-                        guard.memory.flashcards.push(StoredFlashcard {
-                            id: id.clone(),
-                            explainer_id: args.id.clone(),
-                            subject: subject.clone(),
-                            topic: topic.clone(),
-                            front,
-                            back,
-                            hint,
-                            due: true,
-                            retrievability: 0.45,
-                        });
-                        saved_ids.push(id);
-                    }
-                    notify_uris.push("didactum://study/due-cards");
-                    notify_uris.push("didactum://study/stats");
-                    json!({
-                        "ok": true,
-                        "kind": "flashcards",
-                        "count": saved_ids.len(),
-                        "ids": saved_ids
-                    })
-                }
-                RecordKind::Quiz => {
-                    let id = args.id.unwrap_or_else(|| guard.alloc_id("quiz"));
-                    let questions = args.questions.unwrap_or_default();
-                    let count = questions.len();
-                    guard.memory.quizzes.push(StoredQuiz {
-                        id: id.clone(),
-                        title: args.title.unwrap_or_else(|| "Concept Check".into()),
-                        subject: args.subject.unwrap_or_else(|| "General".into()),
-                        questions,
-                    });
-                    notify_uris.push("didactum://study/stats");
-                    json!({ "ok": true, "kind": "quiz", "id": id, "questionCount": count })
-                }
-                RecordKind::Explainer => {
-                    let id = args.id.unwrap_or_else(|| guard.alloc_id("exp"));
-                    let title = args.title.unwrap_or_default();
-                    let summary = args.summary.clone().unwrap_or_else(|| title.clone());
-                    let content = args.content.unwrap_or_else(|| summary.clone());
-                    guard.memory.explainers.insert(
-                        id.clone(),
-                        StoredExplainer {
-                            id: id.clone(),
-                            title: title.clone(),
-                            subject: args.subject.unwrap_or_else(|| "General".into()),
-                            topic: args.topic.unwrap_or_else(|| title.clone()),
-                            summary,
-                            content,
-                            mastery: args.mastery.unwrap_or(0.0),
-                            links: Vec::new(),
-                        },
-                    );
-                    notify_uris.push("didactum://study/syllabus");
-                    notify_uris.push("didactum://study/stats");
-                    json!({ "ok": true, "kind": "explainer", "id": id, "title": title })
-                }
                 RecordKind::Patch => {
                     let id = args.id.unwrap_or_default();
                     let find = args.patch_find.unwrap_or_default();
@@ -1263,6 +1275,241 @@ impl SheetHostBackend for InMemoryBackend {
                 self.notify_uri(uri);
             }
             Ok(result)
+        })
+    }
+
+    fn plan(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async move {
+            let goal = args
+                .get("goal")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Repair: `plan` requires non-empty `goal`.".to_string())?
+                .to_string();
+            let raw_steps = args
+                .get("steps")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "Repair: `plan` requires `steps` array (2 to 6 items).".to_string())?;
+            if raw_steps.len() < 2 || raw_steps.len() > 6 {
+                return Ok(json!({
+                    "ok": false,
+                    "error": format!("A plan needs 2 to 6 steps (got {}).", raw_steps.len()),
+                    "fix": "Pass 2 to 6 steps, each with `purpose`, `kind`, and `title`."
+                }));
+            }
+            let mut new_steps = Vec::with_capacity(raw_steps.len());
+            for (idx, item) in raw_steps.iter().enumerate() {
+                let purpose = item
+                    .get("purpose")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("Step {} missing `purpose`.", idx + 1))?
+                    .to_string();
+                let kind = item
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("Step {} missing `kind`.", idx + 1))?
+                    .to_string();
+                let title = item
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("Step {} missing `title`.", idx + 1))?
+                    .to_string();
+                new_steps.push(InMemoryArcStep {
+                    purpose,
+                    kind,
+                    title,
+                    artifact_id: None,
+                    done: None,
+                });
+            }
+            let mut guard = self.state.lock().expect("backend state poisoned");
+            let mut steps = Vec::new();
+            if let Some(prev) = &guard.arc {
+                for s in &prev.steps {
+                    if s.artifact_id.is_some() || s.done.is_some() {
+                        steps.push(s.clone());
+                    }
+                }
+            }
+            steps.extend(new_steps);
+            let arc = InMemoryArc { goal: goal.clone(), steps };
+            let step_count = arc.steps.len();
+            let now = arc.now_line();
+            guard.arc = Some(arc);
+            Ok(json!({
+                "ok": true,
+                "goal": goal,
+                "stepCount": step_count,
+                "now": now,
+            }))
+        })
+    }
+
+    fn make(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async move {
+            let Some(kind) = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(json!({
+                    "ok": false,
+                    "error": "Missing `kind`.",
+                    "fix": "Pass `kind` (lesson, explainer, slideshow, notebook, quiz, test, flashcards, cheatsheet)."
+                }));
+            };
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Untitled")
+                .to_string();
+            let expected = match kind {
+                "lesson" | "explainer" => "html",
+                "slideshow" => "slides",
+                "notebook" => "cells",
+                "quiz" | "test" => "questions",
+                "flashcards" => "cards",
+                "cheatsheet" => "sections",
+                _ => {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": format!("Unsupported kind `{kind}`."),
+                        "fix": "Use lesson, explainer, slideshow, notebook, quiz, test, flashcards, or cheatsheet (boards use `express`)."
+                    }));
+                }
+            };
+            if args.get(expected).is_none_or(Value::is_null) {
+                return Ok(json!({
+                    "ok": false,
+                    "error": format!("Kind `{kind}` requires `{expected}`."),
+                    "fix": format!("Pass `{expected}` for kind `{kind}`.")
+                }));
+            }
+
+            let mut guard = self.state.lock().expect("backend state poisoned");
+            let mut notify_uris = Vec::new();
+            let subject = args
+                .get("subject")
+                .and_then(Value::as_str)
+                .unwrap_or("General")
+                .to_string();
+            let topic = args
+                .get("topic")
+                .and_then(Value::as_str)
+                .unwrap_or(&title)
+                .to_string();
+            let summary = args
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or(&title)
+                .to_string();
+            let update_id = args
+                .get("update")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let id = update_id
+                .clone()
+                .or_else(|| {
+                    args.get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| guard.alloc_id(kind));
+
+            match kind {
+                "flashcards" => {
+                    let raw_cards = args.get("cards").and_then(Value::as_array).cloned().unwrap_or_default();
+                    let mut saved_ids = Vec::with_capacity(raw_cards.len());
+                    for cv in raw_cards {
+                        if let Ok(FlashcardInput { front, back, hint }) = serde_json::from_value(cv) {
+                            let cid = guard.alloc_id("card");
+                            guard.memory.flashcards.push(StoredFlashcard {
+                                id: cid.clone(),
+                                explainer_id: Some(id.clone()),
+                                subject: subject.clone(),
+                                topic: topic.clone(),
+                                front,
+                                back,
+                                hint,
+                                due: true,
+                                retrievability: 0.45,
+                            });
+                            saved_ids.push(cid);
+                        }
+                    }
+                    notify_uris.push("didactum://study/due-cards");
+                    notify_uris.push("didactum://study/stats");
+                }
+                "quiz" => {
+                    let questions: Vec<QuizQuestionInput> = args
+                        .get("questions")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
+                    guard.memory.quizzes.push(StoredQuiz {
+                        id: id.clone(),
+                        title: title.clone(),
+                        subject: subject.clone(),
+                        questions,
+                    });
+                    notify_uris.push("didactum://study/stats");
+                }
+                _ => {
+                    let content = args
+                        .get("html")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| args.get(expected).map(Value::to_string).unwrap_or_default());
+                    guard.memory.explainers.insert(
+                        id.clone(),
+                        StoredExplainer {
+                            id: id.clone(),
+                            title: title.clone(),
+                            subject: subject.clone(),
+                            topic: topic.clone(),
+                            summary,
+                            content,
+                            mastery: 0.0,
+                            links: Vec::new(),
+                        },
+                    );
+                    notify_uris.push("didactum://study/syllabus");
+                    notify_uris.push("didactum://study/stats");
+                }
+            }
+
+            if update_id.is_none() {
+                if let Some(arc) = guard.arc.as_mut() {
+                    if let Some(idx) = arc.next_unmade() {
+                        arc.steps[idx].artifact_id = Some(id.clone());
+                    }
+                }
+            }
+
+            self.flush_if_persisted(&guard.memory);
+            drop(guard);
+            for uri in notify_uris {
+                self.notify_uri(uri);
+            }
+            Ok(json!({
+                "ok": true,
+                "kind": kind,
+                "explainerId": id,
+                "title": title,
+            }))
         })
     }
 
@@ -1346,10 +1593,12 @@ impl SheetHostBackend for InMemoryBackend {
                 .take(3)
                 .map(|m| format!("{} (belief: {})", m.concept, m.belief))
                 .collect();
+            let lesson_arc = guard.arc.as_ref().map(InMemoryArc::render_tail);
             Tier2Context {
                 recent_forms: guard.memory.recent_forms.iter().cloned().collect(),
                 learner_state,
                 active_misconceptions,
+                lesson_arc,
             }
         })
     }
@@ -1441,6 +1690,28 @@ impl SheetHostBackend for ControlSockBackend {
                 .await
                 .map_err(|e| e.to_string())
         })
+    }
+
+    fn plan(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async move {
+            self.client
+                .call("plan", args)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn make(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async move {
+            self.client
+                .call("make", args)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn set_client_name(&self, name: Option<String>) {
+        self.client.set_client_name(name);
     }
 
     fn control(&self, method: &str, args: Value) -> BoxFuture<'_, Result<Value, String>> {

@@ -121,8 +121,7 @@ async fn mcp_initialize_and_tutor_scope_exposes_exact_5_t5_tools_no_aim() {
         .expect("instructions must be set");
     assert_eq!(instructions, UNIFIED_INSTRUCTIONS);
     assert!(instructions.contains("BET/HUNT RULE"));
-    assert!(instructions.contains("NO FAKE INTERACTIVITY"));
-    assert!(instructions.contains("ZERO SYCOPHANCY"));
+    assert!(instructions.contains(include_str!("../../../skills/teach.md")));
     assert!(result["capabilities"]["tools"].is_object());
     assert!(result["capabilities"]["resources"].is_object());
     assert_eq!(result["capabilities"]["resources"]["subscribe"], true);
@@ -139,7 +138,7 @@ async fn mcp_initialize_and_tutor_scope_exposes_exact_5_t5_tools_no_aim() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, vec!["express", "find", "look", "read", "record", "see", "act"]);
+    assert_eq!(names, vec!["express", "find", "look", "read", "record", "plan", "make", "see", "show", "wait", "act"]);
     assert!(!names.iter().any(|n| n.starts_with("app_") || *n == "didactum_command"));
 
     let see_tool = tools.iter().find(|t| t["name"] == "see").unwrap();
@@ -505,12 +504,9 @@ async fn record_flat_validation_repair_hints_and_read_unconditional_spoiler_stri
         .to_string();
     assert!(opaque_msg.contains("flat typed top-level fields"));
 
-    // 2. Missing required fields for each kind return 1-line repair hints.
+    // 2. Missing required fields for each remaining `record` kind return 1-line repair hints.
     for (kind, expected_hint) in [
         ("mastery", "`concept`"),
-        ("flashcards", "`cards`"),
-        ("quiz", "`questions`"),
-        ("explainer", "`title`"),
         ("patch", "`patch_find`"),
         ("link", "`target_id`"),
         ("organize", "`subject` or `topic`"),
@@ -531,10 +527,32 @@ async fn record_flat_validation_repair_hints_and_read_unconditional_spoiler_stri
         );
     }
 
-    // 3. Valid flat `record` calls across all 8 kinds succeed.
+    // 3. `plan` + `make` create artifacts and populate [LESSON ARC] in the Tier-2 tail; `record`
+    //    records evidence across its 5 kinds.
+    let plan_res = server
+        .execute_tool(
+            "plan",
+            json!({
+                "goal": "Understand Bayes' theorem",
+                "steps": [
+                    { "purpose": "explain", "kind": "explainer", "title": "Bayes Theorem" },
+                    { "purpose": "practise", "kind": "quiz", "title": "Bayes Quiz" },
+                    { "purpose": "keep", "kind": "flashcards", "title": "Bayes Cards" }
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_ne!(plan_res.is_error, Some(true));
+    let plan_text = match &plan_res.content[0] {
+        ContentBlock::Text(t) => t.text.as_str(),
+        _ => panic!("expected text from plan"),
+    };
+    assert!(plan_text.contains("[LESSON ARC] goal: Understand Bayes' theorem"));
+
     let exp_res = server
         .execute_tool(
-            "record",
+            "make",
             json!({
                 "kind": "explainer",
                 "id": "exp-bayes",
@@ -542,7 +560,7 @@ async fn record_flat_validation_repair_hints_and_read_unconditional_spoiler_stri
                 "subject": "Probability",
                 "topic": "conditional",
                 "summary": "Updating belief with evidence",
-                "content": "Prior times likelihood gives posterior."
+                "html": "<p>Prior times likelihood gives posterior.</p>"
             }),
         )
         .await
@@ -603,10 +621,11 @@ async fn record_flat_validation_repair_hints_and_read_unconditional_spoiler_stri
     assert_ne!(
         server
             .execute_tool(
-                "record",
+                "make",
                 json!({
                     "kind": "flashcards",
                     "id": "exp-bayes",
+                    "title": "Bayes Cards",
                     "subject": "Statistics",
                     "topic": "bayes",
                     "cards": [
@@ -642,7 +661,7 @@ async fn record_flat_validation_repair_hints_and_read_unconditional_spoiler_stri
     assert_ne!(
         server
             .execute_tool(
-                "record",
+                "make",
                 json!({
                     "kind": "quiz",
                     "title": "Bayes Quiz",
@@ -1761,7 +1780,7 @@ async fn v11_t5_exact_five_tools_and_find_routes_kinetic_and_stack_in_one_trip()
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert_eq!(
         names,
-        vec!["express", "find", "look", "read", "record", "see", "act"]
+        vec!["express", "find", "look", "read", "record", "plan", "make", "see", "show", "wait", "act"]
     );
 
     let look_tool = tools.iter().find(|t| t.name == "look").expect("look tool");

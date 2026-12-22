@@ -86,6 +86,33 @@ struct ControlSockContext {
     desktop_handle: Option<tauri::AppHandle>,
     known_sheets: Mutex<Vec<String>>,
     recent_forms: Mutex<sheet_log::FormHistory>,
+    conversation_id: Mutex<Option<String>>,
+}
+
+/// Ensures the active MCP session has a persistent conversation row so its artifacts have a trail
+/// and a lesson arc (Ruling 13).
+fn ensure_mcp_conversation(ctx: &ControlSockContext) -> Result<String, String> {
+    let db = ctx.state.db();
+    {
+        let guard = ctx
+            .conversation_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = guard.as_deref() {
+            if db.get_conversation(existing).is_ok() {
+                return Ok(existing.to_string());
+            }
+        }
+    }
+    let created = db
+        .create_conversation("MCP Tutoring Session", None, None)
+        .map_err(|e| format!("failed to create MCP conversation: {e}"))?;
+    let mut guard = ctx
+        .conversation_id
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    *guard = Some(created.id.clone());
+    Ok(created.id)
 }
 
 /// Running zero-config Unix-domain socket control server (`control.sock`).
@@ -122,6 +149,7 @@ impl ControlSockServer {
             desktop_handle,
             known_sheets: Mutex::new(Vec::new()),
             recent_forms: Mutex::new(sheet_log::FormHistory::new()),
+            conversation_id: Mutex::new(None),
         });
 
         tracing::info!(
@@ -285,7 +313,7 @@ pub(crate) fn exec_sheet_express(
                 audit_findings: truth_errors,
                 forms_used: Vec::new(),
                 waiting_gate: None,
-                learner_atoms: Vec::new(),
+                learner_atoms: Default::default(),
                 deltas: Vec::new(),
             });
         }
@@ -353,7 +381,7 @@ pub(crate) fn exec_sheet_express(
         } else {
             None
         },
-        learner_atoms: Vec::new(),
+        learner_atoms: Default::default(),
         deltas: host.deltas,
     })
 }
@@ -565,13 +593,57 @@ fn format_state_line(state: &AppState, level: Level) -> String {
         .find(|p| p.id == profiles.active_profile_id)
         .map(|p| p.name.as_str())
         .unwrap_or(profiles.active_profile_id.as_str());
-    format!(
-        "Didactum {} · profile \"{}\" · kiosk {} · you: {}",
-        env!("CARGO_PKG_VERSION"),
-        profile_name,
-        if kiosk_active { "on" } else { "off" },
-        level.state_label(),
-    )
+    let mut parts = vec![
+        format!("Didactum {}", env!("CARGO_PKG_VERSION")),
+        format!("profile \"{profile_name}\""),
+    ];
+    let view = state.control.current_view();
+    let deck = state.cast.deck_state().filter(|d| d.slide_count > 0);
+    if let Some(ref v) = view {
+        parts.push(crate::control::format_mode_label(&v.mode).to_string());
+        if let Some(conv_title) = v
+            .conversation_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("conversation \"{conv_title}\""));
+        }
+    }
+    let showing_title = view
+        .as_ref()
+        .and_then(|v| v.title.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_string)
+        .or_else(|| state.control.current_showing().map(|s| s.title));
+    let showing_version = view
+        .as_ref()
+        .and_then(|v| v.version)
+        .or_else(|| state.control.current_showing().map(|s| s.version));
+    let slide_pair = deck
+        .map(|d| (d.slide_index + 1, d.slide_count))
+        .or_else(|| {
+            view.as_ref().and_then(|v| match (v.slide, v.slide_count) {
+                (Some(s), Some(c)) if c > 0 => Some((s as usize, c as usize)),
+                _ => None,
+            })
+        });
+
+    if let Some(title) = showing_title {
+        let mut seg = format!("showing \"{title}\" v{}", showing_version.unwrap_or(1));
+        if let Some((s, c)) = slide_pair {
+            seg.push_str(&format!(" slide {s}/{c}"));
+        }
+        parts.push(seg);
+    } else if let Some((s, c)) = slide_pair {
+        parts.push(format!("slide {s}/{c}"));
+    }
+    if let Some(ref v) = view {
+        let tutor_busy = v.busy || state.control.turn_running();
+        parts.push(format!("tutor {}", if tutor_busy { "working" } else { "idle" }));
+    }
+    parts.push(format!("kiosk {}", if kiosk_active { "on" } else { "off" }));
+    parts.push(format!("you: {}", level.state_label()));
+    parts.join(" · ")
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -587,6 +659,7 @@ struct StageInfo {
     stage_rect: Option<CssRect>,
     iframe_rect: Option<CssRect>,
     src: Option<String>,
+    covered: bool,
 }
 
 fn parse_css_rect(val: &Value) -> Option<CssRect> {
@@ -610,11 +683,28 @@ fn parse_stage_info(val: &Value) -> StageInfo {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let covered = val
+        .get("covered")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     StageInfo {
         stage_rect,
         iframe_rect,
         src,
+        covered,
     }
+}
+
+fn stage_snapshot_target(level: Level, stage: &StageInfo) -> (Option<CssRect>, Option<String>) {
+    let rect = stage.stage_rect.or(stage.iframe_rect);
+    let note = if rect.is_none() {
+        Some("none (no stage)".to_string())
+    } else if level == Level::Tutor && stage.covered {
+        Some("none (covered)".to_string())
+    } else {
+        None
+    };
+    (rect, note)
 }
 
 fn is_lesson_ref(r: &str) -> bool {
@@ -771,16 +861,8 @@ async fn exec_control_see(
             } else {
                 "(empty stage)".to_string()
             };
-            let rect = stage
-                .stage_rect
-                .or(stage.iframe_rect)
-                .map(|r| (r.x, r.y, r.w, r.h));
-            let note = if rect.is_none() {
-                Some("none (no stage)".to_string())
-            } else {
-                None
-            };
-            (outline, rect, note)
+            let (rect, note) = stage_snapshot_target(level, &stage);
+            (outline, rect.map(|r| (r.x, r.y, r.w, r.h)), note)
         }
         "window" => {
             let app_val = crate::control::native::eval(app, 0, "outline", json!({})).await?;
@@ -1031,49 +1113,80 @@ async fn resolve_target_point(
     Ok((cx, cy, frame))
 }
 
-async fn check_point_guard(
-    app: &tauri::AppHandle,
-    x: f64,
-    y: f64,
-    stage: &StageInfo,
-) -> Result<(), String> {
-    let g = crate::control::native::eval(app, 0, "guard", json!({ "x": x, "y": y })).await?;
+fn interpret_guard_value(g: &Value) -> Result<(), String> {
     if g.get("chrome").and_then(Value::as_bool) == Some(true) {
         return Err("that control belongs to the learner".to_string());
     }
     if g.get("external").and_then(Value::as_bool) == Some(true) {
         return Err("links out of Didactum are the learner's".to_string());
     }
+    Ok(())
+}
+
+async fn check_point_guard_with<F, Fut>(
+    x: f64,
+    y: f64,
+    stage: &StageInfo,
+    mut eval_guard: F,
+) -> Result<(), String>
+where
+    F: FnMut(i32, Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    let g = eval_guard(0, json!({ "x": x, "y": y })).await?;
+    interpret_guard_value(&g)?;
     if stage.src.is_some() {
         if let Some(ir) = stage.iframe_rect {
             if x >= ir.x && x <= ir.x + ir.w && y >= ir.y && y <= ir.y + ir.h {
-                if let Ok(lg) = crate::control::native::eval(
-                    app,
-                    1,
-                    "guard",
-                    json!({ "x": x - ir.x, "y": y - ir.y }),
-                )
-                .await
-                {
-                    if lg.get("chrome").and_then(Value::as_bool) == Some(true) {
-                        return Err("that control belongs to the learner".to_string());
-                    }
-                    if lg.get("external").and_then(Value::as_bool) == Some(true) {
-                        return Err("links out of Didactum are the learner's".to_string());
-                    }
-                }
+                let lg = eval_guard(1, json!({ "x": x - ir.x, "y": y - ir.y }))
+                    .await
+                    .map_err(|err| format!("lesson guard unavailable: {err}"))?;
+                interpret_guard_value(&lg)?;
             }
         }
     }
     Ok(())
 }
 
-async fn check_active_element_guard(app: &tauri::AppHandle) -> Result<(), String> {
-    let g = crate::control::native::eval(app, 0, "guard", json!({})).await?;
-    if g.get("chrome").and_then(Value::as_bool) == Some(true) {
-        return Err("that control belongs to the learner".to_string());
+async fn check_point_guard(
+    app: &tauri::AppHandle,
+    x: f64,
+    y: f64,
+    stage: &StageInfo,
+) -> Result<(), String> {
+    check_point_guard_with(x, y, stage, |frame, args| {
+        crate::control::native::eval(app, frame, "guard", args)
+    })
+    .await
+}
+
+async fn check_active_element_guard_with<F, Fut>(
+    stage: &StageInfo,
+    mut eval_guard: F,
+) -> Result<(), String>
+where
+    F: FnMut(i32, Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    let g = eval_guard(0, json!({})).await?;
+    interpret_guard_value(&g)?;
+    if stage.src.is_some() {
+        let lg = eval_guard(1, json!({}))
+            .await
+            .map_err(|err| format!("lesson focus guard unavailable: {err}"))?;
+        interpret_guard_value(&lg)?;
     }
     Ok(())
+}
+
+async fn check_active_element_guard(
+    app: &tauri::AppHandle,
+    stage: &StageInfo,
+) -> Result<(), String> {
+    check_active_element_guard_with(stage, |frame, args| {
+        crate::control::native::eval(app, frame, "guard", args)
+    })
+    .await
 }
 
 fn diff_state_lines(before: &str, after: &str) -> String {
@@ -1136,6 +1249,7 @@ async fn exec_control_act(
                 "click" | "double" | "hover" => {
                     let (cx, cy, _) = resolve_target_point(app, &args.on, &stage, true).await?;
                     check_point_guard(app, cx, cy, &stage).await?;
+                    ctx.state.control.emit_pointer("act", cx, cy, None, None);
                     let kind = match verb.as_str() {
                         "click" => 0,
                         "double" => 1,
@@ -1150,9 +1264,10 @@ async fn exec_control_act(
                         .ok_or_else(|| "act(do='type') requires `text`".to_string())?;
                     let (cx, cy, _) = resolve_target_point(app, &args.on, &stage, true).await?;
                     check_point_guard(app, cx, cy, &stage).await?;
+                    ctx.state.control.emit_pointer("act", cx, cy, None, None);
                     crate::control::native::mouse(app, cx, cy, 0).await?;
                     tokio::time::sleep(Duration::from_millis(25)).await;
-                    check_active_element_guard(app).await?;
+                    check_active_element_guard(app, &stage).await?;
                     crate::control::native::text(app, text).await?;
                     if args.submit == Some(true) {
                         tokio::time::sleep(Duration::from_millis(15)).await;
@@ -1169,10 +1284,11 @@ async fn exec_control_act(
                         let (cx, cy, _) =
                             resolve_target_point(app, &args.on, &stage, true).await?;
                         check_point_guard(app, cx, cy, &stage).await?;
+                        ctx.state.control.emit_pointer("act", cx, cy, None, None);
                         crate::control::native::mouse(app, cx, cy, 0).await?;
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
-                    check_active_element_guard(app).await?;
+                    check_active_element_guard(app, &stage).await?;
                     crate::control::native::key(app, &key_name, modifiers).await?;
                 }
                 "scroll" => {
@@ -1237,10 +1353,12 @@ async fn exec_control_act(
                     check_point_guard(app, sx, sy, &stage).await?;
                     let (tx, ty, _) = resolve_target_point(app, to, &stage, true).await?;
                     check_point_guard(app, tx, ty, &stage).await?;
+                    ctx.state.control.emit_pointer("act", sx, sy, None, None);
                     crate::control::native::mouse(app, sx, sy, 3).await?;
                     tokio::time::sleep(Duration::from_millis(15)).await;
                     crate::control::native::mouse(app, tx, ty, 4).await?;
                     tokio::time::sleep(Duration::from_millis(15)).await;
+                    ctx.state.control.emit_pointer("act", tx, ty, None, None);
                     crate::control::native::mouse(app, tx, ty, 5).await?;
                 }
                 _ => unreachable!(),
@@ -1322,8 +1440,9 @@ async fn dispatch_control_sock_rpc(
                 Ok(a) => a,
                 Err(e) => return ControlRpcResponse::err(format!("invalid express params: {e}")),
             };
+            let since_seq = ctx.state.control.current_seq();
             match exec_sheet_express(&ctx.state, args) {
-                Ok(outcome) => {
+                Ok(mut outcome) => {
                     if outcome.ok && !outcome.sheet_id.is_empty() {
                         let mut sheets = ctx
                             .known_sheets
@@ -1338,6 +1457,45 @@ async fn dispatch_control_sock_rpc(
                             .unwrap_or_else(PoisonError::into_inner);
                         for f in &outcome.forms_used {
                             forms.record(f);
+                        }
+                        drop(forms);
+                        let conv_id = ctx
+                            .conversation_id
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone();
+                        if let Some(cid) = conv_id {
+                            let db = ctx.state.db();
+                            if let Ok(Some(raw)) = db.get_conversation_arc(&cid) {
+                                if let Ok(mut arc) = serde_json::from_str::<tutor::Arc>(&raw) {
+                                    if let Some(idx) = arc.next_unmade() {
+                                        if arc.steps[idx].kind == "board" {
+                                            arc.mark_made(idx, &outcome.sheet_id);
+                                            if let Ok(updated) = serde_json::to_string(&arc) {
+                                                let _ = db.set_conversation_arc(&cid, Some(&updated));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if outcome.ok && outcome.waiting_gate.is_some() {
+                        if let Ok(waited) = ctx
+                            .state
+                            .control
+                            .wait("learner", Some(since_seq), Duration::from_secs(30))
+                            .await
+                        {
+                            outcome.learner_atoms = waited
+                                .events
+                                .into_iter()
+                                .map(|ev| didactum_mcp::backend::LearnerAtom {
+                                    kind: ev.kind,
+                                    summary: ev.sentence,
+                                    interaction: None,
+                                })
+                                .collect();
                         }
                     }
                     match serde_json::to_value(outcome) {
@@ -1430,93 +1588,6 @@ async fn dispatch_control_sock_rpc(
                     .await
                     .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
                 }
-                RecordKind::Flashcards => {
-                    let cards: Vec<tutor::FlashcardInput> = args
-                        .cards
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|c| tutor::FlashcardInput {
-                            front: c.front,
-                            back: c.back,
-                            hint: c.hint,
-                        })
-                        .collect();
-                    let title = args.title.clone();
-                    let deck_html = title.as_deref().map(|t| {
-                        tutor::compile_flashcards_html(t, &cards, ctx.state.showings.locale())
-                    });
-                    host.create_flashcards(tutor::CreateFlashcardsRequest {
-                        explainer_id: args.id,
-                        title,
-                        slug: None,
-                        subject_name: args.subject,
-                        topic_name: args.topic,
-                        tags: Vec::new(),
-                        cards,
-                        deck_html,
-                    })
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
-                }
-                RecordKind::Quiz => {
-                    let questions: Vec<tutor::QuizQuestionInput> = args
-                        .questions
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|q| tutor::QuizQuestionInput {
-                            prompt: q.prompt,
-                            choices: q.choices,
-                            correct_index: q.correct_index,
-                            explanation: q.explanation.unwrap_or_default(),
-                            concept: args.concept.clone(),
-                        })
-                        .collect();
-                    let title = args.title.unwrap_or_else(|| "Quiz".to_string());
-                    let summary = args.summary.unwrap_or_default();
-                    let slug = protocol::validation::slugify(&title);
-                    let html = tutor::compile_quiz_html(
-                        &title,
-                        &summary,
-                        protocol::Difficulty::Intermediate,
-                        &questions,
-                        ctx.state.showings.locale(),
-                    );
-                    host.create_quiz(tutor::CreateQuizRequest {
-                        title,
-                        slug,
-                        subject_name: args.subject,
-                        topic_name: args.topic,
-                        summary,
-                        difficulty: protocol::Difficulty::Intermediate,
-                        tags: Vec::new(),
-                        source_explainer_id: args.id,
-                        questions,
-                        html,
-                    })
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
-                }
-                RecordKind::Explainer => {
-                    let title = args.title.unwrap_or_else(|| "Explainer".to_string());
-                    let slug = protocol::validation::slugify(&title);
-                    host.create_explainer(tutor::CreateExplainerRequest {
-                        title,
-                        slug,
-                        kind: protocol::ExplainerKind::Explainer,
-                        difficulty: protocol::Difficulty::Intermediate,
-                        summary: args.summary.unwrap_or_default(),
-                        subject_name: args.subject,
-                        topic_name: args.topic,
-                        tags: Vec::new(),
-                        html: args.content.unwrap_or_default(),
-                        version_note: "Recorded via MCP".to_string(),
-                    })
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
-                }
                 RecordKind::Patch => {
                     host.patch_explainer(tutor::PatchExplainerRequest {
                         explainer_id: args.id.unwrap_or_default(),
@@ -1576,6 +1647,48 @@ async fn dispatch_control_sock_rpc(
             match res {
                 Ok(v) => ControlRpcResponse::ok(v),
                 Err(e) => ControlRpcResponse::err(e),
+            }
+        }
+        "plan" => {
+            let conv_id = match ensure_mcp_conversation(ctx) {
+                Ok(id) => id,
+                Err(e) => return ControlRpcResponse::err(e),
+            };
+            let host = crate::tutor_host::AppTutorHost::new(Arc::clone(&ctx.state))
+                .for_conversation(conv_id);
+            let outcome = tutor::execute_plan(&host, &req.params).await;
+            match serde_json::from_str::<Value>(&outcome.compact_json) {
+                Ok(v) => ControlRpcResponse::ok(v),
+                Err(e) => ControlRpcResponse::err(e.to_string()),
+            }
+        }
+        "make" => {
+            use tutor::TutorHost;
+            let conv_id = match ensure_mcp_conversation(ctx) {
+                Ok(id) => id,
+                Err(e) => return ControlRpcResponse::err(e),
+            };
+            let host = crate::tutor_host::AppTutorHost::new(Arc::clone(&ctx.state))
+                .for_conversation(conv_id.clone());
+            let mut arc = host.load_arc().await;
+            let mut turn = tutor::TurnMade::new();
+            let outcome = tutor::execute_make(
+                &host,
+                &req.params,
+                ctx.state.showings.locale(),
+                arc.as_mut(),
+                &mut turn,
+            )
+            .await;
+            if outcome.record.ok {
+                if let Some(eid) = outcome.record.explainer_id.as_deref() {
+                    let db = ctx.state.db();
+                    let _ = db.record_trail(&conv_id, eid, None, protocol::types::TrailOrigin::Made);
+                }
+            }
+            match serde_json::from_str::<Value>(&outcome.compact_json) {
+                Ok(v) => ControlRpcResponse::ok(v),
+                Err(e) => ControlRpcResponse::err(e.to_string()),
             }
         }
         "sheet_snapshot" => {
@@ -1648,10 +1761,23 @@ async fn dispatch_control_sock_rpc(
                 .unwrap_or_else(PoisonError::into_inner)
                 .last_forms(8);
             let learner_state = (due_cards > 0).then(|| format!("due_cards={due_cards}"));
+            let conv_id = ctx
+                .conversation_id
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let lesson_arc = conv_id.and_then(|cid| {
+                db.get_conversation_arc(&cid)
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str::<tutor::Arc>(&raw).ok())
+                    .map(|arc| arc.render_tail())
+            });
             let t2 = didactum_mcp::pedagogy::Tier2Context {
                 recent_forms,
                 learner_state,
                 active_misconceptions,
+                lesson_arc,
             };
             match serde_json::to_value(t2) {
                 Ok(v) => ControlRpcResponse::ok(v),
@@ -1685,6 +1811,142 @@ async fn dispatch_control_sock_rpc(
                 Err(err) => ControlRpcResponse::err(err),
             }
         }
+        "control_show" => {
+            let reach_cap = parse_reach_cap(
+                req.reach
+                    .as_deref()
+                    .or_else(|| req.params.get("reach").and_then(Value::as_str)),
+            );
+            let kiosk_active = ctx.state.kiosk.is_active();
+            let level = match ctx.state.control.level(
+                &peer.audit_token,
+                Verb::Show,
+                kiosk_active,
+                reach_cap,
+            ) {
+                Ok(level) => level,
+                Err(refusal) => return refusal_response(refusal),
+            };
+            let show_req: crate::control::ShowRequest = match serde_json::from_value(req.params) {
+                Ok(r) => r,
+                Err(e) => return ControlRpcResponse::err(format!("invalid show params: {e}")),
+            };
+            let show_res = match ctx
+                .state
+                .control
+                .show(&ctx.state, ctx.desktop_handle.as_ref(), level, show_req)
+                .await
+            {
+                Ok(res) => res,
+                Err(err) => return ControlRpcResponse::err(err),
+            };
+            if let Some(app) = ctx.desktop_handle.as_ref() {
+                let _ = crate::control::native::eval(
+                    app,
+                    0,
+                    "settle",
+                    json!({ "quiet_ms": 150, "cap_ms": 2000 }),
+                )
+                .await;
+                let _ = crate::control::native::eval(
+                    app,
+                    1,
+                    "settle",
+                    json!({ "quiet_ms": 150, "cap_ms": 2000 }),
+                )
+                .await;
+            }
+            match exec_control_see(ctx, level, None, false).await {
+                Ok(mut payload) => {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert(
+                            "outcome".to_string(),
+                            Value::String(show_res.outcome.clone()),
+                        );
+                        if let Some(text) =
+                            obj.get("text").and_then(Value::as_str).map(str::to_string)
+                        {
+                            obj.insert(
+                                "text".to_string(),
+                                Value::String(format!("{text}\noutcome: {}", show_res.outcome)),
+                            );
+                        }
+                    }
+                    ControlRpcResponse::ok(payload)
+                }
+                Err(err) => ControlRpcResponse::err(err),
+            }
+        }
+        "control_wait" => {
+            let reach_cap = parse_reach_cap(
+                req.reach
+                    .as_deref()
+                    .or_else(|| req.params.get("reach").and_then(Value::as_str)),
+            );
+            let kiosk_active = ctx.state.kiosk.is_active();
+            let level = match ctx.state.control.level(
+                &peer.audit_token,
+                Verb::Wait,
+                kiosk_active,
+                reach_cap,
+            ) {
+                Ok(level) => level,
+                Err(refusal) => return refusal_response(refusal),
+            };
+            let args: didactum_mcp::control_surface::WaitArgs =
+                match serde_json::from_value(req.params) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        return ControlRpcResponse::err(format!("invalid wait params: {e}"));
+                    }
+                };
+            let timeout_s = args.timeout_s.unwrap_or(30).clamp(1, 120);
+            let waited = match ctx
+                .state
+                .control
+                .wait(&args.r#for, args.since, Duration::from_secs(timeout_s))
+                .await
+            {
+                Ok(w) => w,
+                Err(err) => return ControlRpcResponse::err(err),
+            };
+            if args.r#for.trim() == "idle" {
+                if let Some(app) = ctx.desktop_handle.as_ref() {
+                    let _ = crate::control::native::eval(
+                        app,
+                        0,
+                        "settle",
+                        json!({ "quiet_ms": 150, "cap_ms": 2000 }),
+                    )
+                    .await;
+                    let _ = crate::control::native::eval(
+                        app,
+                        1,
+                        "settle",
+                        json!({ "quiet_ms": 150, "cap_ms": 2000 }),
+                    )
+                    .await;
+                }
+            }
+            let state_line = format_state_line(&ctx.state, level);
+            let sentences: Vec<String> = waited.events.into_iter().map(|e| e.sentence).collect();
+            let mut text = state_line.clone();
+            if sentences.is_empty() {
+                text.push_str(&format!("\nidle {} s (no new events)", waited.idle_s));
+            } else {
+                for s in &sentences {
+                    text.push('\n');
+                    text.push_str(s);
+                }
+            }
+            ControlRpcResponse::ok(json!({
+                "events": sentences,
+                "seq": waited.seq,
+                "idle_s": waited.idle_s,
+                "state": state_line,
+                "text": text,
+            }))
+        }
         "control_act" => {
             let reach_cap = parse_reach_cap(
                 req.reach
@@ -1699,6 +1961,29 @@ async fn dispatch_control_sock_rpc(
                 reach_cap,
             ) {
                 Ok(level) => level,
+                Err(Refusal::NeedsAllow)
+                    if reach_cap != Some(Level::Tutor) && ctx.desktop_handle.is_some() =>
+                {
+                    let label =
+                        crate::control::sanitize_client_label(req.client.as_deref(), peer.pid);
+                    if let Err(refusal) = ctx
+                        .state
+                        .control
+                        .request(peer.audit_token, peer.pid, label, kiosk_active)
+                        .await
+                    {
+                        return refusal_response(refusal);
+                    }
+                    match ctx.state.control.level(
+                        &peer.audit_token,
+                        Verb::Act,
+                        ctx.state.kiosk.is_active(),
+                        reach_cap,
+                    ) {
+                        Ok(level) => level,
+                        Err(refusal) => return refusal_response(refusal),
+                    }
+                }
                 Err(refusal) => return refusal_response(refusal),
             };
             if crate::control::native::real_input_age() < 1.5 {
@@ -1717,5 +2002,142 @@ async fn dispatch_control_sock_rpc(
             }
         }
         other => ControlRpcResponse::err(format!("unknown control.sock method '{other}'")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_stage(covered: bool) -> StageInfo {
+        StageInfo {
+            stage_rect: Some(CssRect {
+                x: 0.0,
+                y: 40.0,
+                w: 600.0,
+                h: 360.0,
+            }),
+            iframe_rect: Some(CssRect {
+                x: 0.0,
+                y: 40.0,
+                w: 600.0,
+                h: 360.0,
+            }),
+            src: Some("http://127.0.0.1:9999/lesson.html".to_string()),
+            covered,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_point_guard_refuses_when_lesson_guard_errors() {
+        let stage = sample_stage(false);
+
+        // Lesson frame guard error MUST fail closed (refuse the action).
+        let err = check_point_guard_with(100.0, 120.0, &stage, |frame, _args| async move {
+            if frame == 0 {
+                Ok(json!({ "chrome": false, "external": false }))
+            } else {
+                Err("lesson frame dropped".to_string())
+            }
+        })
+        .await
+        .expect_err("point guard must refuse when lesson guard errors");
+        assert!(err.contains("lesson guard unavailable"), "unexpected err: {err}");
+
+        // Lesson frame reporting external link is refused.
+        let ext = check_point_guard_with(100.0, 120.0, &stage, |frame, _args| async move {
+            if frame == 0 {
+                Ok(json!({ "chrome": false, "external": false }))
+            } else {
+                Ok(json!({ "chrome": false, "external": true }))
+            }
+        })
+        .await
+        .expect_err("external link in lesson must be refused");
+        assert!(ext.contains("links out of Didactum"), "unexpected err: {ext}");
+
+        // Clean point in both frames is allowed.
+        check_point_guard_with(100.0, 120.0, &stage, |_frame, _args| async move {
+            Ok(json!({ "chrome": false, "external": false }))
+        })
+        .await
+        .expect("safe point in both frames should pass");
+    }
+
+    #[tokio::test]
+    async fn test_active_element_guard_refuses_external_chrome_and_errors_in_both_frames() {
+        let stage = sample_stage(false);
+
+        // App frame focused external link is refused (Enter/Space cannot activate it).
+        let app_ext = check_active_element_guard_with(&stage, |frame, _args| async move {
+            if frame == 0 {
+                Ok(json!({ "chrome": false, "external": true }))
+            } else {
+                Ok(json!({ "chrome": false, "external": false }))
+            }
+        })
+        .await
+        .expect_err("focused external link in app frame must be refused");
+        assert!(app_ext.contains("links out of Didactum"));
+
+        // Lesson frame focused external link is refused.
+        let lesson_ext = check_active_element_guard_with(&stage, |frame, _args| async move {
+            if frame == 0 {
+                Ok(json!({ "chrome": false, "external": false }))
+            } else {
+                Ok(json!({ "chrome": false, "external": true }))
+            }
+        })
+        .await
+        .expect_err("focused external link in lesson frame must be refused");
+        assert!(lesson_ext.contains("links out of Didactum"));
+
+        // Lesson frame focused control chrome is refused.
+        let lesson_chrome = check_active_element_guard_with(&stage, |frame, _args| async move {
+            if frame == 0 {
+                Ok(json!({ "chrome": false, "external": false }))
+            } else {
+                Ok(json!({ "chrome": true, "external": false }))
+            }
+        })
+        .await
+        .expect_err("focused chrome in lesson frame must be refused");
+        assert!(lesson_chrome.contains("belongs to the learner"));
+
+        // Unreadable lesson focus guard fails closed.
+        let lesson_err = check_active_element_guard_with(&stage, |frame, _args| async move {
+            if frame == 0 {
+                Ok(json!({ "chrome": false, "external": false }))
+            } else {
+                Err("frame gone".to_string())
+            }
+        })
+        .await
+        .expect_err("unreadable lesson focus guard must refuse");
+        assert!(lesson_err.contains("lesson focus guard unavailable"));
+
+        // Clean focus in both frames passes.
+        check_active_element_guard_with(&stage, |_frame, _args| async move {
+            Ok(json!({ "chrome": false, "external": false }))
+        })
+        .await
+        .expect("safe focused element in both frames should pass");
+    }
+
+    #[test]
+    fn test_tutor_see_withholds_image_when_stage_covered() {
+        let covered_stage = sample_stage(true);
+        let (_, tutor_note) = stage_snapshot_target(Level::Tutor, &covered_stage);
+        assert_eq!(tutor_note.as_deref(), Some("none (covered)"));
+
+        // Full control is not restricted from seeing overlays above the stage.
+        let (_, full_note) = stage_snapshot_target(Level::Full, &covered_stage);
+        assert_eq!(full_note, None);
+
+        // Uncovered stage at tutor reach takes the snapshot normally.
+        let clear_stage = sample_stage(false);
+        let (rect, clear_note) = stage_snapshot_target(Level::Tutor, &clear_stage);
+        assert!(rect.is_some());
+        assert_eq!(clear_note, None);
     }
 }

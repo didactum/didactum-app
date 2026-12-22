@@ -239,6 +239,7 @@ pub async fn dispatch_command(
             off_state(state, move |s| cmd_explainer_store_patch(s, args)).await
         }
         "explainer_action" => off_state(state, move |s| cmd_explainer_action(s, args)).await,
+        "arc_evidence" => off_state(state, move |s| cmd_arc_evidence(s, args)).await,
 
         "list_due_flashcards" => off_state(state, move |s| cmd_list_due_flashcards(s, args)).await,
         "pre_exam_sprint" => off_state(state, move |s| cmd_pre_exam_sprint(s, args)).await,
@@ -360,6 +361,21 @@ pub async fn dispatch_command(
         "telemetry_report_frontend_error" => {
             off_state(state, move |s| cmd_telemetry_report_frontend_error(s, &args)).await
         }
+        "control_reply" => {
+            let id = req_str(&args, "id")?;
+            let ok = args.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            let outcome = opt_str(&args, "outcome").map(str::to_string);
+            let error = opt_str(&args, "error").map(str::to_string);
+            let matched = state.control.reply_show(id, ok, outcome, error);
+            Ok(json!({ "ok": matched }))
+        }
+        "control_view" => {
+            let by_agent = opt_str(&args, "by") == Some("agent");
+            let view: crate::control::ControlView = serde_json::from_value(args)
+                .map_err(|e| ApiError::bad_request(format!("invalid control_view: {e}")))?;
+            state.control.update_view(view, by_agent);
+            Ok(json!({ "ok": true }))
+        }
 
         unknown => Err(ApiError::not_found(format!("unknown command '{unknown}'"))),
     }
@@ -371,6 +387,8 @@ fn is_status_poll(cmd: &str) -> bool {
         cmd,
         "get_app_info"
             | "get_settings"
+            | "control_reply"
+            | "control_view"
             | "omlx_status"
             | "omlx_models"
             | "agy_status"
@@ -2716,6 +2734,12 @@ fn cmd_open_explainer_showing(state: &Arc<AppState>, args: Value) -> Result<Valu
         detail.state.clone(),
         detail.store.clone(),
     );
+    state.control.record_showing(
+        &detail.summary.id,
+        &detail.summary.slug,
+        &detail.summary.title,
+        version,
+    );
     state.register_showing_token(&detail.summary.id, showing.token.clone());
 
     let url = format!(
@@ -3158,6 +3182,131 @@ fn record_payload_traps(
     Ok(recorded)
 }
 
+/// Records completion evidence for a non-board arc artifact and returns its continuation state.
+fn record_artifact_arc_done(
+    state: &Arc<AppState>,
+    explainer_id: &str,
+    evidence: String,
+) -> Option<Value> {
+    let db = state.db();
+    let conv_id = db.conversation_for_artifact(explainer_id).ok().flatten()?;
+    let raw = db.get_conversation_arc(&conv_id).ok().flatten()?;
+    let mut arc = serde_json::from_str::<tutor::Arc>(&raw).ok()?;
+    if !arc.mark_done(explainer_id, evidence) {
+        return None;
+    }
+    let encoded = serde_json::to_string(&arc).ok()?;
+    if let Err(err) = db.set_conversation_arc(&conv_id, Some(&encoded)) {
+        tracing::warn!(conversation_id = %conv_id, error = %err, "failed to save conversation arc");
+        return None;
+    }
+    Some(json!({
+        "conversationId": conv_id,
+        "continue": arc.may_continue().is_some(),
+    }))
+}
+
+/// Tracks per-deck flashcard ratings until the due set empties, then records arc evidence.
+fn record_flashcard_arc_progress(
+    state: &Arc<AppState>,
+    explainer_id: &str,
+    is_again: bool,
+    check_due: bool,
+) -> Option<Value> {
+    let db = state.db();
+    let conv_id = db.conversation_for_artifact(explainer_id).ok().flatten()?;
+    db.get_conversation_arc(&conv_id).ok().flatten()?;
+    let detail = db.get_explainer(explainer_id).ok()?;
+    let prev = detail.store.get("arc_fc_tally").and_then(|v| {
+        v.as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .or_else(|| v.is_object().then(|| v.clone()))
+    });
+    let rated = prev
+        .as_ref()
+        .and_then(|v| v.get("rated"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        + 1;
+    let again = prev
+        .as_ref()
+        .and_then(|v| v.get("again"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        + u64::from(is_again);
+    let due_empty = check_due
+        && db
+            .list_due_flashcards(Some(&detail.summary.id), None)
+            .is_ok_and(|due| due.is_empty());
+    if due_empty {
+        let _ = db.patch_explainer_store(&detail.summary.id, &[("arc_fc_tally".to_string(), None)]);
+        let unit = if rated == 1 { "card" } else { "cards" };
+        let evidence = if again > 0 {
+            format!("rated {rated} {unit}, {again} again")
+        } else {
+            format!("rated {rated} {unit}")
+        };
+        record_artifact_arc_done(state, &detail.summary.id, evidence)
+    } else {
+        let _ = db.patch_explainer_store(
+            &detail.summary.id,
+            &[(
+                "arc_fc_tally".to_string(),
+                Some(json!({ "rated": rated, "again": again }).to_string()),
+            )],
+        );
+        None
+    }
+}
+
+/// Sanitizes learner-facing board evidence to one bracket-free line capped at 160 chars.
+fn clean_arc_evidence(raw: &str) -> String {
+    let flat: String = raw
+        .chars()
+        .map(|c| if c.is_control() || c == '[' || c == ']' { ' ' } else { c })
+        .collect();
+    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        "gate passed".to_string()
+    } else {
+        flat.chars().take(160).collect()
+    }
+}
+
+/// Marks the active board step in the conversation's arc as done with sanitized evidence.
+fn cmd_arc_evidence(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let conversation_id = req_str(&args, "conversationId")?;
+    let summary = clean_arc_evidence(opt_str(&args, "summary").unwrap_or("gate passed"));
+    let db = state.db();
+    let Some(raw) = db.get_conversation_arc(conversation_id)? else {
+        return Ok(json!({
+            "ok": true,
+            "arc": { "conversationId": conversation_id, "continue": false },
+        }));
+    };
+    let Ok(mut arc) = serde_json::from_str::<tutor::Arc>(&raw) else {
+        return Ok(json!({
+            "ok": true,
+            "arc": { "conversationId": conversation_id, "continue": false },
+        }));
+    };
+    let should_continue = if arc.mark_board_done(summary) {
+        let encoded = serde_json::to_string(&arc)
+            .map_err(|e| ApiError::internal(format!("failed to serialize arc: {e}")))?;
+        db.set_conversation_arc(conversation_id, Some(&encoded))?;
+        arc.may_continue().is_some()
+    } else {
+        false
+    };
+    Ok(json!({
+        "ok": true,
+        "arc": {
+            "conversationId": conversation_id,
+            "continue": should_continue,
+        },
+    }))
+}
+
 fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let explainer_id = req_str(&args, "explainerId")?;
     let name = req_str(&args, "name")?;
@@ -3257,6 +3406,16 @@ fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, Api
                 Some(detail.summary.current_version),
             ));
 
+            let evidence = if attempt.missed_concepts.is_empty() {
+                format!("scored {correct_count}/{total_count}")
+            } else {
+                format!(
+                    "scored {correct_count}/{total_count}, missed: {}",
+                    attempt.missed_concepts.join(", ")
+                )
+            };
+            let arc_info = record_artifact_arc_done(state, &attempt.explainer_id, evidence);
+
             let mut result = json!({
                 "attempt": attempt,
                 "masteryScore": detail.summary.mastery_score,
@@ -3270,10 +3429,14 @@ fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, Api
             if !recorded_traps.is_empty() {
                 result["recordedTraps"] = to_json(recorded_traps)?;
             }
-            Ok(json!({
+            let mut reply = json!({
                 "ok": true,
                 "result": result,
-            }))
+            });
+            if let Some(arc) = arc_info {
+                reply["arc"] = arc;
+            }
+            Ok(reply)
         }
         "trap_miss" => {
             let recorded_traps = record_payload_traps(state, explainer_id, &payload)?;
@@ -3318,13 +3481,23 @@ fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, Api
                             None,
                             None,
                         ));
-                        return Ok(json!({
+                        let arc_info = record_flashcard_arc_progress(
+                            state,
+                            &card.explainer_id,
+                            rating == FlashcardRating::Again,
+                            true,
+                        );
+                        let mut reply = json!({
                             "ok": true,
                             "result": {
                                 "card": card,
                                 "stats": stats,
                             },
-                        }));
+                        });
+                        if let Some(arc) = arc_info {
+                            reply["arc"] = arc;
+                        }
+                        return Ok(reply);
                     }
                     Err(DbError::NotFound(_)) => {
                         // Fall through: inline deck card without a DB row updates last_studied_at.
@@ -3334,6 +3507,44 @@ fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, Api
             }
 
             let detail = state.db().get_explainer(explainer_id)?;
+            let mut arc_info = None;
+            if let Some(idx) = card_id.and_then(|cid| cid.parse::<usize>().ok()) {
+                if let Some(db_card) = detail.flashcards.get(idx) {
+                    if rating == FlashcardRating::Again {
+                        arc_info = record_flashcard_arc_progress(
+                            state,
+                            &detail.summary.id,
+                            true,
+                            false,
+                        );
+                    } else if let Ok(card) = state.db().rate_flashcard(&db_card.id, rating) {
+                        crate::steward::after_rating(state, &card, rating);
+                        let stats = state.db().get_study_stats()?;
+                        state.emit(AppEvent::library_changed(
+                            Some(card.explainer_id.clone()),
+                            None,
+                            None,
+                        ));
+                        arc_info = record_flashcard_arc_progress(
+                            state,
+                            &card.explainer_id,
+                            false,
+                            true,
+                        );
+                        let mut reply = json!({
+                            "ok": true,
+                            "result": {
+                                "card": card,
+                                "stats": stats,
+                            },
+                        });
+                        if let Some(arc) = arc_info {
+                            reply["arc"] = arc;
+                        }
+                        return Ok(reply);
+                    }
+                }
+            }
             state
                 .db()
                 .log_mastery(&detail.summary.id, detail.summary.mastery_score)?;
@@ -3343,30 +3554,53 @@ fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, Api
                 Some(detail.summary.current_version),
             ));
 
-            Ok(json!({
+            let mut reply = json!({
                 "ok": true,
                 "result": {
                     "recorded": true,
                     "rating": rating,
                 },
-            }))
+            });
+            if let Some(arc) = arc_info {
+                reply["arc"] = arc;
+            }
+            Ok(reply)
         }
         "step_complete" => {
             let mut changes = vec![("step_progress".to_string(), Some(payload.to_string()))];
-            if let Some(step) = payload.get("step").and_then(Value::as_i64) {
+            let step = payload.get("step").and_then(Value::as_i64);
+            let total = payload.get("total").and_then(Value::as_i64);
+            if let Some(step) = step {
                 changes.push(("last_completed_step".to_string(), Some(step.to_string())));
             }
             let store = state.db().patch_explainer_store(explainer_id, &changes)?;
+            let mut arc_info = None;
             if let Ok(detail) = state.db().get_explainer(explainer_id) {
                 state.refresh_showings_for_explainer(&detail);
+                if let (Some(s), Some(t)) = (step, total) {
+                    if t > 0 && s == t {
+                        let is_slideshow = detail.summary.kind == protocol::ExplainerKind::Slideshow
+                            || detail.summary.tags.iter().any(|tag| tag == "slideshow");
+                        let evidence = if is_slideshow {
+                            "reached the last slide".to_string()
+                        } else {
+                            format!("worked through all {t} steps")
+                        };
+                        arc_info = record_artifact_arc_done(state, &detail.summary.id, evidence);
+                    }
+                }
             }
-            Ok(json!({
+            let mut reply = json!({
                 "ok": true,
                 "result": {
                     "ok": true,
                     "store": store,
                 },
-            }))
+            });
+            if let Some(arc) = arc_info {
+                reply["arc"] = arc;
+            }
+            Ok(reply)
         }
         "ask_tutor" => {
             let prompt = payload
@@ -4913,9 +5147,13 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 .collect()
         })
         .unwrap_or_default();
+    let continue_arc = args
+        .get("continueArc")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let active_explainer_id = opt_str(&args, "activeExplainerId").map(str::to_string);
 
-    if content.trim().is_empty() && attachment_ids.is_empty() {
+    if !continue_arc && content.trim().is_empty() && attachment_ids.is_empty() {
         return Err(ApiError::bad_request(
             "message content and attachmentIds cannot both be empty",
         ));
@@ -4927,12 +5165,23 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let conv_id_lookup = conversation_id.clone();
     let db_lookup = db.clone();
     let state_lookup = Arc::clone(state);
-    let (conv, settings) = off_worker(move || {
+    let (conv, settings, arc_can_continue) = off_worker(move || {
         let conv = db_lookup.get_conversation(&conv_id_lookup)?;
         let settings = state_lookup.get_settings()?;
-        Ok((conv, settings))
+        let arc_can_continue = if continue_arc {
+            db_lookup
+                .get_conversation_arc(&conv_id_lookup)?
+                .and_then(|raw| serde_json::from_str::<tutor::Arc>(&raw).ok())
+                .is_some_and(|arc| arc.may_continue().is_some())
+        } else {
+            true
+        };
+        Ok((conv, settings, arc_can_continue))
     })
     .await?;
+    if continue_arc && !arc_can_continue {
+        return Ok(json!({ "continued": false }));
+    }
     let thinking_enabled = settings.thinking_enabled;
 
     let backend = resolve_engine_backend(state, &settings, EngineSurface::Chat).await?;
@@ -4944,36 +5193,82 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let active_explainer_lookup = active_explainer_id.clone();
     let effective_explainer_id = active_explainer_id.or_else(|| conv.active_explainer_id.clone());
     let effective_explainer_lookup = effective_explainer_id.clone();
-    let (history, user_message, active_explainer) = off_worker(move || {
+    let conv_id_turn_trail = conv_id_turn.clone();
+    let turn_setup = off_worker(move || {
         let history = db_turn.list_messages(&conv_id_turn)?;
-        if let Some(ref eid) = active_explainer_lookup {
-            let _ = db_turn.update_conversation(&conv_id_turn, None, None, Some(Some(eid.as_str())));
-            let _ = db_turn.record_trail(&conv_id_turn, eid, None, TrailOrigin::Opened);
-        }
-        let user_message = db_turn.append_message(AppendMessageInput {
-            conversation_id: conv_id_turn,
-            role: "user".to_string(),
-            content: content_turn,
-            reasoning: None,
-            tool_calls: Vec::new(),
-            attachment_ids,
-        })?;
+        let user_message = if continue_arc {
+            let Some(raw) = db_turn.get_conversation_arc(&conv_id_turn)? else {
+                return Ok(None);
+            };
+            let Ok(mut arc) = serde_json::from_str::<tutor::Arc>(&raw) else {
+                return Ok(None);
+            };
+            let Some(step_idx) = arc.may_continue() else {
+                return Ok(None);
+            };
+            arc.steps[step_idx].auto = true;
+            arc.continued = arc.continued.saturating_add(1);
+            let updated = serde_json::to_string(&arc)
+                .map_err(|e| ApiError::internal(format!("failed to serialize arc: {e}")))?;
+            db_turn.set_conversation_arc(&conv_id_turn, Some(&updated))?;
+            None
+        } else {
+            if let Ok(Some(raw)) = db_turn.get_conversation_arc(&conv_id_turn) {
+                if let Ok(mut arc) = serde_json::from_str::<tutor::Arc>(&raw) {
+                    if arc.paused {
+                        arc.paused = false;
+                        if let Ok(updated) = serde_json::to_string(&arc) {
+                            let _ = db_turn.set_conversation_arc(&conv_id_turn, Some(&updated));
+                        }
+                    }
+                }
+            }
+            if let Some(ref eid) = active_explainer_lookup {
+                let _ = db_turn.update_conversation(
+                    &conv_id_turn,
+                    None,
+                    None,
+                    Some(Some(eid.as_str())),
+                );
+                let _ = db_turn.record_trail(&conv_id_turn, eid, None, TrailOrigin::Opened);
+            }
+            Some(db_turn.append_message(AppendMessageInput {
+                conversation_id: conv_id_turn,
+                role: "user".to_string(),
+                content: content_turn,
+                reasoning: None,
+                tool_calls: Vec::new(),
+                attachment_ids,
+            })?)
+        };
+        let trail = db_turn.list_trail(&conv_id_turn_trail).unwrap_or_default();
         let active_explainer = effective_explainer_lookup
             .as_deref()
             .and_then(|id| db_turn.get_explainer(id).ok())
             .map(|d| d.summary);
-        Ok((history, user_message, active_explainer))
+        Ok(Some((history, user_message, active_explainer, trail)))
     })
     .await?;
+    let Some((history, user_message, active_explainer, trail)) = turn_setup else {
+        return Ok(json!({ "continued": false }));
+    };
 
+    let user_attachments = user_message
+        .as_ref()
+        .map(|m| m.attachments.as_slice())
+        .unwrap_or(&[]);
     let mut processed_attachments = build_processed_attachments(
         state,
         &profile.blobs,
-        &user_message.attachments,
+        user_attachments,
         supports_vision,
     )
     .await;
-    let mut turn_user_text = content.clone();
+    let mut turn_user_text = if continue_arc {
+        "[CONTINUE] The learner finished the step. They have not written anything.".to_string()
+    } else {
+        content.clone()
+    };
     let has_voice = state.cast_sight.has_recent_utterances();
     let explicit_deck_mode = args
         .get("castDeckMode")
@@ -5075,7 +5370,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             }
         }
     }
-    for att in &user_message.attachments {
+    for att in user_attachments {
         if !source_refs.iter().any(|(id, _)| id == &att.id) {
             source_refs.push((att.id.clone(), 1));
         }
@@ -5087,13 +5382,11 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         .get("serviceGuided")
         .and_then(Value::as_bool)
         .unwrap_or(false)
-        || user_message
-            .attachments
+        || user_attachments
             .iter()
             .any(|att| att.source_app.is_some());
     if service_guided {
-        let source_label = user_message
-            .attachments
+        let source_label = user_attachments
             .iter()
             .find_map(|att| att.source_app.as_deref())
             .unwrap_or("the learner's selection");
@@ -5103,9 +5396,14 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         turn_user_text = format!("{guided_note}\n\n{turn_user_text}");
     }
     let cancel = CancelToken::new();
-    state.register_turn(&conversation_id, &cancel);
+    if continue_arc {
+        state.register_continuation_turn(&conversation_id, &cancel);
+    } else {
+        state.register_turn(&conversation_id, &cancel);
+    }
 
-    let user_message_id = user_message.id.clone();
+    let user_message_id = user_message.as_ref().map(|m| m.id.clone());
+    let baseline_message_count = history.len();
     let is_first_turn = history.is_empty();
     let original_title = conv.title.clone();
     let bg_state = Arc::clone(state);
@@ -5152,6 +5450,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             user_text: turn_user_text,
             attachments: processed_attachments,
             active_explainer,
+            trail,
             cancel: cancel.clone(),
         };
 
@@ -5162,6 +5461,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 model,
             } => {
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
+                    .for_conversation(bg_conv_id.clone())
                     .for_model(model.clone(), thinking_enabled)
                     .with_sources(source_refs);
                 let client_cfg = InklingClientConfig::new(base_url, api_key, model)
@@ -5191,6 +5491,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 model,
             } => {
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
+                    .for_conversation(bg_conv_id.clone())
                     .for_model(model.clone(), thinking_enabled)
                     .with_sources(source_refs);
                 let client_cfg = InklingClientConfig::new(base_url, api_key, model)
@@ -5206,6 +5507,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                     CliProvider::Claude => format!("claude:{model}"),
                 };
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
+                    .for_conversation(bg_conv_id.clone())
                     .for_model(host_model, effort != "low")
                     .with_sources(source_refs);
                 let cancel_for_cli = cancel.clone();
@@ -5316,7 +5618,10 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                     let tool_calls = partial.tool_calls;
                     let partial_res = tokio::task::spawn_blocking(move || {
                         let still_latest = db_save.list_messages(&conv_id_save).is_ok_and(|all| {
-                            all.last().is_some_and(|m| m.id == user_message_id)
+                            match user_message_id.as_deref() {
+                                Some(uid) => all.last().is_some_and(|m| m.id == uid),
+                                None => all.len() == baseline_message_count,
+                            }
                         });
                         if !still_latest {
                             return Ok(());
@@ -5350,22 +5655,53 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         bg_state.finish_turn(&bg_conv_id, &cancel);
     });
 
-    Ok(json!({
-        "userMessage": user_message,
-    }))
+    if continue_arc {
+        Ok(json!({
+            "continued": true,
+        }))
+    } else {
+        Ok(json!({
+            "userMessage": user_message.expect("user message saved for non-continuation turn"),
+        }))
+    }
 }
 
 fn cmd_stop_chat_generation(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let conversation_id = req_str(&args, "conversationId")?;
-    let token = {
+    let (token, was_continuation) = {
         let mut turns = state
             .active_turns
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        turns.remove(conversation_id)
+        let tok = turns.remove(conversation_id);
+        let mut cont_turns = state
+            .active_continuation_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let was_cont = match (&tok, cont_turns.get(conversation_id)) {
+            (Some(t), Some(c)) if t.same_as(c) => {
+                cont_turns.remove(conversation_id);
+                true
+            }
+            _ => false,
+        };
+        (tok, was_cont)
     };
     let stopped = if let Some(tok) = token {
         tok.cancel();
+        if was_continuation {
+            let db = state.db();
+            if let Ok(Some(raw)) = db.get_conversation_arc(conversation_id) {
+                if let Ok(mut arc) = serde_json::from_str::<tutor::Arc>(&raw) {
+                    if !arc.paused {
+                        arc.paused = true;
+                        if let Ok(encoded) = serde_json::to_string(&arc) {
+                            let _ = db.set_conversation_arc(conversation_id, Some(&encoded));
+                        }
+                    }
+                }
+            }
+        }
         true
     } else {
         false
@@ -5801,7 +6137,7 @@ pub fn cast_build_deck_prompt(
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "Turn these lecture slides and cast snapshots from \"{device_name}\" ({} maximally distinct keyframes selected from {total_snapshots} session captures) into a complete interactive slideshow slide deck (`<didactum-deck>` via `create_slideshow`), a targeted mastery quiz (`create_quiz`), and an SM-2 flashcard study deck (`create_flashcards`), linked via `link_concepts`.\n",
+        "Turn these lecture slides and cast snapshots from \"{device_name}\" ({} maximally distinct keyframes selected from {total_snapshots} session captures) into a complete interactive slideshow slide deck (`make` with `kind: \"slideshow\"`), a targeted mastery quiz (`make` with `kind: \"quiz\"`), and an SM-2 flashcard study deck (`make` with `kind: \"flashcards\"`), linked via `link_concepts`.\n",
         keyframes.len()
     ));
     if let Some(extra) = user_instruction.map(str::trim).filter(|s| !s.is_empty()) {
@@ -5832,9 +6168,9 @@ pub fn cast_build_deck_prompt(
     }
     out.push_str(
         "\nDeliverables:\n\
-         1. Build a rich `<didactum-deck>` slideshow (`create_slideshow`) covering every distinct slide/beat in logical teaching order, citing source keyframe numbers in each slide's speaker notes.\n\
-         2. Build a targeted `create_quiz` testing the core concepts and misconceptions from these slides.\n\
-         3. Build `create_flashcards` (SM-2) for key definitions, formulas, and takeaways.\n\
+         1. Build a rich `<didactum-deck>` slideshow (`make`, `kind: \"slideshow\"`) covering every distinct slide/beat in logical teaching order, citing source keyframe numbers in each slide's speaker notes.\n\
+         2. Build a targeted quiz (`make`, `kind: \"quiz\"`) testing the core concepts and misconceptions from these slides.\n\
+         3. Build SM-2 flashcards (`make`, `kind: \"flashcards\"`) for key definitions, formulas, and takeaways.\n\
          4. Call `link_concepts` to connect the slideshow deck, quiz, and flashcards.\n",
     );
     if timeline.iter().any(|obs| obs.source == "misconception") {
@@ -6442,6 +6778,19 @@ pub async fn didactum_invoke(
     let state = state.wait().await?;
     let args = args.unwrap_or_else(|| json!({}));
     match cmd.as_str() {
+        "control_decide" => {
+            let id = req_str(&args, "id")?;
+            let allow = args
+                .get("allow")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| ApiError::bad_request("missing boolean field 'allow'"))?;
+            let handled = state.control.decide(id, allow, state.kiosk.is_active());
+            Ok(json!({ "ok": handled }))
+        }
+        "control_stop" => {
+            state.control.stop();
+            Ok(json!({ "ok": true }))
+        }
         "app_update_apply" => {
             let result = dispatch_command(&state, "app_update_apply", args).await?;
             if result.get("relaunching").and_then(Value::as_bool) == Some(true) {

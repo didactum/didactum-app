@@ -6,8 +6,8 @@ import { newTurn, normalizeTutorEvent, reduceTurn, splitBetHold } from '../src/l
 // field names are not. Reading `conversationId` only would drop every reply silently.
 const WIRE = [
   '{"type":"text_delta","conversation_id":"c1","delta":"Hi"}',
-  '{"type":"tool_started","conversation_id":"c1","tool_id":"t1","name":"create_quiz"}',
-  '{"type":"tool_finished","conversation_id":"c1","record":{"id":"t1","name":"create_quiz","summary":"Created quiz","explainerId":"e1","ok":true}}',
+  '{"type":"tool_started","conversation_id":"c1","tool_id":"t1","name":"make","kind":"quiz"}',
+  '{"type":"tool_finished","conversation_id":"c1","record":{"id":"t1","name":"make","summary":"Created quiz","explainerId":"e1","ok":true}}',
   '{"type":"done","conversation_id":"c1","message_id":"m1"}',
 ];
 
@@ -18,7 +18,7 @@ describe('tutor stream', () => {
     const turn = events.reduce(reduceTurn, newTurn());
     expect(turn).toMatchObject({ text: 'Hi', status: 'done' });
     expect(turn.tools).toEqual([
-      { id: 't1', name: 'create_quiz', summary: 'Created quiz', explainerId: 'e1', ok: true, running: false },
+      { id: 't1', name: 'make', kind: 'quiz', summary: 'Created quiz', explainerId: 'e1', ok: true, running: false },
     ]);
   });
 
@@ -94,6 +94,37 @@ describe('tutor stream', () => {
     expect(turn.draft).toBeNull();
     expect(turn.tools).toEqual([
       { id: 't1', name: 'create_explainer', summary: 'Built Wave Optics', explainerId: 'e1', ok: true, running: false },
+    ]);
+
+    // A started `make` tool keeps its `kind` and still takes over its draft row.
+    let makeTurn = reduceTurn(
+      newTurn(),
+      normalizeTutorEvent({
+        type: 'drafting',
+        conversation_id: 'c1',
+        draft_id: 'd-nb',
+        tool: 'make',
+        kind: 'notebook',
+        title: 'Completing the Square',
+        outline: ['Worked example'],
+        items: 1,
+      })!,
+    );
+    expect(makeTurn.tools).toEqual([
+      { id: 'draft:d-nb', name: 'make', kind: 'notebook', running: true, ok: true, summary: '', explainerId: null },
+    ]);
+    makeTurn = reduceTurn(
+      makeTurn,
+      normalizeTutorEvent({
+        type: 'tool_started',
+        conversation_id: 'c1',
+        tool_id: 't-nb',
+        name: 'make',
+        kind: 'notebook',
+      })!,
+    );
+    expect(makeTurn.tools).toEqual([
+      { id: 't-nb', name: 'make', kind: 'notebook', running: true, ok: true, summary: '', explainerId: null },
     ]);
 
     // A stray running draft pill is dropped on done/error.

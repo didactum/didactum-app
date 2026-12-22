@@ -1,0 +1,173 @@
+{
+  "plan": {
+    "description": "Record the arc of a lesson before teaching it: the goal and 3-5 steps, each with a purpose, a kind and a title. Never for a quick question. Call it again to change course; finished steps are kept.",
+    "order": ["goal", "steps"],
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["goal", "steps"],
+      "properties": {
+        "goal": { "type": "string", "description": "What the learner will be able to do, in their words." },
+        "steps": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 6,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["purpose", "kind", "title"],
+            "properties": {
+              "purpose": { "type": "string", "enum": ["explore", "explain", "practise", "check", "keep"] },
+              "kind": { "type": "string", "enum": ["board", "explainer", "lesson", "slideshow", "notebook", "quiz", "test", "flashcards", "cheatsheet"] },
+              "title": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  },
+  "make": {
+    "description": "Make one study artifact, or a new version of one (`update`). `kind` picks the body field: lesson, explainer -> `html`; slideshow -> `slides`; notebook -> `cells`; quiz, test -> `questions`; flashcards -> `cards`; cheatsheet -> `sections`. Every kind but lesson and explainer is compiled for you: themed, offline, in the learner's language. {board}",
+    "order": ["kind", "title", "step", "update", "summary", "difficulty", "subject", "topic", "tags", "source", "minutes", "html", "slides", "cells", "questions", "cards", "sections"],
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "title"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["lesson", "explainer", "slideshow", "notebook", "quiz", "test", "flashcards", "cheatsheet"] },
+        "title": { "type": "string", "description": "Names the idea, not the medium." },
+        "step": { "type": "integer", "minimum": 1, "description": "The [LESSON ARC] step this fulfils. Omit when there is no plan." },
+        "update": { "type": "string", "description": "Id of an existing artifact: publish this as its next version. Omit for a new artifact. With slides or cells send only the changed items: a known id replaces that item, a new id appends." },
+        "summary": { "type": "string", "description": "One sentence: what the learner can do after it." },
+        "difficulty": { "type": "string", "enum": ["introductory", "intermediate", "advanced"] },
+        "subject": { "type": "string", "description": "An existing subject from the library tree." },
+        "topic": { "type": "string", "description": "An existing topic under that subject." },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "source": { "type": "string", "description": "quiz, test, flashcards: id of the artifact they are drawn from." },
+        "minutes": { "type": "integer", "minimum": 1, "description": "test: time limit. Omit for untimed." },
+        "html": { "type": "string", "description": "lesson, explainer: one complete offline HTML document built from Study Kit elements (load `kit` first). No network, CDNs or iframes." },
+        "slides": {
+          "type": "array",
+          "maxItems": 40,
+          "description": "slideshow: one idea per slide, at most 3 short cues on screen. Say the rest in notes; the app reads them aloud.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["title"],
+            "properties": {
+              "id": { "type": "string", "description": "Stable kebab-case id, used to update this slide later." },
+              "layout": { "type": "string", "enum": ["hero", "split", "diagram", "compare", "quiz", "summary"] },
+              "eyebrow": { "type": "string" },
+              "title": { "type": "string", "description": "The headline: up to 8 words." },
+              "bodyHtml": { "type": "string", "description": "Short HTML body: <p>, <ul>, <strong>, <span class=\"math\">." },
+              "builds": { "type": "array", "items": { "type": "string" }, "description": "Cues revealed one per advance." },
+              "visualSvg": { "type": "string", "description": "Inline <svg viewBox=...>: the slide's dominant visual." },
+              "quiz": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["q", "options", "answer"],
+                "properties": {
+                  "concept": { "type": "string" },
+                  "q": { "type": "string" },
+                  "options": { "type": "array", "minItems": 2, "items": { "type": "string" } },
+                  "answer": { "type": "integer", "minimum": 0 },
+                  "explanation": { "type": "string" }
+                }
+              },
+              "notes": { "type": "string", "description": "What you would say over this slide." }
+            }
+          }
+        },
+        "cells": {
+          "type": "array",
+          "maxItems": 40,
+          "description": "notebook: read top to bottom. For a procedure, order them worked, then try with hints, then try without.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type"],
+            "properties": {
+              "id": { "type": "string", "description": "Stable kebab-case id, used to update this cell later." },
+              "type": { "type": "string", "enum": ["text", "worked", "try", "plot", "check", "code", "explain"] },
+              "text": { "type": "string", "description": "text: short prose, $math$ allowed. worked, code: its heading. try, check, explain: the prompt." },
+              "steps": { "type": "array", "items": { "type": "string" }, "description": "worked: one line per step, revealed one at a time. code: notes, one per line worth explaining." },
+              "answer": { "type": "string", "description": "try: the expected value or expression. check: 0-based index of the right choice." },
+              "tolerance": { "type": "number", "description": "try: allowed numeric error." },
+              "hint": { "type": "string", "description": "try: one small hint. Omit on the last, unaided try." },
+              "choices": { "type": "array", "items": { "type": "string" }, "description": "check: 2-5 options." },
+              "why": { "type": "string", "description": "try, check: shown after a right answer." },
+              "fn": { "type": "string", "description": "plot: expression in x, such as a*sin(b*x)." },
+              "params": { "type": "object", "description": "plot: sliders, such as {\"a\":{\"min\":0,\"max\":5,\"value\":1}}." },
+              "code": { "type": "string", "description": "code: the source." },
+              "lang": { "type": "string", "description": "code: language name." }
+            }
+          }
+        },
+        "questions": {
+          "type": "array",
+          "minItems": 1,
+          "description": "quiz: 3-5 choice questions, feedback at once. test: 8-30 questions of any type, results at the end.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["prompt"],
+            "properties": {
+              "type": { "type": "string", "enum": ["choice", "multi", "numeric", "short"], "description": "Defaults to choice. A quiz takes only choice." },
+              "concept": { "type": "string", "description": "The idea tested. Scores are reported by concept." },
+              "prompt": { "type": "string" },
+              "choices": { "type": "array", "minItems": 2, "items": { "type": "string" }, "description": "choice, multi." },
+              "correct_index": { "type": "integer", "minimum": 0, "description": "choice: 0-based index of the right choice." },
+              "correct_indices": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "description": "multi: every right choice." },
+              "answer": { "type": "string", "description": "numeric: the value. short: a model answer the learner marks themselves against." },
+              "tolerance": { "type": "number", "description": "numeric: allowed error." },
+              "explanation": { "type": "string", "description": "Why the answer is right." },
+              "points": { "type": "integer", "minimum": 1 }
+            }
+          }
+        },
+        "cards": {
+          "type": "array",
+          "minItems": 1,
+          "description": "flashcards: one fact per card, scheduled for spaced review.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["front", "back"],
+            "properties": {
+              "front": { "type": "string", "description": "A question that forces recall." },
+              "back": { "type": "string", "description": "The short answer." },
+              "hint": { "type": "string" }
+            }
+          }
+        },
+        "sections": {
+          "type": "array",
+          "minItems": 1,
+          "description": "cheatsheet: the topic on one printable page.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["title", "items"],
+            "properties": {
+              "title": { "type": "string" },
+              "items": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["term", "text"],
+                  "properties": {
+                    "term": { "type": "string", "description": "The name, at most 4 words." },
+                    "text": { "type": "string", "description": "The formula, rule or definition; $math$ allowed." },
+                    "trap": { "type": "string", "description": "The mistake people make here." }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
