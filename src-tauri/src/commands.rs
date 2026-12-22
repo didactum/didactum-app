@@ -4899,6 +4899,16 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let effective_explainer_lookup = effective_explainer_id.clone();
     let (history, user_message, active_explainer) = off_worker(move || {
         let history = db_turn.list_messages(&conv_id_turn)?;
+        if let Ok(Some(raw)) = db_turn.get_conversation_arc(&conv_id_turn) {
+            if let Ok(mut arc) = serde_json::from_str::<tutor::Arc>(&raw) {
+                if arc.paused {
+                    arc.paused = false;
+                    if let Ok(updated) = serde_json::to_string(&arc) {
+                        let _ = db_turn.set_conversation_arc(&conv_id_turn, Some(&updated));
+                    }
+                }
+            }
+        }
         if let Some(ref eid) = active_explainer_lookup {
             let _ = db_turn.update_conversation(&conv_id_turn, None, None, Some(Some(eid.as_str())));
         }
@@ -5097,6 +5107,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 model,
             } => {
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
+                    .for_conversation(bg_conv_id.clone())
                     .for_model(model.clone(), thinking_enabled)
                     .with_sources(source_refs);
                 let client_cfg = InklingClientConfig::new(base_url, api_key, model)
@@ -5126,6 +5137,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 model,
             } => {
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
+                    .for_conversation(bg_conv_id.clone())
                     .for_model(model.clone(), thinking_enabled)
                     .with_sources(source_refs);
                 let client_cfg = InklingClientConfig::new(base_url, api_key, model)
@@ -5141,6 +5153,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                     CliProvider::Claude => format!("claude:{model}"),
                 };
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
+                    .for_conversation(bg_conv_id.clone())
                     .for_model(host_model, effort != "low")
                     .with_sources(source_refs);
                 let cancel_for_cli = cancel.clone();

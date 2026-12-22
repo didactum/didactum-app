@@ -706,6 +706,8 @@ fn syllabus_outline(syllabus: &Syllabus) -> SyllabusOutline {
 pub struct AppTutorHost {
     state: Arc<AppState>,
     profile: ActiveProfile,
+    /// Conversation this turn belongs to, for loading/saving its lesson arc.
+    conversation_id: Option<String>,
     /// The model and Deep Reasoning switch this turn runs with, for diagnostics.
     model: String,
     thinking: bool,
@@ -723,10 +725,16 @@ impl AppTutorHost {
         Self {
             state,
             profile,
+            conversation_id: None,
             model: String::new(),
             thinking: false,
             source_refs: Vec::new(),
         }
+    }
+
+    pub fn for_conversation(mut self, conversation_id: impl Into<String>) -> Self {
+        self.conversation_id = Some(conversation_id.into());
+        self
     }
 
     pub fn for_model(mut self, model: impl Into<String>, thinking: bool) -> Self {
@@ -1779,6 +1787,38 @@ impl TutorHost for AppTutorHost {
                 subject_name: detail.summary.subject_name,
                 topic_name: detail.summary.topic_name,
             }))
+        })
+    }
+
+    fn load_arc(&self) -> BoxFuture<'_, Option<tutor::Arc>> {
+        let Some(conv_id) = self.conversation_id.clone() else {
+            return Box::pin(async { None });
+        };
+        let db = self.profile.db.clone();
+        Box::pin(async move {
+            db.get_conversation_arc(&conv_id)
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<tutor::Arc>(&raw).ok())
+        })
+    }
+
+    fn save_arc(&self, arc: &tutor::Arc) -> BoxFuture<'_, ()> {
+        let Some(conv_id) = self.conversation_id.clone() else {
+            return Box::pin(async {});
+        };
+        let db = self.profile.db.clone();
+        let serialized = serde_json::to_string(arc).ok();
+        Box::pin(async move {
+            if let Some(raw) = serialized {
+                if let Err(err) = db.set_conversation_arc(&conv_id, Some(&raw)) {
+                    tracing::warn!(
+                        conversation_id = %conv_id,
+                        error = %err,
+                        "could not persist conversation arc"
+                    );
+                }
+            }
         })
     }
 }
