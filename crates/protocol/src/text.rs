@@ -3,6 +3,8 @@
 //! Sentence boundaries hold in every study language. `.` `!` `?` end a sentence before whitespace;
 //! `。！？｡؟।॥` end one on their own, because those scripts do not put a space after the stop.
 
+use std::collections::HashSet;
+
 /// Terminators that need no space after them.
 const SELF_CLOSING: &[char] = &['。', '！', '？', '｡', '؟', '۔', '।', '॥', '‼', '‽', '⁇', '⁈', '⁉'];
 /// Terminators that end a sentence only before whitespace or the end of the text.
@@ -160,6 +162,54 @@ pub fn reading_len(text: &str) -> usize {
     text.chars().map(|c| if is_unspaced_script(c) { 2 } else { 1 }).sum()
 }
 
+fn is_han_or_kana(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF     // Hiragana, Katakana
+        | 0x31F0..=0x31FF   // Katakana extensions
+        | 0x3400..=0x4DBF   // Han extension A
+        | 0x4E00..=0x9FFF   // Han
+        | 0xF900..=0xFAFF   // Han compatibility
+        | 0xFF66..=0xFF9F   // halfwidth Katakana
+        | 0x20000..=0x2FA1F // Han extensions B and beyond
+    )
+}
+
+/// Content tokens for topic-likeness comparison across languages.
+///
+/// Inspects at most the first 20,000 characters, lowercases, splits where `!char::is_alphanumeric`,
+/// keeps runs of 3+ chars, and emits overlapping 2-char pairs for any run containing Han,
+/// Hiragana, or Katakana.
+pub fn content_tokens(text: &str) -> HashSet<String> {
+    let lowered: String = text.chars().take(20_000).collect::<String>().to_lowercase();
+    let mut tokens = HashSet::new();
+    for run in lowered.split(|c: char| !c.is_alphanumeric()) {
+        if run.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = run.chars().collect();
+        if chars.iter().any(|&c| is_han_or_kana(c)) {
+            for pair in chars.windows(2) {
+                tokens.insert(pair.iter().collect());
+            }
+        } else if chars.len() >= 3 {
+            tokens.insert(run.to_string());
+        }
+    }
+    tokens
+}
+
+/// Fraction of the smaller token set present in the larger; `0.0` when either set is empty.
+pub fn containment(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    let denom = a.len().min(b.len());
+    if denom == 0 {
+        return 0.0;
+    }
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let shared = small.iter().filter(|tok| large.contains(*tok)).count();
+    shared as f64 / denom as f64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,5 +283,27 @@ mod tests {
         assert_eq!(reading_len("abcd"), 4);
         assert_eq!(reading_len("日本語"), 6);
         assert_eq!(reading_len("نبات"), 4);
+    }
+
+    #[test]
+    fn content_tokens_and_containment_cover_spaced_and_cjk_text() {
+        let a = content_tokens("Waves, AI, and to Diffraction! 12");
+        assert!(a.contains("waves"));
+        assert!(a.contains("and"));
+        assert!(a.contains("diffraction"));
+        assert!(!a.contains("ai") && !a.contains("to") && !a.contains("12"));
+
+        let ja = content_tokens("光合成は植物の働き");
+        assert!(ja.contains("光合"));
+        assert!(ja.contains("合成"));
+        assert!(ja.contains("植物"));
+        assert!(!ja.contains("光合成は植物の働き"));
+
+        let b = content_tokens("Diffraction of waves through slits");
+        assert!((containment(&a, &b) - (2.0 / 3.0)).abs() < 1e-9);
+        assert_eq!(containment(&HashSet::new(), &a), 0.0);
+
+        let long = format!("{}tailword", "a ".repeat(10_005));
+        assert!(!content_tokens(&long).contains("tailword"), "must stop at 20,000 chars");
     }
 }
