@@ -892,4 +892,11 @@ export const ar: Messages = {
   'stage.enrichCheatsheet': 'إثراء عبر {tutor}',
   'stage.enrichingCheatsheet': 'جارٍ الإثراء…',
   'stage.cheatsheetEnriched': 'تم حفظ النسخة المُثراة v{version}',
+  'control.request': 'يريد {name} استخدام Didactum نيابةً عنك',
+  'control.allow': 'سماح',
+  'control.decline': 'ليس الآن',
+  'control.active': 'يستخدم {name} تطبيق Didactum',
+  'control.stop': 'إيقاف',
+  'control.ended': 'توقّف {name} عن استخدام Didactum',
+  'control.held': 'أوقف {name} لتنفيذ هذا',
 };

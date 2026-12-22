@@ -5,6 +5,7 @@ import { AirDropToast } from './components/AirDropToast';
 import { CastStage } from './components/CastStage';
 import { ChatPane } from './components/ChatPane';
 import { ConceptGraph, type GraphMemory } from './components/ConceptGraph';
+import { ControlPresence } from './components/ControlPresence';
 import { ExplainerStage, type StageTarget } from './components/ExplainerStage';
 import { Icon } from './components/Icons';
 import { KioskModal } from './components/KioskModal';
@@ -27,6 +28,7 @@ import { loadCheckpoints, takeRestored, useCheckpoint } from './lib/checkpoint';
 import { adaptLiveStageOps, buildPinnedExplainerArtifact } from './lib/livingSheetAdapter';
 import { consumeHotReloadState, useAppUpdate, useHotUpdateReload } from './hooks/useAppUpdate';
 import { useChat } from './hooks/useChat';
+import { useControl } from './hooks/useControl';
 import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLocale, t, tn, useLocale } from './i18n';
 import {
   activeCli,
@@ -1065,6 +1067,18 @@ function Studio(props: StudioProps) {
     else if (action === 'refresh_view') refreshView();
   };
 
+  const control = useControl({
+    mode,
+    setMode,
+    target,
+    source,
+    locked,
+    openExplainer,
+    autoOpenExplainer,
+    openChat: (id, explainerId, lessonToo) => openChat(id, explainerId, lessonToo),
+    openSource,
+  });
+
   /** Shortcuts typed inside a lesson's frame arrive here; the window's own keys are handled below. */
   const shortcutRef = useRef<(shortcut: Shortcut) => void>(() => {});
   shortcutRef.current = (shortcut) => {
@@ -1564,6 +1578,7 @@ function Studio(props: StudioProps) {
             </span>
           </button>
         )}
+        <ControlPresence control={control} />
         {locked && (
           <button type="button" class="kiosk-pill" onClick={toggleKiosk} title={t('app.kioskUnlockTitle')}>
             <Icon name="lock" size={12} />

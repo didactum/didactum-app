@@ -890,4 +890,11 @@ export const ja: Messages = {
   'stage.enrichCheatsheet': '{tutor}で充実させる',
   'stage.enrichingCheatsheet': '充実させています…',
   'stage.cheatsheetEnriched': '充実版 v{version} を保存しました',
+  'control.request': '{name} が Didactum の操作を求めています',
+  'control.allow': '許可',
+  'control.decline': '今はしない',
+  'control.active': '{name} が Didactum を操作中',
+  'control.stop': '停止',
+  'control.ended': '{name} が Didactum の操作を終了しました',
+  'control.held': 'これを行うには {name} を停止してください',
 };

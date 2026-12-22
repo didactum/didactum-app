@@ -4,6 +4,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { BRAND } from './brand.generated';
+import { t } from './i18n';
+import { getActiveControlAgent } from './lib/controlState';
 import type { DeckCommandAction, DeckState } from './channel';
 import type {
   AgyEffort,
@@ -80,8 +82,13 @@ export async function call<T>(cmd: string, args: Record<string, unknown> = {}): 
   return body as T;
 }
 
-export const errorText = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
+export const errorText = (error: unknown): string => {
+  const message = error instanceof Error ? error.message : String(error);
+  if (message === 'control_held') {
+    return t('control.held', { name: getActiveControlAgent() || 'Agent' });
+  }
+  return message;
+};
 
 export const getAgyStatus = (): Promise<AgyStatus> => call<AgyStatus>('agy_status');
 
@@ -222,8 +229,16 @@ export const EVENTS = {
   phoneDropAttached: `${BRAND.MSG_PREFIX}phone-drop-attached`,
   stageRpcOps: `${BRAND.MSG_PREFIX}stage-rpc-ops`,
   stagePulse: `${BRAND.MSG_PREFIX}stage-pulse`,
+  control: `${BRAND.MSG_PREFIX}control`,
   resync: `${BRAND.MSG_PREFIX}resync`,
 } as const;
+
+export type ControlEventPayload =
+  | { kind: 'request'; id: string; label: string }
+  | { kind: 'granted'; label: string }
+  | { kind: 'ended'; label: string; reason: string }
+  | { kind: 'pointer'; mode: 'act' | 'point'; x: number; y: number; w?: number; h?: number }
+  | { kind: 'show'; id: string; level: 'tutor' | 'full'; op: Record<string, unknown> };
 
 /** A native menu pick (`{ action: 'kiosk_toggle' }`) forwarded by the desktop shell; a Dock menu pick may name a lesson. */
 export interface MenuEvent {
@@ -268,6 +283,8 @@ export interface EventHandlers {
   stageRpcOps?: (event: { delta: Record<string, unknown>; betGate?: boolean }) => void;
   /** Semantic tactile/visual pulse cue emitted by the host or Living Sheet. */
   stagePulse?: (event: { kind: string; intensity?: number; durationMs?: number }) => void;
+  /** External agent control request, presence, pointer, and `show` events. */
+  control?: (event: ControlEventPayload) => void;
   /** The stream dropped and came back, so events may have been missed. */
   reconnected?: () => void;
 }
@@ -296,6 +313,7 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
     [EVENTS.phoneDropAttached, handlers.phoneDropAttached],
     [EVENTS.stageRpcOps, handlers.stageRpcOps],
     [EVENTS.stagePulse, handlers.stagePulse],
+    [EVENTS.control, handlers.control],
     [EVENTS.resync, handlers.reconnected && (() => handlers.reconnected?.())],
   ];
 

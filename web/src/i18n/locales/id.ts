@@ -890,4 +890,11 @@ export const id: Messages = {
   'stage.enrichCheatsheet': 'Perkaya dengan {tutor}',
   'stage.enrichingCheatsheet': 'Memperkaya…',
   'stage.cheatsheetEnriched': 'Versi diperkaya v{version} disimpan',
+  'control.request': '{name} ingin menggunakan Didactum untuk Anda',
+  'control.allow': 'Izinkan',
+  'control.decline': 'Nanti saja',
+  'control.active': '{name} sedang menggunakan Didactum',
+  'control.stop': 'Hentikan',
+  'control.ended': '{name} berhenti menggunakan Didactum',
+  'control.held': 'Hentikan {name} untuk melakukan ini',
 };

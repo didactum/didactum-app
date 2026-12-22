@@ -890,4 +890,11 @@ export const ko: Messages = {
   'stage.enrichCheatsheet': '{tutor}로 보강하기',
   'stage.enrichingCheatsheet': '보강하는 중…',
   'stage.cheatsheetEnriched': '보강된 버전 v{version} 저장됨',
+  'control.request': '{name}에서 Didactum을 대신 사용하려고 합니다',
+  'control.allow': '허용',
+  'control.decline': '지금은 안 함',
+  'control.active': '{name}에서 Didactum을 사용 중입니다',
+  'control.stop': '중지',
+  'control.ended': '{name}의 Didactum 사용이 종료되었습니다',
+  'control.held': '이 작업을 하려면 {name}을 중지하세요',
 };

@@ -892,4 +892,11 @@ export const ru: Messages = {
   'stage.enrichCheatsheet': 'Дополнить с {tutor}',
   'stage.enrichingCheatsheet': 'Дополнение…',
   'stage.cheatsheetEnriched': 'Сохранена дополненная версия v{version}',
+  'control.request': '{name} хочет управлять Didactum за вас',
+  'control.allow': 'Разрешить',
+  'control.decline': 'Не сейчас',
+  'control.active': '{name} управляет Didactum',
+  'control.stop': 'Остановить',
+  'control.ended': '{name} перестал управлять Didactum',
+  'control.held': 'Остановите {name}, чтобы сделать это',
 };

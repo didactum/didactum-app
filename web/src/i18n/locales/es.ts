@@ -890,4 +890,11 @@ export const es: Messages = {
   'stage.enrichCheatsheet': 'Enriquecer con {tutor}',
   'stage.enrichingCheatsheet': 'Enriqueciendo…',
   'stage.cheatsheetEnriched': 'Versión enriquecida v{version} guardada',
+  'control.request': '{name} quiere usar Didactum por ti',
+  'control.allow': 'Permitir',
+  'control.decline': 'Ahora no',
+  'control.active': '{name} está usando Didactum',
+  'control.stop': 'Detener',
+  'control.ended': '{name} dejó de usar Didactum',
+  'control.held': 'Detén a {name} para hacer esto',
 };

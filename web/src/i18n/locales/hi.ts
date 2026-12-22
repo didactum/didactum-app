@@ -890,4 +890,11 @@ export const hi: Messages = {
   'stage.enrichCheatsheet': '{tutor} से समृद्ध करें',
   'stage.enrichingCheatsheet': 'समृद्ध हो रहा है…',
   'stage.cheatsheetEnriched': 'समृद्ध संस्करण v{version} सहेजा गया',
+  'control.request': '{name} आपके लिए Didactum चलाना चाहता है',
+  'control.allow': 'अनुमति दें',
+  'control.decline': 'अभी नहीं',
+  'control.active': '{name} Didactum चला रहा है',
+  'control.stop': 'रोकें',
+  'control.ended': '{name} ने Didactum चलाना बंद किया',
+  'control.held': 'यह करने के लिए {name} को रोकें',
 };

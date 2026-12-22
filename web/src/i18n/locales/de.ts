@@ -890,4 +890,11 @@ export const de: Messages = {
   'stage.enrichCheatsheet': 'Mit {tutor} vertiefen',
   'stage.enrichingCheatsheet': 'Wird vertieft…',
   'stage.cheatsheetEnriched': 'Vertiefte Version v{version} gespeichert',
+  'control.request': '{name} möchte Didactum für dich steuern',
+  'control.allow': 'Erlauben',
+  'control.decline': 'Nicht jetzt',
+  'control.active': '{name} steuert Didactum',
+  'control.stop': 'Stoppen',
+  'control.ended': '{name} steuert Didactum nicht mehr',
+  'control.held': 'Stoppe {name}, um das zu tun',
 };

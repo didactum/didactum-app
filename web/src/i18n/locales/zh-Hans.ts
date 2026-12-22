@@ -890,4 +890,11 @@ export const zhHans: Messages = {
   'stage.enrichCheatsheet': '用 {tutor} 充实内容',
   'stage.enrichingCheatsheet': '正在充实…',
   'stage.cheatsheetEnriched': '已保存充实版本 v{version}',
+  'control.request': '{name} 想要代你操作 Didactum',
+  'control.allow': '允许',
+  'control.decline': '暂不',
+  'control.active': '{name} 正在操作 Didactum',
+  'control.stop': '停止',
+  'control.ended': '{name} 已停止操作 Didactum',
+  'control.held': '请先停止 {name} 再执行此操作',
 };
