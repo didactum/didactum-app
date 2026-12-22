@@ -3,18 +3,47 @@
  * Loaded only by pages that use them (see the kit's lazy rail), and inlined into exports.
  */
 import { compileExpression, expressionVariables } from './expression.js';
-import { kitText } from './i18n.js';
-import type { DidactumSdk, TrapMiss } from './types.js';
+import { kitText, testText } from './i18n.js';
+import type { ConceptScore, DidactumSdk, TrapMiss } from './types.js';
 
 const sdk = (): Partial<DidactumSdk> | undefined => (window as any).Didactum;
 
 const CSS = `
-didactum-solve{display:block;margin:1.25rem 0}
-.dk-solve-done{display:flex;flex-wrap:wrap;justify-content:space-between;gap:.5rem;padding:.4rem .6rem;margin:.35rem 0;border-inline-start:3px solid var(--dk-good);background:var(--dk-surface);border-radius:var(--dk-radius-sm);font-size:.92rem}
+didactum-solve,didactum-test{display:block;margin-block:1.25rem}
+.dk-solve-done{display:flex;flex-wrap:wrap;justify-content:space-between;gap:.5rem;padding-block:.4rem;padding-inline:.6rem;margin-block:.35rem;border-inline-start:3px solid var(--dk-good);background:var(--dk-surface);border-radius:var(--dk-radius-sm);font-size:.92rem}
 .dk-solve-done span:last-child{color:var(--dk-good);font-weight:600}
-.dk-solve-step{margin-top:.5rem}
+.dk-solve-step{margin-block-start:.5rem}
 .dk-right{color:var(--dk-good);font-weight:600}
 .dk-wrong{color:var(--dk-bad);font-weight:600}
+didactum-test{padding-block:1rem;padding-inline:1.1rem;background:var(--dk-surface);color:var(--dk-fg);border:var(--dk-card-border,1px solid var(--dk-line));border-radius:var(--dk-radius,14px)}
+.dk-test-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:.5rem 1rem;margin-block-end:.85rem;padding-block-end:.6rem;border-block-end:1px solid var(--dk-line)}
+.dk-test-head h2{margin:0;font-size:1.15rem}
+.dk-test-meta{display:flex;flex-wrap:wrap;align-items:center;gap:.75rem;font-size:.9rem;color:var(--dk-muted);font-variant-numeric:tabular-nums}
+.dk-test-timer{font-weight:600;color:var(--dk-fg)}
+.dk-test-strip{display:flex;flex-wrap:wrap;gap:.35rem;margin-block-end:1rem}
+.dk-test-jump{min-inline-size:2.2rem;min-block-size:2.2rem;padding-block:.25rem;padding-inline:.55rem;border:1px solid var(--dk-line);border-radius:var(--dk-radius-sm,8px);background:transparent;color:var(--dk-fg);font:inherit;font-size:.88rem;font-variant-numeric:tabular-nums;cursor:pointer;position:relative}
+.dk-test-jump[data-answered='true']{background:color-mix(in srgb,var(--dk-accent) 16%,transparent);border-color:var(--dk-accent)}
+.dk-test-jump[aria-current='step']{background:var(--dk-accent);color:var(--dk-on-accent);border-color:var(--dk-accent);font-weight:700}
+.dk-test-jump[data-flagged='true']::after{content:'';position:absolute;inset-block-start:3px;inset-inline-end:3px;inline-size:6px;block-size:6px;border-radius:50%;background:var(--dk-accent)}
+.dk-test-jump[aria-current='step'][data-flagged='true']::after{background:var(--dk-on-accent)}
+.dk-test-q{margin-block:0 1rem;padding:0;border:0}
+.dk-test-q legend,.dk-test-prompt{display:block;font-weight:600;margin-block-end:.75rem;color:var(--dk-fg);padding:0}
+.dk-test-opts{display:grid;gap:.45rem}
+.dk-test-opt{display:flex;align-items:flex-start;gap:.6rem;padding-block:.55rem;padding-inline:.75rem;border:1px solid var(--dk-line);border-radius:var(--dk-radius-sm,8px);cursor:pointer;background:var(--dk-bg)}
+.dk-test-opt input{margin-block-start:.25rem;accent-color:var(--dk-accent)}
+.dk-test-textarea{inline-size:100%;min-block-size:5.5rem;padding-block:.55rem;padding-inline:.7rem;border:1px solid var(--dk-line);border-radius:var(--dk-radius-sm,8px);background:var(--dk-bg);color:var(--dk-fg);font:inherit;resize:vertical}
+.dk-test-foot{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.5rem;margin-block-start:1rem;padding-block-start:.75rem;border-block-start:1px solid var(--dk-line)}
+.dk-test-nav{display:flex;flex-wrap:wrap;gap:.5rem}
+.dk-test-score{font-size:1.15rem;font-weight:700;margin-block:0 .75rem}
+.dk-test-concepts{list-style:none;margin-block:0 1rem;padding:0;display:grid;gap:.35rem}
+.dk-test-concepts li{display:flex;justify-content:space-between;gap:1rem;padding-block:.35rem;padding-inline:.65rem;border-radius:var(--dk-radius-sm,8px);background:var(--dk-bg);font-variant-numeric:tabular-nums}
+.dk-test-review{display:grid;gap:.75rem;margin-block:1rem}
+.dk-test-item{padding-block:.75rem;padding-inline:.9rem;border:1px solid var(--dk-line);border-inline-start-width:3px;border-radius:var(--dk-radius-sm,8px);background:var(--dk-bg)}
+.dk-test-item.is-right{border-inline-start-color:var(--dk-good)}
+.dk-test-item.is-wrong{border-inline-start-color:var(--dk-bad)}
+.dk-test-item p{margin-block:.35rem}
+.dk-test-sr{position:absolute;inline-size:1px;block-size:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+@media (prefers-reduced-motion:reduce){didactum-test *{transition:none!important;animation:none!important}}
 `;
 
 const injectStyles = () => {
@@ -283,24 +312,30 @@ function extractSteps(host: HTMLElement): { leadNodes: Node[]; leadText: string;
   };
 }
 
-function define(name: string, mount: (host: HTMLElement) => void): void {
+function define(name: string, mount: (host: HTMLElement) => void | (() => void)): void {
   if (customElements.get(name)) return;
   customElements.define(
     name,
     class extends HTMLElement {
       private started = false;
+      private cleanup: (() => void) | null = null;
       connectedCallback(): void {
         onReady(() => {
           if (this.started || !this.isConnected) return;
           this.started = true;
           try {
-            mount(this);
+            const dispose = mount(this);
+            if (typeof dispose === 'function') this.cleanup = dispose;
           } catch (err) {
             const message = `${this.localName}: ${err instanceof Error ? err.message : err}`;
             this.replaceChildren(el('p', { class: 'callout warning', role: 'alert' }, message));
             sdk()?.reportFault?.(message);
           }
         });
+      }
+      disconnectedCallback(): void {
+        this.cleanup?.();
+        this.cleanup = null;
       }
     },
   );
@@ -378,10 +413,12 @@ function mountSolve(host: HTMLElement): void {
     hintButton.hidden = !current().hint || stepAttempts < 2;
     askButton.hidden = stepAttempts < 3;
   };
+  const explanation = host.getAttribute('data-explanation')?.trim() ?? '';
   const settle = () => {
     input.disabled = check.disabled = true;
     verdict.textContent = kitText('correct');
     verdict.className = 'dk-feedback dk-right';
+    if (explanation) note.textContent = explanation;
   };
 
   const syncStepView = () => {
@@ -566,5 +603,512 @@ function mountScratchpad(host: HTMLElement): void {
   new MutationObserver(paint).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-skin'] });
 }
 
+interface ExamQuestionSpec {
+  type: 'choice' | 'multi' | 'numeric' | 'short';
+  concept: string;
+  prompt: string;
+  choices: string[];
+  correctIndex: number;
+  correctIndices: number[];
+  answer: string;
+  tolerance: number;
+  explanation: string;
+  points: number;
+}
+
+interface SavedTestState {
+  index?: number;
+  answers?: Record<string, number | number[] | string>;
+  flagged?: number[];
+  shortMarks?: Record<string, boolean>;
+  submitted?: boolean;
+  remainingSec?: number;
+}
+
+function parseExamQuestions(host: HTMLElement): ExamQuestionSpec[] {
+  const script = host.querySelector(':scope > script[type="application/json"]');
+  const raw = script?.textContent?.trim() ?? '';
+  if (!raw) throw new Error('needs a JSON script of questions');
+  const parsed: unknown = JSON.parse(raw);
+  const items = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === 'object' && Array.isArray((parsed as any).questions)
+      ? (parsed as any).questions
+      : null;
+  if (!items || !items.length) throw new Error('questions must be a non-empty array');
+  return items.map((item: any, idx: number) => {
+    const rawType = String(item?.type ?? 'choice').trim().toLowerCase();
+    const type: ExamQuestionSpec['type'] =
+      rawType === 'multi' || rawType === 'numeric' || rawType === 'short' ? rawType : 'choice';
+    const choices = Array.isArray(item?.choices ?? item?.options)
+      ? (item.choices ?? item.options).map((c: unknown) => String(c))
+      : [];
+    const rawIdx = item?.correct_index ?? item?.correctIndex ?? item?.answer;
+    const correctIndex =
+      typeof rawIdx === 'number' && Number.isInteger(rawIdx) && rawIdx >= 0 ? rawIdx : 0;
+    const rawIndices = item?.correct_indices ?? item?.correctIndices;
+    const correctIndices: number[] = Array.isArray(rawIndices)
+      ? [...new Set(rawIndices.map(Number).filter((n) => Number.isInteger(n) && n >= 0))].sort((a, b) => a - b)
+      : [];
+    const tol = Number(item?.tolerance ?? 0);
+    const pts = Number(item?.points ?? 1);
+    return {
+      type,
+      concept: String(item?.concept ?? '').trim(),
+      prompt: String(item?.prompt ?? item?.q ?? '').trim() || kitText('question', { n: idx + 1 }),
+      choices,
+      correctIndex,
+      correctIndices,
+      answer: item?.answer !== undefined && item?.answer !== null ? String(item.answer) : '',
+      tolerance: Number.isFinite(tol) && tol >= 0 ? tol : 0,
+      explanation: String(item?.explanation ?? '').trim(),
+      points: Number.isFinite(pts) && pts > 0 ? Math.round(pts) : 1,
+    };
+  });
+}
+
+function formatClock(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, '0')}`;
+}
+
+function mountTest(host: HTMLElement): () => void {
+  injectStyles();
+  const questions = parseExamQuestions(host);
+  const title = host.getAttribute('data-title')?.trim() || '';
+  const minutesAttr = Number(host.getAttribute('data-minutes'));
+  const totalMinutes = Number.isFinite(minutesAttr) && minutesAttr > 0 ? Math.floor(minutesAttr) : 0;
+  const key = slot(host, 'test');
+  const saved = sdk()?.store?.get(key) as SavedTestState | undefined;
+
+  let index =
+    typeof saved?.index === 'number' && Number.isInteger(saved.index)
+      ? Math.min(Math.max(0, saved.index), questions.length - 1)
+      : 0;
+  const answers: Record<string, number | number[] | string> =
+    saved?.answers && typeof saved.answers === 'object' && !Array.isArray(saved.answers)
+      ? { ...saved.answers }
+      : {};
+  const flagged = new Set<number>(
+    Array.isArray(saved?.flagged)
+      ? saved!.flagged!.filter((n): n is number => Number.isInteger(n) && n >= 0 && n < questions.length)
+      : [],
+  );
+  const shortMarks: Record<string, boolean> =
+    saved?.shortMarks && typeof saved.shortMarks === 'object' && !Array.isArray(saved.shortMarks)
+      ? { ...saved.shortMarks }
+      : {};
+  let submitted = saved?.submitted === true;
+  let remainingSec =
+    totalMinutes > 0
+      ? typeof saved?.remainingSec === 'number' && Number.isFinite(saved.remainingSec) && saved.remainingSec >= 0
+        ? Math.floor(saved.remainingSec)
+        : totalMinutes * 60
+      : 0;
+
+  let timerId: ReturnType<typeof setInterval> | null = null;
+  let announcedFive = remainingSec < 300;
+  let announcedOne = remainingSec < 60;
+
+  const timerText = el('span', { class: 'dk-test-timer' });
+  const liveAnnouncer = el('span', { class: 'dk-test-sr', 'aria-live': 'polite', role: 'status' });
+  const bodyEl = el('div');
+
+  const persist = () => {
+    sdk()?.store?.set(key, {
+      index,
+      answers,
+      flagged: [...flagged].sort((a, b) => a - b),
+      shortMarks,
+      submitted,
+      ...(totalMinutes > 0 ? { remainingSec } : {}),
+    });
+  };
+
+  const isAnswered = (i: number): boolean => {
+    const val = answers[String(i)];
+    if (val === undefined || val === null) return false;
+    if (Array.isArray(val)) return val.length > 0;
+    if (typeof val === 'string') return val.trim().length > 0;
+    return typeof val === 'number';
+  };
+
+  const isRight = (i: number): boolean => {
+    const q = questions[i];
+    const val = answers[String(i)];
+    if (q.type === 'choice') return typeof val === 'number' && val === q.correctIndex;
+    if (q.type === 'multi') {
+      if (!Array.isArray(val)) return false;
+      const picked = [...new Set(val)].sort((a, b) => a - b);
+      return (
+        picked.length === q.correctIndices.length &&
+        picked.every((v, idx) => v === q.correctIndices[idx])
+      );
+    }
+    if (q.type === 'numeric') return typeof val === 'string' && matches(val, q.answer, q.tolerance);
+    return shortMarks[String(i)] === true;
+  };
+
+  const gradeAll = () => {
+    let correctCount = 0;
+    const byConcept: Record<string, ConceptScore> = {};
+    const missedSet = new Set<string>();
+    questions.forEach((q, i) => {
+      const ok = isRight(i);
+      if (ok) correctCount += 1;
+      const concept = q.concept || q.prompt.slice(0, 60);
+      const bucket = byConcept[concept] ?? { right: 0, total: 0 };
+      bucket.total += 1;
+      if (ok) bucket.right += 1;
+      else if (q.concept) missedSet.add(q.concept);
+      byConcept[concept] = bucket;
+    });
+    const totalCount = questions.length;
+    const score = totalCount > 0 ? correctCount / totalCount : 0;
+    return {
+      score,
+      correctCount,
+      totalCount,
+      missedConcepts: [...missedSet],
+      byConcept,
+    };
+  };
+
+  const emitReport = () => {
+    const g = gradeAll();
+    sdk()
+      ?.reportProgress?.({
+        kind: 'quiz_submit',
+        score: g.score,
+        correctCount: g.correctCount,
+        totalCount: g.totalCount,
+        missedConcepts: g.missedConcepts,
+        source: 'test',
+        byConcept: g.byConcept,
+      })
+      ?.catch?.(() => {});
+  };
+
+  const stopTimer = () => {
+    if (timerId !== null) {
+      clearInterval(timerId);
+      timerId = null;
+    }
+  };
+
+  const submitTest = () => {
+    if (submitted) return;
+    submitted = true;
+    stopTimer();
+    persist();
+    emitReport();
+    render();
+  };
+
+  const formatGiven = (q: ExamQuestionSpec, i: number): string => {
+    const val = answers[String(i)];
+    if (q.type === 'choice' && typeof val === 'number') return q.choices[val] ?? testText('unanswered');
+    if (q.type === 'multi' && Array.isArray(val) && val.length > 0) {
+      return val.map((idx) => q.choices[idx]).filter(Boolean).join(', ');
+    }
+    if (typeof val === 'string' && val.trim()) return val.trim();
+    return testText('unanswered');
+  };
+
+  const formatExpected = (q: ExamQuestionSpec): string => {
+    if (q.type === 'choice') return q.choices[q.correctIndex] ?? '';
+    if (q.type === 'multi') return q.correctIndices.map((idx) => q.choices[idx]).filter(Boolean).join(', ');
+    return q.answer;
+  };
+
+  const render = () => {
+    const revealed = submitted;
+    const doneCount = questions.reduce((n, _, i) => n + (isAnswered(i) ? 1 : 0), 0);
+    const metaKids: (Node | string)[] = [
+      el('span', {}, testText('answeredCount', { done: doneCount, total: questions.length })),
+    ];
+    if (totalMinutes > 0 && !revealed) {
+      timerText.textContent = testText('timeLeft', { time: formatClock(remainingSec) });
+      metaKids.push(timerText);
+    }
+    const header = el(
+      'header',
+      { class: 'dk-test-head' },
+      el('h2', {}, title || kitText('question', { n: index + 1 })),
+      el('div', { class: 'dk-test-meta' }, ...metaKids),
+    );
+
+    if (revealed) {
+      const g = gradeAll();
+      const percent = Math.round(g.score * 100);
+      const conceptList = el(
+        'ul',
+        { class: 'dk-test-concepts', 'aria-label': testText('byConcept') },
+        ...Object.entries(g.byConcept).map(([concept, stats]) =>
+          el(
+            'li',
+            {},
+            el('span', {}, concept),
+            el(
+              'span',
+              { class: stats.right === stats.total ? 'dk-right' : 'dk-wrong' },
+              `${stats.right} / ${stats.total}`,
+            ),
+          ),
+        ),
+      );
+      const reviewItems = questions.map((q, i) => {
+        const ok = isRight(i);
+        const kids: (Node | string)[] = [
+          el('p', { class: 'dk-test-prompt' }, `${i + 1}. ${q.prompt}`),
+          el(
+            'p',
+            { class: ok ? 'dk-right' : 'dk-wrong' },
+            `${ok ? kitText('correct') : kitText('notQuite')} — ${testText('yourAnswer')}: ${formatGiven(q, i)}`,
+          ),
+          el(
+            'p',
+            {},
+            `${q.type === 'short' ? testText('modelAnswer') : testText('correctAnswer')}: ${formatExpected(q)}`,
+          ),
+        ];
+        if (q.explanation) kids.push(el('p', { class: 'dk-count' }, q.explanation));
+        if (q.type === 'short') {
+          const markedRight = shortMarks[String(i)] === true;
+          const markedWrong = shortMarks[String(i)] === false;
+          kids.push(
+            el(
+              'div',
+              { class: 'dk-row', role: 'group', 'aria-label': testText('modelAnswer') },
+              btn(
+                testText('markRight'),
+                markedRight ? 'dk-button' : 'dk-button dk-quiet',
+                () => {
+                  shortMarks[String(i)] = true;
+                  persist();
+                  emitReport();
+                  render();
+                },
+                { 'aria-pressed': String(markedRight) },
+              ),
+              btn(
+                testText('markWrong'),
+                markedWrong ? 'dk-button' : 'dk-button dk-quiet',
+                () => {
+                  shortMarks[String(i)] = false;
+                  persist();
+                  emitReport();
+                  render();
+                },
+                { 'aria-pressed': String(markedWrong) },
+              ),
+            ),
+          );
+        }
+        return el('article', { class: `dk-test-item ${ok ? 'is-right' : 'is-wrong'}` }, ...kids);
+      });
+
+      const sections: (Node | string)[] = [
+        header,
+        el('p', { class: 'dk-test-score', role: 'status' }, kitText('scored', { correct: g.correctCount, total: g.totalCount, percent })),
+        el('h3', {}, testText('byConcept')),
+        conceptList,
+        el('div', { class: 'dk-test-review' }, ...reviewItems),
+      ];
+      if (g.missedConcepts.length > 0) {
+        sections.push(
+          btn(kitText('reviewMissed'), 'dk-button dk-ask', () => {
+            sdk()
+              ?.askTutor?.(
+                `Help me review the concepts I missed on this test: ${g.missedConcepts.join(', ')}.`,
+                { missedConcepts: g.missedConcepts, source: 'test', byConcept: g.byConcept },
+              )
+              ?.catch?.(() => {});
+          }),
+        );
+      }
+      bodyEl.replaceChildren(...sections);
+      return;
+    }
+
+    const q = questions[index];
+    const strip = el(
+      'nav',
+      { class: 'dk-test-strip', 'aria-label': testText('questionNav') },
+      ...questions.map((_, i) => {
+        const isFlagged = flagged.has(i);
+        const label = isFlagged
+          ? `${kitText('question', { n: i + 1 })} (${testText('flagged')})`
+          : kitText('question', { n: i + 1 });
+        return btn(
+          String(i + 1),
+          'dk-test-jump',
+          () => {
+            index = i;
+            persist();
+            render();
+          },
+          {
+            'aria-label': label,
+            'data-answered': String(isAnswered(i)),
+            'data-flagged': String(isFlagged),
+            ...(i === index ? { 'aria-current': 'step' } : {}),
+          },
+        );
+      }),
+    );
+
+    const fieldId = `dk-test-${key}-q${index}`;
+    let questionNode: HTMLElement;
+    if (q.type === 'choice' || q.type === 'multi') {
+      const inputType = q.type === 'choice' ? 'radio' : 'checkbox';
+      const opts = q.choices.map((choice, cIdx) => {
+        const current = answers[String(index)];
+        const checked =
+          q.type === 'choice'
+            ? current === cIdx
+            : Array.isArray(current) && current.includes(cIdx);
+        const input = el('input', {
+          type: inputType,
+          name: fieldId,
+          value: String(cIdx),
+        });
+        input.checked = checked;
+        input.addEventListener('change', () => {
+          if (q.type === 'choice') {
+            answers[String(index)] = cIdx;
+          } else {
+            const set = new Set<number>(Array.isArray(answers[String(index)]) ? (answers[String(index)] as number[]) : []);
+            if (input.checked) set.add(cIdx);
+            else set.delete(cIdx);
+            answers[String(index)] = [...set].sort((a, b) => a - b);
+          }
+          persist();
+          render();
+        });
+        return el('label', { class: 'dk-test-opt' }, input, el('span', {}, choice));
+      });
+      questionNode = el(
+        'fieldset',
+        { class: 'dk-test-q' },
+        el('legend', {}, `${kitText('question', { n: index + 1 })}: ${q.prompt}`),
+        el('div', { class: 'dk-test-opts' }, ...opts),
+      );
+    } else if (q.type === 'numeric') {
+      const input = el('input', {
+        id: fieldId,
+        type: 'text',
+        class: 'dk-input',
+        autocomplete: 'off',
+      });
+      if (typeof answers[String(index)] === 'string') input.value = answers[String(index)] as string;
+      input.addEventListener('input', () => {
+        answers[String(index)] = input.value;
+        persist();
+      });
+      questionNode = el(
+        'div',
+        { class: 'dk-test-q' },
+        el('label', { for: fieldId, class: 'dk-test-prompt' }, `${kitText('question', { n: index + 1 })}: ${q.prompt}`),
+        input,
+      );
+    } else {
+      const textarea = el('textarea', {
+        id: fieldId,
+        class: 'dk-test-textarea',
+        rows: '4',
+      });
+      if (typeof answers[String(index)] === 'string') textarea.value = answers[String(index)] as string;
+      textarea.addEventListener('input', () => {
+        answers[String(index)] = textarea.value;
+        persist();
+      });
+      questionNode = el(
+        'div',
+        { class: 'dk-test-q' },
+        el('label', { for: fieldId, class: 'dk-test-prompt' }, `${kitText('question', { n: index + 1 })}: ${q.prompt}`),
+        textarea,
+      );
+    }
+
+    const isFlagged = flagged.has(index);
+    const flagBtn = btn(
+      isFlagged ? testText('flagged') : testText('flag'),
+      'dk-button dk-quiet',
+      () => {
+        if (flagged.has(index)) flagged.delete(index);
+        else flagged.add(index);
+        persist();
+        render();
+      },
+      { 'aria-pressed': String(isFlagged) },
+    );
+    const prevBtn = btn(
+      kitText('previous'),
+      'dk-button dk-quiet',
+      () => {
+        if (index > 0) {
+          index -= 1;
+          persist();
+          render();
+        }
+      },
+      index === 0 ? { disabled: '' } : {},
+    );
+    const nextBtn = btn(
+      kitText('next'),
+      'dk-button dk-quiet',
+      () => {
+        if (index < questions.length - 1) {
+          index += 1;
+          persist();
+          render();
+        }
+      },
+      index >= questions.length - 1 ? { disabled: '' } : {},
+    );
+    const submitBtn = btn(testText('submit'), 'dk-button', submitTest);
+
+    const footer = el(
+      'div',
+      { class: 'dk-test-foot' },
+      el('div', { class: 'dk-test-nav' }, prevBtn, nextBtn, flagBtn),
+      submitBtn,
+    );
+    bodyEl.replaceChildren(header, strip, questionNode, footer);
+  };
+
+  host.replaceChildren(bodyEl, liveAnnouncer);
+  render();
+
+  if (totalMinutes > 0 && !submitted) {
+    timerId = setInterval(() => {
+      if (submitted) {
+        stopTimer();
+        return;
+      }
+      remainingSec = Math.max(0, remainingSec - 1);
+      timerText.textContent = testText('timeLeft', { time: formatClock(remainingSec) });
+      if (!announcedFive && remainingSec === 300) {
+        announcedFive = true;
+        liveAnnouncer.textContent = testText('minutesWarning', { n: 5 });
+      } else if (!announcedOne && remainingSec === 60) {
+        announcedOne = true;
+        liveAnnouncer.textContent = testText('minutesWarning', { n: 1 });
+      }
+      if (remainingSec <= 0) {
+        submitTest();
+      } else if (remainingSec % 15 === 0) {
+        persist();
+      }
+    }, 1000);
+  }
+
+  return stopTimer;
+}
+
 define('didactum-solve', mountSolve);
 define('didactum-scratchpad', mountScratchpad);
+define('didactum-test', mountTest);
