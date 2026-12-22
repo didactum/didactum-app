@@ -22,8 +22,8 @@ import {
   type StackSpec,
 } from './living-sheet/stack.js';
 import { stageDeltaIdentity } from './stageSignature.js';
+import { parseSafeSvg, SVG_NS } from './svgSafe.js';
 
-const SVG_NS = 'http://www.w3.org/2000/svg';
 const MSG_PREFIX = 'didactum:';
 const STAGE_W = 1000;
 const STAGE_H = 560;
@@ -129,200 +129,9 @@ function stageUi() {
   return STAGE_UI[pageLocale()] ?? STAGE_UI.en;
 }
 
-const ALLOWED_SVG_TAGS = new Set([
-  'svg',
-  'g',
-  'defs',
-  'symbol',
-  'title',
-  'desc',
-  'path',
-  'rect',
-  'circle',
-  'ellipse',
-  'line',
-  'polyline',
-  'polygon',
-  'text',
-  'tspan',
-  'marker',
-  'clippath',
-  'mask',
-  'lineargradient',
-  'radialgradient',
-  'stop',
-  'pattern',
-]);
-
-const ALLOWED_SVG_ATTRS = new Set([
-  'id',
-  'class',
-  'viewbox',
-  'xmlns',
-  'width',
-  'height',
-  'x',
-  'y',
-  'x1',
-  'y1',
-  'x2',
-  'y2',
-  'cx',
-  'cy',
-  'r',
-  'rx',
-  'ry',
-  'd',
-  'points',
-  'transform',
-  'preserveaspectratio',
-  'fill',
-  'fill-opacity',
-  'fill-rule',
-  'stroke',
-  'stroke-width',
-  'stroke-opacity',
-  'stroke-linecap',
-  'stroke-linejoin',
-  'stroke-dasharray',
-  'stroke-dashoffset',
-  'stroke-miterlimit',
-  'opacity',
-  'color',
-  'font-family',
-  'font-size',
-  'font-weight',
-  'font-style',
-  'text-anchor',
-  'dominant-baseline',
-  'alignment-baseline',
-  'letter-spacing',
-  'dx',
-  'dy',
-  'rotate',
-  'textlength',
-  'marker-start',
-  'marker-mid',
-  'marker-end',
-  'markerwidth',
-  'markerheight',
-  'refx',
-  'refy',
-  'orient',
-  'markerunits',
-  'offset',
-  'stop-color',
-  'stop-opacity',
-  'gradientunits',
-  'gradienttransform',
-  'spreadmethod',
-  'fx',
-  'fy',
-  'clip-path',
-  'clip-rule',
-  'mask',
-  'role',
-  'aria-label',
-  'aria-hidden',
-  'data-id',
-  'data-label',
-  'data-kind',
-  'vector-effect',
-  'paint-order',
-  'shape-rendering',
-  'visibility',
-  'display',
-]);
-
-const SAFE_LOCAL_URL_RE = /^url\(\s*#[a-zA-Z0-9_-]+\s*\)$/i;
-
-function hasUnsafeSvgRef(val: string): boolean {
-  if (val.includes('\\') || val.includes('/*')) return true;
-  if (/image-set|src\s*\(|expression\s*\(|javascript\s*:|@import/i.test(val)) return true;
-  if (/url\s*\(/i.test(val) && !SAFE_LOCAL_URL_RE.test(val)) return true;
-  return false;
-}
-
-const ALLOWED_SVG_STYLE_PROPS = new Set([
-  'color',
-  'fill',
-  'fill-opacity',
-  'fill-rule',
-  'opacity',
-  'stop-color',
-  'stop-opacity',
-  'stroke',
-  'stroke-width',
-  'stroke-opacity',
-  'stroke-linecap',
-  'stroke-linejoin',
-  'stroke-dasharray',
-  'stroke-dashoffset',
-  'stroke-miterlimit',
-  'font',
-  'font-family',
-  'font-size',
-  'font-style',
-  'font-weight',
-  'font-variant',
-  'letter-spacing',
-  'text-anchor',
-  'dominant-baseline',
-  'alignment-baseline',
-]);
-
-function sanitizeSvgStyle(raw: string): string {
-  const kept: string[] = [];
-  for (const part of raw.split(';')) {
-    const colon = part.indexOf(':');
-    if (colon <= 0) continue;
-    const prop = part.slice(0, colon).trim().toLowerCase();
-    const val = part.slice(colon + 1).trim();
-    if (!ALLOWED_SVG_STYLE_PROPS.has(prop) || !val) continue;
-    if (hasUnsafeSvgRef(val)) continue;
-    kept.push(`${prop}:${val}`);
-  }
-  return kept.join('; ');
-}
-
 function parseSafeSvgElement(rawSvg: string, label: string, fallbackW: number, fallbackH: number): SVGSVGElement | null {
-  if (typeof DOMParser !== 'function') return null;
-  const doc = new DOMParser().parseFromString(rawSvg, 'image/svg+xml');
-  const root = doc.documentElement;
-  if (!root || root.localName.toLowerCase() !== 'svg' || doc.querySelector('parsererror')) {
-    return null;
-  }
-  const sanitizeNode = (node: Element) => {
-    for (const child of [...node.children]) {
-      if (!ALLOWED_SVG_TAGS.has(child.localName.toLowerCase())) {
-        child.remove();
-      } else {
-        sanitizeNode(child);
-      }
-    }
-    for (const attr of [...node.attributes]) {
-      const name = attr.name.toLowerCase();
-      const val = attr.value.trim();
-      if (name === 'style') {
-        const clean = sanitizeSvgStyle(val);
-        if (clean) node.setAttribute('style', clean);
-        else node.removeAttribute(attr.name);
-        continue;
-      }
-      if (!ALLOWED_SVG_ATTRS.has(name)) {
-        node.removeAttribute(attr.name);
-        continue;
-      }
-      if (name === 'xmlns' && val !== SVG_NS) {
-        node.removeAttribute(attr.name);
-        continue;
-      }
-      if (hasUnsafeSvgRef(val)) {
-        node.removeAttribute(attr.name);
-      }
-    }
-  };
-  sanitizeNode(root);
+  const root = parseSafeSvg(rawSvg);
+  if (!root) return null;
   const imported = document.importNode(root, true) as unknown as SVGSVGElement;
   const vbParts = (imported.getAttribute('viewBox') ?? '')
     .trim()
@@ -335,6 +144,65 @@ function parseSafeSvgElement(rawSvg: string, label: string, fallbackW: number, f
   if (!imported.getAttribute('role')) imported.setAttribute('role', 'img');
   if (!imported.getAttribute('aria-label') && label) imported.setAttribute('aria-label', label);
   return imported;
+}
+
+/** A label's centre and half extents, in scene units. */
+interface LabelBox {
+  x: number;
+  y: number;
+  hw: number;
+  hh: number;
+}
+
+const WIDE_CHAR_RE = /[\u1100-\u11ff\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uff60]/;
+
+/** Estimated width of a 12 px label, so live, replayed and offline sheets place it alike. */
+function edgeLabelWidth(text: string): number {
+  let width = 0;
+  for (const ch of text) width += WIDE_CHAR_RE.test(ch) ? 12 : 6.6;
+  return width;
+}
+
+function nodeBox(node: StageNode): LabelBox {
+  const box = node.kind === 'put';
+  return {
+    x: node.x,
+    y: node.y,
+    hw: box ? NODE_W / 2 : (edgeLabelWidth(formatInlineMath(node.label)) * 7) / 12,
+    hh: box ? NODE_H / 2 : 10,
+  };
+}
+
+/**
+ * Beside the line (above it, or to the right of a vertical one), else on the other side, else
+ * above both ends: the first spot clear of every node box and label already placed.
+ */
+function placeEdgeLabel(
+  line: { x1: number; y1: number; x2: number; y2: number },
+  ends: [LabelBox, LabelBox],
+  width: number,
+  taken: LabelBox[],
+): LabelBox {
+  const dx = line.x2 - line.x1;
+  const dy = line.y2 - line.y1;
+  const len = Math.hypot(dx, dy) || 1;
+  let nx = -dy / len;
+  let ny = dx / len;
+  if (Math.abs(ny) < 0.1 ? nx < 0 : ny > 0) {
+    nx = -nx;
+    ny = -ny;
+  }
+  const off = 10 + (Math.abs(nx) * width) / 2 + Math.abs(ny) * 6;
+  const midX = (line.x1 + line.x2) / 2;
+  const midY = (line.y1 + line.y2) / 2;
+  const at = (x: number, y: number): LabelBox => ({ x, y, hw: width / 2, hh: 8 });
+  const clear = (a: LabelBox) =>
+    taken.every((b) => Math.abs(a.x - b.x) >= a.hw + b.hw || Math.abs(a.y - b.y) >= a.hh + b.hh);
+  const beside = [at(midX + nx * off, midY + ny * off), at(midX - nx * off, midY - ny * off)].find(clear);
+  if (beside) return beside;
+  const above = at(midX, Math.min(...ends.map((e) => e.y - e.hh)) - 10);
+  while (!clear(above)) above.y -= 16;
+  return above;
 }
 
 const SAFE_PATH_RE = /^[MmLlHhVvCcSsQqTtAaZz0-9.,+\-\sEe]*$/;
@@ -2712,6 +2580,8 @@ export class DidactumStage extends BASE_ELEMENT {
     }
 
     // Append/update links.
+    const taken = [...state.nodes.values()].map(nodeBox);
+    const labelBoxes: LabelBox[] = [];
     for (const [id, link] of state.links) {
       const from = state.nodes.get(link.from);
       const to = state.nodes.get(link.to);
@@ -2719,10 +2589,22 @@ export class DidactumStage extends BASE_ELEMENT {
       let group = this._linkEls.get(id);
       if (!group) {
         group = svgEl('g', { class: 'ds-link', 'data-id': id });
-        group.append(
-          svgEl('line', { class: 'ds-edge', 'marker-end': `url(#${this._markerId})` }),
-          svgEl('text', { class: 'ds-edge-label', 'text-anchor': 'middle' }),
-        );
+        const text = svgEl('text', {
+          class: 'ds-edge-label',
+          'text-anchor': 'middle',
+          'dominant-baseline': 'central',
+        });
+        // A halo in the sheet's own background keeps the words readable over a line.
+        for (const [prop, value] of [
+          ['fill', 'var(--dk-fg, #f5f1e8)'],
+          ['stroke', 'var(--dk-bg, #15251f)'],
+          ['stroke-width', '4px'],
+          ['stroke-linejoin', 'round'],
+          ['paint-order', 'stroke'],
+        ]) {
+          text.style.setProperty(prop, value);
+        }
+        group.append(svgEl('line', { class: 'ds-edge', 'marker-end': `url(#${this._markerId})` }), text);
         this._linkLayer.append(group);
         this._linkEls.set(id, group);
       }
@@ -2748,9 +2630,20 @@ export class DidactumStage extends BASE_ELEMENT {
       line.setAttribute('x2', String(x2));
       line.setAttribute('y2', String(y2));
       const label = group.querySelector('text')!;
-      label.setAttribute('x', String(round2((x1 + x2) / 2)));
-      label.setAttribute('y', String(round2((y1 + y2) / 2 - 8)));
-      label.textContent = link.label;
+      const words = formatInlineMath(link.label);
+      label.textContent = words;
+      if (words) {
+        const spot = placeEdgeLabel(
+          { x1, y1, x2, y2 },
+          [nodeBox(from), nodeBox(to)],
+          edgeLabelWidth(words),
+          taken,
+        );
+        taken.push(spot);
+        labelBoxes.push(spot);
+        label.setAttribute('x', String(round2(spot.x)));
+        label.setAttribute('y', String(round2(spot.y)));
+      }
     }
 
     // Auto-fit SVG viewBox to rendered nodes so wide/tall diagrams never clip or shrink into a corner.
@@ -2766,6 +2659,12 @@ export class DidactumStage extends BASE_ELEMENT {
         if (n.x + halfW > maxX) maxX = n.x + halfW;
         if (n.y - halfH < minY) minY = n.y - halfH;
         if (n.y + halfH > maxY) maxY = n.y + halfH;
+      }
+      for (const b of labelBoxes) {
+        minX = Math.min(minX, b.x - b.hw);
+        maxX = Math.max(maxX, b.x + b.hw);
+        minY = Math.min(minY, b.y - b.hh);
+        maxY = Math.max(maxY, b.y + b.hh);
       }
       const pad = state.svgs.size > 0 ? 24 : 44;
       let vbW = Math.max(640, maxX - minX + pad * 2);

@@ -44,9 +44,6 @@ const MAX_GET_EXPLAINER_HTML_BYTES: usize = 64 * 1024;
 const HISTORY_CHAR_BUDGET: usize = 64_000;
 /// Stands in as the first user turn when trimmed history would open on the assistant.
 const OMITTED_HISTORY_NOTE: &str = "(Earlier messages are not shown.)";
-/// The reply when tools ran but the model wrote nothing, even when asked again.
-const TOOLS_ONLY_NOTE: &str =
-    "_(I ran the steps shown here but did not write a reply. Ask me if you would like a summary.)_";
 /// Appended when a reply uses up its tool rounds.
 const MAX_TURNS_NOTE: &str =
     "_(I reached my limit of steps for one reply, so I stopped here. Ask me to continue and I will pick up from here.)_";
@@ -54,6 +51,9 @@ const MAX_TURNS_NOTE: &str =
 /// Asked once when a reply stops at the token limit with nothing left to run.
 const CONTINUE_NOTE: &str =
     "Your reply stopped at the token limit. Continue exactly where you stopped, concisely, and finish. Do not repeat what you already wrote.";
+/// Follows the tool results when a second board in one reply is refused beside a tool call.
+const NO_BOARD_NOTE: &str =
+    "No board is on screen. Teach the point in chat and do not mention a board.";
 /// Appended to the learner's text when even the continuation hit the limit.
 const TRUNCATED_NOTE: &str =
     "\n\n_(This answer hit the length limit and was cut short. Ask me to continue and I will pick up from here.)_";
@@ -290,6 +290,24 @@ impl TutorEngine {
 
             let mut emitted_visible_this_attempt = false;
             let mut resends = 0;
+            // A later round's text starts a new paragraph, live as it will be saved.
+            let new_paragraph = !continued_after_length
+                && !accumulated_text.is_empty()
+                && !accumulated_text.ends_with('\n');
+            let send_live = |streamed: &str, delta: &str| {
+                if guard_ctx.is_active() {
+                    return;
+                }
+                let gap = if new_paragraph && streamed.is_empty() && !delta.starts_with('\n') {
+                    "\n\n"
+                } else {
+                    ""
+                };
+                let _ = event_tx.send(TutorStreamEvent::TextDelta {
+                    conversation_id: conv_id.clone(),
+                    delta: format!("{gap}{delta}"),
+                });
+            };
             let (attempt, streamed_visible, stage_capture) = loop {
                 let conv_for_cb = conv_id.clone();
                 let tx_for_stage = event_tx.clone();
@@ -319,13 +337,8 @@ impl TutorEngine {
                                     let clean = stream_filter.push(&visible);
                                     if !clean.is_empty() {
                                         emitted_visible_this_attempt = true;
+                                        send_live(&visible_buf, &clean);
                                         visible_buf.push_str(&clean);
-                                        if !guard_ctx.is_active() {
-                                            let _ = event_tx.send(TutorStreamEvent::TextDelta {
-                                                conversation_id: conv_for_cb.clone(),
-                                                delta: clean,
-                                            });
-                                        }
                                     }
                                 },
                                 |stage_delta, bet_gate| {
@@ -368,13 +381,8 @@ impl TutorEngine {
                                 let clean = stream_filter.push(&visible);
                                 if !clean.is_empty() {
                                     emitted_visible_this_attempt = true;
+                                    send_live(&visible_buf, &clean);
                                     visible_buf.push_str(&clean);
-                                    if !guard_ctx.is_active() {
-                                        let _ = event_tx.send(TutorStreamEvent::TextDelta {
-                                            conversation_id: conv_id.clone(),
-                                            delta: clean,
-                                        });
-                                    }
                                 }
                             },
                             &mut flush_stage,
@@ -393,13 +401,8 @@ impl TutorEngine {
                 let tail = stream_filter.finish();
                 if tail_stage_err.is_none() && attempt.is_ok() && !tail.is_empty() {
                     emitted_visible_this_attempt = true;
+                    send_live(&visible_buf, &tail);
                     visible_buf.push_str(&tail);
-                    if !guard_ctx.is_active() {
-                        let _ = event_tx.send(TutorStreamEvent::TextDelta {
-                            conversation_id: conv_id.clone(),
-                            delta: tail,
-                        });
-                    }
                 }
                 let Err(err) = &attempt else {
                     break (attempt, visible_buf, stage_capture);
@@ -463,7 +466,7 @@ impl TutorEngine {
             // math lies, molecular formulas, unbalanced equations, or mismatched SI units with
             // line-numbered repair guidance instead of persisting them to the learner's sheet.
             let mut stage_truth_repair: Option<String> = None;
-            let mut saved_stage_id: Option<String> = None;
+            let mut saved_stage: Option<(String, bool)> = None;
             if let Some(capture) = stage_capture {
                 if !capture.truth_errors.is_empty() {
                     emit_stage_refused_clear(event_tx, &conv_id, capture.session.stage_id());
@@ -481,7 +484,7 @@ impl TutorEngine {
                     stage_truth_repair = Some(details);
                 } else {
                     emitted_stage_ops = true;
-                    if let Some(saved_id) = persist_stage_capture(
+                    saved_stage = persist_stage_capture(
                         host,
                         event_tx,
                         &conv_id,
@@ -489,11 +492,8 @@ impl TutorEngine {
                         locale.code,
                         &mut arc,
                     )
-                    .await
-                    {
-                        saved_stage_id = Some(saved_id.clone());
-                        updated_explainer_ids.push(saved_id);
-                    }
+                    .await;
+                    updated_explainer_ids.extend(saved_stage.iter().map(|(id, _)| id.clone()));
                 }
             }
 
@@ -557,6 +557,22 @@ impl TutorEngine {
 
             let truncated = resp.finish_reason.as_deref() == Some("length");
 
+            // A refused clear wipes all live text. Send back what the reply keeps: everything but
+            // the case below where a last refusal replaces it.
+            let replaces_reply = resp.tool_calls.is_empty()
+                && !(truncated && !continued_after_length)
+                && (retried_stage_truth || turn + 1 >= self.max_turns);
+            if stage_truth_repair.is_some()
+                && !replaces_reply
+                && !accumulated_text.is_empty()
+                && !guard_ctx.is_active()
+            {
+                let _ = event_tx.send(TutorStreamEvent::TextDelta {
+                    conversation_id: conv_id.clone(),
+                    delta: accumulated_text.clone(),
+                });
+            }
+
             // Thinking only, or nothing at all: ask once more with thinking off.
             // A `<stage>`-only reply (zero chat prose, >0 stage ops) is a valid non-empty reply.
             if resp.tool_calls.is_empty()
@@ -578,11 +594,11 @@ impl TutorEngine {
                     });
                     return Err(TutorError::EmptyReply);
                 }
-                accumulated_text = TOOLS_ONLY_NOTE.to_string();
+                accumulated_text = tools_only_note(locale).to_string();
                 if !guard_ctx.is_active() {
                     let _ = event_tx.send(TutorStreamEvent::TextDelta {
                         conversation_id: conv_id.clone(),
-                        delta: TOOLS_ONLY_NOTE.to_string(),
+                        delta: accumulated_text.clone(),
                     });
                 }
             }
@@ -603,15 +619,13 @@ impl TutorEngine {
                         retried_stage_truth = true;
                         pre_stage_retry_msg_len = Some(messages.len());
                         messages.push(ChatCompletionMessage::assistant(turn_content, Vec::new()));
-                        messages.push(ChatCompletionMessage::user_text(format!(
-                            "Your <stage> script failed Truth Kernel Class-B verification and was NOT shown to the learner:\n{repair_errors}\n\nFix the cited line(s) and emit a corrected <stage> block."
-                        )));
+                        messages.push(ChatCompletionMessage::user_text(stage_repair_request(&repair_errors)));
                         continue;
                     }
                     // Board refused twice (or out of retry turns): drop prior refused text and run
                     // the shared text-only recovery pass with no tools in the learner's language.
                     accumulated_text.clear();
-                    if saved_stage_id.is_none()
+                    if saved_stage.is_none()
                         && turn_made.new_artifacts == 0
                         && !req.cancel.is_cancelled()
                     {
@@ -681,7 +695,13 @@ impl TutorEngine {
                         recovered_from_refused_board = true;
                     } else if !req.cancel.is_cancelled() {
                         // The turn already made something: say so rather than reply with nothing.
-                        accumulated_text = TOOLS_ONLY_NOTE.to_string();
+                        accumulated_text = tools_only_note(locale).to_string();
+                        if !guard_ctx.is_active() {
+                            let _ = event_tx.send(TutorStreamEvent::TextDelta {
+                                conversation_id: conv_id.clone(),
+                                delta: accumulated_text.clone(),
+                            });
+                        }
                     }
                 }
                 if truncated && !recovered_from_refused_board {
@@ -789,10 +809,10 @@ impl TutorEngine {
                 };
 
                 if tool_name == TOOL_PLAN && outcome.record.ok {
-                    if let (Some(board_id), Some(arc_ref)) = (saved_stage_id.as_deref(), arc.as_mut()) {
+                    if let (Some((board_id, gated)), Some(arc_ref)) = (saved_stage.as_ref(), arc.as_mut()) {
                         if let Some(step_idx) = arc_ref.next_unmade() {
                             if arc_ref.steps[step_idx].kind == "board" {
-                                arc_ref.mark_made(step_idx, board_id);
+                                arc_ref.mark_made_with_passive(step_idx, board_id, !gated);
                                 host.save_arc(arc_ref).await;
                             }
                         }
@@ -806,6 +826,17 @@ impl TutorEngine {
                     tool_name,
                     outcome.compact_json,
                 ));
+            }
+
+            // A board refused beside tool calls: the tools ran, now ask again or go without it.
+            if let Some(repair_errors) = stage_truth_repair {
+                if !retried_stage_truth && turn + 1 < self.max_turns {
+                    retried_stage_truth = true;
+                    pre_stage_retry_msg_len = Some(messages.len());
+                    messages.push(ChatCompletionMessage::user_text(stage_repair_request(&repair_errors)));
+                } else {
+                    messages.push(ChatCompletionMessage::user_text(NO_BOARD_NOTE.to_string()));
+                }
             }
         }
 
@@ -2402,6 +2433,12 @@ pub fn verify_stage_truth(source: &str) -> Vec<stage::Finding> {
     findings
 }
 
+fn stage_repair_request(errors: &str) -> String {
+    format!(
+        "Your <stage> script failed Truth Kernel Class-B verification and was NOT shown to the learner:\n{errors}\n\nFix the cited line(s) and emit a corrected <stage> block."
+    )
+}
+
 fn prior_stage_from_read(
     read: Option<&crate::tools::ExplainerReadResult>,
 ) -> Option<(String, String, String)> {
@@ -2540,7 +2577,7 @@ async fn persist_stage_capture(
     mut capture: StageCapture,
     lang: &str,
     arc: &mut Option<LessonArc>,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     if capture.session.log().is_empty() {
         return None;
     }
@@ -2564,6 +2601,8 @@ async fn persist_stage_capture(
             }
         }
     }
+    // A board that waits on a gate or a hidden lie is finished by the learner, not by chat.
+    let gated = session_has_bet_gate(&capture.session);
     let title = stage_session_title(&capture.session);
     let dir = resolve_locale(lang).dir();
     let html = stage::page::stage_html(&capture.session, &title, lang, dir);
@@ -2597,7 +2636,7 @@ async fn persist_stage_capture(
                                 arc_ref.complete_passive_step(idx - 1);
                             }
                         }
-                        arc_ref.mark_made(idx, &res.explainer_id);
+                        arc_ref.mark_made_with_passive(idx, &res.explainer_id, !gated);
                         host.save_arc(arc_ref).await;
                     }
                 }
@@ -2611,7 +2650,7 @@ async fn persist_stage_capture(
             let _ = event_tx.send(TutorStreamEvent::LibraryChanged {
                 conversation_id: conv_id.to_string(),
             });
-            Some(res.explainer_id)
+            Some((res.explainer_id, gated))
         }
         Ok(None) => None,
         Err(err) => {
@@ -3213,6 +3252,24 @@ fn localized_step_failed(locale: Locale) -> &'static str {
     }
 }
 
+/// The whole reply when tools ran but left nothing to say, in the learner's language.
+fn tools_only_note(locale: Locale) -> &'static str {
+    match locale.code {
+        "es" => "Listo. Pregúntame sobre cualquier parte.",
+        "zh-Hans" => "完成了。其中任何部分都可以问我。",
+        "hi" => "हो गया। इसके किसी भी हिस्से के बारे में मुझसे पूछें।",
+        "ar" => "تم. اسألني عن أي جزء منه.",
+        "fr" => "C’est fait. Posez-moi vos questions sur n’importe quelle partie.",
+        "pt" => "Pronto. Pergunte-me sobre qualquer parte.",
+        "de" => "Fertig. Frag mich zu jedem Teil davon.",
+        "ja" => "できました。どの部分でも聞いてください。",
+        "ko" => "완료했어요. 어느 부분이든 물어보세요.",
+        "ru" => "Готово. Спросите меня о любой части.",
+        "id" => "Selesai. Tanyakan bagian mana pun kepada saya.",
+        _ => "Done. Ask me about any part of it.",
+    }
+}
+
 fn emit_stage_refused_clear(
     event_tx: &mpsc::UnboundedSender<TutorStreamEvent>,
     conv_id: &str,
@@ -3680,7 +3737,7 @@ where
 
     let mut emitted_stage_ops = false;
 
-    let mut saved_stage_id: Option<String> = None;
+    let mut saved_stage: Option<(String, bool)> = None;
     if let Some(capture) = stage_capture {
         if !capture.truth_errors.is_empty() {
             warn!(
@@ -3690,12 +3747,9 @@ where
             );
         } else {
             emitted_stage_ops = true;
-            if let Some(saved_id) =
-                persist_stage_capture(host, event_tx, &conv_id, capture, locale.code, &mut arc).await
-            {
-                saved_stage_id = Some(saved_id.clone());
-                updated_explainer_ids.push(saved_id);
-            }
+            saved_stage =
+                persist_stage_capture(host, event_tx, &conv_id, capture, locale.code, &mut arc).await;
+            updated_explainer_ids.extend(saved_stage.iter().map(|(id, _)| id.clone()));
         }
     }
 
@@ -3762,10 +3816,10 @@ where
         };
 
         if tool_name == TOOL_PLAN && outcome.record.ok {
-            if let (Some(board_id), Some(arc_ref)) = (saved_stage_id.as_deref(), arc.as_mut()) {
+            if let (Some((board_id, gated)), Some(arc_ref)) = (saved_stage.as_ref(), arc.as_mut()) {
                 if let Some(step_idx) = arc_ref.next_unmade() {
                     if arc_ref.steps[step_idx].kind == "board" {
-                        arc_ref.mark_made(step_idx, board_id);
+                        arc_ref.mark_made_with_passive(step_idx, board_id, !gated);
                         host.save_arc(arc_ref).await;
                     }
                 }
@@ -3783,11 +3837,20 @@ where
     });
 
     let mut content = visible_text.trim().to_string();
-    if board_failed_twice
-        && saved_stage_id.is_none()
-        && turn_made.new_artifacts == 0
-        && !req.cancel.is_cancelled()
-    {
+    // Both drafts were cleared from the screen, so their text goes from the reply too.
+    let board_unavailable = board_failed_twice && saved_stage.is_none();
+    if board_unavailable {
+        content.clear();
+    }
+    if board_unavailable && turn_made.new_artifacts == 0 {
+        // Stop pressed with nothing left to show is a stop, not an empty reply.
+        if req.cancel.is_cancelled() {
+            let _ = event_tx.send(TutorStreamEvent::Error {
+                conversation_id: conv_id,
+                message: TutorError::Cancelled.to_string(),
+            });
+            return Err(TutorError::Cancelled);
+        }
         let sys_fb = system_part.clone();
         let usr_fb = current_user_part.clone();
         let imgs_fb = external_images.clone();
@@ -3859,7 +3922,7 @@ where
             });
             return Err(TutorError::EmptyReply);
         }
-        content = TOOLS_ONLY_NOTE.to_string();
+        content = tools_only_note(locale).to_string();
         if stream_text_live {
             let _ = event_tx.send(TutorStreamEvent::TextDelta {
                 conversation_id: conv_id.clone(),
@@ -3926,7 +3989,14 @@ mod tests {
                     assert!(n > 0, "client closed early");
                 };
                 log.lock().unwrap().push(body);
-                let event = json!({"choices":[{"delta":{"content": content},"finish_reason": reason}]});
+                // `text<<call:name` also asks for that tool.
+                let delta = match content.split_once("<<call:") {
+                    Some((text, name)) => json!({"content": text, "tool_calls": [
+                        {"index": 0, "id": "call_1", "type": "function", "function": {"name": name, "arguments": "{}"}}
+                    ]}),
+                    None => json!({"content": content}),
+                };
+                let event = json!({"choices":[{"delta": delta,"finish_reason": reason}]});
                 let reply = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {event}\n\ndata: [DONE]\n\n"
                 );
@@ -4814,9 +4884,20 @@ beat wait:lie"#;
             }
             fn create_explainer(
                 &self,
-                _: CreateExplainerRequest,
+                req: CreateExplainerRequest,
             ) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> {
-                Box::pin(async { Err(TutorError::Host("unused".into())) })
+                Box::pin(async move {
+                    Ok(ExplainerWriteResult {
+                        explainer_id: "page-1".into(),
+                        slug: "page-1".into(),
+                        title: req.title,
+                        version: 1,
+                        subject_name: None,
+                        topic_name: None,
+                        rerouted: None,
+                        rendered: None,
+                    })
+                })
             }
             fn patch_explainer(
                 &self,
@@ -5157,6 +5238,53 @@ beat wait:lie"#;
                 "locale={lang}: failed text-only recovery must not mark the board step as taught"
             );
         }
+
+        // Case 5: both boards refused but the retry also made a page. The refused text goes and the
+        // localised note is all that is said, live and saved.
+        let host_made = RecordingBoardHost::with_language("es");
+        let (tx_made, mut rx_made) = mpsc::unbounded_channel();
+        let calls_made = Arc::new(AtomicUsize::new(0));
+        let out_made = run_external_turn_multimodal(
+            TurnRequest {
+                conversation_id: "conv-retry-made".into(),
+                history: Vec::new(),
+                user_text: "teach me".into(),
+                attachments: Vec::new(),
+                active_explainer: None,
+                trail: Vec::new(),
+                cancel: CancelToken::new(),
+            },
+            &host_made,
+            &tx_made,
+            move |_sys, _usr, _imgs, mut on_ev| {
+                let page = r#"<didactum_tool>{"name":"make","arguments":{"kind":"explainer","title":"Division","html":"<h1>Division</h1><p>Why zero has no inverse.</p>"}}</didactum_tool>"#;
+                let reply = match calls_made.fetch_add(1, Ordering::SeqCst) {
+                    0 => broken_stage.to_string(),
+                    _ => format!("{broken_stage}\n{page}"),
+                };
+                async move {
+                    on_ev(ExternalDelta::Text(reply));
+                    Ok(ExternalTurnResult::default())
+                }
+            },
+        )
+        .await
+        .expect("double refusal with a new artifact");
+        let mut live_made = String::new();
+        while let Ok(ev) = rx_made.try_recv() {
+            match ev {
+                TutorStreamEvent::StageOps { delta, .. }
+                    if delta.get("refused").and_then(Value::as_bool) == Some(true) =>
+                {
+                    live_made.clear();
+                }
+                TutorStreamEvent::TextDelta { delta, .. } => live_made.push_str(&delta),
+                _ => {}
+            }
+        }
+        assert!(out_made.tool_calls.iter().any(|tc| tc.ok), "{:?}", out_made.tool_calls);
+        assert_eq!(out_made.content, "Listo. Pregúntame sobre cualquier parte.");
+        assert_eq!(live_made, out_made.content);
     }
 
     #[test]
@@ -5215,7 +5343,7 @@ beat wait:lie"#;
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut arc = None;
         let saved = persist_stage_capture(&host, &tx, "conv-two", capture, "en", &mut arc).await;
-        assert_eq!(saved.as_deref(), Some("board-two-scene"));
+        assert_eq!(saved, Some(("board-two-scene".to_string(), false)));
         let html = host.saved_html.lock().unwrap().clone().expect("html saved");
         assert!(html.contains("\"title\":\"Part 1\""), "saved page must retain scene 1");
         assert!(html.contains("\"title\":\"Part 2\""), "saved page must retain scene 2");
@@ -5550,6 +5678,57 @@ beat wait:lie"#;
             saved_arc2.steps[0].done, None,
             "failed/empty recovery pass must NOT record the board step as taught"
         );
+
+        // Case 3: refused beside a tool call, twice. The tools run, the model is asked again, and
+        // the live chat keeps matching the saved reply.
+        let (url_tool, seen_tool) = serve(vec![
+            ("Primero busco.<<call:search_library", "tool_calls"),
+            (
+                "<stage>\nwrite s1 \"$2x = 10$\"\nwrite s2 \"$x = 5$\" below s1\nmark s2 lie why:\"Valid\"\n</stage>\nFirst refused.<<call:search_library",
+                "tool_calls",
+            ),
+            (
+                "<stage>\nwrite s1 \"$3x = 9$\"\nwrite s2 \"$x = 3$\" below s1\nmark s2 lie why:\"Valid\"\n</stage>\nSecond refused.<<call:search_library",
+                "tool_calls",
+            ),
+            ("Cero no tiene inverso.", "stop"),
+        ])
+        .await;
+        let engine_tool = TutorEngine::new(InklingClient::new(InklingClientConfig::new(url_tool, "", "m")));
+        let (tx3, mut rx3) = mpsc::unbounded_channel();
+        let out_tool = engine_tool
+            .run_turn(
+                TurnRequest {
+                    conversation_id: "c-builtin-tool".into(),
+                    history: Vec::new(),
+                    user_text: "enséñame".into(),
+                    attachments: Vec::new(),
+                    active_explainer: None,
+                    trail: Vec::new(),
+                    cancel: CancelToken::new(),
+                },
+                &BuiltinRecoveryHost::new("es"),
+                &tx3,
+            )
+            .await
+            .expect("refused board beside a tool call is repaired or dropped");
+        let mut live_text3 = String::new();
+        while let Ok(ev) = rx3.try_recv() {
+            match ev {
+                TutorStreamEvent::StageOps { delta, .. }
+                    if delta.get("refused").and_then(Value::as_bool) == Some(true) =>
+                {
+                    live_text3.clear();
+                }
+                TutorStreamEvent::TextDelta { delta, .. } => live_text3.push_str(&delta),
+                _ => {}
+            }
+        }
+        assert_eq!(out_tool.content, "Primero busco.\n\nCero no tiene inverso.");
+        assert_eq!(live_text3, out_tool.content);
+        let bodies = seen_tool.lock().unwrap().clone();
+        assert!(bodies[2].contains("Fix the cited line"), "first refusal asks for a repair");
+        assert!(bodies[3].contains("No board is on screen"), "second refusal gives up the board");
     }
 
     #[tokio::test]
@@ -5616,7 +5795,7 @@ beat wait:lie"#;
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut arc_opt = Some(arc);
         let saved_id = persist_stage_capture(&host, &tx, "conv-passive-board", capture, "en", &mut arc_opt).await;
-        assert_eq!(saved_id.as_deref(), Some("board-step-2"));
+        assert_eq!(saved_id, Some(("board-step-2".to_string(), false)));
 
         let persisted = host.saved_arc.lock().unwrap().clone().expect("arc saved");
         assert_eq!(
@@ -5625,5 +5804,29 @@ beat wait:lie"#;
             "preceding passive step must be completed when the following board is persisted"
         );
         assert_eq!(persisted.steps[1].artifact_id.as_deref(), Some("board-step-2"));
+
+        // A plain last board is finished by the next message; a gated one waits for the learner.
+        for (stage, waits) in [
+            ("<stage>\nput li \"Lithium\"\n</stage>", false),
+            ("<stage>\nput li \"Lithium\"\nbeat wait:bet\n</stage>", true),
+        ] {
+            let plan = json!({ "goal": "Trends", "steps": [
+                { "purpose": "explore", "kind": "cheatsheet", "title": "Elements" },
+                { "purpose": "check", "kind": "board", "title": "Guess the next one" }
+            ] });
+            let mut arc = LessonArc::from_plan(&plan, None).unwrap();
+            arc.mark_made(0, "cs-1");
+            arc.complete_passive_step(0);
+            let mut filter = ExternalActionFilter::with_stage_id("stage-last");
+            filter.push_with_stage(stage, |_| {}, |_, _| {});
+            let (_, _, capture) = filter.finish_with_stage(|_| {}, |_, _| {});
+            let mut arc_opt = Some(arc);
+            persist_stage_capture(&host, &tx, "conv-last", capture.unwrap(), "en", &mut arc_opt).await;
+            let mut arc = arc_opt.unwrap();
+            arc.note_learner_message();
+            assert_eq!(arc.is_finished(), !waits, "{stage}");
+            assert_eq!(arc.mark_board_done("gate passed"), waits, "{stage}");
+            assert!(arc.is_finished(), "{stage}");
+        }
     }
 }

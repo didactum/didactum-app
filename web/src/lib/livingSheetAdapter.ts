@@ -24,6 +24,7 @@ import type {
   UniformFieldType,
 } from '../../../runtime/src/living-sheet/shader.ts';
 import { stageDeltaIdentity } from '../../../runtime/src/stageSignature.ts';
+import { parseSafeSvg } from '../../../runtime/src/svgSafe.ts';
 import type {
   LiveSheetOpItem,
   PinnedStudyKitArtifact,
@@ -61,6 +62,24 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 
 function asString(v: unknown): string | undefined {
   return typeof v === 'string' && v.trim() !== '' ? v : undefined;
+}
+
+const SVG_CACHE_MAX = 64;
+const svgCache = new Map<string, string | null>();
+
+/** `raw` with everything outside the allowlist removed, or null when nothing safe can be drawn. */
+function safeSvgMarkup(raw: string): string | null {
+  // Without a DOM nothing can draw the markup either; every webview has one.
+  if (typeof DOMParser !== 'function') return raw;
+  let clean = svgCache.get(raw);
+  if (clean === undefined) {
+    // Cached because the adapter runs again on every delta.
+    const root = parseSafeSvg(raw);
+    clean = root ? new XMLSerializer().serializeToString(root) : null;
+    if (svgCache.size >= SVG_CACHE_MAX) svgCache.delete(svgCache.keys().next().value!);
+    svgCache.set(raw, clean);
+  }
+  return clean;
 }
 
 function asFiniteNumber(v: unknown): number | undefined {
@@ -826,9 +845,8 @@ export function adaptLiveStageOps(
               : svgKind === 'plot'
                 ? 'Chart'
                 : 'Vector graphic');
-        const svgDataUri = rawSvg.startsWith('<svg')
-          ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(rawSvg)}`
-          : undefined;
+        const safeSvg = rawSvg.startsWith('<svg') ? safeSvgMarkup(rawSvg) : null;
+        const svgDataUri = safeSvg ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(safeSvg)}` : undefined;
         const dims = w !== undefined && h !== undefined ? `${Math.round(w)}×${Math.round(h)} vector graphic` : 'Vector graphic';
         const body = asString(op.body) ?? asString(op.text) ?? (svgDataUri ? undefined : dims);
         const truthClass = parseTruthClass(op.truthClass ?? op.truth_class);
@@ -856,10 +874,15 @@ export function adaptLiveStageOps(
         const to = asString(op.to);
         if (from && to) {
           const id = asString(op.id) ?? `link-${from}-${to}`;
-          const label = asString(op.label) ?? `${from} → ${to}`;
-          const body = `${from} → ${to}`;
+          // Name the two ends as their cards do, never by wire id.
+          const endName = (end: string) => {
+            const card = liveOpMap.get(end);
+            return (card?.label === 'Note' ? card.body : card?.label) || end;
+          };
+          const body = `${endName(from)} → ${endName(to)}`;
+          const label = asString(op.label) ?? body;
           const truthClass = parseTruthClass(op.truthClass ?? op.truth_class);
-          upsertLiveOp({ id, label, body, ...(truthClass ? { truthClass } : {}) }, false);
+          upsertLiveOp({ id, label, ...(label === body ? {} : { body }), ...(truthClass ? { truthClass } : {}) }, false);
         }
         continue;
       }

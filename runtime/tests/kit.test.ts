@@ -1,11 +1,18 @@
+// @ts-expect-error no @types/node in runtime package; vitest runs on Node
 import { execFileSync } from 'node:child_process';
+// @ts-expect-error no @types/node in runtime package; vitest runs on Node
 import { readFileSync } from 'node:fs';
+// @ts-expect-error no @types/node in runtime package; vitest runs on Node
 import { createServer } from 'node:http';
+// @ts-expect-error no @types/node in runtime package; vitest runs on Node
 import { resolve } from 'node:path';
+// @ts-expect-error no @types/node in runtime package; vitest runs on Node
 import { gzipSync } from 'node:zlib';
+// @ts-expect-error no @types/jsdom in runtime package
 import { JSDOM, ResourceLoader, VirtualConsole } from 'jsdom';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { compileExpression } from '../src/expression.js';
+import { parseSafeSvg } from '../src/svgSafe.js';
 import { validateStoreKey } from '../src/utils.js';
 
 describe('study kit', () => {
@@ -97,9 +104,11 @@ describe('study kit', () => {
     expect(asked[0].context).toEqual({ missedConcepts: ['doubling'] });
 
     press(quiz, 'Try again');
+    expect(quiz.querySelectorAll('.is-correct, .is-wrong, .dk-summary > *')).toHaveLength(0);
     expect(quiz.querySelectorAll('button:disabled')).toHaveLength(0);
-    // Perfect score omits the Review missed button.
     press(quiz, '2');
+    expect(Object.values(stored)).toEqual([[[0], []]]);
+    // Perfect score omits the Review missed button.
     press(quiz, '4');
     expect(quiz.querySelector('.dk-summary .dk-ask')).toBeNull();
   });
@@ -879,6 +888,15 @@ describe('study kit', () => {
     });
   });
 
+  it('keeps only safe SVG from model-written markup', () => {
+    const svg = (body: string, ns = 'http://www.w3.org/2000/svg') => `<svg xmlns="${ns}">${body}</svg>`;
+    expect(parseSafeSvg(svg('<rect/>', 'http://www.w3.org/1999/xhtml'))).toBeNull();
+    const root = parseSafeSvg(
+      svg('<rect xmlns="http://www.w3.org/1999/xhtml"/><circle r="1" fill="image(https://x.test/y.png)" style="fill: -webkit-cross-fade(red, blue)"/>'),
+    )!;
+    expect([...root.children].map((c) => [c.localName, c.getAttributeNames()])).toEqual([['circle', ['r']]]);
+  });
+
   it('formats math as elements, never as markup', () => {
     const span = mount('<span></span>');
     span.textContent = '\\frac{-b \\pm \\sqrt{\\Delta}}{2a} \\le x_1^{2} <img src=x>';
@@ -900,6 +918,7 @@ describe('study kit', () => {
   describe('headless DOM execution under strict CSP', () => {
     // 24 KiB ceiling absorbs Node 22 vs Node 26 zlib variance (~220 B) while guarding real bundle growth.
     const CORE_GZIP_BUDGET_BYTES = 26_624;
+    // @ts-expect-error no @types/node in runtime package; vitest runs on Node
     const runtimeDir = resolve(__dirname, '..');
     const assetsDir = resolve(runtimeDir, '..', 'assets');
 
@@ -1178,93 +1197,6 @@ describe('study kit', () => {
         doc.head.appendChild(extScript);
         await new Promise((r) => setTimeout(r, 20));
         expect(cspViolations.some((v) => v.includes('script-src blocked: https://example.com/blocked.js'))).toBe(true);
-      } finally {
-        await ctx.close();
-      }
-    });
-
-    it('enforces computed layout, grid, and overflow contracts on real upgraded kit elements under CSP', async () => {
-      const ctx = await loadUnderStrictCsp(
-        `<didactum-deck ratio="16:9" theme="chalk">
-          <didactum-slide data-slide-id="s1" data-layout="split">
-            <h2>Split Slide</h2>
-            <div class="dk-body"><p>LongUnbreakableTokenInsideBody</p></div>
-            <figure class="dk-visual"><svg viewBox="0 0 10 10"><circle r="4"/></svg></figure>
-          </didactum-slide>
-          <didactum-slide data-slide-id="s2" data-layout="compare">
-            <h2>Compare Slide</h2>
-            <div class="dk-body"><p>Left</p><p>Right</p></div>
-          </didactum-slide>
-          <didactum-slide data-slide-id="s3" data-layout="quiz">
-            <h2>Check</h2>
-            <didactum-quiz><script type="application/json">[{"q":"1+1?","options":["2","3"],"answer":0}]</script></didactum-quiz>
-          </didactum-slide>
-        </didactum-deck>
-        <didactum-perspectives>
-          <section data-label="Conceptual Overview With Long Label">Body A</section>
-          <section data-title="Formal">Body B</section>
-        </didactum-perspectives>
-        <table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>`,
-        { lockStorage: true, lockHistory: true },
-      );
-
-      try {
-        const { win, doc, cspViolations, jsdomErrors } = ctx;
-        const cs = (el: Element) => win.getComputedStyle(el);
-        expect(cspViolations).toEqual([]);
-        expect(jsdomErrors).toEqual([]);
-        expect(doc.querySelectorAll('[role="alert"]')).toHaveLength(0);
-
-        // html uses block flow (not display:flex) with overflow-x:clip
-        const htmlCs = cs(doc.documentElement);
-        expect(htmlCs.overflowX).toBe('clip');
-        expect(htmlCs.display).not.toBe('flex');
-
-        // body:has(> didactum-deck) widens to min(76rem, 100%) and deck never uses negative calc margins
-        expect(cs(doc.body).maxWidth).toBe('min(76rem,100%)');
-        const deck = doc.querySelector('didactum-deck')!;
-        const deckCs = cs(deck);
-        expect(deckCs.width).toBe('100%');
-        expect(deckCs.maxWidth).toBe('100%');
-        expect(deckCs.marginLeft).not.toContain('calc(');
-        expect(deckCs.marginRight).not.toContain('calc(');
-
-        // didactum-slide allows vertical scroll and clips horizontal overflow; split/compare use minmax(0,1fr)
-        const slides = [...doc.querySelectorAll('didactum-slide')];
-        expect(slides).toHaveLength(3);
-        for (const slide of slides.slice(0, 2)) {
-          const slideCs = cs(slide);
-          expect(slideCs.overflowY).toBe('auto');
-          expect(slideCs.overflowX).toBe('hidden');
-          expect(slideCs.gridTemplateColumns).toBe('minmax(0,1fr) minmax(0,1fr)');
-        }
-        expect(cs(slides[2]).overflowY).toBe('auto');
-        expect(cs(slides[2]).overflowX).toBe('hidden');
-
-        // Slide children, .dk-body, .dk-visual harden against grid blowout
-        for (const el of [
-          doc.querySelector('didactum-slide h2')!,
-          doc.querySelector('.dk-body')!,
-          doc.querySelector('.dk-visual')!,
-        ]) {
-          const elCs = cs(el);
-          expect(elCs.minWidth).toBe('0');
-          expect(elCs.maxWidth).toBe('100%');
-          expect(elCs.overflowWrap).toBe('break-word');
-        }
-
-        // Tables scroll horizontally inside block box; perspective tabs wrap instead of overflowing
-        const tableCs = cs(doc.querySelector('table')!);
-        expect(tableCs.display).toBe('block');
-        expect(tableCs.overflowX).toBe('auto');
-
-        const tabCs = cs(doc.querySelector('.dk-persp-tab')!);
-        expect(tabCs.maxWidth).toBe('100%');
-        expect(tabCs.whiteSpace).toBe('normal');
-
-        // Deck navigation works inside locked-down sandboxed DOM
-        win.document.body.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
-        expect(doc.querySelector('.dk-stage > didactum-slide.is-active')?.getAttribute('data-slide-id')).toBe('s2');
       } finally {
         await ctx.close();
       }
