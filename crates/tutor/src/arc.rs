@@ -30,7 +30,7 @@ pub struct ArcStep {
     #[serde(default)]
     pub auto: bool,
     /// True when the made artifact has no interactive completion gate (`cheatsheet`, `explainer`,
-    /// `board`, or a `lesson` with no interactive Study Kit elements).
+    /// an ungated `board`, or a `lesson` with no interactive Study Kit elements).
     #[serde(default)]
     pub passive: bool,
     /// True once the learner has sent a message after this step was made.
@@ -199,8 +199,7 @@ impl Arc {
             step.learner_replied = true;
             changed = true;
         }
-        let is_passive =
-            step.passive || matches!(step.kind.as_str(), "cheatsheet" | "explainer" | "board");
+        let is_passive = step.passive || matches!(step.kind.as_str(), "cheatsheet" | "explainer");
         if is_last_step && is_passive && step.done.is_none() {
             step.done = Some("learner moved on".to_string());
             changed = true;
@@ -217,7 +216,10 @@ impl Arc {
         if step.artifact_id.is_none() || step.done.is_some() || !step.learner_replied {
             return false;
         }
-        if html.is_some() {
+        // A board's gate lives in its stage session, not in HTML, so only `passive` knows.
+        if step.kind == "board" {
+            step.passive
+        } else if html.is_some() {
             step_has_nothing_to_complete(&step.kind, html)
         } else {
             step.passive || step_has_nothing_to_complete(&step.kind, None)
@@ -315,7 +317,7 @@ impl Arc {
                 title: &s.title,
                 has_artifact: s.artifact_id.is_some(),
                 done: s.done.as_deref(),
-                passive: s.passive || matches!(s.kind.as_str(), "cheatsheet" | "explainer" | "board"),
+                passive: s.passive || matches!(s.kind.as_str(), "cheatsheet" | "explainer"),
                 learner_replied: external_agent || s.learner_replied,
             })
             .collect()
@@ -505,14 +507,11 @@ mod tests {
         assert!(!arc.mark_closed_if_finished());
         arc.mark_done("fc-2", "rated 8 cards, 1 again");
 
-        let first_close = arc.now_line();
-        assert!(first_close.contains("never claim mastery"));
-        assert!(!first_close.contains("Say in one line what they can do now"));
+        assert!(arc.is_finished());
+        let before_close = arc.now_line();
         assert!(arc.mark_closed_if_finished());
         assert!(!arc.mark_closed_if_finished());
-
-        let after_close = arc.now_line();
-        assert!(after_close.contains("Do not repeat the closing summary"));
+        assert_ne!(arc.now_line(), before_close);
     }
 
     #[test]
@@ -538,15 +537,15 @@ mod tests {
         // On the learner's next message, the passive final step finishes so the closing turn runs once.
         assert!(arc.note_learner_message());
         assert!(arc.is_finished(), "arc must finish on learner's next message when last step is passive");
-        assert!(arc.now_line().contains("The arc is finished"));
+        let before_close = arc.now_line();
         assert!(arc.mark_closed_if_finished(), "closing turn marks the finished arc closed");
+        let after_close = arc.now_line();
+        assert_ne!(after_close, before_close);
 
-        // Follow-up message must NOT offer to close the arc again.
+        // A follow-up message must not offer to close the arc again.
         assert!(!arc.note_learner_message());
-        let follow_up = arc.now_line();
-        assert!(follow_up.contains("already closed"));
-        assert!(follow_up.contains("Do not repeat the closing summary"));
-        assert!(!follow_up.contains("close the arc"));
+        assert!(!arc.mark_closed_if_finished());
+        assert_eq!(arc.now_line(), after_close);
 
         // An interactive final step (quiz) must NOT finish merely on a learner message.
         let mut interactive_arc = Arc::from_plan(

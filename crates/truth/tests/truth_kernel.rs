@@ -999,3 +999,14 @@ fn unmarked_line_with_a_note_is_not_called_wrong() {
         assert!(!verdict.is_refuted(), "{noted}: {verdict:?}");
     }
 }
+
+/// Any other note is only a label: the line under it is still decided.
+#[test]
+fn a_plain_note_does_not_hide_a_broken_line() {
+    let correct = ["2 * x = 10", "x = 5 (divide both sides by 2)", "x + 1 = 7"];
+    let verdict = verify_math_lie(&correct, 2);
+    assert!(verdict.is_verified(), "{verdict:?}");
+
+    let broken = verify_math_lie(&["12 + 5 = 18 (add five)", "3 * 4 = 13", "17 - 9 = 8"], 1);
+    assert!(broken.is_refuted(), "{broken:?}");
+}

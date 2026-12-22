@@ -1375,9 +1375,32 @@ fn strip_trailing_prose_note(s: &str) -> &str {
     }
 }
 
-fn has_trailing_prose_note(step: &str) -> bool {
+/// True when the trailing note on a line can change what its equation claims: modular or base
+/// arithmetic, an approximation (said, or a rounded constant within 1%), or words in a script
+/// these English stems cannot read.
+fn note_changes_meaning(step: &str) -> bool {
     let bare = step.replace('$', "");
-    strip_trailing_prose_note(&bare).len() < bare.trim().len()
+    let claim = strip_trailing_prose_note(&bare);
+    let note = bare.trim()[claim.len()..].to_lowercase();
+    if note.is_empty() {
+        return false;
+    }
+    const STEMS: [&str; 8] = ["mod", "approx", "aprox", "round", "binar", "base", "hex", "octal"];
+    if note.contains(['≈', '~'])
+        || note.chars().any(|c| c.is_alphabetic() && !c.is_ascii())
+        || note
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .any(|word| STEMS.iter().any(|stem| word.starts_with(stem)))
+    {
+        return true;
+    }
+    claim.contains('.')
+        && split_equation(claim).is_some_and(|(lhs, rhs)| {
+            match (eval_constant_complex(lhs), eval_constant_complex(rhs)) {
+                (Some(l), Some(r)) => l.sub(r).abs() <= 0.01 * l.abs().max(r.abs()),
+                _ => false,
+            }
+        })
 }
 
 fn normalize_latex_mul(raw: &str) -> Cow<'_, str> {
@@ -1546,11 +1569,12 @@ pub fn verify_math_lie(steps: &[&str], lie_index: usize) -> TruthVerdict {
     }
 
     // A note can change what an unmarked line means (`7 + 5 = 0 (mod 12)`, `22 / 7 = 3.14
-    // (approx)`), so such a line is left undecided instead of being called wrong.
+    // (approx)`), so such a line is left undecided instead of being called wrong. Any other note
+    // is stripped and the line is decided.
     let decidable: Vec<bool> = (0..steps.len())
         .map(|i| {
             is_decidable_math_step(claim_refs[i])
-                && (i == lie_index || !has_trailing_prose_note(steps[i]))
+                && (i == lie_index || !note_changes_meaning(steps[i]))
         })
         .collect();
     let decidable_count = decidable.iter().filter(|&&d| d).count();
