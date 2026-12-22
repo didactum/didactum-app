@@ -75,7 +75,7 @@ pub use tools::{
     ExplainerWriteResult, FlashcardInput, FlashcardsWriteResult, GuardBlockEvent, InferenceSample, LibraryOutline,
     LinkConceptsRequest, LinkConceptsResult, LogMasteryRequest, LogMasteryResult,
     OrganizeLibraryRequest, OrganizeLibraryResult, PatchExplainerRequest, QuizQuestionInput,
-    SanitizerTally, SaveLearnerProfileRequest, SaveStageSessionRequest, ShowRequest, ShowResult,
+    RenderReceipt, SanitizerTally, SaveLearnerProfileRequest, SaveStageSessionRequest, ShowRequest, ShowResult,
     SlideInput, SlideshowBuild,
     SyllabusOutline, SyllabusOutlineSubject, TurnFault, TutorHost, WriteCheckVerdict, SLIDESHOW_TAG,
     TOOL_LOAD_SKILL, TOOL_MAKE, TOOL_PLAN, TOOL_SHOW,

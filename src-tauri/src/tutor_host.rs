@@ -914,7 +914,17 @@ impl TutorHost for AppTutorHost {
                 )
                 .map_err(TutorError::Host)?;
             self.link_sources_to_explainer(&detail.summary.id);
+            self.state.control.begin_render_watch();
             self.state.announce_lesson(&detail);
+            let rendered = self
+                .state
+                .control
+                .await_render(
+                    &detail.summary.id,
+                    detail.summary.current_version,
+                    std::time::Duration::from_millis(1500),
+                )
+                .await;
 
             Ok(ExplainerWriteResult {
                 explainer_id: detail.summary.id,
@@ -924,6 +934,7 @@ impl TutorHost for AppTutorHost {
                 subject_name: detail.summary.subject_name,
                 topic_name: detail.summary.topic_name,
                 rerouted: None,
+                rendered,
             })
         })
     }
@@ -964,7 +975,17 @@ impl TutorHost for AppTutorHost {
                 )
                 .map_err(TutorError::Host)?;
             self.link_sources_to_explainer(&detail.summary.id);
+            self.state.control.begin_render_watch();
             self.state.announce_lesson(&detail);
+            let rendered = self
+                .state
+                .control
+                .await_render(
+                    &detail.summary.id,
+                    detail.summary.current_version,
+                    std::time::Duration::from_millis(1500),
+                )
+                .await;
 
             Ok(ExplainerWriteResult {
                 explainer_id: detail.summary.id,
@@ -974,6 +995,7 @@ impl TutorHost for AppTutorHost {
                 subject_name: detail.summary.subject_name,
                 topic_name: detail.summary.topic_name,
                 rerouted: None,
+                rendered,
             })
         })
     }
@@ -1043,7 +1065,17 @@ impl TutorHost for AppTutorHost {
             }
 
             self.link_sources_to_explainer(&detail.summary.id);
+            self.state.control.begin_render_watch();
             self.state.announce_lesson(&detail);
+            let rendered = self
+                .state
+                .control
+                .await_render(
+                    &detail.summary.id,
+                    detail.summary.current_version,
+                    std::time::Duration::from_millis(1500),
+                )
+                .await;
 
             Ok(ExplainerWriteResult {
                 explainer_id: detail.summary.id,
@@ -1053,6 +1085,7 @@ impl TutorHost for AppTutorHost {
                 subject_name: detail.summary.subject_name,
                 topic_name: detail.summary.topic_name,
                 rerouted: None,
+                rendered,
             })
         })
     }
@@ -1790,6 +1823,7 @@ impl TutorHost for AppTutorHost {
                 subject_name: detail.summary.subject_name,
                 topic_name: detail.summary.topic_name,
                 rerouted: None,
+                rendered: None,
             }))
         })
     }

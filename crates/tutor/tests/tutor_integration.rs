@@ -131,6 +131,7 @@ impl TutorHost for MockHost {
                 subject_name: req.subject_name.clone(),
                 topic_name: req.topic_name.clone(),
                 rerouted: None,
+                rendered: None,
             };
             guard.created_explainers.push(req);
             Ok(res)
@@ -154,6 +155,7 @@ impl TutorHost for MockHost {
                 subject_name: None,
                 topic_name: None,
                 rerouted: None,
+                rendered: None,
             })
         })
     }
@@ -174,6 +176,7 @@ impl TutorHost for MockHost {
                 subject_name: req.subject_name.clone(),
                 topic_name: req.topic_name.clone(),
                 rerouted: None,
+                rendered: None,
             };
             guard.created_quizzes.push(req);
             Ok(res)
@@ -357,6 +360,7 @@ impl TutorHost for MockHost {
                 subject_name: None,
                 topic_name: None,
                 rerouted: None,
+                rendered: None,
             };
             guard.saved_stages.push(req);
             Ok(Some(res))

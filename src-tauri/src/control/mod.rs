@@ -29,7 +29,19 @@ const SHOW_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SLIDE_STEPS: usize = 40;
 const MAX_LABEL_CHARS: usize = 40;
 const ACTIVITY_RING_CAP: usize = 256;
+const RENDER_TELEMETRY_CAP: usize = 32;
+const RENDER_TELEMETRY_MAX_AGE: Duration = Duration::from_secs(5);
+const RENDER_OUTLINE_TIMEOUT: Duration = Duration::from_millis(500);
+const RENDER_FIRST_TEXT_MAX_CHARS: usize = 400;
 const AGENT_SHOW_GRACE: Duration = Duration::from_millis(800);
+
+#[derive(Debug, Clone)]
+struct RenderTelemetryEntry {
+    at: Instant,
+    explainer_id: Option<String>,
+    version: Option<i64>,
+    fault: Option<String>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -218,6 +230,8 @@ struct HubInner {
     view: Mutex<Option<ControlView>>,
     activity: Mutex<ActivityState>,
     activity_notify: Arc<Notify>,
+    render_telemetry: Mutex<VecDeque<RenderTelemetryEntry>>,
+    render_notify: Arc<Notify>,
     turn_running: AtomicBool,
     agent_show_until: Mutex<Option<Instant>>,
     app_handle: Mutex<Option<tauri::AppHandle>>,
@@ -249,6 +263,8 @@ impl ControlHub {
                 view: Mutex::new(None),
                 activity: Mutex::new(ActivityState::new()),
                 activity_notify: Arc::new(Notify::new()),
+                render_telemetry: Mutex::new(VecDeque::with_capacity(RENDER_TELEMETRY_CAP)),
+                render_notify: Arc::new(Notify::new()),
                 turn_running: AtomicBool::new(false),
                 agent_show_until: Mutex::new(None),
                 app_handle: Mutex::new(None),
@@ -280,6 +296,8 @@ impl ControlHub {
                 view: Mutex::new(None),
                 activity: Mutex::new(ActivityState::new()),
                 activity_notify: Arc::new(Notify::new()),
+                render_telemetry: Mutex::new(VecDeque::with_capacity(RENDER_TELEMETRY_CAP)),
+                render_notify: Arc::new(Notify::new()),
                 turn_running: AtomicBool::new(false),
                 agent_show_until: Mutex::new(None),
                 app_handle: Mutex::new(None),
@@ -442,6 +460,80 @@ impl ControlHub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .next_seq
+    }
+
+    /// Drops stale anonymous render telemetry right before announcing a freshly created or updated
+    /// artifact so `await_render` only consumes telemetry from the new render.
+    pub fn begin_render_watch(&self) {
+        let mut queue = self
+            .inner
+            .render_telemetry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        queue.retain(|e| e.explainer_id.is_some());
+    }
+
+    fn take_matching_render_telemetry(
+        &self,
+        explainer_id: &str,
+        version: i64,
+    ) -> Option<RenderTelemetryEntry> {
+        let mut queue = self
+            .inner
+            .render_telemetry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        queue.retain(|e| e.at.elapsed() <= RENDER_TELEMETRY_MAX_AGE);
+        let pos = queue.iter().position(|e| {
+            e.explainer_id.as_deref().is_none_or(|id| id == explainer_id)
+                && e.version.is_none_or(|v| v == version)
+        })?;
+        queue.remove(pos)
+    }
+
+    /// Waits up to `within` for `telemetry_record_explainer` (`renderMs` or `kitFaultKind`) for
+    /// the newly announced artifact, and when a desktop window exists reads the lesson-frame
+    /// outline for `clipped` count and the first 400 chars of visible text.
+    pub async fn await_render(
+        &self,
+        explainer_id: &str,
+        version: i64,
+        within: Duration,
+    ) -> Option<tutor::RenderReceipt> {
+        let deadline = tokio::time::Instant::now() + within;
+        let entry = loop {
+            let notified = self.inner.render_notify.notified();
+            if let Some(found) = self.take_matching_render_telemetry(explainer_id, version) {
+                break found;
+            }
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                return None;
+            }
+            let _ = tokio::time::timeout(rem, notified).await;
+        };
+
+        let ok = entry.fault.is_none();
+        let (clipped, first_text) = if let Some(app) = self.app_handle() {
+            match tokio::time::timeout(
+                RENDER_OUTLINE_TIMEOUT,
+                native::eval(&app, 1, "outline", serde_json::json!({})),
+            )
+            .await
+            {
+                Ok(Ok(val)) => summarize_outline_for_receipt(&val),
+                _ => (0, String::new()),
+            }
+        } else {
+            (0, String::new())
+        };
+
+        Some(tutor::RenderReceipt {
+            ok,
+            fault: entry.fault,
+            clipped,
+            first_text,
+        })
     }
 
     pub fn turn_running(&self) -> bool {
@@ -1327,6 +1419,44 @@ impl ControlHub {
                 self.inner
                     .record_activity("submitted", explicit_agent, "submitted exam");
             }
+            "telemetry_record_explainer" => {
+                let has_render_ms = args
+                    .get("renderMs")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|ms| ms.is_finite() && ms >= 0.0);
+                let fault = args
+                    .get("kitFaultKind")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if has_render_ms || fault.is_some() {
+                    let explainer_id = args
+                        .get("explainerId")
+                        .or_else(|| args.get("explainer_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let version = args.get("version").and_then(Value::as_i64);
+                    let mut queue = self
+                        .inner
+                        .render_telemetry
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if queue.len() >= RENDER_TELEMETRY_CAP {
+                        queue.pop_front();
+                    }
+                    queue.push_back(RenderTelemetryEntry {
+                        at: Instant::now(),
+                        explainer_id,
+                        version,
+                        fault,
+                    });
+                    drop(queue);
+                    self.inner.render_notify.notify_waiters();
+                }
+            }
             _ => {}
         }
     }
@@ -1544,6 +1674,49 @@ pub fn format_state_line(state: &crate::state::AppState, level: Level) -> String
     parts.push(format!("kiosk {}", if kiosk_active { "on" } else { "off" }));
     parts.push(format!("you: {}", level.state_label()));
     parts.join(" · ")
+}
+
+fn has_clipped_state(line: &str) -> bool {
+    let Some(open) = line.rfind('(') else {
+        return false;
+    };
+    let Some(close_rel) = line[open + 1..].find(')') else {
+        return false;
+    };
+    line[open + 1..open + 1 + close_rel]
+        .split(',')
+        .any(|tok| tok.trim() == "clipped")
+}
+
+fn extract_quoted_outline_text(line: &str) -> Option<&str> {
+    let start = line.find('"')? + 1;
+    let rest = &line[start..];
+    let end = rest.rfind('"')?;
+    let text = rest[..end].trim();
+    (!text.is_empty()).then_some(text)
+}
+
+fn summarize_outline_for_receipt(val: &Value) -> (u32, String) {
+    let Some(lines) = val.get("lines").and_then(Value::as_array) else {
+        return (0, String::new());
+    };
+    let mut clipped = 0u32;
+    let mut text = String::new();
+    for line in lines.iter().filter_map(Value::as_str) {
+        if has_clipped_state(line) {
+            clipped = clipped.saturating_add(1);
+        }
+        if text.chars().count() < RENDER_FIRST_TEXT_MAX_CHARS {
+            if let Some(snippet) = extract_quoted_outline_text(line) {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(snippet);
+            }
+        }
+    }
+    let first_text: String = text.chars().take(RENDER_FIRST_TEXT_MAX_CHARS).collect();
+    (clipped, first_text)
 }
 
 fn choice_label(index: usize) -> String {
@@ -1868,5 +2041,63 @@ mod tests {
             decline_task.await.expect("decline join"),
             Err(Refusal::Declined)
         );
+    }
+
+    #[tokio::test]
+    async fn test_render_receipt() {
+        let hub = Arc::new(ControlHub::with_env_full(false));
+
+        // 1. A recorded kit fault yields ok=false with its fault kind.
+        hub.on_command(
+            "telemetry_record_explainer",
+            &json!({
+                "explainerKind": "lesson",
+                "kitFaultKind": "type_error",
+            }),
+        )
+        .expect("record fault telemetry");
+        let fault_receipt = hub
+            .await_render("exp-1", 1, Duration::from_millis(100))
+            .await
+            .expect("fault receipt must resolve");
+        assert!(!fault_receipt.ok);
+        assert_eq!(fault_receipt.fault.as_deref(), Some("type_error"));
+        assert_eq!(fault_receipt.clipped, 0);
+
+        // 2. A clean render telemetry arriving concurrently resolves ok=true.
+        let hub_bg = Arc::clone(&hub);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = hub_bg.on_command(
+                "telemetry_record_explainer",
+                &json!({
+                    "explainerKind": "lesson",
+                    "renderMs": 42,
+                }),
+            );
+        });
+        let ok_receipt = hub
+            .await_render("exp-1", 2, Duration::from_millis(200))
+            .await
+            .expect("ok receipt must resolve");
+        assert!(ok_receipt.ok);
+        assert_eq!(ok_receipt.fault, None);
+
+        // 3. Nothing recorded within the window yields None.
+        let none_receipt = hub
+            .await_render("exp-2", 1, Duration::from_millis(40))
+            .await;
+        assert_eq!(none_receipt, None);
+
+        // 4. Outline helper counts clipped lines and caps first_text at 400 chars.
+        let (clipped, first_text) = summarize_outline_for_receipt(&json!({
+            "lines": [
+                "s1 heading \"Photosynthesis\"",
+                "s2 button \"Submit\" (clipped)",
+                "s3 text \"Chloroplasts absorb light\" (disabled, clipped)"
+            ]
+        }));
+        assert_eq!(clipped, 2);
+        assert_eq!(first_text, "Photosynthesis Submit Chloroplasts absorb light");
     }
 }

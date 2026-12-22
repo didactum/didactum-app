@@ -362,6 +362,9 @@ async fn create_explainer_outcome(
             if let (Some((k, v)), Some(obj)) = (extra_field, payload.as_object_mut()) {
                 obj.insert(k.to_string(), v);
             }
+            if let (Some(rendered), Some(obj)) = (&res.rendered, payload.as_object_mut()) {
+                obj.insert("rendered".to_string(), json!(rendered));
+            }
             ToolOutcome {
                 compact_json: with_rerouted(payload, reroute.as_deref()),
                 record: ToolCallRecord {
@@ -388,7 +391,7 @@ async fn create_quiz_outcome(
     match host.create_quiz(req).await {
         Ok(res) => {
             let reroute = rerouted.or(res.rerouted);
-            let payload = json!({
+            let mut payload = json!({
                 "ok": true,
                 "kind": "quiz",
                 "explainerId": res.explainer_id,
@@ -397,6 +400,9 @@ async fn create_quiz_outcome(
                 "version": res.version,
                 "questionCount": q_count,
             });
+            if let (Some(rendered), Some(obj)) = (&res.rendered, payload.as_object_mut()) {
+                obj.insert("rendered".to_string(), json!(rendered));
+            }
             let detail = format!("{q_count} questions");
             ToolOutcome {
                 compact_json: with_rerouted(payload, reroute.as_deref()),
@@ -1154,7 +1160,7 @@ async fn apply_patch(
     match host.patch_explainer(req).await {
         Ok(res) => {
             let reroute = rerouted.or(res.rerouted);
-            let payload = json!({
+            let mut payload = json!({
                 "ok": true,
                 "kind": kind.as_str(),
                 "explainerId": res.explainer_id,
@@ -1163,6 +1169,9 @@ async fn apply_patch(
                 "version": res.version,
                 "sanitizerWarnings": warnings,
             });
+            if let (Some(rendered), Some(obj)) = (&res.rendered, payload.as_object_mut()) {
+                obj.insert("rendered".to_string(), json!(rendered));
+            }
             ToolOutcome {
                 compact_json: with_rerouted(payload, reroute.as_deref()),
                 record: ToolCallRecord {
@@ -1533,6 +1542,7 @@ mod tests {
                     subject_name: None,
                     topic_name: None,
                     rerouted: None,
+                    rendered: None,
                 })
             })
         }
@@ -1557,6 +1567,7 @@ mod tests {
                     subject_name: None,
                     topic_name: None,
                     rerouted: None,
+                    rendered: None,
                 })
             })
         }
@@ -1579,6 +1590,7 @@ mod tests {
                     subject_name: None,
                     topic_name: None,
                     rerouted: None,
+                    rendered: None,
                 })
             })
         }

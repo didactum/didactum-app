@@ -298,6 +298,16 @@ pub struct ShowResult {
     pub outcome: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderReceipt {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault: Option<String>,
+    pub clipped: u32,
+    pub first_text: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExplainerWriteResult {
@@ -309,6 +319,8 @@ pub struct ExplainerWriteResult {
     pub topic_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerouted: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered: Option<RenderReceipt>,
 }
 
 /// Server-side verdict on whether a `make` write should proceed as asked, save as a new artifact
