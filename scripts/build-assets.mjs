@@ -10,7 +10,7 @@ import { gzipSync } from 'node:zlib';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const ASSETS = join(ROOT, 'assets');
-const OUTPUTS = ['runtime.js', 'kit.js', 'kit.css', 'solve.js', 'labs.js'];
+const OUTPUTS = ['runtime.js', 'kit.js', 'kit.css', 'solve.js', 'labs.js', 'ask.js'];
 
 function parseBrandToml(raw) {
   const out = {};

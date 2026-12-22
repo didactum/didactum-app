@@ -13,6 +13,7 @@ for (const [entry, name] of [
   ['kit.ts', 'kit.js'],
   ['solve.ts', 'solve.js'],
   ['labs.ts', 'labs.js'],
+  ['ask.ts', 'ask.js'],
   ['stage.ts', 'stage.js'],
   ['kit.css', 'kit.css'],
   ['stage.css', 'stage.css'],

@@ -237,6 +237,8 @@ describe('App handover', () => {
     Element.prototype.scrollIntoView = () => {};
     root = document.createElement('div');
     document.body.append(root);
+    // A lesson left open by the test before would come back on its own.
+    globalThis.localStorage?.clear();
     subscribers.length = 0;
     subjectsDb = [];
     explainersDb = new Map([

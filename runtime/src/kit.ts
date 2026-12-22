@@ -1269,13 +1269,19 @@ function animate(
 // Tags owned by sibling bundles. A page that never uses them never downloads them.
 const kitSrc = (document.currentScript as HTMLScriptElement | null)?.src ?? '';
 
-onReady(() => {
-  if (!/\/kit\.[\w.-]+\.js(\?|$)/.test(kitSrc)) return;
-  for (const name of new Set(Object.keys(LAZY_ELEMENTS).filter((tag) => qs(document, tag)).map((tag) => LAZY_ELEMENTS[tag]))) {
-    if (!qs(document, `script[data-didactum-lazy="${name}"]`)) {
-      document.head.append(h('script', { src: kitSrc.replace(/\/kit\./, `/${name}.`), 'data-didactum-lazy': name }));
-    }
+const loadLazy = (name: string): void => {
+  if (/\/kit\.[\w.-]+\.js(\?|$)/.test(kitSrc) && !qs(document, `script[data-didactum-lazy="${name}"]`)) {
+    document.head.append(h('script', { src: kitSrc.replace(/\/kit\./, `/${name}.`), 'data-didactum-lazy': name }));
   }
+};
+
+onReady(() => {
+  for (const tag in LAZY_ELEMENTS) if (qs(document, tag)) loadLazy(LAZY_ELEMENTS[tag]);
+});
+
+// Highlight to ask: only the app can answer, and only a selection needs it.
+on(document, 'selectionchange', () => {
+  if (sdk()?.askTutor && !getSelection()?.isCollapsed) loadLazy('ask');
 });
 
 /* ---- registration ---- */
@@ -1307,74 +1313,3 @@ on(document, 'keydown', (e) => {
 
 // `math` is a common class name: leave an element that wraps its own markup alone.
 onReady(() => qsa(document, '.math,[data-math]').forEach((node) => !node.childElementCount && renderMath(node)));
-
-/* ---- highlight to ask ---- */
-
-const ASK_MIN = 4;
-const ASK_MAX = 280;
-const ASK_DEBOUNCE_MS = 180;
-const NOT_PROSE = 'input,textarea,select,button,[contenteditable],svg,canvas,.dk-option,.dk-card';
-
-/** The heading a passage sits under: the last one before it in document order. */
-function headingBefore(node: Node): string {
-  let found = '';
-  for (const heading of qsa(document, 'h1,h2,h3,h4,h5,h6')) {
-    if (!(heading.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING) && heading !== node) continue;
-    found = (heading.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
-  }
-  return found;
-}
-
-function installHighlightAsk(): void {
-  let pill: HTMLButtonElement | null = null;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let quote = '';
-  let heading = '';
-
-  const hide = () => {
-    if (timer) clearTimeout(timer);
-    timer = null;
-    pill?.remove();
-    pill = null;
-  };
-
-  const consider = () => {
-    timer = null;
-    const selection = getSelection();
-    if (!selection || selection.isCollapsed || !selection.rangeCount || !sdk()?.askTutor) return hide();
-    const text = selection.toString().replace(/\s+/g, ' ').trim();
-    const range = selection.getRangeAt(0);
-    const host = range.commonAncestorContainer;
-    const element = host.nodeType === Node.ELEMENT_NODE ? (host as Element) : host.parentElement;
-    if (text.length < ASK_MIN || text.length > ASK_MAX || !element || element.closest(NOT_PROSE)) return hide();
-    const rect = range.getBoundingClientRect();
-    if (!rect.width && !rect.height) return hide();
-    quote = text;
-    heading = headingBefore(range.startContainer);
-    if (!pill) {
-      pill = button(kitText('ask'), 'dk-ask-pill', () => {
-        const context: Record<string, unknown> = { quote };
-        if (heading) context.heading = heading;
-        ask(heading ? `About “${quote}” (under “${heading}”)` : `About “${quote}”`, context);
-        hide();
-        getSelection()?.removeAllRanges();
-      });
-      // Pressing the pill must not collapse the selection it quotes.
-      pill.addEventListener('mousedown', (e) => e.preventDefault());
-      document.body.append(pill);
-    }
-    const width = pill.offsetWidth || 48;
-    pill.style.left = `${clamp(rect.left + rect.width / 2 - width / 2 + scrollX, 4, document.documentElement.scrollWidth - width - 4)}px`;
-    pill.style.top = `${Math.max(4, rect.top + scrollY - 34)}px`;
-  };
-
-  on(document, 'selectionchange', () => {
-    if (timer) clearTimeout(timer);
-    if (getSelection()?.isCollapsed) return hide();
-    timer = setTimeout(consider, ASK_DEBOUNCE_MS);
-  });
-  on(window, 'scroll', hide, { capture: true, passive: true });
-  on(document, 'keydown', (e) => (e as KeyboardEvent).key === 'Escape' && hide());
-}
-
-installHighlightAsk();
