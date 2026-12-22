@@ -875,7 +875,9 @@ static void selftest_http_stop(SelftestHttpServer *srv) {
 
 static void pump_runloop_ms(double ms) {
     NSDate *until = [NSDate dateWithTimeIntervalSinceNow:ms / 1000.0];
-    [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:until];
+    while ([until timeIntervalSinceNow] > 0) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:until];
+    }
 }
 
 typedef struct {
@@ -1009,6 +1011,7 @@ int32_t didactum_control_selftest(const char *filter) {
                       styleMask:NSWindowStyleMaskBorderless
                         backing:NSBackingStoreBuffered
                           defer:NO];
+        [win setReleasedWhenClosed:NO];
         [win setContentView:wk];
         [win orderBack:nil];
 
@@ -1070,7 +1073,8 @@ int32_t didactum_control_selftest(const char *filter) {
                 double bx = ix + [btnLoc[@"x"] doubleValue] + [btnLoc[@"w"] doubleValue] * 0.5;
                 double by = iy + [btnLoc[@"y"] doubleValue] + [btnLoc[@"h"] doubleValue] * 0.5;
                 clicked = (didactum_control_mouse((__bridge void *)wk, bx, by, 0) == 0);
-                pump_runloop_ms(120);
+                pump_runloop_ms(150);
+                (void)selftest_eval_sync(wk, 1, "settle", "{\"quiet_ms\":50,\"cap_ms\":500}", &err);
             }
 
             NSData *afterPng = selftest_snap_sync(wk, 0, 0, 0, 0, 1568, &err);
@@ -1189,6 +1193,8 @@ int32_t didactum_control_selftest(const char *filter) {
             }
         }
 
+        [win orderOut:nil];
+        [win setContentView:nil];
         [win close];
         selftest_http_stop(&srv);
 

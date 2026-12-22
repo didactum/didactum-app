@@ -112,16 +112,13 @@ mod macos {
                     return;
                 }
             };
-            let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
-            if let Err(e) = win.with_webview(move |pw| {
+            let _ = win.with_webview(move |pw| {
                 let wk = pw.inner();
+                let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
                 unsafe {
                     didactum_control_snapshot(wk, x, y, w, h, max_edge, ctx, snapshot_done);
                 }
-            }) {
-                let tx = unsafe { Box::from_raw(ctx as *mut oneshot::Sender<Result<Vec<u8>, String>>) };
-                let _ = tx.send(Err(format!("with_webview failed: {e}")));
-            }
+            });
         });
         if let Err(e) = dispatch_res {
             return Err(format!("run_on_main_thread failed: {e}"));
@@ -149,9 +146,9 @@ mod macos {
                     return;
                 }
             };
-            let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
-            if let Err(e) = win.with_webview(move |pw| {
+            let _ = win.with_webview(move |pw| {
                 let wk = pw.inner();
+                let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
                 unsafe {
                     didactum_control_eval(
                         wk,
@@ -162,10 +159,7 @@ mod macos {
                         eval_done,
                     );
                 }
-            }) {
-                let tx = unsafe { Box::from_raw(ctx as *mut oneshot::Sender<Result<Value, String>>) };
-                let _ = tx.send(Err(format!("with_webview failed: {e}")));
-            }
+            });
         });
         if let Err(e) = dispatch_res {
             return Err(format!("run_on_main_thread failed: {e}"));
@@ -177,20 +171,23 @@ mod macos {
         let (tx, rx) = oneshot::channel::<Result<(), String>>();
         let handle = app.clone();
         app.run_on_main_thread(move || {
-            let res = main_webview_window(&handle).and_then(|win| {
-                let mut rc = -1;
-                win.with_webview(|pw| {
-                    let wk = pw.inner();
-                    rc = unsafe { didactum_control_mouse(wk, x, y, kind) };
-                })
-                .map_err(|e| format!("with_webview failed: {e}"))?;
-                if rc == 0 {
+            let win = match main_webview_window(&handle) {
+                Ok(w) => w,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
+            let _ = win.with_webview(move |pw| {
+                let wk = pw.inner();
+                let rc = unsafe { didactum_control_mouse(wk, x, y, kind) };
+                let res = if rc == 0 {
                     Ok(())
                 } else {
                     Err(format!("mouse dispatch failed (rc={rc})"))
-                }
+                };
+                let _ = tx.send(res);
             });
-            let _ = tx.send(res);
         })
         .map_err(|e| format!("run_on_main_thread failed: {e}"))?;
         rx.await.map_err(|_| "mouse channel closed".to_string())?
@@ -201,20 +198,23 @@ mod macos {
         let (tx, rx) = oneshot::channel::<Result<(), String>>();
         let handle = app.clone();
         app.run_on_main_thread(move || {
-            let res = main_webview_window(&handle).and_then(|win| {
-                let mut rc = -1;
-                win.with_webview(|pw| {
-                    let wk = pw.inner();
-                    rc = unsafe { didactum_control_key(wk, key_c.as_ptr(), modifiers) };
-                })
-                .map_err(|e| format!("with_webview failed: {e}"))?;
-                if rc == 0 {
+            let win = match main_webview_window(&handle) {
+                Ok(w) => w,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
+            let _ = win.with_webview(move |pw| {
+                let wk = pw.inner();
+                let rc = unsafe { didactum_control_key(wk, key_c.as_ptr(), modifiers) };
+                let res = if rc == 0 {
                     Ok(())
                 } else {
                     Err(format!("key dispatch failed (rc={rc})"))
-                }
+                };
+                let _ = tx.send(res);
             });
-            let _ = tx.send(res);
         })
         .map_err(|e| format!("run_on_main_thread failed: {e}"))?;
         rx.await.map_err(|_| "key channel closed".to_string())?
@@ -225,20 +225,23 @@ mod macos {
         let (tx, rx) = oneshot::channel::<Result<(), String>>();
         let handle = app.clone();
         app.run_on_main_thread(move || {
-            let res = main_webview_window(&handle).and_then(|win| {
-                let mut rc = -1;
-                win.with_webview(|pw| {
-                    let wk = pw.inner();
-                    rc = unsafe { didactum_control_text(wk, text_c.as_ptr()) };
-                })
-                .map_err(|e| format!("with_webview failed: {e}"))?;
-                if rc == 0 {
+            let win = match main_webview_window(&handle) {
+                Ok(w) => w,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
+            let _ = win.with_webview(move |pw| {
+                let wk = pw.inner();
+                let rc = unsafe { didactum_control_text(wk, text_c.as_ptr()) };
+                let res = if rc == 0 {
                     Ok(())
                 } else {
                     Err(format!("text dispatch failed (rc={rc})"))
-                }
+                };
+                let _ = tx.send(res);
             });
-            let _ = tx.send(res);
         })
         .map_err(|e| format!("run_on_main_thread failed: {e}"))?;
         rx.await.map_err(|_| "text channel closed".to_string())?
