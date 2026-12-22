@@ -808,6 +808,11 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             install_macos_dock(app.handle());
 
+            #[cfg(target_os = "macos")]
+            if let Err(err) = control::native::install(app.handle()) {
+                tracing::warn!(%err, "could not install native control probe");
+            }
+
             let app_handle = app.handle().clone();
             let shut_down = Arc::clone(&shut_down_for_setup);
             tauri::async_runtime::spawn(async move {

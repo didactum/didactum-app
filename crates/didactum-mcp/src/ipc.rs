@@ -25,7 +25,7 @@ pub const ENV_DATA_DIR: &str = "DIDACTUM_DATA_DIR";
 pub const CONTROL_SOCK_FILENAME: &str = protocol::control::CONTROL_SOCK_NAME;
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Returns the canonical Didactum data directory (`~/Library/Application Support/didactum` on
 /// macOS, honoring `DIDACTUM_DATA_DIR` override) via `protocol::control::default_data_dir`.
@@ -150,6 +150,10 @@ impl ControlSockClient {
         self
     }
 
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     pub fn with_reach(mut self, reach: Option<String>) -> Self {
         self.reach = reach;
         self
@@ -163,8 +167,18 @@ impl ControlSockClient {
         self.socket_path.exists()
     }
 
-    /// Sends one NDJSON RPC request to `control.sock` and awaits the matching reply.
+    /// Sends one NDJSON RPC request to `control.sock` with the client's default timeout.
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, IpcError> {
+        self.call_with_timeout(method, params, self.timeout).await
+    }
+
+    /// Sends one NDJSON RPC request to `control.sock` and awaits the matching reply within `rpc_timeout`.
+    pub async fn call_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        rpc_timeout: Duration,
+    ) -> Result<Value, IpcError> {
         if !self.socket_path.exists() {
             return Err(IpcError::SocketMissing(self.socket_path.clone()));
         }
@@ -218,9 +232,9 @@ impl ControlSockClient {
             }
         };
 
-        timeout(self.timeout, fut)
+        timeout(rpc_timeout, fut)
             .await
-            .map_err(|_| IpcError::Timeout(self.timeout))?
+            .map_err(|_| IpcError::Timeout(rpc_timeout))?
     }
 }
 
