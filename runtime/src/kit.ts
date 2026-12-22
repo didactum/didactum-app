@@ -109,7 +109,10 @@ const store = () => sdk()?.store;
 const storeSlot = (el: Element, base: string, len: number): [string, number] => {
   const pos = qsa(document, el.localName).indexOf(el);
   const key = pos > 0 ? `${base}-${pos + 1}` : base;
-  const saved = store()?.get(key);
+  let saved: unknown;
+  try {
+    saved = store()?.get(key);
+  } catch {}
   return [key, Number.isInteger(saved) ? clamp(saved as number, 0, len - 1) : 0];
 };
 const bindKey = (host: HTMLElement, defer: (fn: Cleanup) => void, fn: (e: KeyboardEvent) => void, deck = false) =>
@@ -234,9 +237,15 @@ function buildQuiz(host: HTMLElement, defer: (fn: Cleanup) => void): void {
   if (!items.length) items = inlineQuestions(host);
   if (!items.length) throw new Error('no questions found');
   const questions = items.map(toQuestion);
+  const [slot] = storeSlot(host, 'quiz', 1);
+  const sig = JSON.stringify(questions.map((q) => [q.q, q.options, q.answer]));
+  let hash = 0;
+  for (let i = 0; i < sig.length; i++) hash = (Math.imul(hash, 31) + sig.charCodeAt(i)) | 0;
+  const key = `${slot}-${(hash >>> 0).toString(36)}`;
   let choiceSets: HTMLButtonElement[][] = [];
   let finished = false;
-  const render = () => {
+  let picks: number[][] = questions.map(() => []);
+  const render = (fresh: boolean) => {
     const missed: Question[] = [];
     const concepts = () => [...new Set(missed.map((m) => m.concept).filter(Boolean))];
     finished = false;
@@ -244,13 +253,13 @@ function buildQuiz(host: HTMLElement, defer: (fn: Cleanup) => void): void {
     let answered = 0;
     const summary = h('div', { class: 'dk-summary', 'aria-live': 'polite' });
 
-    const finish = () => {
+    const finish = (live: boolean) => {
       finished = true;
       const totalCount = questions.length;
       const correctCount = totalCount - missed.length;
       const score = correctCount / totalCount;
       const missedConcepts = concepts();
-      const actions = [button(kitText('tryAgain'), missed.length ? 'dk-button dk-quiet' : 'dk-button', render)];
+      const actions = [button(kitText('tryAgain'), missed.length ? 'dk-button dk-quiet' : 'dk-button', () => render(true))];
       if (missed.length) {
         actions.push(
           button(kitText('reviewMissed'), 'dk-button dk-ask', () =>
@@ -262,36 +271,53 @@ function buildQuiz(host: HTMLElement, defer: (fn: Cleanup) => void): void {
         h('p', {}, kitText('scored', { correct: correctCount, total: totalCount, percent: Math.round(score * 100) })),
         h('div', { class: 'dk-row' }, ...actions),
       );
-      report({
-        kind: 'quiz_submit',
-        score,
-        correctCount,
-        totalCount,
-        missedConcepts,
-      });
+      if (live) {
+        report({
+          kind: 'quiz_submit',
+          score,
+          correctCount,
+          totalCount,
+          missedConcepts,
+        });
+      }
+    };
+
+    const feedbacks: HTMLElement[] = [];
+    const choose = (index: number, choice: number, live: boolean) => {
+      const question = questions[index];
+      const choices = choiceSets[index];
+      const node = choices[choice];
+      const feedback = feedbacks[index];
+      if (!node || node.disabled) return;
+      if (live) {
+        picks[index].push(choice);
+        try {
+          store()?.set(key, picks);
+        } catch {}
+      }
+      const right = choice === question.answer;
+      node.classList.add(right ? 'is-correct' : 'is-wrong');
+      feedback.replaceChildren();
+      if (!right) {
+        // A wrong tap closes only that option; the learner reasons through the rest.
+        node.disabled = true;
+        feedback.append(h('strong', {}, kitText('notQuite')));
+        if (!missed.includes(question)) {
+          missed.push(question);
+          sdk()?.reportStageContext?.({ missedConcepts: concepts() });
+        }
+        return;
+      }
+      for (const other of choices) other.disabled = true;
+      feedback.append(h('strong', {}, kitText('correct')), ' ', rich('span', '', question.explanation));
+      if (++answered === questions.length) finish(live);
     };
 
     const blocks = questions.map((question, index) => {
       const feedback = h('div', { class: 'dk-feedback', 'aria-live': 'polite' });
+      feedbacks.push(feedback);
       const choices = question.options.map((option, choice) => {
-        const node = button('', 'dk-option', () => {
-          const right = choice === question.answer;
-          node.classList.add(right ? 'is-correct' : 'is-wrong');
-          feedback.replaceChildren();
-          if (!right) {
-            // A wrong tap closes only that option; the learner reasons through the rest.
-            node.disabled = true;
-            feedback.append(h('strong', {}, kitText('notQuite')));
-            if (!missed.includes(question)) {
-              missed.push(question);
-              sdk()?.reportStageContext?.({ missedConcepts: concepts() });
-            }
-            return;
-          }
-          for (const other of choices) other.disabled = true;
-          feedback.append(h('strong', {}, kitText('correct')), ' ', rich('span', '', question.explanation));
-          if (++answered === questions.length) finish();
-        });
+        const node = button('', 'dk-option', () => choose(index, choice, true));
         appendRichText(node, option);
         return node;
       });
@@ -305,6 +331,31 @@ function buildQuiz(host: HTMLElement, defer: (fn: Cleanup) => void): void {
     });
     host.replaceChildren(...blocks, summary);
     choiceSets = blocks.map((block) => qsa<HTMLButtonElement>(block, '.dk-option'));
+    if (fresh) {
+      picks = questions.map(() => []);
+      try {
+        store()?.delete(key);
+      } catch {}
+    } else {
+      let saved: unknown;
+      try {
+        saved = store()?.get(key);
+      } catch {}
+      if (
+        isArr(saved) &&
+        saved.length === questions.length &&
+        saved.every(
+          (row, i) =>
+            isArr(row) &&
+            row.every((c) => Number.isInteger(c) && (c as number) >= 0 && (c as number) < questions[i].options.length),
+        )
+      ) {
+        picks = saved.map((row) => [...row]);
+        picks.forEach((row, i) => row.forEach((c) => choose(i, c, false)));
+      } else {
+        picks = questions.map(() => []);
+      }
+    }
   };
   // 1-4 answer the open question; Enter or R retries a finished round.
   const onKey = (event: KeyboardEvent) => {
@@ -318,11 +369,11 @@ function buildQuiz(host: HTMLElement, defer: (fn: Cleanup) => void): void {
       }
     } else if (finished && ((event.key === 'Enter' && !(event.target instanceof HTMLButtonElement)) || event.key.toLowerCase() === 'r')) {
       event.preventDefault();
-      render();
+      render(true);
     }
   };
   bindKey(host, defer, onKey);
-  render();
+  render(false);
 };
 
 /* ---- flashcards ---- */

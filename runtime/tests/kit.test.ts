@@ -6,6 +6,7 @@ import { gzipSync } from 'node:zlib';
 import { JSDOM, ResourceLoader, VirtualConsole } from 'jsdom';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { compileExpression } from '../src/expression.js';
+import { validateStoreKey } from '../src/utils.js';
 
 describe('study kit', () => {
   let reports: any[];
@@ -35,7 +36,20 @@ describe('study kit', () => {
         return Promise.resolve({ ok: true, id: 'ask1' });
       },
       reportDeckState: (s: unknown) => deckStates.push(s),
-      store: { get: (k: string) => stored[k], set: (k: string, v: unknown) => (stored[k] = v) },
+      store: {
+        get: (k: string) => {
+          validateStoreKey(k);
+          return stored[k];
+        },
+        set: (k: string, v: unknown) => {
+          validateStoreKey(k);
+          stored[k] = v;
+        },
+        delete: (k: string) => {
+          validateStoreKey(k);
+          delete stored[k];
+        },
+      },
     };
   });
 
@@ -88,6 +102,62 @@ describe('study kit', () => {
     press(quiz, '2');
     press(quiz, '4');
     expect(quiz.querySelector('.dk-summary .dk-ask')).toBeNull();
+  });
+
+  it('a half-answered quiz comes back as it was and a finished one is not reported twice', () => {
+    const html = `<didactum-quiz><script type="application/json">[
+      {"q":"1+1?","options":["2","3"],"answer":0,"concept":"adding"},
+      {"q":"2+2?","options":["5","4"],"answer":1,"concept":"doubling"}
+    ]</script></didactum-quiz>`;
+    const first = mount(html);
+    press(first, '3');
+    press(first, '2');
+
+    const resumed = mount(html);
+    const q1Buttons = [...resumed.querySelectorAll('.dk-question')[0].querySelectorAll('button')];
+    const q2Buttons = [...resumed.querySelectorAll('.dk-question')[1].querySelectorAll('button')];
+    expect(q1Buttons.map((b) => [b.className, b.disabled])).toEqual([
+      ['dk-option is-correct', true],
+      ['dk-option is-wrong', true],
+    ]);
+    expect(q2Buttons.map((b) => [b.className, b.disabled])).toEqual([
+      ['dk-option', false],
+      ['dk-option', false],
+    ]);
+    expect(reports).toEqual([]);
+
+    press(resumed, '4');
+    expect(reports).toEqual([
+      { kind: 'quiz_submit', score: 0.5, correctCount: 1, totalCount: 2, missedConcepts: ['adding'] },
+    ]);
+
+    const finished = mount(html);
+    expect(finished.querySelector('.dk-summary p')?.textContent).toContain('50%');
+    expect(reports).toHaveLength(1);
+
+    // A quiz with changed questions uses a new key and starts fresh.
+    const changed = mount(`<didactum-quiz><script type="application/json">[
+      {"q":"3+3?","options":["6","7"],"answer":0},
+      {"q":"4+4?","options":["8","9"],"answer":0}
+    ]</script></didactum-quiz>`);
+    expect(changed.querySelectorAll('button:disabled')).toHaveLength(0);
+
+    // Store errors never break the quiz.
+    (window as any).Didactum.store = {
+      get: () => {
+        throw new Error('locked');
+      },
+      set: () => {
+        throw new Error('full');
+      },
+      delete: () => {
+        throw new Error('locked');
+      },
+    };
+    const unsaved = mount(html);
+    press(unsaved, '2');
+    press(unsaved, '4');
+    expect(unsaved.querySelector('.dk-summary p')?.textContent).toContain('100%');
   });
 
   it('reveals a flashcard hint on H without flipping and rates by key after flip', () => {
