@@ -39,7 +39,6 @@ use tracing_subscriber::EnvFilter;
 
 use crate::state::{AppEvent, AppState, AppStateConfig, AppStateGate};
 
-type McpSlot = Arc<tokio::sync::Mutex<Option<mcp_control::McpControlServer>>>;
 type ControlSockSlot = Arc<tokio::sync::Mutex<Option<mcp_control::ControlSockServer>>>;
 
 /// Returns the enclosing `.app` bundle directory for `exe_path`, or `None` for non-bundle
@@ -432,12 +431,11 @@ fn build_hot_http_response(resp: hot_update::HotProtocolResponse) -> http::Respo
         })
 }
 
-/// Initializes `AppState`, oMLX warm/heal tasks, kiosk hooks, and optional MCP control
+/// Initializes `AppState`, oMLX warm/heal tasks, kiosk hooks, and local control.sock
 /// off Tauri's main-thread `setup` callback so the desktop window mounts immediately.
 async fn finish_desktop_setup(
     app_handle: tauri::AppHandle,
     gate: AppStateGate,
-    mcp_slot: McpSlot,
     control_sock_slot: ControlSockSlot,
     shut_down: Arc<AtomicBool>,
 ) {
@@ -618,8 +616,8 @@ async fn finish_desktop_setup(
     }
 
     // Zero-config local Unix-domain socket (`<data_dir>/control.sock`, `0700` dir, `0600` sock)
-    // active by default on desktop launch in `tutor:live` scope, peer-authenticated via
-    // macOS `LOCAL_PEERTOKEN` + `SecCodeCopyGuestWithAttributes` + `SecCodeCheckValidity`.
+    // active by default on desktop launch, peer-authenticated via macOS `LOCAL_PEERTOKEN` +
+    // `SecCodeCopyGuestWithAttributes` + `SecCodeCheckValidity`.
     let sock_cfg = mcp_control::ControlSockConfig::default_tutor_live(&state.data_dir);
     match mcp_control::ControlSockServer::spawn(
         Arc::clone(&state),
@@ -639,31 +637,7 @@ async fn finish_desktop_setup(
             tracing::warn!(%error, "could not start default control.sock listener");
         }
     }
-
-    // Optional loopback MCP control server — strictly opt-in via DIDACTUM_MCP=1 or
-    // DIDACTUM_CONTROL_PORT. Kept for backwards compatibility with scripts and tests.
-    if let Some(mcp_cfg) =
-        mcp_control::McpControlConfig::from_env(mcp_control::ControlMode::Desktop)
-    {
-        match mcp_control::McpControlServer::spawn(
-            Arc::clone(&state),
-            mcp_cfg,
-            Some(app_handle),
-        )
-        .await
-        {
-            Ok(server) => {
-                if shut_down.load(Ordering::SeqCst) {
-                    server.shutdown().await;
-                } else {
-                    *mcp_slot.lock().await = Some(server);
-                }
-            }
-            Err(error) => {
-                tracing::error!(%error, "failed to start MCP control server");
-            }
-        }
-    }
+    let _ = std::fs::remove_file(state.data_dir.join("mcp-control.json"));
 }
 
 fn shutdown_desktop_runtime(app_handle: &tauri::AppHandle) {
@@ -671,11 +645,6 @@ fn shutdown_desktop_runtime(app_handle: &tauri::AppHandle) {
         if let Some(sock_slot) = app_handle.try_state::<ControlSockSlot>() {
             if let Some(sock_server) = sock_slot.lock().await.take() {
                 sock_server.shutdown().await;
-            }
-        }
-        if let Some(mcp_slot) = app_handle.try_state::<McpSlot>() {
-            if let Some(server) = mcp_slot.lock().await.take() {
-                server.shutdown().await;
             }
         }
         if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
@@ -731,10 +700,8 @@ pub fn run() {
         })
         .setup(move |app| {
             let gate = AppStateGate::new();
-            let mcp_slot: McpSlot = Arc::new(tokio::sync::Mutex::new(None));
             let control_sock_slot: ControlSockSlot = Arc::new(tokio::sync::Mutex::new(None));
             app.manage(gate.clone());
-            app.manage(Arc::clone(&mcp_slot));
             app.manage(Arc::clone(&control_sock_slot));
 
             // Install the native menu bar immediately; relabeled once the learner profile loads.
@@ -771,7 +738,7 @@ pub fn run() {
             let app_handle = app.handle().clone();
             let shut_down = Arc::clone(&shut_down_for_setup);
             tauri::async_runtime::spawn(async move {
-                finish_desktop_setup(app_handle, gate, mcp_slot, control_sock_slot, shut_down)
+                finish_desktop_setup(app_handle, gate, control_sock_slot, shut_down)
                     .await;
             });
 

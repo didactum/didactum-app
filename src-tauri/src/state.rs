@@ -521,11 +521,6 @@ pub fn resolve_data_dir() -> PathBuf {
         .unwrap_or_else(|| dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("didactum"))
 }
 
-/// Where the running app publishes its MCP control file.
-pub fn default_control_file_path() -> PathBuf {
-    resolve_data_dir().join(crate::mcp_control::CONTROL_FILENAME)
-}
-
 impl AppStateConfig {
     pub fn from_env() -> Self {
         let data_dir = resolve_data_dir();
