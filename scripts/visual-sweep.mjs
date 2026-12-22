@@ -151,7 +151,49 @@ const SAMPLE_CIRCLE_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="180" h
 function createMockServer() {
   let theme = 'light';
   let skin = 'modern';
+  let originUrl = 'http://127.0.0.1';
+  let arcHandoverMode = false;
+  let arcMessages = [];
   const sseClients = new Set();
+
+  const arcExplainers = {
+    'exp-arc-quiz': {
+      id: 'exp-arc-quiz',
+      slug: 'quadratic-roots-check',
+      title: 'Quadratic Roots Check',
+      kind: 'quiz',
+      summary: 'Check roots and the discriminant.',
+      masteryScore: 0.5,
+      dueCards: 0,
+      currentVersion: 1,
+      versions: [{ version: 1, note: 'Initial' }],
+      links: [],
+      store: {},
+      pinned: false,
+      subjectId: 'sub-math',
+      subjectName: 'Mathematics',
+      topicId: 'top-alg',
+      topicName: 'Algebra',
+    },
+    'exp-arc-cards': {
+      id: 'exp-arc-cards',
+      slug: 'quadratic-formulas',
+      title: 'Quadratic Formulas',
+      kind: 'flashcards',
+      summary: 'Focused cards on the discriminant.',
+      masteryScore: 0.5,
+      dueCards: 2,
+      currentVersion: 1,
+      versions: [{ version: 1, note: 'Initial' }],
+      links: [],
+      store: {},
+      pinned: false,
+      subjectId: 'sub-math',
+      subjectName: 'Mathematics',
+      topicId: 'top-alg',
+      topicName: 'Algebra',
+    },
+  };
 
   function sendSse(eventName, payload) {
     const chunk = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
@@ -183,7 +225,13 @@ function createMockServer() {
         if (body?.skin) skin = body.skin;
         return { theme, skin, onboardingCompleted: true, locale: 'en' };
       case 'omlx_status':
-        return { installed: true, running: true, loadedModels: ['Qwen4-35B-A3B'], activeModel: 'Qwen4-35B-A3B', offlineMode: true };
+        return {
+          installed: true,
+          running: true,
+          loadedModels: ['Qwen4-35B-A3B'],
+          activeModel: 'Qwen4-35B-A3B',
+          offlineMode: !arcHandoverMode,
+        };
       case 'engines_status':
         return {
           provider: 'agy',
@@ -206,12 +254,22 @@ function createMockServer() {
       case 'cast_sight_status':
         return { enabled: false, paused: false };
       case 'list_conversations':
+        if (arcHandoverMode) {
+          return [
+            {
+              id: 'c1',
+              title: 'Quadratic roots intuition',
+              activeExplainerId: 'exp-arc-quiz',
+              updatedAt: Date.now() - 60_000,
+            },
+          ];
+        }
         return [
           { id: 'c1', title: 'Wave interference & superposition', updatedAt: Date.now() - 60_000 },
           { id: 'c2', title: 'Quadratic roots intuition', updatedAt: Date.now() - 3600_000 },
         ];
       case 'list_messages':
-        return [];
+        return arcHandoverMode ? [...arcMessages] : [];
       case 'list_subjects_tree':
         return [
           {
@@ -240,6 +298,9 @@ function createMockServer() {
           { id: 'sub-phys', slug: 'physics', name: 'Physics', color: '#22c55e' },
         ];
       case 'list_explainers':
+        if (arcHandoverMode) {
+          return [arcExplainers['exp-arc-quiz'], arcExplainers['exp-arc-cards']];
+        }
         return [
           {
             id: 'exp-waves',
@@ -271,7 +332,11 @@ function createMockServer() {
         return { syllabi: [], pendingUndoBatchId: null };
       case 'syllabus_get_active':
         return null;
-      case 'get_explainer':
+      case 'get_explainer': {
+        const key = body?.idOrSlug;
+        if (arcHandoverMode && key && arcExplainers[key]) {
+          return arcExplainers[key];
+        }
         return {
           id: 'exp-waves',
           slug: 'standing-waves',
@@ -290,13 +355,105 @@ function createMockServer() {
           topicId: 'top-waves',
           topicName: 'Standing Waves',
         };
-      case 'open_explainer_showing':
+      }
+      case 'open_explainer_showing': {
+        const exp = handleCmd('get_explainer', body);
+        const url =
+          exp.id === 'exp-arc-quiz'
+            ? `${originUrl}/__fixture/arc-quiz.html`
+            : exp.id === 'exp-arc-cards'
+              ? `${originUrl}/__fixture/arc-cards.html`
+              : 'about:blank';
         return {
-          url: 'about:blank',
-          token: 'tok',
+          url,
+          token: `tok-${exp.id}`,
           sources: [],
-          explainer: handleCmd('get_explainer', body),
+          explainer: exp,
         };
+      }
+      case 'explainer_action':
+        if (arcHandoverMode && body?.name === 'quiz_submit' && body?.explainerId === 'exp-arc-quiz') {
+          return {
+            ok: true,
+            result: {
+              attempt: {
+                id: 'att-arc-1',
+                explainerId: 'exp-arc-quiz',
+                score: 0.5,
+                missedConcepts: ['discriminant'],
+              },
+              masteryScore: 0.5,
+            },
+            arc: { conversationId: 'c1', continue: true },
+          };
+        }
+        return { ok: true, result: {} };
+      case 'send_chat_message':
+        if (arcHandoverMode && body?.continueArc === true) {
+          const replyText =
+            'You missed the discriminant question — here are flashcards focused on how b² − 4ac governs the roots.';
+          arcMessages = [
+            ...arcMessages,
+            {
+              id: 'm-arc-3',
+              conversationId: 'c1',
+              role: 'assistant',
+              content: replyText,
+              reasoning: null,
+              toolCalls: [
+                {
+                  id: 'tc-make-cards',
+                  name: 'make',
+                  summary: 'Created flashcards Quadratic Formulas',
+                  explainerId: 'exp-arc-cards',
+                  ok: true,
+                },
+              ],
+              attachments: [],
+              createdAt: 103,
+            },
+          ];
+          setTimeout(() => {
+            sendSse('didactum:tutor-event', {
+              type: 'tool_started',
+              conversation_id: 'c1',
+              tool_id: 'tc-make-cards',
+              name: 'make',
+              kind: 'flashcards',
+            });
+            sendSse('didactum:tutor-event', {
+              type: 'text_delta',
+              conversation_id: 'c1',
+              delta: replyText,
+            });
+            sendSse('didactum:tutor-event', {
+              type: 'tool_finished',
+              conversation_id: 'c1',
+              record: {
+                id: 'tc-make-cards',
+                name: 'make',
+                summary: 'Created flashcards Quadratic Formulas',
+                explainerId: 'exp-arc-cards',
+                ok: true,
+              },
+            });
+            sendSse('didactum:library-changed', {
+              explainerId: 'exp-arc-cards',
+              slug: 'quadratic-formulas',
+              version: 1,
+              fresh: true,
+              title: 'Quadratic Formulas',
+              kind: 'flashcards',
+            });
+            sendSse('didactum:tutor-event', {
+              type: 'done',
+              conversation_id: 'c1',
+              message_id: 'm-arc-3',
+            });
+          }, 40);
+          return { continued: true };
+        }
+        return {};
       case 'stage_pulse':
       case 'export_sheet_mp4':
         return { ok: true };
@@ -352,7 +509,10 @@ function createMockServer() {
         return;
       }
       const ext = extname(assetPath).toLowerCase();
-      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+      res.writeHead(200, {
+        'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+        'Access-Control-Allow-Origin': '*',
+      });
       res.end(readFileSync(assetPath));
       return;
     }
@@ -399,6 +559,63 @@ function createMockServer() {
       html = html.replace(/<\/head>/i, `${inject}\n</head>`);
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(html);
+      return;
+    }
+
+    if (url.pathname === '/__fixture/arc-quiz.html' || url.pathname === '/__fixture/arc-cards.html') {
+      const isQuiz = url.pathname === '/__fixture/arc-quiz.html';
+      const kitCss = readFileSync(join(ROOT, 'assets', 'kit.css'), 'utf8');
+      const runtimeJs = readFileSync(join(ROOT, 'assets', 'runtime.js'), 'utf8').replaceAll('</script', '<\\/script');
+      const kitJs = readFileSync(join(ROOT, 'assets', 'kit.js'), 'utf8').replaceAll('</script', '<\\/script');
+      const boot = JSON.stringify({
+        protocol: 2,
+        offline: false,
+        appOrigins: [originUrl],
+        explainerId: isQuiz ? 'exp-arc-quiz' : 'exp-arc-cards',
+        slug: isQuiz ? 'quadratic-roots-check' : 'quadratic-formulas',
+        version: 1,
+        theme,
+        skin,
+        state: {},
+        store: {},
+      });
+      const bodyMarkup = isQuiz
+        ? `<header class="dk-hero"><span class="dk-badge">Quiz · Intermediate</span><h1>Quadratic Roots Check</h1><p>Check your grasp of roots and the discriminant.</p></header>
+<didactum-quiz data-title="Quadratic Roots Check"><script type="application/json">${JSON.stringify([
+            {
+              concept: 'roots',
+              q: 'If (x − 2)(x + 5) = 0, what are the roots?',
+              options: ['x = 2 and x = -5', 'x = -2 and x = 5'],
+              answer: 0,
+              explanation: 'Set each linear factor to zero.',
+            },
+            {
+              concept: 'discriminant',
+              q: 'What does b² − 4ac < 0 tell you about real roots?',
+              options: ['Two distinct real roots', 'No real roots'],
+              answer: 1,
+              explanation: 'A negative discriminant leaves no real square root.',
+            },
+          ])}</script></didactum-quiz>`
+        : `<header class="dk-hero"><span class="dk-badge">2 cards</span><h1>Quadratic Formulas</h1><p>Tap a card to flip.</p></header>
+<didactum-flashcards data-title="Quadratic Formulas"><script type="application/json">${JSON.stringify([
+            { front: 'Discriminant formula', back: 'Δ = b² − 4ac', hint: 'Under the square root' },
+            { front: 'When Δ < 0', back: 'Zero real roots (two complex conjugates)', hint: 'Think about √Δ' },
+          ])}</script></didactum-flashcards>`;
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html>
+<html lang="en" dir="ltr" data-theme="${theme}" data-skin="${skin}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>${kitCss}</style>
+<script>window.__DIDACTUM__=${boot};</script>
+<script>${runtimeJs}</script>
+<script>${kitJs}</script>
+<title>${isQuiz ? 'Quadratic Roots Check' : 'Quadratic Formulas'}</title>
+</head>
+<body><main class="dk-page">${bodyMarkup}</main></body>
+</html>`);
       return;
     }
 
@@ -494,10 +711,46 @@ function createMockServer() {
       theme = nextTheme;
       skin = nextSkin;
     },
+    setArcHandover(enabled) {
+      arcHandoverMode = enabled;
+      arcMessages = enabled
+        ? [
+            {
+              id: 'm-arc-1',
+              conversationId: 'c1',
+              role: 'user',
+              content: 'Teach me quadratic roots and the discriminant.',
+              reasoning: null,
+              toolCalls: [],
+              attachments: [],
+              createdAt: 100,
+            },
+            {
+              id: 'm-arc-2',
+              conversationId: 'c1',
+              role: 'assistant',
+              content: 'We checked the parabola on the board. Try this quick check next.',
+              reasoning: null,
+              toolCalls: [
+                {
+                  id: 'tc-make-quiz',
+                  name: 'make',
+                  summary: 'Created quiz Quadratic Roots Check',
+                  explainerId: 'exp-arc-quiz',
+                  ok: true,
+                },
+              ],
+              attachments: [],
+              createdAt: 101,
+            },
+          ]
+        : [];
+    },
     async start() {
       await new Promise((r) => server.listen(0, '127.0.0.1', r));
       const addr = server.address();
-      return `http://127.0.0.1:${addr.port}`;
+      originUrl = `http://127.0.0.1:${addr.port}`;
+      return originUrl;
     },
     async stop() {
       for (const res of sseClients) res.end();
@@ -1171,6 +1424,88 @@ async function main() {
         return { itemCount: deck?.querySelectorAll('didactum-slide').length || 0, issues };
       }, v.rtl);
     });
+
+    // ---- Scenario 12: arc-handover (quiz submitted, continuation arrives while result is on screen) ----
+    {
+      mock.setArcHandover(true);
+      const { context, page } = await openApp('light', 'modern', 1280, 800);
+      await page.locator('.rail-section.chats button.rail-item', { hasText: 'Quadratic roots intuition' }).click({ timeout: 8000 });
+      await page.locator('iframe.is-ready').waitFor({ state: 'attached', timeout: 8000 });
+      const quizFrame = page.frameLocator('iframe');
+      const questions = quizFrame.locator('.dk-question');
+      await questions.nth(0).locator('.dk-option').nth(0).waitFor({ state: 'visible', timeout: 8000 });
+      await questions.nth(0).locator('.dk-option').nth(0).click({ timeout: 8000 });
+      await questions.nth(1).locator('.dk-option').nth(0).click({ timeout: 8000 });
+      await questions.nth(1).locator('.dk-option').nth(1).click({ timeout: 8000 });
+
+      await page.locator('.pane-line').waitFor({ state: 'visible', timeout: 8000 });
+      await page.locator('.stage-quiz-next').waitFor({ state: 'visible', timeout: 8000 });
+      await page.waitForTimeout(300);
+
+      await page.screenshot({ path: join(opts.outDir, '29_arc_handover_announced_1280x800.png') });
+      const announcedIssues = await page.evaluate(() => {
+        const issues = [];
+        const paneLine = document.querySelector('.pane-line');
+        const quizBar = document.querySelector('.stage-quiz-next');
+        const userMsgs = document.querySelectorAll('.msg.msg-user').length;
+        if (!paneLine || !paneLine.textContent?.includes('Quadratic Formulas')) {
+          issues.push('PaneLine announcement for Quadratic Formulas missing');
+        }
+        if (!quizBar) issues.push('Quiz result bar disappeared during continuation handover');
+        if (paneLine) {
+          const r = paneLine.getBoundingClientRect();
+          if (r.right > window.innerWidth + 2 || r.left < -2) {
+            issues.push(`PaneLine clipped horizontally (${Math.round(r.left)}..${Math.round(r.right)})`);
+          }
+        }
+        if (document.documentElement.scrollWidth > window.innerWidth + 2) {
+          issues.push(`arc-handover announced overflow: ${document.documentElement.scrollWidth} > ${window.innerWidth}`);
+        }
+        if (!document.body.innerText.includes('discriminant')) {
+          issues.push('Continuation reply missing in chat');
+        }
+        if (userMsgs > 1) issues.push(`Unexpected extra learner message (${userMsgs})`);
+        return issues;
+      });
+      const frameSummaryOk = await quizFrame.locator('.dk-summary').isVisible();
+      if (!frameSummaryOk) announcedIssues.push('Quiz summary inside iframe no longer visible');
+
+      results.push({
+        label: '29_arc_handover_announced_1280x800',
+        present: true,
+        viewport: { width: 1280, height: 800 },
+        itemCount: 2,
+        canvases: [],
+        issues: announcedIssues,
+      });
+
+      await page.locator('.pane-line button', { hasText: 'Open' }).click();
+      await page.waitForTimeout(350);
+      await page.screenshot({ path: join(opts.outDir, '30_arc_handover_opened_1280x800.png') });
+      const openedIssues = await page.evaluate(() => {
+        const issues = [];
+        if (document.querySelector('.pane-line')) issues.push('PaneLine remained visible after clicking Open');
+        const heading = document.querySelector('.stage-title h1')?.textContent?.trim() || '';
+        if (!heading.includes('Quadratic Formulas')) {
+          issues.push(`Expected Quadratic Formulas on Stage after Open, got "${heading}"`);
+        }
+        if (document.documentElement.scrollWidth > window.innerWidth + 2) {
+          issues.push(`arc-handover opened overflow: ${document.documentElement.scrollWidth} > ${window.innerWidth}`);
+        }
+        return issues;
+      });
+      results.push({
+        label: '30_arc_handover_opened_1280x800',
+        present: true,
+        viewport: { width: 1280, height: 800 },
+        itemCount: 1,
+        canvases: [],
+        issues: openedIssues,
+      });
+
+      await context.close();
+      mock.setArcHandover(false);
+    }
   } finally {
     await browser.close();
     await mock.stop();

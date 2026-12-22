@@ -272,6 +272,16 @@ export interface EventHandlers {
   reconnected?: () => void;
 }
 
+interface SharedEventBus {
+  ctor: typeof EventSource;
+  source: EventSource;
+  refs: number;
+  routes: Map<string, Set<(payload: unknown) => void>>;
+  reconnects: Set<() => void>;
+}
+
+let sharedEventBus: SharedEventBus | null = null;
+
 /** Subscribes to the backend events. Returns the unsubscribe. */
 export function subscribeEvents(handlers: EventHandlers): () => void {
   const routes: [string, ((payload: any) => void) | undefined][] = [
@@ -315,23 +325,67 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
     };
   }
 
-  const source = new EventSource('/api/events');
+  // Browser / HTTP mode shares one EventSource across subscribers so multiple
+  // hooks and views never exhaust HTTP/1.1's 6-connection-per-origin socket pool.
+  const SourceCtor = EventSource;
+  if (!sharedEventBus || sharedEventBus.ctor !== SourceCtor) {
+    sharedEventBus?.source.close();
+    const bus: SharedEventBus = {
+      ctor: SourceCtor,
+      source: new SourceCtor('/api/events'),
+      refs: 0,
+      routes: new Map(),
+      reconnects: new Set(),
+    };
+    let opened = false;
+    bus.source.onopen = () => {
+      if (opened) {
+        for (const fn of bus.reconnects) fn();
+      }
+      opened = true;
+    };
+    sharedEventBus = bus;
+  }
+
+  const bus = sharedEventBus;
+  bus.refs += 1;
+  const cleanups: (() => void)[] = [];
   for (const [name, handler] of routes) {
     if (!handler) continue;
-    source.addEventListener(name, (event) => {
-      let payload: unknown;
-      try {
-        payload = JSON.parse((event as MessageEvent<string>).data);
-      } catch {
-        return;
-      }
-      handler(payload);
-    });
+    let listeners = bus.routes.get(name);
+    if (!listeners) {
+      listeners = new Set();
+      bus.routes.set(name, listeners);
+      const bucket = listeners;
+      bus.source.addEventListener(name, (event) => {
+        let payload: unknown;
+        try {
+          payload = JSON.parse((event as MessageEvent<string>).data);
+        } catch {
+          return;
+        }
+        for (const fn of bucket) fn(payload);
+      });
+    }
+    listeners.add(handler);
+    const bucket = listeners;
+    cleanups.push(() => bucket.delete(handler));
   }
-  let opened = false;
-  source.onopen = () => {
-    if (opened) handlers.reconnected?.();
-    opened = true;
+  if (handlers.reconnected) {
+    const onReconnect = handlers.reconnected;
+    bus.reconnects.add(onReconnect);
+    cleanups.push(() => bus.reconnects.delete(onReconnect));
+  }
+
+  let unsubscribed = false;
+  return () => {
+    if (unsubscribed) return;
+    unsubscribed = true;
+    for (const cleanup of cleanups) cleanup();
+    bus.refs -= 1;
+    if (bus.refs <= 0 && sharedEventBus === bus) {
+      bus.source.close();
+      sharedEventBus = null;
+    }
   };
-  return () => source.close();
 }
