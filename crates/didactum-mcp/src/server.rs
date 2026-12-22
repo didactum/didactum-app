@@ -1,9 +1,7 @@
 //! Core unified `rmcp` MCP server (`DidactumMcpServer`) for Didactum Living Sheet v1.
 //!
 //! Implements:
-//! - Exact T5 tool surface (`express`, `find`, `look`, `read`, `record`) in `tutor` scope
-//! - Scope-gated typed `app_*` ops (physically omitted from `tools/list` without `app:control`;
-//!   `app_kiosk` and `didactum_command` omitted without `kiosk:admin`)
+//! - T5 sheet/memory tools (`express`, `find`, `look`, `read`, `record`) + typed control surface (`see`)
 //! - `UNIFIED_INSTRUCTIONS` in `initialize` + compact internal `tier2_context` tail on responses
 //! - `notifications/progress` per line during `express` when `_meta.progressToken` is supplied
 //! - Full MCP Primitives: `resources/list`, `resources/templates/list`, `resources/read`,
@@ -27,38 +25,33 @@ use stage::Senses;
 
 use crate::argstream::parse_argstream_preview;
 use crate::backend::{ExpressOutcome, InMemoryBackend, LookOutcome, SheetHostBackend};
+use crate::control_surface::SeeArgs;
 use crate::pedagogy::UNIFIED_INSTRUCTIONS;
 use crate::playbooks::find_unified;
 use crate::primitives::{
     get_prompt, list_prompts, read_form_resource, render_sheet_preview_html, resource_templates,
     static_resources, study_uri_to_view, SHEET_PREVIEW_URI,
 };
-use crate::scopes::ScopeSet;
-use crate::tools::{
-    tools_for_scopes, ExpressArgs, FindArgs, LookArgs, ReadArgs, RecordArgs,
-    APP_CONTROL_TOOL_NAMES, KIOSK_ADMIN_TOOL_NAMES,
-};
+use crate::tools::{tools, ExpressArgs, FindArgs, LookArgs, ReadArgs, RecordArgs};
 
 /// Unified Living Sheet v1 MCP server.
 #[derive(Clone)]
 pub struct DidactumMcpServer {
     backend: Arc<dyn SheetHostBackend>,
-    scopes: ScopeSet,
     subscriptions: Arc<Mutex<BTreeSet<String>>>,
     attach_tier2_tail: bool,
 }
 
 impl Default for DidactumMcpServer {
     fn default() -> Self {
-        Self::new(Arc::new(InMemoryBackend::new()), ScopeSet::tutor_only())
+        Self::new(Arc::new(InMemoryBackend::new()))
     }
 }
 
 impl DidactumMcpServer {
-    pub fn new(backend: Arc<dyn SheetHostBackend>, scopes: ScopeSet) -> Self {
+    pub fn new(backend: Arc<dyn SheetHostBackend>) -> Self {
         Self {
             backend,
-            scopes,
             subscriptions: Arc::new(Mutex::new(BTreeSet::new())),
             attach_tier2_tail: true,
         }
@@ -68,27 +61,18 @@ impl DidactumMcpServer {
         Self::default()
     }
 
-    pub fn with_scopes(mut self, scopes: ScopeSet) -> Self {
-        self.scopes = scopes;
-        self
-    }
-
     pub fn with_tier2_tail(mut self, enabled: bool) -> Self {
         self.attach_tier2_tail = enabled;
         self
-    }
-
-    pub fn scopes(&self) -> &ScopeSet {
-        &self.scopes
     }
 
     pub fn backend(&self) -> &Arc<dyn SheetHostBackend> {
         &self.backend
     }
 
-    /// Returns the exact tool list visible to this server's configured `ScopeSet`.
+    /// Returns the exact tool list visible on this server.
     pub fn visible_tools(&self) -> Vec<Tool> {
-        tools_for_scopes(&self.scopes)
+        tools()
     }
 
     /// Returns currently subscribed resource URIs.
@@ -122,29 +106,13 @@ impl DidactumMcpServer {
         arguments: Value,
         ctx: Option<&RequestContext<RoleServer>>,
     ) -> Result<CallToolResult, McpError> {
-        // Enforce scope authorization before deserialization or dispatch.
-        if APP_CONTROL_TOOL_NAMES.contains(&name) && !self.scopes.has_app_control() {
-            return Err(McpError::invalid_request(
-                format!("tool '{name}' requires 'app:control' scope (not available in tutoring mode)"),
-                None,
-            ));
-        }
-        if KIOSK_ADMIN_TOOL_NAMES.contains(&name) && !self.scopes.has_kiosk_admin() {
-            return Err(McpError::invalid_request(
-                format!("tool '{name}' requires 'kiosk:admin' scope"),
-                None,
-            ));
-        }
-
         let result = match name {
             "express" => self.handle_express(arguments, ctx).await?,
             "find" => self.handle_find(arguments).await?,
             "look" => self.handle_look(arguments).await?,
             "read" => self.handle_read(arguments).await?,
             "record" => self.handle_record(arguments).await?,
-            op if APP_CONTROL_TOOL_NAMES.contains(&op) || KIOSK_ADMIN_TOOL_NAMES.contains(&op) => {
-                self.handle_app_op(op, arguments).await?
-            }
+            "see" => self.handle_see(arguments).await?,
             other => {
                 return Err(McpError::invalid_params(
                     format!("unknown tool '{other}'"),
@@ -308,16 +276,38 @@ impl DidactumMcpServer {
         }
     }
 
-    async fn handle_app_op(&self, name: &str, arguments: Value) -> Result<CallToolResult, McpError> {
-        match self.backend.app_op(name, arguments).await {
+    async fn handle_see(&self, arguments: Value) -> Result<CallToolResult, McpError> {
+        let args: SeeArgs = if arguments.is_null() {
+            SeeArgs::default()
+        } else {
+            match serde_json::from_value(arguments) {
+                Ok(a) => a,
+                Err(e) => {
+                    return Ok(tool_error(
+                        "INVALID_SEE_ARGS",
+                        format!(
+                            "Repair: invalid `see` arguments ({e}). Expected optional `of` (stage|window|<ref>) and optional `image` (boolean)."
+                        ),
+                    ));
+                }
+            }
+        };
+        let payload_args = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
+        match self.backend.control("see", payload_args).await {
             Ok(payload) => {
-                let text = serde_json::to_string_pretty(&payload)
-                    .unwrap_or_else(|_| payload.to_string());
+                let text = payload
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        serde_json::to_string_pretty(&payload)
+                            .unwrap_or_else(|_| payload.to_string())
+                    });
                 let mut res = CallToolResult::success(vec![ContentBlock::text(text)]);
                 res.structured_content = Some(payload);
                 Ok(res)
             }
-            Err(err) => Ok(tool_error("APP_OP_FAILED", err)),
+            Err(err) => Ok(tool_error("CONTROL_SEE_FAILED", err)),
         }
     }
 

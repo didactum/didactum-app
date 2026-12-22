@@ -925,7 +925,11 @@ async fn dispatch_control_sock_rpc(
             }
         }
         "control_see" => {
-            let reach_cap = parse_reach_cap(req.params.get("reach").and_then(Value::as_str));
+            let reach_cap = parse_reach_cap(
+                req.reach
+                    .as_deref()
+                    .or_else(|| req.params.get("reach").and_then(Value::as_str)),
+            );
             let kiosk_active = ctx.state.kiosk.is_active();
             let level = match ctx.state.control.level(
                 &peer.audit_token,
@@ -956,7 +960,11 @@ async fn dispatch_control_sock_rpc(
             }))
         }
         "control_act" => {
-            let reach_cap = parse_reach_cap(req.params.get("reach").and_then(Value::as_str));
+            let reach_cap = parse_reach_cap(
+                req.reach
+                    .as_deref()
+                    .or_else(|| req.params.get("reach").and_then(Value::as_str)),
+            );
             let kiosk_active = ctx.state.kiosk.is_active();
             match ctx.state.control.level(
                 &peer.audit_token,

@@ -178,18 +178,34 @@ async fn control_sock_peer_auth_tutor_live_scope_kiosk_tutoring_and_unified_dida
 
     let client = didactum_mcp::ipc::ControlSockClient::new(sock_path.clone());
     let backend = Arc::new(didactum_mcp::backend::ControlSockBackend::new(client.clone()));
-    let mcp_server = didactum_mcp::DidactumMcpServer::new(
-        backend,
-        didactum_mcp::scopes::ScopeSet::tutor_only(),
-    );
+    let mcp_server = didactum_mcp::DidactumMcpServer::new(backend);
 
-    // Exact 5 T5 tools visible in tutor scope.
+    // Exact 6 tools visible: the 5 T5 tools plus `see`.
     let tool_names: Vec<String> = mcp_server
         .visible_tools()
         .into_iter()
         .map(|t| t.name.to_string())
         .collect();
-    assert_eq!(tool_names, vec!["express", "find", "look", "read", "record"]);
+    assert_eq!(
+        tool_names,
+        vec!["express", "find", "look", "read", "record", "see"]
+    );
+
+    // `see` over control.sock returns the state line and tutor level inside Kiosk Mode.
+    let see = mcp_server
+        .execute_tool("see", json!({}))
+        .await
+        .expect("see over control.sock");
+    assert_ne!(see.is_error, Some(true), "see failed: {see:?}");
+    let see_sc = see.structured_content.expect("see structured_content");
+    assert_eq!(see_sc["level"], "tutor");
+    assert!(
+        see_sc["state"]
+            .as_str()
+            .unwrap_or("")
+            .contains("kiosk on"),
+        "expected kiosk on in see state line: {see_sc}"
+    );
 
     // Live `express` over peer-authenticated control.sock works inside Kiosk Mode!
     let expr = mcp_server
@@ -261,7 +277,7 @@ async fn control_sock_peer_auth_tutor_live_scope_kiosk_tutoring_and_unified_dida
             let mut child = Command::new(&bin)
                 .args([
                     "--stdio",
-                    "--scope",
+                    "--reach",
                     "tutor",
                     "--socket",
                     sock_for_bin.to_str().expect("utf8 sock"),
@@ -322,7 +338,10 @@ async fn control_sock_peer_auth_tutor_live_scope_kiosk_tutoring_and_unified_dida
                 .iter()
                 .filter_map(|t| t["name"].as_str())
                 .collect();
-            assert_eq!(names, vec!["express", "find", "look", "read", "record"]);
+            assert_eq!(
+                names,
+                vec!["express", "find", "look", "read", "record", "see"]
+            );
 
             let call = send_recv(
                 &mut stdin,
