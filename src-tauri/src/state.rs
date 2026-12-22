@@ -54,6 +54,7 @@ pub const EVENT_PROFILE_SWITCHED: &str = "didactum:profile-switched";
 pub const EVENT_LANGUAGE_CHANGED: &str = "didactum:language-changed";
 pub const EVENT_STAGE_PULSE: &str = "didactum:stage-pulse";
 pub const EVENT_STAGE_RPC_OPS: &str = "didactum:stage-rpc-ops";
+pub const EVENT_CONTROL: &str = "didactum:control";
 
 const DEFAULT_APP_ORIGINS: &[&str] = &[
     "tauri://localhost",
@@ -146,6 +147,8 @@ pub enum AppEvent {
         delta: Value,
         bet_gate: bool,
     },
+    /// Agent control presence, consent, pointer and `show` events.
+    Control(crate::control::ControlEvent),
     /// The event bus dropped events for a slow reader; reload everything that events keep fresh.
     Resync,
 }
@@ -173,6 +176,7 @@ impl AppEvent {
             Self::PhoneDropAttached(_) => EVENT_PHONE_DROP_ATTACHED,
             Self::StagePulse { .. } => EVENT_STAGE_PULSE,
             Self::StageRpcOps { .. } => EVENT_STAGE_RPC_OPS,
+            Self::Control(_) => EVENT_CONTROL,
             Self::Resync => EVENT_RESYNC,
         }
     }
@@ -241,6 +245,7 @@ impl AppEvent {
             Self::StageRpcOps { delta, bet_gate } => {
                 json!({ "delta": delta, "betGate": bet_gate })
             }
+            Self::Control(ev) => serde_json::to_value(ev).unwrap_or_else(|_| json!({})),
             Self::Resync => json!({}),
         }
     }
@@ -543,7 +548,10 @@ pub fn resolve_data_dir() -> PathBuf {
     std::env::var_os("DIDACTUM_DATA_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("didactum"))
+        .unwrap_or_else(|| {
+            protocol::control::default_data_dir()
+                .unwrap_or_else(|| PathBuf::from(".").join(protocol::control::DATA_DIR_NAME))
+        })
 }
 
 impl AppStateConfig {
@@ -857,7 +865,10 @@ impl AppState {
         cast.set_hot_updates(Arc::clone(&hot_updates));
         let cast_sender = Arc::new(CastSender::new(event_tx.clone()));
         let cast_sight = Arc::new(CastSightEngine::new(Arc::clone(&cast), event_tx.clone()));
-        let control = Arc::new(crate::control::ControlHub::new(&config.data_dir));
+        let control = Arc::new(crate::control::ControlHub::new(
+            &config.data_dir,
+            event_tx.clone(),
+        ));
 
         Ok(Self {
             data_dir: config.data_dir,
@@ -1713,6 +1724,7 @@ impl AppState {
         {
             watcher.abort();
         }
+        self.control.stop();
         self.phone_drop.stop();
         self.cast_sender.stop().await;
         self.cast_sight.stop().await;

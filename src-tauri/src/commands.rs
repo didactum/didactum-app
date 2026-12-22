@@ -361,6 +361,21 @@ pub async fn dispatch_command(
         "telemetry_report_frontend_error" => {
             off_state(state, move |s| cmd_telemetry_report_frontend_error(s, &args)).await
         }
+        "control_reply" => {
+            let id = req_str(&args, "id")?;
+            let ok = args.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            let outcome = opt_str(&args, "outcome").map(str::to_string);
+            let error = opt_str(&args, "error").map(str::to_string);
+            let matched = state.control.reply_show(id, ok, outcome, error);
+            Ok(json!({ "ok": matched }))
+        }
+        "control_view" => {
+            let by_agent = opt_str(&args, "by") == Some("agent");
+            let view: crate::control::ControlView = serde_json::from_value(args)
+                .map_err(|e| ApiError::bad_request(format!("invalid control_view: {e}")))?;
+            state.control.update_view(view, by_agent);
+            Ok(json!({ "ok": true }))
+        }
 
         unknown => Err(ApiError::not_found(format!("unknown command '{unknown}'"))),
     }
@@ -372,6 +387,8 @@ fn is_status_poll(cmd: &str) -> bool {
         cmd,
         "get_app_info"
             | "get_settings"
+            | "control_reply"
+            | "control_view"
             | "omlx_status"
             | "omlx_models"
             | "agy_status"
@@ -2716,6 +2733,12 @@ fn cmd_open_explainer_showing(state: &Arc<AppState>, args: Value) -> Result<Valu
         skin,
         detail.state.clone(),
         detail.store.clone(),
+    );
+    state.control.record_showing(
+        &detail.summary.id,
+        &detail.summary.slug,
+        &detail.summary.title,
+        version,
     );
     state.register_showing_token(&detail.summary.id, showing.token.clone());
 
@@ -6757,6 +6780,19 @@ pub async fn didactum_invoke(
     let state = state.wait().await?;
     let args = args.unwrap_or_else(|| json!({}));
     match cmd.as_str() {
+        "control_decide" => {
+            let id = req_str(&args, "id")?;
+            let allow = args
+                .get("allow")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| ApiError::bad_request("missing boolean field 'allow'"))?;
+            let handled = state.control.decide(id, allow, state.kiosk.is_active());
+            Ok(json!({ "ok": handled }))
+        }
+        "control_stop" => {
+            state.control.stop();
+            Ok(json!({ "ok": true }))
+        }
         "app_update_apply" => {
             let result = dispatch_command(&state, "app_update_apply", args).await?;
             if result.get("relaunching").and_then(Value::as_bool) == Some(true) {

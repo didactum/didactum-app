@@ -306,6 +306,7 @@ pub trait SheetHostBackend: Send + Sync {
     fn plan(&self, args: Value) -> BoxFuture<'_, Result<Value, String>>;
     fn make(&self, args: Value) -> BoxFuture<'_, Result<Value, String>>;
     fn control(&self, method: &str, args: Value) -> BoxFuture<'_, Result<Value, String>>;
+    fn set_client_name(&self, _name: Option<String>) {}
     fn sheet_snapshot(&self, sheet_id: Option<&str>) -> BoxFuture<'_, Option<SheetSnapshot>>;
     fn list_sheet_ids(&self) -> BoxFuture<'_, Vec<String>>;
     fn tier2_context(&self) -> BoxFuture<'_, Tier2Context>;
@@ -1707,6 +1708,10 @@ impl SheetHostBackend for ControlSockBackend {
                 .await
                 .map_err(|e| e.to_string())
         })
+    }
+
+    fn set_client_name(&self, name: Option<String>) {
+        self.client.set_client_name(name);
     }
 
     fn control(&self, method: &str, args: Value) -> BoxFuture<'_, Result<Value, String>> {

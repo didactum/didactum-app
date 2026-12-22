@@ -906,4 +906,11 @@ export const id: Messages = {
   'timeline.asItWas': 'Seperti pada {when}',
   'timeline.bringBack': 'Kembalikan ini',
   'timeline.note': 'Dikembalikan dari {when}',
+  'control.request': '{name} ingin menggunakan Didactum untuk Anda',
+  'control.allow': 'Izinkan',
+  'control.decline': 'Nanti saja',
+  'control.active': '{name} sedang menggunakan Didactum',
+  'control.stop': 'Hentikan',
+  'control.ended': '{name} berhenti menggunakan Didactum',
+  'control.held': 'Hentikan {name} untuk melakukan ini',
 };

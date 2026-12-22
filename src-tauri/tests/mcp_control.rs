@@ -9,6 +9,8 @@ use didactum_desktop_lib::mcp_control::{ControlSockConfig, ControlSockServer, CO
 use didactum_desktop_lib::state::{AppState, AppStateConfig};
 use serde_json::{json, Value};
 
+static INIT_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct TestDir(PathBuf);
 
 impl TestDir {
@@ -91,11 +93,13 @@ async fn control_sock_peer_auth_tutor_live_scope_kiosk_tutoring_and_unified_dida
     std::fs::create_dir_all(&sock_dir).expect("create short sock dir");
     let _sock_dir_cleanup = TestDir(sock_dir.clone());
 
+    let _env_guard = INIT_ENV_LOCK.lock().await;
     let state = Arc::new(
         AppState::init(test_state_config(dir.path()))
             .await
             .expect("init state"),
     );
+    drop(_env_guard);
 
     // 1. Bind zero-config control.sock in default `tutor:live` scope.
     let sock_cfg = ControlSockConfig::default_tutor_live(&sock_dir);
@@ -180,7 +184,7 @@ async fn control_sock_peer_auth_tutor_live_scope_kiosk_tutoring_and_unified_dida
     let backend = Arc::new(didactum_mcp::backend::ControlSockBackend::new(client.clone()));
     let mcp_server = didactum_mcp::DidactumMcpServer::new(backend);
 
-    // Exact 9 tools visible: the 5 T5 tools, `plan` + `make`, plus `see` and `act`.
+    // Exact 11 tools visible: the 5 T5 tools, `plan`, `make`, plus `see`, `show`, `wait`, and `act`.
     let tool_names: Vec<String> = mcp_server
         .visible_tools()
         .into_iter()
@@ -188,7 +192,7 @@ async fn control_sock_peer_auth_tutor_live_scope_kiosk_tutoring_and_unified_dida
         .collect();
     assert_eq!(
         tool_names,
-        vec!["express", "find", "look", "read", "record", "plan", "make", "see", "act"]
+        vec!["express", "find", "look", "read", "record", "plan", "make", "see", "show", "wait", "act"]
     );
 
     // `act` through the MCP tool layer is also refused with Kiosk while Kiosk Mode is active.
@@ -357,7 +361,7 @@ async fn control_sock_peer_auth_tutor_live_scope_kiosk_tutoring_and_unified_dida
                 .collect();
             assert_eq!(
                 names,
-                vec!["express", "find", "look", "read", "record", "plan", "make", "see", "act"]
+                vec!["express", "find", "look", "read", "record", "plan", "make", "see", "show", "wait", "act"]
             );
 
             let call = send_recv(
@@ -404,11 +408,13 @@ async fn native_macos_export_sheet_mp4_produces_valid_mp4_without_ffmpeg() {
     use didactum_desktop_lib::commands::dispatch_command;
 
     let dir = TestDir::new("mp4-export");
+    let _env_guard = INIT_ENV_LOCK.lock().await;
     let state = Arc::new(
         AppState::init(test_state_config(dir.path()))
             .await
             .expect("init state"),
     );
+    drop(_env_guard);
 
     let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="90" viewBox="0 0 160 90"><rect width="160" height="90" fill="#141e29"/><circle cx="80" cy="45" r="24" fill="#38b2ac"/></svg>"##;
     let out_path = dir.path().join("lesson.mp4");
@@ -450,11 +456,13 @@ async fn control_sock_record_organize_updates_subject_and_topic() {
     std::fs::create_dir_all(&sock_dir).expect("create short sock dir");
     let _sock_dir_cleanup = TestDir(sock_dir.clone());
 
+    let _env_guard = INIT_ENV_LOCK.lock().await;
     let state = Arc::new(
         AppState::init(test_state_config(dir.path()))
             .await
             .expect("init state"),
     );
+    drop(_env_guard);
 
     let detail = state
         .persist_new_lesson(
@@ -510,6 +518,149 @@ async fn control_sock_record_organize_updates_subject_and_topic() {
         .expect("read updated explainer");
     assert_eq!(updated.summary.subject_name.as_deref(), Some("Astronomy"));
     assert_eq!(updated.summary.topic_name.as_deref(), Some("Orbits"));
+
+    sock_server.shutdown().await;
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn dispatch_command_enforces_control_held_and_kiosk_clears_grant() {
+    use didactum_desktop_lib::commands::dispatch_command;
+    use didactum_desktop_lib::control::{ControlEvent, Level, Refusal, Verb};
+    use didactum_desktop_lib::state::AppEvent;
+
+    let dir = TestDir::new("dispatch-held");
+    let _env_guard = INIT_ENV_LOCK.lock().await;
+    let state = Arc::new(
+        AppState::init(test_state_config(dir.path()))
+            .await
+            .expect("init state"),
+    );
+    drop(_env_guard);
+
+    // Prepare a kiosk password before any click-grant is live.
+    state
+        .kiosk
+        .set_password(&state.machine_db, None, "kiosk-pass-123")
+        .expect("set kiosk password");
+
+    // Grant Full control through the real request/decide flow.
+    let mut rx = state.control.subscribe_events();
+    let peer = [42u8; 32];
+    let self_pid = std::process::id() as i32;
+    let state_req = Arc::clone(&state);
+    let req_task = tokio::spawn(async move {
+        state_req
+            .control
+            .request(peer, self_pid, "Claude Desktop".to_string(), false)
+            .await
+    });
+    let req_id = loop {
+        match rx.recv().await.expect("receive control event") {
+            AppEvent::Control(ControlEvent::Request { id, .. }) => break id,
+            _ => continue,
+        }
+    };
+    assert!(state.control.decide(&req_id, true, false));
+    req_task.await.expect("join").expect("allowed");
+    assert_eq!(
+        state.control.level(&peer, Verb::Act, false, None),
+        Ok(Level::Full)
+    );
+
+    // Held commands through `dispatch_command` MUST fail with `control_held`.
+    let purge_err = dispatch_command(&state, "purge_explainer", json!({ "id": "missing" }))
+        .await
+        .expect_err("purge_explainer must be held while a click-grant is live");
+    assert_eq!(purge_err.message, "control_held");
+
+    let settings_err = dispatch_command(&state, "update_settings", json!({ "offlineMode": false }))
+        .await
+        .expect_err("update_settings(offlineMode) must be held while a click-grant is live");
+    assert_eq!(settings_err.message, "control_held");
+
+    // `control_decide` and `control_stop` live in `didactum_invoke` only, never `dispatch_command`.
+    assert!(dispatch_command(&state, "control_decide", json!({ "id": "x", "allow": true })).await.is_err());
+    assert!(dispatch_command(&state, "control_stop", json!({})).await.is_err());
+
+    // `kiosk_enable` through `dispatch_command` is never held and MUST clear the click-grant.
+    dispatch_command(&state, "kiosk_enable", json!({}))
+        .await
+        .expect("kiosk_enable must succeed while a click-grant is live");
+    assert!(state.kiosk.is_active());
+    assert!(
+        state.control.active_grant_labels().is_empty(),
+        "kiosk_enable must clear all click-grants"
+    );
+    assert_eq!(
+        state.control.level(&peer, Verb::Act, false, None),
+        Err(Refusal::NeedsAllow),
+        "cleared grant must no longer authorize Act even outside kiosk"
+    );
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn control_sock_reach_tutor_lowers_env_full_library() {
+    let dir = TestDir::new("env-full-reach");
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let sock_dir = PathBuf::from(format!("/tmp/didactum-fr-{short_id}"));
+    std::fs::create_dir_all(&sock_dir).expect("create short sock dir");
+    let _sock_dir_cleanup = TestDir(sock_dir.clone());
+
+    let state = {
+        let _env_guard = INIT_ENV_LOCK.lock().await;
+        let prev = std::env::var_os("DIDACTUM_CONTROL");
+        std::env::set_var("DIDACTUM_CONTROL", "full");
+        let init_res = AppState::init(test_state_config(dir.path())).await;
+        match prev {
+            Some(v) => std::env::set_var("DIDACTUM_CONTROL", v),
+            None => std::env::remove_var("DIDACTUM_CONTROL"),
+        }
+        Arc::new(init_res.expect("init env_full state"))
+    };
+    assert!(
+        state.control.env_full(),
+        "throwaway library with DIDACTUM_CONTROL=full must enable env_full"
+    );
+
+    let sock_server = ControlSockServer::spawn(
+        Arc::clone(&state),
+        ControlSockConfig::default_tutor_live(&sock_dir),
+        None,
+    )
+    .await
+    .expect("spawn control.sock server");
+    let sock_path = sock_server.socket_path().to_path_buf();
+
+    // Uncapped client on DIDACTUM_CONTROL=full throwaway library gets full control.
+    let full_client = didactum_mcp::ipc::ControlSockClient::new(sock_path.clone());
+    let full_see = full_client
+        .call("control_see", json!({}))
+        .await
+        .expect("uncapped control_see");
+    assert_eq!(full_see["level"], "full");
+
+    // Client with `--reach tutor` is still lowered to tutor reach and refused for Act.
+    let tutor_client = didactum_mcp::ipc::ControlSockClient::new(sock_path.clone())
+        .with_reach(Some("tutor".to_string()));
+    let tutor_see = tutor_client
+        .call("control_see", json!({}))
+        .await
+        .expect("tutor-capped control_see");
+    assert_eq!(
+        tutor_see["level"], "tutor",
+        "--reach tutor must lower level to tutor even on DIDACTUM_CONTROL=full"
+    );
+    let tutor_act_err = tutor_client
+        .call("control_act", json!({ "on": "m1", "do": "click" }))
+        .await
+        .expect_err("--reach tutor must still refuse control_act");
+    assert!(
+        tutor_act_err.to_string().contains("\"code\":\"NeedsAllow\""),
+        "expected NeedsAllow refusal for tutor-capped act, got: {tutor_act_err}"
+    );
 
     sock_server.shutdown().await;
     state.shutdown().await;

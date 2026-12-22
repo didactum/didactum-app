@@ -908,4 +908,11 @@ export const ru: Messages = {
   'timeline.asItWas': 'Как было {when}',
   'timeline.bringBack': 'Вернуть это',
   'timeline.note': 'Возвращено из {when}',
+  'control.request': '{name} хочет управлять Didactum за вас',
+  'control.allow': 'Разрешить',
+  'control.decline': 'Не сейчас',
+  'control.active': '{name} управляет Didactum',
+  'control.stop': 'Остановить',
+  'control.ended': '{name} перестал управлять Didactum',
+  'control.held': 'Остановите {name}, чтобы сделать это',
 };

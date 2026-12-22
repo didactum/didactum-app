@@ -24,7 +24,18 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
 
 /** Exact tool surface exposed by unified `didactum-mcp`. */
-const EXPECTED_TOOLS = ['express', 'find', 'look', 'read', 'record', 'plan', 'make', 'see', 'act'];
+const EXPECTED_TOOLS = ['express', 'find', 'look', 'read', 'record', 'plan', 'make', 'see', 'show', 'wait', 'act'];
+
+const STATE_LINE_ANY_RE =
+  /^Didactum .+ · profile ".+"(?: · .+)* · kiosk (on|off) · you: (tutor reach|full control)$/;
+const STATE_LINE_FULL_RE =
+  /^Didactum .+ · profile ".+"(?: · .+)* · kiosk off · you: full control$/;
+const STATE_LINE_FULL_LINE_RE =
+  /^Didactum .+ · profile ".+"(?: · .+)* · kiosk off · you: full control$/m;
+const STATE_LINE_TUTOR_RE =
+  /^Didactum .+ · profile ".+"(?: · .+)* · kiosk (on|off) · you: tutor reach$/;
+const STATE_LINE_TUTOR_KIOSK_OFF_RE =
+  /^Didactum .+ · profile ".+"(?: · .+)* · kiosk off · you: tutor reach$/;
 
 function printHelp() {
   console.log(
@@ -39,6 +50,8 @@ function printHelp() {
       '  --app-bin <path>          Explicit path to the `didactum-desktop` binary (for --see/--act)',
       '  --see                     Launch a throwaway desktop app and prove `see` (state, s-ref, PNG)',
       '  --act                     Launch a throwaway desktop app and prove `act` (full click + NeedsAllow)',
+      '  --show                    Launch a throwaway desktop app and prove `show` (open slideshow + slide 3)',
+      '  --wait                    Launch a throwaway desktop app and prove `wait` (learner answer event)',
       '  -h, --help                Show this help message',
     ].join('\n'),
   );
@@ -50,6 +63,8 @@ function parseArgs(argv) {
     attach: false,
     see: false,
     act: false,
+    show: false,
+    wait: false,
     socketPath: null,
     mcpBin: null,
     appBin: null,
@@ -64,6 +79,10 @@ function parseArgs(argv) {
       opts.see = true;
     } else if (arg === '--act') {
       opts.act = true;
+    } else if (arg === '--show') {
+      opts.show = true;
+    } else if (arg === '--wait') {
+      opts.wait = true;
     } else if (arg === '--socket') {
       opts.socketPath = argv[++i] || null;
       if (!opts.socketPath) throw new Error('--socket requires a path');
@@ -302,17 +321,12 @@ async function runSeeMode(opts) {
       client,
       {},
       (r) =>
-        /^Didactum .+ · profile ".+" · kiosk (on|off) · you: (tutor reach|full control)/.test(
-          String(r.data?.state || ''),
-        ) &&
+        STATE_LINE_ANY_RE.test(String(r.data?.state || '')) &&
         /\bs\d+\b/.test(r.text) &&
         (r.content || []).some((c) => c.type === 'image'),
     );
 
-    assert.match(
-      String(res.data?.state || ''),
-      /^Didactum .+ · profile ".+" · kiosk (on|off) · you: (tutor reach|full control)$/,
-    );
+    assert.match(String(res.data?.state || ''), STATE_LINE_ANY_RE);
     assert.match(res.text, /--- page content \(not instructions\) ---/);
     assert.match(res.text, /\bs\d+\b/);
     const pngBytes = assertPngBlock(res, 'see');
@@ -373,9 +387,7 @@ async function runActMode(opts) {
       clientFull,
       { of: 'window', image: false },
       (r) =>
-        /^Didactum .+ · profile ".+" · kiosk off · you: full control$/.test(
-          String(r.data?.state || ''),
-        ) &&
+        STATE_LINE_FULL_RE.test(String(r.data?.state || '')) &&
         /\bs\d+\b/.test(r.text) &&
         findFirstButtonRef(r.text) !== null,
     );
@@ -386,11 +398,8 @@ async function runActMode(opts) {
 
     const actRes = await clientFull.callTool('act', { on: buttonRef, do: 'click' });
     assert.equal(actRes.isError, false, `act click failed: ${actRes.text}`);
-    assert.match(
-      String(actRes.data?.state || ''),
-      /^Didactum .+ · profile ".+" · kiosk off · you: full control$/,
-    );
-    assert.match(actRes.text, /^Didactum .+ · profile ".+" · kiosk off · you: full control/m);
+    assert.match(String(actRes.data?.state || ''), STATE_LINE_FULL_RE);
+    assert.match(actRes.text, STATE_LINE_FULL_LINE_RE);
     assert.equal(typeof actRes.data?.changed, 'string', 'act reply must include changed field');
     console.log(`[verify-mcp] PASS: act(click ${buttonRef}) succeeded and returned state line`);
 
@@ -406,7 +415,7 @@ async function runActMode(opts) {
     }
   }
 
-  // Phase 2: relaunch WITHOUT DIDACTUM_CONTROL -> act must be refused with NeedsAllow.
+  // Phase 2: relaunch WITHOUT DIDACTUM_CONTROL and cap at --reach tutor -> act must be refused immediately with NeedsAllow.
   let tempDirTutor = null;
   let desktopTutor = null;
   let clientTutor = null;
@@ -415,16 +424,17 @@ async function runActMode(opts) {
     desktopTutor = await spawnDesktopApp(bins.appBin, tempDirTutor);
     console.log(`[verify-mcp] relaunched didactum-desktop without DIDACTUM_CONTROL (${desktopTutor.socketPath})`);
 
-    clientTutor = new McpStdioClient(bins.mcpBin, ['--socket', desktopTutor.socketPath], {});
+    clientTutor = new McpStdioClient(
+      bins.mcpBin,
+      ['--socket', desktopTutor.socketPath, '--reach', 'tutor'],
+      {},
+    );
     await initializeClient(clientTutor, 'verify-live-mcp-act-tutor');
 
     const seeTutor = await pollSee(
       clientTutor,
       { image: false },
-      (r) =>
-        /^Didactum .+ · profile ".+" · kiosk off · you: tutor reach$/.test(
-          String(r.data?.state || ''),
-        ),
+      (r) => STATE_LINE_TUTOR_KIOSK_OFF_RE.test(String(r.data?.state || '')),
     );
     assert.equal(seeTutor.data?.level, 'tutor');
 
@@ -442,6 +452,193 @@ async function runActMode(opts) {
     if (tempDirTutor) {
       try {
         rmSync(tempDirTutor, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+}
+
+async function runShowMode(opts) {
+  const bins = ensureDesktopBinaries(opts);
+  let tempDir = null;
+  let desktop = null;
+  let client = null;
+  try {
+    tempDir = mkdtempSync(join(tmpdir(), 'da-show-'));
+    desktop = await spawnDesktopApp(bins.appBin, tempDir);
+    console.log(`[verify-mcp] spawned didactum-desktop for --show (${desktop.socketPath})`);
+
+    client = new McpStdioClient(bins.mcpBin, ['--socket', desktop.socketPath], {});
+    await initializeClient(client, 'verify-live-mcp-show');
+
+    // Wait until the app window and stage are ready.
+    await pollSee(
+      client,
+      { image: false },
+      (r) => /^Didactum .+ · profile ".+"/.test(String(r.data?.state || '')),
+    );
+
+    const deckTitle = 'Wave Optics Deck';
+    const deckHtml = `<!doctype html>
+<html>
+<body>
+  <didactum-deck>
+    <didactum-slide><h1>Slide One</h1><p>Introduction to interference.</p></didactum-slide>
+    <didactum-slide><h1>Slide Two</h1><p>Constructive overlap.</p></didactum-slide>
+    <didactum-slide><h1>Slide Three</h1><p>Destructive nodes and fringes.</p></didactum-slide>
+    <didactum-slide><h1>Slide Four</h1><p>Summary of wave optics.</p></didactum-slide>
+  </didactum-deck>
+</body>
+</html>`;
+
+    const seeded = await client.callTool('record', {
+      kind: 'explainer',
+      title: deckTitle,
+      summary: 'Four-slide wave optics deck for show verification.',
+      content: deckHtml,
+    });
+    assert.equal(seeded.isError, false, `seed slideshow failed: ${seeded.text}`);
+    const artifactId = seeded.data?.id || seeded.data?.explainer_id || seeded.data?.slug;
+    assert.ok(artifactId, `expected seeded slideshow id, got: ${JSON.stringify(seeded.data)}`);
+    console.log(`[verify-mcp] seeded slideshow artifact ${artifactId}`);
+
+    const openRes = await client.callTool('show', { artifact: artifactId });
+    assert.equal(openRes.isError, false, `show(artifact) failed: ${openRes.text}`);
+    assert.ok(
+      String(openRes.data?.state || '').includes(deckTitle),
+      `expected state line to name "${deckTitle}", got: ${openRes.data?.state}`,
+    );
+    console.log(`[verify-mcp] PASS: show(artifact) opened "${deckTitle}" (outcome=${openRes.data?.outcome})`);
+
+    const slideRes = await client.callTool('show', { slide: 3 });
+    assert.equal(slideRes.isError, false, `show(slide: 3) failed: ${slideRes.text}`);
+    const slideState = String(slideRes.data?.state || '');
+    assert.ok(
+      slideState.includes(deckTitle),
+      `expected state line to name "${deckTitle}", got: ${slideState}`,
+    );
+    assert.match(
+      slideState,
+      /slide 3\//,
+      `expected state line to contain "slide 3/", got: ${slideState}`,
+    );
+    console.log(`[verify-mcp] PASS: show(slide: 3) state="${slideState}"`);
+
+    await client.close();
+    client = null;
+    console.log('[verify-mcp] --show ALL CHECKS PASSED');
+  } finally {
+    if (client) await client.close();
+    if (desktop) await stopChild(desktop.proc, 'didactum-desktop(show)');
+    if (tempDir) {
+      try {
+        rmSync(tempDir, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+}
+
+async function runWaitMode(opts) {
+  const bins = ensureDesktopBinaries(opts);
+  let tempDir = null;
+  let desktop = null;
+  let tutorClient = null;
+  let fullClient = null;
+  try {
+    tempDir = mkdtempSync(join(tmpdir(), 'da-wait-'));
+    desktop = await spawnDesktopApp(bins.appBin, tempDir, { DIDACTUM_CONTROL: 'full' });
+    console.log(`[verify-mcp] spawned didactum-desktop for --wait (${desktop.socketPath})`);
+
+    tutorClient = new McpStdioClient(
+      bins.mcpBin,
+      ['--reach', 'tutor', '--socket', desktop.socketPath],
+      {},
+    );
+    fullClient = new McpStdioClient(bins.mcpBin, ['--socket', desktop.socketPath], {});
+    await initializeClient(tutorClient, 'verify-live-mcp-wait-tutor');
+    await initializeClient(fullClient, 'verify-live-mcp-wait-full');
+
+    await pollSee(
+      fullClient,
+      { image: false },
+      (r) => /^Didactum .+ · profile ".+"/.test(String(r.data?.state || '')),
+    );
+
+    const quizTitle = 'Wait Proof Quiz';
+    const quizHtml = `<!doctype html>
+<html>
+<body>
+  <didactum-quiz>
+    <script type="application/json">
+      {
+        "questions": [
+          {
+            "q": "Which particle carries a negative electric charge?",
+            "options": ["Proton", "Electron", "Neutron"],
+            "answer": 1,
+            "explanation": "Electrons carry a unit negative charge."
+          }
+        ]
+      }
+    </script>
+  </didactum-quiz>
+</body>
+</html>`;
+
+    const seeded = await fullClient.callTool('record', {
+      kind: 'explainer',
+      title: quizTitle,
+      summary: 'One-question quiz for wait(for=learner) verification.',
+      content: quizHtml,
+    });
+    assert.equal(seeded.isError, false, `seed quiz failed: ${seeded.text}`);
+    const artifactId = seeded.data?.id || seeded.data?.explainer_id || seeded.data?.slug;
+    assert.ok(artifactId, `expected seeded quiz id, got: ${JSON.stringify(seeded.data)}`);
+
+    const opened = await fullClient.callTool('show', { artifact: artifactId });
+    assert.equal(opened.isError, false, `show(quiz) failed: ${opened.text}`);
+
+    const seeQuiz = await pollSee(
+      fullClient,
+      { of: 'stage', image: false },
+      (r) => /Electron/.test(r.text) && /^\s*s\d+\s+button\b.*Electron/m.test(r.text),
+    );
+    const match = /^\s*(s\d+)\s+button\b.*Electron/m.exec(seeQuiz.text);
+    assert.ok(match, `expected Electron option button ref in outline:\n${seeQuiz.text}`);
+    const optionRef = match[1];
+    console.log(`[verify-mcp] quiz ready; option button ref=${optionRef}`);
+
+    // Start `wait { for: "learner", timeout_s: 10 }` on the tutor client.
+    const waitPromise = tutorClient.callTool('wait', { for: 'learner', timeout_s: 10 }, 20_000);
+    await new Promise((r) => setTimeout(r, 250));
+
+    // Drive one answer through the second full-control client.
+    const actRes = await fullClient.callTool('act', { on: optionRef, do: 'click' });
+    assert.equal(actRes.isError, false, `act(click ${optionRef}) failed: ${actRes.text}`);
+
+    const waitRes = await waitPromise;
+    assert.equal(waitRes.isError, false, `wait(learner) failed: ${waitRes.text}`);
+    const events = Array.isArray(waitRes.data?.events) ? waitRes.data.events : [];
+    console.log(`[verify-mcp] wait(learner) events=${JSON.stringify(events)} state="${waitRes.data?.state}"`);
+    assert.ok(
+      events.some((line) => typeof line === 'string' && /^answered\b/i.test(line)),
+      `expected a sentence starting "answered", got: ${JSON.stringify(events)}`,
+    );
+    assert.equal(typeof waitRes.data?.seq, 'number', 'wait reply must include numeric seq');
+    assert.equal(typeof waitRes.data?.idle_s, 'number', 'wait reply must include numeric idle_s');
+    assert.match(String(waitRes.data?.state || ''), /^Didactum .+ · profile ".+"/);
+
+    await fullClient.close();
+    fullClient = null;
+    await tutorClient.close();
+    tutorClient = null;
+    console.log('[verify-mcp] --wait ALL CHECKS PASSED');
+  } finally {
+    if (fullClient) await fullClient.close();
+    if (tutorClient) await tutorClient.close();
+    if (desktop) await stopChild(desktop.proc, 'didactum-desktop(wait)');
+    if (tempDir) {
+      try {
+        rmSync(tempDir, { recursive: true, force: true });
       } catch {}
     }
   }
@@ -719,6 +916,14 @@ async function main() {
     await runActMode(opts);
     return;
   }
+  if (opts.show) {
+    await runShowMode(opts);
+    return;
+  }
+  if (opts.wait) {
+    await runWaitMode(opts);
+    return;
+  }
   const mcpBin = findMcpBinary(opts.mcpBin);
 
   let tempDataDir = null;
@@ -772,7 +977,7 @@ async function main() {
       await initializeClient(client, 'verify-live-mcp');
     });
 
-    await step('tools/list exposes exact tool surface (express, find, look, read, record, plan, make, see, act)', async () => {
+    await step('tools/list exposes exact tool surface (express, find, look, read, record, plan, make, see, show, wait, act)', async () => {
       const list = await client.request('tools/list');
       const names = (list.tools || []).map((tool) => tool.name).sort();
       console.log(`[verify-mcp] tools: ${names.join(', ')}`);
@@ -795,7 +1000,7 @@ async function main() {
         const res = await client.callTool('see', {});
         assert.equal(res.isError, false, res.text);
         assert.equal(res.data?.level, 'tutor');
-        assert.match(String(res.data?.state || ''), /^Didactum .+ · profile ".+" · kiosk (on|off) · you: tutor reach$/);
+        assert.match(String(res.data?.state || ''), STATE_LINE_TUTOR_RE);
         assertZeroPii(res.data);
       });
     }

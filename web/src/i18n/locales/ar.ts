@@ -908,4 +908,11 @@ export const ar: Messages = {
   'timeline.asItWas': 'كما كان في {when}',
   'timeline.bringBack': 'إرجاع هذه الصفحة',
   'timeline.note': 'أُرجعت من {when}',
+  'control.request': 'يريد {name} استخدام Didactum نيابةً عنك',
+  'control.allow': 'سماح',
+  'control.decline': 'ليس الآن',
+  'control.active': 'يستخدم {name} تطبيق Didactum',
+  'control.stop': 'إيقاف',
+  'control.ended': 'توقّف {name} عن استخدام Didactum',
+  'control.held': 'أوقف {name} لتنفيذ هذا',
 };

@@ -907,6 +907,13 @@ export const en = {
   'timeline.asItWas': 'As it was {when}',
   'timeline.bringBack': 'Bring this back',
   'timeline.note': 'Brought back from {when}',
+  'control.request': '{name} wants to use Didactum for you',
+  'control.allow': 'Allow',
+  'control.decline': 'Not now',
+  'control.active': '{name} is using Didactum',
+  'control.stop': 'Stop',
+  'control.ended': '{name} stopped using Didactum',
+  'control.held': 'Stop {name} to do this',
 } as const;
 
 export type MessageKey = keyof typeof en;

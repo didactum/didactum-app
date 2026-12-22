@@ -906,4 +906,11 @@ export const zhHans: Messages = {
   'timeline.asItWas': '{when} 时的样子',
   'timeline.bringBack': '用回这一页',
   'timeline.note': '从 {when} 找回',
+  'control.request': '{name} 想要代你操作 Didactum',
+  'control.allow': '允许',
+  'control.decline': '暂不',
+  'control.active': '{name} 正在操作 Didactum',
+  'control.stop': '停止',
+  'control.ended': '{name} 已停止操作 Didactum',
+  'control.held': '请先停止 {name} 再执行此操作',
 };

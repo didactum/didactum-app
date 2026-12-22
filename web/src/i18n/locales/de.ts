@@ -906,4 +906,11 @@ export const de: Messages = {
   'timeline.asItWas': 'Stand {when}',
   'timeline.bringBack': 'Das zurückholen',
   'timeline.note': 'Zurückgeholt vom {when}',
+  'control.request': '{name} möchte Didactum für dich steuern',
+  'control.allow': 'Erlauben',
+  'control.decline': 'Nicht jetzt',
+  'control.active': '{name} steuert Didactum',
+  'control.stop': 'Stoppen',
+  'control.ended': '{name} steuert Didactum nicht mehr',
+  'control.held': 'Stoppe {name}, um das zu tun',
 };

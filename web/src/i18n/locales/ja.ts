@@ -906,4 +906,11 @@ export const ja: Messages = {
   'timeline.asItWas': '{when} の状態',
   'timeline.bringBack': 'これに戻す',
   'timeline.note': '{when} の状態に戻しました',
+  'control.request': '{name} が Didactum の操作を求めています',
+  'control.allow': '許可',
+  'control.decline': '今はしない',
+  'control.active': '{name} が Didactum を操作中',
+  'control.stop': '停止',
+  'control.ended': '{name} が Didactum の操作を終了しました',
+  'control.held': 'これを行うには {name} を停止してください',
 };

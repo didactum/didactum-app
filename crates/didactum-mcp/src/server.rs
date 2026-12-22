@@ -25,7 +25,7 @@ use stage::Senses;
 
 use crate::argstream::parse_argstream_preview;
 use crate::backend::{ExpressOutcome, InMemoryBackend, LookOutcome, SheetHostBackend};
-use crate::control_surface::{ActArgs, SeeArgs};
+use crate::control_surface::{ActArgs, SeeArgs, ShowArgs, WaitArgs};
 use crate::pedagogy::UNIFIED_INSTRUCTIONS;
 use crate::playbooks::find_unified;
 use crate::primitives::{
@@ -115,6 +115,8 @@ impl DidactumMcpServer {
             "plan" => self.handle_plan(arguments).await?,
             "make" => self.handle_make(arguments).await?,
             "see" => self.handle_see(arguments).await?,
+            "show" => self.handle_show(arguments).await?,
+            "wait" => self.handle_wait(arguments).await?,
             "act" => self.handle_act(arguments).await?,
             other => {
                 return Err(McpError::invalid_params(
@@ -369,6 +371,79 @@ impl DidactumMcpServer {
         }
     }
 
+    async fn handle_show(&self, arguments: Value) -> Result<CallToolResult, McpError> {
+        let args: ShowArgs = if arguments.is_null() {
+            ShowArgs::default()
+        } else {
+            match serde_json::from_value(arguments) {
+                Ok(a) => a,
+                Err(e) => {
+                    return Ok(tool_error(
+                        "INVALID_SHOW_ARGS",
+                        format!(
+                            "Repair: invalid `show` arguments ({e}). Expected optional artifact, version, slide, view, point, conversation, or source."
+                        ),
+                    ));
+                }
+            }
+        };
+        let payload_args = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
+        match self.backend.control("show", payload_args).await {
+            Ok(payload) => {
+                let text = payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| payload.get("state").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        serde_json::to_string_pretty(&payload)
+                            .unwrap_or_else(|_| payload.to_string())
+                    });
+                let mut res = CallToolResult::success(vec![ContentBlock::text(text)]);
+                res.structured_content = Some(payload);
+                Ok(res)
+            }
+            Err(err) => Ok(tool_error("CONTROL_SHOW_FAILED", err)),
+        }
+    }
+
+    async fn handle_wait(&self, arguments: Value) -> Result<CallToolResult, McpError> {
+        let args: WaitArgs = match serde_json::from_value(arguments) {
+            Ok(a) => a,
+            Err(e) => {
+                return Ok(tool_error(
+                    "INVALID_WAIT_ARGS",
+                    format!(
+                        "Repair: invalid `wait` arguments ({e}). Expected `for` ('learner'|'turn'|'idle') plus optional `since` and `timeout_s` (<= 120)."
+                    ),
+                ));
+            }
+        };
+        if !matches!(args.r#for.trim(), "learner" | "turn" | "idle") {
+            return Ok(tool_error(
+                "INVALID_WAIT_ARGS",
+                "Repair: `wait` requires `for` to be 'learner', 'turn', or 'idle'.",
+            ));
+        }
+        let payload_args = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
+        match self.backend.control("wait", payload_args).await {
+            Ok(payload) => {
+                let text = payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        serde_json::to_string_pretty(&payload)
+                            .unwrap_or_else(|_| payload.to_string())
+                    });
+                let mut res = CallToolResult::success(vec![ContentBlock::text(text)]);
+                res.structured_content = Some(payload);
+                Ok(res)
+            }
+            Err(err) => Ok(tool_error("CONTROL_WAIT_FAILED", err)),
+        }
+    }
+
     async fn handle_act(&self, arguments: Value) -> Result<CallToolResult, McpError> {
         let args: ActArgs = match serde_json::from_value(arguments) {
             Ok(a) => a,
@@ -564,6 +639,12 @@ impl ServerHandler for DidactumMcpServer {
         call: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        if let Some(info) = ctx.peer.peer_info() {
+            let name = info.client_info.name.trim();
+            if !name.is_empty() {
+                self.backend.set_client_name(Some(name.to_string()));
+            }
+        }
         let arguments = call.arguments.map(Value::Object).unwrap_or_default();
         let result = self
             .execute_tool_with_context(&call.name, arguments, Some(&ctx))

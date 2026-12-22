@@ -138,10 +138,7 @@ async fn mcp_initialize_and_tutor_scope_exposes_exact_5_t5_tools_no_aim() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(
-        names,
-        vec!["express", "find", "look", "read", "record", "plan", "make", "see", "act"]
-    );
+    assert_eq!(names, vec!["express", "find", "look", "read", "record", "plan", "make", "see", "show", "wait", "act"]);
     assert!(!names.iter().any(|n| n.starts_with("app_") || *n == "didactum_command"));
 
     let see_tool = tools.iter().find(|t| t["name"] == "see").unwrap();
@@ -1783,7 +1780,7 @@ async fn v11_t5_exact_five_tools_and_find_routes_kinetic_and_stack_in_one_trip()
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert_eq!(
         names,
-        vec!["express", "find", "look", "read", "record", "plan", "make", "see", "act"]
+        vec!["express", "find", "look", "read", "record", "plan", "make", "see", "show", "wait", "act"]
     );
 
     let look_tool = tools.iter().find(|t| t.name == "look").expect("look tool");

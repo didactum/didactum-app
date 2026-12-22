@@ -65,6 +65,8 @@ pub struct ControlRpcRequest {
     pub params: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reach: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
 }
 
 /// NDJSON response envelope returned over `control.sock`.
@@ -130,6 +132,7 @@ pub struct ControlSockClient {
     socket_path: PathBuf,
     timeout: Duration,
     reach: Option<String>,
+    client_name: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl ControlSockClient {
@@ -142,6 +145,7 @@ impl ControlSockClient {
             socket_path,
             timeout: DEFAULT_RPC_TIMEOUT,
             reach: None,
+            client_name: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -157,6 +161,34 @@ impl ControlSockClient {
     pub fn with_reach(mut self, reach: Option<String>) -> Self {
         self.reach = reach;
         self
+    }
+
+    pub fn with_client_name(self, name: Option<String>) -> Self {
+        self.set_client_name(name);
+        self
+    }
+
+    pub fn set_client_name(&self, name: Option<String>) {
+        let cleaned = name.and_then(|s| {
+            let trimmed = s.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+        let mut slot = self
+            .client_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = cleaned;
+    }
+
+    pub fn client_name(&self) -> Option<String> {
+        self.client_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -186,6 +218,7 @@ impl ControlSockClient {
             method: method.to_string(),
             params,
             reach: self.reach.clone(),
+            client: self.client_name(),
         };
         let encoded = serde_json::to_string(&req)
             .map_err(|e| IpcError::Protocol(format!("serialize request: {e}")))?;

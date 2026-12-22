@@ -906,4 +906,11 @@ export const hi: Messages = {
   'timeline.asItWas': '{when} को जैसा था',
   'timeline.bringBack': 'इसे वापस लाएँ',
   'timeline.note': '{when} से वापस लाया गया',
+  'control.request': '{name} आपके लिए Didactum चलाना चाहता है',
+  'control.allow': 'अनुमति दें',
+  'control.decline': 'अभी नहीं',
+  'control.active': '{name} Didactum चला रहा है',
+  'control.stop': 'रोकें',
+  'control.ended': '{name} ने Didactum चलाना बंद किया',
+  'control.held': 'यह करने के लिए {name} को रोकें',
 };
