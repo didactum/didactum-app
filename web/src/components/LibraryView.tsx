@@ -78,7 +78,11 @@ function formatCardMath(raw: string): string {
 const KIND_VIEW_OPTIONS: [LibraryFilter['view'], MessageKey][] = [
   ['all', 'library.all'],
   ['lesson', 'nav.lessons'],
+  ['board', 'library.boards'],
+  ['notebook', 'library.notebooks'],
+  ['slideshow', 'library.slideshows'],
   ['quiz', 'nav.quizzes'],
+  ['test', 'library.tests'],
   ['flashcards', 'nav.flashcards'],
   ['cheatsheet', 'library.cheatsheets'],
   ['sources', 'library.sources'],
@@ -93,7 +97,7 @@ const SORTS: [LibrarySort, MessageKey][] = [
   ['fading', 'library.fading'],
 ];
 
-const KIND_VIEWS = ['lesson', 'quiz', 'flashcards', 'cheatsheet'] as const;
+const KIND_VIEWS = ['lesson', 'board', 'notebook', 'slideshow', 'quiz', 'test', 'flashcards', 'cheatsheet'] as const;
 
 function queryFor(filter: LibraryFilter): SearchQuery {
   const viewKind = KIND_VIEWS.find((k) => k === filter.view);
@@ -111,7 +115,11 @@ function titleFor(filter: LibraryFilter, subjects: Subject[]): string {
   if (subject) return subject.topics.find((t) => t.id === filter.topicId)?.name ?? subject.name;
   const titles: Partial<Record<LibraryFilter['view'], MessageKey>> = {
     lesson: 'nav.lessons',
+    board: 'library.boards',
+    notebook: 'library.notebooks',
+    slideshow: 'library.slideshows',
     quiz: 'nav.quizzes',
+    test: 'library.tests',
     flashcards: 'library.flashcardDecks',
     cheatsheet: 'library.cheatsheets',
     sources: 'library.sources',
@@ -122,14 +130,17 @@ function titleFor(filter: LibraryFilter, subjects: Subject[]): string {
   return t(titles[filter.view] ?? 'library.yours');
 }
 
-/** A topic's (or topicless subject's) first lesson carries its quizzes and decks; position follows the best-sorted member. */
+/** A topic's (or topicless subject's) first lesson, board, slideshow or notebook carries its quizzes, tests and decks; position follows the best-sorted member. */
 function cluster(items: ExplainerSummary[]): { item: ExplainerSummary; companions: ExplainerSummary[] }[] {
   const shelf = (item: ExplainerSummary) => item.topicId ?? item.subjectId;
-  const isCompanion = (item: ExplainerSummary) => item.kind === 'quiz' || item.kind === 'flashcards';
+  const isCompanion = (item: ExplainerSummary) =>
+    item.kind === 'quiz' || item.kind === 'test' || item.kind === 'flashcards';
+  const isLead = (item: ExplainerSummary) =>
+    item.kind === 'lesson' || item.kind === 'board' || item.kind === 'slideshow' || item.kind === 'notebook';
   const leads = new Map<string, ExplainerSummary>();
   for (const item of items) {
     const key = shelf(item);
-    if (key && item.kind === 'lesson' && !leads.has(key)) leads.set(key, item);
+    if (key && isLead(item) && !leads.has(key)) leads.set(key, item);
   }
   const leadOf = (item: ExplainerSummary) => (isCompanion(item) ? (leads.get(shelf(item) ?? '') ?? item) : item);
   const groups = new Map<ExplainerSummary, ExplainerSummary[]>();

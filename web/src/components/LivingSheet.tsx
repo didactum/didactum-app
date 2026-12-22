@@ -41,7 +41,7 @@ export interface LiveSheetOpItem {
 
 export interface PinnedStudyKitArtifact {
   id: string;
-  kind: 'quiz' | 'flashcards' | 'cheatsheet' | 'explainer' | 'note';
+  kind: 'quiz' | 'flashcards' | 'cheatsheet' | 'explainer' | 'note' | 'board' | 'slideshow' | 'notebook' | 'test';
   title: string;
   summary: string;
   sourceLabel?: string;
