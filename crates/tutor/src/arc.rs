@@ -204,9 +204,7 @@ impl Arc {
         let prev = next.checked_sub(1)?;
         let step = self.steps.get(prev)?;
         if step.auto { return None; }
-        if step.done.is_none() {
-            return None;
-        }
+        step.done.as_ref()?;
         Some(prev)
     }
 

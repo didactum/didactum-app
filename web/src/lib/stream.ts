@@ -7,6 +7,7 @@ export type TutorEvent = { conversationId: string } & (
   | { type: 'text_delta'; delta: string }
   | { type: 'tool_started'; toolId: string; name: string; kind?: string }
   | { type: 'tool_finished'; record: ToolCallRecord }
+  | { type: 'drafting'; draftId: string; tool: string; kind?: string; title?: string; outline?: string[]; items?: number }
   | { type: 'stage_ops'; delta: Record<string, unknown>; betGate?: boolean }
   | { type: 'explainer_updated'; explainerId: string; slug: string; version: number }
   | { type: 'library_changed' }
@@ -68,10 +69,20 @@ export function unsavedWork(tools: { name: string; kind?: string; summary?: stri
 
 export type TurnStatus = 'streaming' | 'stopping' | 'done' | 'stopped' | 'error';
 
+export interface LiveDraft {
+  id: string;
+  tool: string;
+  kind?: string;
+  title?: string;
+  outline: string[];
+  items: number;
+}
+
 export interface LiveTurn {
   thinking: string;
   text: string;
   tools: ToolActivity[];
+  draft?: LiveDraft | null;
   stageOps?: Record<string, unknown>[];
   betGateActive?: boolean;
   betGateRevealed?: boolean;
@@ -83,6 +94,7 @@ export const newTurn = (): LiveTurn => ({
   thinking: '',
   text: '',
   tools: [],
+  draft: null,
   stageOps: [],
   betGateActive: false,
   betGateRevealed: false,
@@ -133,16 +145,61 @@ export function reduceTurn(turn: LiveTurn, event: TutorEvent): LiveTurn {
         stageOps: [...(turn.stageOps ?? []), event.delta],
         betGateActive: Boolean(turn.betGateActive || event.betGate),
       };
+    case 'drafting': {
+      const draft: LiveDraft = {
+        id: event.draftId,
+        tool: event.tool,
+        kind: event.kind,
+        title: event.title,
+        outline: event.outline ?? [],
+        items: event.items ?? 0,
+      };
+      const draftToolId = `draft:${event.draftId}`;
+      const existingById = turn.tools.findIndex((t) => t.id === draftToolId && t.running);
+      let tools = turn.tools;
+      if (existingById >= 0) {
+        tools = turn.tools.map((t, i) =>
+          i === existingById
+            ? { ...t, name: event.tool, ...(event.kind ? { kind: event.kind } : {}) }
+            : t,
+        );
+      } else if (!turn.tools.some((t) => t.running && t.name === event.tool)) {
+        tools = [
+          ...turn.tools,
+          {
+            id: draftToolId,
+            name: event.tool,
+            ...(event.kind ? { kind: event.kind } : {}),
+            running: true,
+            ok: true,
+            summary: '',
+            explainerId: null,
+          },
+        ];
+      }
+      return { ...turn, draft, tools };
+    }
     case 'tool_started': {
+      const draftIdx = turn.tools.findIndex(
+        (t) => t.running && t.id.startsWith('draft:') && (t.name === event.name || t.name === 'working'),
+      );
+      const draftKind = draftIdx >= 0 ? turn.tools[draftIdx]!.kind : undefined;
+      const resolvedKind = event.kind ?? draftKind;
       const tool: ToolActivity = {
         id: event.toolId,
         name: event.name,
-        ...(event.kind ? { kind: event.kind } : {}),
+        ...(resolvedKind ? { kind: resolvedKind } : {}),
         running: true,
         ok: true,
         summary: '',
         explainerId: null,
       };
+      if (draftIdx >= 0) {
+        const tools = turn.tools
+          .map((t, i) => (i === draftIdx ? tool : t))
+          .filter((t, i) => i === draftIdx || t.id !== tool.id);
+        return { ...turn, tools };
+      }
       return { ...turn, tools: [...turn.tools.filter((t) => t.id !== tool.id), tool] };
     }
     case 'tool_finished': {
@@ -151,14 +208,19 @@ export function reduceTurn(turn: LiveTurn, event: TutorEvent): LiveTurn {
       const prevKind = at >= 0 ? turn.tools[at]!.kind : undefined;
       const done: ToolActivity = { ...record, ...(prevKind ? { kind: prevKind } : {}), running: false };
       const tools = at < 0 ? [...turn.tools, done] : turn.tools.map((t, i) => (i === at ? done : t));
-      return { ...turn, tools };
+      const clearDraft = turn.draft && (turn.draft.tool === record.name || turn.draft.tool === 'working');
+      return { ...turn, tools, draft: clearDraft ? null : turn.draft };
     }
-    case 'done':
-      return turn.status === 'error' ? turn : { ...turn, status: 'done' };
-    case 'error':
+    case 'done': {
+      const tools = turn.tools.filter((t) => !(t.running && t.id.startsWith('draft:')));
+      return turn.status === 'error' ? { ...turn, draft: null, tools } : { ...turn, draft: null, tools, status: 'done' };
+    }
+    case 'error': {
+      const tools = turn.tools.filter((t) => !(t.running && t.id.startsWith('draft:')));
       return /cancel/i.test(event.message) || turn.status === 'stopping'
-        ? { ...turn, status: 'stopped' }
-        : { ...turn, status: 'error', error: event.message };
+        ? { ...turn, draft: null, tools, status: 'stopped' }
+        : { ...turn, draft: null, tools, status: 'error', error: event.message };
+    }
     default:
       return turn;
   }

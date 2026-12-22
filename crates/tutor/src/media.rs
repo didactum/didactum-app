@@ -651,6 +651,31 @@ pub fn speech_recognition_available() -> bool {
     }
 }
 
+/// Tiny 48×24 grayscale PNG reading "HI" used to compile macOS Vision's text recognition model
+/// once per binary without blocking the first photo or cast.
+const OCR_WARMUP_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00, 0x18, 0x08, 0x00, 0x00, 0x00, 0x00, 0x99, 0x96, 0x21,
+    0x00, 0x00, 0x00, 0x00, 0x2b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xf8, 0x4f, 0x22, 0x60,
+    0x18, 0x4e, 0x1a, 0x18, 0x18, 0x18, 0x30, 0x19, 0x10, 0x40, 0x33, 0x0d, 0x68, 0xec, 0xa1, 0xa1,
+    0x01, 0xd3, 0x97, 0xd4, 0xd6, 0x30, 0x1c, 0x42, 0x89, 0xc6, 0x69, 0x69, 0x24, 0x65, 0x51, 0x00,
+    0x7e, 0x5c, 0xda, 0x50, 0xd2, 0xc6, 0x59, 0x8f, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+    0xae, 0x42, 0x60, 0x82,
+];
+
+/// Warm up on-device Vision text recognition on a tiny built-in image so the first learner photo
+/// or cast frame after an app update does not stall on model compilation.
+pub fn warm_up_ocr() -> Result<(), TutorError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ffi::ocr_image_text(OCR_WARMUP_PNG).map(|_| ())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(())
+    }
+}
+
 /// Read the text in a photo (a printed syllabus, a whiteboard) with on-device Vision OCR.
 pub fn ocr_image_text(bytes: &[u8]) -> Result<String, TutorError> {
     IMAGE_OCR_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1509,5 +1534,23 @@ mod tests {
         assert_eq!(sniff_file_kind(b"\0\0\0\x18ftypheic\0\0\0\0"), Some(FileKind::Image));
         assert_eq!(sniff_file_kind(b"\0\0\0\x18ftypisom\0\0\0\0"), None, "an mp4 is not a photo");
         assert_eq!(sniff_file_kind(b"hello"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ocr_warmup_exercises_full_vision_recognition_pipeline() {
+        warm_up_ocr().expect("Vision warm-up succeeds");
+        let warm_text = ocr_image_text(OCR_WARMUP_PNG).expect("warm-up image is decodable");
+        assert!(
+            warm_text.to_ascii_uppercase().contains("HI"),
+            "warm-up image must trigger text recognition, not only detection: {warm_text:?}"
+        );
+
+        let text = ocr_image_text(include_bytes!("../tests/fixtures/two_lines.png"))
+            .expect("Vision OCR succeeds after warm-up");
+        assert!(
+            text.contains("Photosynthesis") && text.contains("chemical energy"),
+            "expected recognized text after warm-up: {text:?}"
+        );
     }
 }

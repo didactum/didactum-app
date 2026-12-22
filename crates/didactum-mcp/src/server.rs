@@ -25,7 +25,7 @@ use stage::Senses;
 
 use crate::argstream::parse_argstream_preview;
 use crate::backend::{ExpressOutcome, InMemoryBackend, LookOutcome, SheetHostBackend};
-use crate::control_surface::SeeArgs;
+use crate::control_surface::{ActArgs, SeeArgs};
 use crate::pedagogy::UNIFIED_INSTRUCTIONS;
 use crate::playbooks::find_unified;
 use crate::primitives::{
@@ -115,6 +115,7 @@ impl DidactumMcpServer {
             "plan" => self.handle_plan(arguments).await?,
             "make" => self.handle_make(arguments).await?,
             "see" => self.handle_see(arguments).await?,
+            "act" => self.handle_act(arguments).await?,
             other => {
                 return Err(McpError::invalid_params(
                     format!("unknown tool '{other}'"),
@@ -332,12 +333,67 @@ impl DidactumMcpServer {
                 }
             }
         };
+        let want_image = args.image.unwrap_or(true);
         let payload_args = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
         match self.backend.control("see", payload_args).await {
+            Ok(mut payload) => {
+                let png_b64 = payload
+                    .as_object_mut()
+                    .and_then(|obj| obj.remove("image_png_b64"))
+                    .and_then(|v| v.as_str().map(str::to_string));
+                let has_image = want_image && png_b64.is_some();
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("has_image".to_string(), Value::Bool(has_image));
+                }
+                let mut text = payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| payload.get("state").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        serde_json::to_string_pretty(&payload)
+                            .unwrap_or_else(|_| payload.to_string())
+                    });
+                self.append_tier2_tail(&mut text).await;
+                let mut blocks = vec![ContentBlock::text(text)];
+                if want_image {
+                    if let Some(b64) = png_b64 {
+                        blocks.push(ContentBlock::image(b64, "image/png"));
+                    }
+                }
+                let mut res = CallToolResult::success(blocks);
+                res.structured_content = Some(payload);
+                Ok(res)
+            }
+            Err(err) => Ok(tool_error("CONTROL_SEE_FAILED", err)),
+        }
+    }
+
+    async fn handle_act(&self, arguments: Value) -> Result<CallToolResult, McpError> {
+        let args: ActArgs = match serde_json::from_value(arguments) {
+            Ok(a) => a,
+            Err(e) => {
+                return Ok(tool_error(
+                    "INVALID_ACT_ARGS",
+                    format!(
+                        "Repair: invalid `act` arguments ({e}). Expected `do` (click|double|hover|type|key|scroll|drag|drop) and `on` (ref or 'x,y')."
+                    ),
+                ));
+            }
+        };
+        if args.r#do.trim().is_empty() {
+            return Ok(tool_error(
+                "INVALID_ACT_ARGS",
+                "Repair: `act` requires non-empty `do` (click|double|hover|type|key|scroll|drag|drop).",
+            ));
+        }
+        let payload_args = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
+        match self.backend.control("act", payload_args).await {
             Ok(payload) => {
                 let mut text = payload
-                    .get("state")
+                    .get("text")
                     .and_then(Value::as_str)
+                    .or_else(|| payload.get("state").and_then(Value::as_str))
                     .map(str::to_string)
                     .unwrap_or_else(|| {
                         serde_json::to_string_pretty(&payload)
@@ -348,7 +404,7 @@ impl DidactumMcpServer {
                 res.structured_content = Some(payload);
                 Ok(res)
             }
-            Err(err) => Ok(tool_error("CONTROL_SEE_FAILED", err)),
+            Err(err) => Ok(tool_error("CONTROL_ACT_FAILED", err)),
         }
     }
 

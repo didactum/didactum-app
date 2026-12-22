@@ -432,6 +432,11 @@ impl ToolDefinition {
 pub enum StreamDelta {
     Thinking(String),
     Text(String),
+    ToolCall {
+        index: usize,
+        name: String,
+        arguments: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1092,13 +1097,26 @@ impl SseAccumulator {
                     }
                 }
                 if let Some(func) = tc.function {
+                    let mut name_added = false;
+                    let mut args_piece = String::new();
                     if let Some(name) = func.name {
                         if !name.is_empty() {
                             entry.name.push_str(&name);
+                            name_added = true;
                         }
                     }
                     if let Some(args) = func.arguments {
-                        entry.arguments.push_str(&args);
+                        if !args.is_empty() {
+                            entry.arguments.push_str(&args);
+                            args_piece = args;
+                        }
+                    }
+                    if name_added || !args_piece.is_empty() {
+                        on_delta(StreamDelta::ToolCall {
+                            index: idx,
+                            name: entry.name.clone(),
+                            arguments: args_piece,
+                        });
                     }
                 }
             }
@@ -1317,6 +1335,16 @@ mod tests {
                 StreamDelta::Thinking("Plan step 1. ".to_string()),
                 StreamDelta::Thinking("Plan step 2.".to_string()),
                 StreamDelta::Text("Creating explainer...".to_string()),
+                StreamDelta::ToolCall {
+                    index: 0,
+                    name: "make".to_string(),
+                    arguments: "{\"title\":".to_string(),
+                },
+                StreamDelta::ToolCall {
+                    index: 0,
+                    name: "make".to_string(),
+                    arguments: "\"Waves\"}".to_string(),
+                },
             ]
         );
     }
@@ -1375,6 +1403,7 @@ mod tests {
         assert_eq!(resp.content, "The answer is 4. a <b");
         assert!(deltas.iter().all(|d| match d {
             StreamDelta::Thinking(t) | StreamDelta::Text(t) => !t.contains("think>") && !t.contains("<thi"),
+            StreamDelta::ToolCall { .. } => true,
         }));
 
         // The template put `<think>` in the prompt: only the close tag arrives.
