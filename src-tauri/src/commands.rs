@@ -3159,6 +3159,7 @@ fn record_payload_traps(
     Ok(recorded)
 }
 
+/// Records completion evidence for a non-board arc artifact and returns its continuation state.
 fn record_artifact_arc_done(
     state: &Arc<AppState>,
     explainer_id: &str,
@@ -3182,6 +3183,7 @@ fn record_artifact_arc_done(
     }))
 }
 
+/// Tracks per-deck flashcard ratings until the due set empties, then records arc evidence.
 fn record_flashcard_arc_progress(
     state: &Arc<AppState>,
     explainer_id: &str,
@@ -3236,6 +3238,7 @@ fn record_flashcard_arc_progress(
     }
 }
 
+/// Sanitizes learner-facing board evidence to one bracket-free line capped at 160 chars.
 fn clean_arc_evidence(raw: &str) -> String {
     let flat: String = raw
         .chars()
@@ -3249,6 +3252,7 @@ fn clean_arc_evidence(raw: &str) -> String {
     }
 }
 
+/// Marks the active board step in the conversation's arc as done with sanitized evidence.
 fn cmd_arc_evidence(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let conversation_id = req_str(&args, "conversationId")?;
     let summary = clean_arc_evidence(opt_str(&args, "summary").unwrap_or("gate passed"));
