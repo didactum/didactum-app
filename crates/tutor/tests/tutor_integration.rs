@@ -718,6 +718,7 @@ async fn mock_omlx_sse_end_to_end_multimodal_tool_burst_compact_results_and_self
                     "tool_finished_err"
                 }
             }
+            TutorStreamEvent::Drafting { .. } => "drafting",
             TutorStreamEvent::StageOps { .. } => "stage_ops",
             TutorStreamEvent::ExplainerUpdated { .. } => "explainer_updated",
             TutorStreamEvent::LibraryChanged { .. } => "library_changed",
