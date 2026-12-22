@@ -1037,11 +1037,12 @@ async function main() {
       const created = await timedAct(fullClient, { on: createBtn, do: 'click' });
       assert.equal(created.isError, false, `Create password click failed: ${created.text}`);
 
+      // Debug builds run 2x 600,000-iteration PBKDF2-HMAC-SHA256 (~10s idle, longer under CPU load).
       const recoverySee = await pollSee(
         fullClient,
         { of: 'window', image: false },
         (r) => r.text.includes('Save your recovery code') && Boolean(findRef(r.text, 'checkbox', /.*/, 'm')),
-        10_000,
+        60_000,
         'Kiosk recovery screen',
       );
       const savedCheckbox = findRef(recoverySee.text, 'checkbox', /.*/, 'm');
@@ -1052,7 +1053,7 @@ async function main() {
         fullClient,
         { of: 'window', image: false },
         (r) => Boolean(findRef(r.text, 'button', /^Enter Kiosk Mode$/i, 'm')),
-        5_000,
+        10_000,
         'Enter Kiosk Mode button',
       );
       const enterBtn = findRef(enterSee.text, 'button', /^Enter Kiosk Mode$/i, 'm');
@@ -1065,7 +1066,7 @@ async function main() {
       fullClient,
       { of: 'stage', image: false },
       (r) => /kiosk on · you: tutor reach$/.test(String(r.data?.state || '')),
-      10_000,
+      15_000,
       'kiosk on state',
     );
     const kioskTextTimed = await timedSee(fullClient, { of: 'stage', image: false });

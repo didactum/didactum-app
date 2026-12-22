@@ -507,9 +507,13 @@
           cancelAnimationFrame(rafId);
         }
         if (observer) observer.disconnect();
+        window.removeEventListener("pagehide", done);
+        window.removeEventListener("beforeunload", done);
         resolve({ settled: true });
       }
 
+      window.addEventListener("pagehide", done, { once: true });
+      window.addEventListener("beforeunload", done, { once: true });
       const capTimer = setTimeout(done, Math.max(50, capMs));
 
       // WebKit throttles or pauses requestAnimationFrame when a window is off-screen

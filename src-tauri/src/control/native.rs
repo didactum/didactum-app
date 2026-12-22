@@ -164,7 +164,21 @@ mod macos {
         if let Err(e) = dispatch_res {
             return Err(format!("run_on_main_thread failed: {e}"));
         }
-        rx.await.map_err(|_| "eval channel closed".to_string())?
+        let max_wait = if command == "settle" {
+            let cap_ms = args
+                .get("cap_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(2000)
+                .clamp(50, 10_000);
+            std::time::Duration::from_millis(cap_ms + 500)
+        } else {
+            std::time::Duration::from_secs(5)
+        };
+        match tokio::time::timeout(max_wait, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("eval channel closed".to_string()),
+            Err(_) => Err(format!("eval '{command}' timed out")),
+        }
     }
 
     pub async fn mouse(app: &tauri::AppHandle, x: f64, y: f64, kind: i32) -> Result<(), String> {
