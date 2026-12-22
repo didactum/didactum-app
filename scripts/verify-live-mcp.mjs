@@ -273,7 +273,7 @@ function assertUnifiedInstructions(init) {
   assert.ok(init.capabilities?.prompts, 'prompts capability missing');
   const text = String(init.instructions || '');
   assert.match(text, /BET\/HUNT RULE/i, 'initialize.instructions lacks BET/HUNT RULE');
-  assert.match(text, /PROTECT SPOILERS/i, 'initialize.instructions lacks PROTECT SPOILERS rule');
+  assert.match(text, /withholds flashcard backs/i, 'initialize.instructions lacks spoiler-withholding rule');
 }
 
 function assertNoSpoilers(value, label) {

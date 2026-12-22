@@ -139,7 +139,7 @@ pub async fn execute_make(
     host: &dyn TutorHost,
     args: &Value,
     locale: Locale,
-    mut arc: Option<&mut Arc>,
+    arc: Option<&mut Arc>,
     turn: &mut TurnMade,
 ) -> ToolOutcome {
     let Some(raw_kind) = optional_str(args, "kind").map(str::trim).filter(|s| !s.is_empty()) else {
@@ -246,7 +246,7 @@ pub async fn execute_make(
     if outcome.record.ok && !is_update {
         turn.new_artifacts = turn.new_artifacts.saturating_add(1);
         if let (Some(arc_ref), Some(step_idx), Some(explainer_id)) =
-            (arc.as_deref_mut(), fulfilled_step_idx, outcome.record.explainer_id.as_deref())
+            (arc, fulfilled_step_idx, outcome.record.explainer_id.as_deref())
         {
             arc_ref.mark_made(step_idx, explainer_id);
             host.save_arc(arc_ref).await;

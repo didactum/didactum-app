@@ -570,10 +570,8 @@ impl SketchScanner {
             StringMode::CellText => {
                 let cell_type = self.stack.last().and_then(|f| f.cell_type.clone());
                 match cell_type.as_deref() {
-                    Some("worked" | "code") => {
-                        if self.push_outline(&text) {
-                            *changed = true;
-                        }
+                    Some("worked" | "code") if self.push_outline(&text) => {
+                        *changed = true;
                     }
                     None => {
                         if let Some(frame) = self.stack.last_mut() {
