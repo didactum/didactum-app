@@ -2114,4 +2114,152 @@ mod tests {
         let false_sub = infer_stage_category("How to start", "Quick notes on transitions", None, &lib);
         assert_eq!(false_sub.subject, None);
     }
+
+    async fn init_trail_test_state(prefix: &str) -> (std::path::PathBuf, Arc<AppState>) {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+        let state = Arc::new(
+            AppState::init(crate::state::AppStateConfig {
+                data_dir: dir.clone(),
+                extra_app_origins: Vec::new(),
+                external_omlx_url: None,
+                external_omlx_api_key: None,
+                omlx_binary_override: None,
+            })
+            .await
+            .expect("init state"),
+        );
+        (dir, state)
+    }
+
+    #[tokio::test]
+    async fn bringing_back_an_earlier_page_adds_it_on_top_and_keeps_every_page() {
+        use crate::state::LessonVersionMeta;
+        use serde_json::json;
+
+        let (dir, state) = init_trail_test_state("didactum-bring-back").await;
+        let profile = state.profiles.active();
+        let v1_html = "<!doctype html><html><head><title>Waves &amp; Superposition</title></head><body><h1>v1</h1></body></html>";
+        let v1 = state
+            .persist_new_lesson(
+                &profile.db,
+                &profile.blobs,
+                CreateExplainerInput {
+                    title: "Waves & Superposition".into(),
+                    slug: Some("waves-bring-back".into()),
+                    kind: ExplainerKind::Lesson,
+                    html_body: v1_html.into(),
+                    version_note: Some("v1".into()),
+                    state: Some(json!({ "step": 2 })),
+                    store: Some(json!({ "quiz-1": [[0]] })),
+                    ..Default::default()
+                },
+                "v1 HTML",
+            )
+            .expect("create v1");
+        let v1_bytes = profile.blobs.read_explainer_file(&v1.summary.id, 1, "index.html").expect("v1").bytes;
+        let (orig_rev, orig_store) = (v1.state_revision, v1.store.clone());
+
+        let v2_html = "<!doctype html><html><head><title>Waves Revised</title></head><body><h1>v2</h1></body></html>";
+        let v2 = state
+            .persist_lesson_version(
+                &profile.db,
+                &profile.blobs,
+                &v1.summary.id,
+                v2_html,
+                LessonVersionMeta { note: "v2", title: Some("Waves Revised"), summary: None, what: "v2 HTML" },
+            )
+            .expect("create v2");
+        assert_eq!((v2.summary.current_version, v2.summary.title.as_str()), (2, "Waves Revised"));
+
+        let v3 = state
+            .bring_back_version(&profile.db, &profile.blobs, &v1.summary.id, 1, "back")
+            .expect("bring back v1");
+        assert_eq!(v3.summary.current_version, 3);
+        assert_eq!(v3.summary.title, "Waves & Superposition");
+        assert_eq!(v3.state_revision, orig_rev);
+        assert_eq!(v3.store, orig_store);
+        let v3_bytes = profile.blobs.read_explainer_file(&v1.summary.id, 3, "index.html").expect("v3").bytes;
+        let v2_bytes = profile.blobs.read_explainer_file(&v1.summary.id, 2, "index.html").expect("v2").bytes;
+        assert_eq!(v3_bytes, v1_bytes, "v3 must equal v1 byte for byte");
+        assert_eq!(v2_bytes, v2_html.as_bytes(), "v2 must stay unchanged");
+
+        let noop = crate::commands::dispatch_command(
+            &state,
+            "bring_back_explainer_version",
+            json!({ "explainerId": v1.summary.id, "version": 3, "note": "already current" }),
+        )
+        .await
+        .expect("bring_back current");
+        assert_eq!(noop["version"], json!(3));
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_turn_leaves_its_artifacts_in_the_conversation() {
+        use crate::state::LessonVersionMeta;
+        use serde_json::json;
+
+        let (dir, state) = init_trail_test_state("didactum-trail-turn").await;
+        let profile = state.profiles.active();
+        let conv = profile.db.create_conversation("Waves Chat", None, None).expect("conv");
+        let lesson = state
+            .persist_new_lesson(
+                &profile.db,
+                &profile.blobs,
+                CreateExplainerInput {
+                    title: "Waves".into(),
+                    slug: Some("waves-trail-turn".into()),
+                    kind: ExplainerKind::Lesson,
+                    html_body: "<!doctype html><html><head><title>Waves</title></head><body>v1</body></html>".into(),
+                    version_note: Some("v1".into()),
+                    ..Default::default()
+                },
+                "v1 HTML",
+            )
+            .expect("lesson");
+
+        // Opened at turn start (B1a), then Made on v2 during the turn (B1b), then attached to the saved reply (B1c).
+        assert!(profile.db.record_trail(&conv.id, &lesson.summary.id, None, protocol::TrailOrigin::Opened).expect("opened").is_some());
+        let v2 = state
+            .persist_lesson_version(
+                &profile.db,
+                &profile.blobs,
+                &lesson.summary.id,
+                "<!doctype html><html><head><title>Waves v2</title></head><body>v2</body></html>",
+                LessonVersionMeta { note: "v2", title: Some("Waves v2"), summary: None, what: "v2 HTML" },
+            )
+            .expect("v2");
+        assert!(profile.db.record_trail(&conv.id, &lesson.summary.id, Some(v2.summary.current_version), protocol::TrailOrigin::Made).expect("made").is_some());
+        let saved_msg = profile
+            .db
+            .append_message(db::AppendMessageInput {
+                conversation_id: conv.id.clone(),
+                role: "assistant".into(),
+                content: "Updated.".into(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                attachment_ids: Vec::new(),
+            })
+            .expect("msg");
+        assert_eq!(profile.db.attach_trail_to_message(&conv.id, &saved_msg.id).expect("attach"), 1);
+
+        let list = crate::commands::dispatch_command(&state, "list_conversation_trail", json!({ "conversationId": conv.id }))
+            .await
+            .expect("list_conversation_trail");
+        let entries = list.as_array().expect("trail array");
+        assert_eq!(entries.len(), 2);
+        assert_eq!((&entries[0]["origin"], &entries[0]["version"], entries[0]["messageId"].is_null()), (&json!("opened"), &json!(1), true));
+        assert_eq!((&entries[1]["origin"], &entries[1]["version"], &entries[1]["messageId"]), (&json!("made"), &json!(2), &json!(saved_msg.id)));
+
+        let ok = crate::commands::dispatch_command(&state, "trail_visit", json!({ "conversationId": conv.id, "explainerId": lesson.summary.id })).await.expect("visit");
+        assert_eq!(ok["ok"], json!(true));
+        assert_eq!(profile.db.get_conversation(&conv.id).expect("conv").active_explainer_id.as_deref(), Some(lesson.summary.id.as_str()));
+        let miss = crate::commands::dispatch_command(&state, "trail_visit", json!({ "conversationId": conv.id, "explainerId": "not-on-trail" })).await.expect("miss");
+        assert_eq!(miss["ok"], json!(false));
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1,4 +1,4 @@
-//! T5 O(1) tool surface schemas + scope-gated `app` control schemas + typed flat argument models.
+//! T5 O(1) tool surface schemas + typed flat argument models.
 //!
 //! Grounded directly in M0 eval measurements (`m0_eval.md`):
 //! - `T5`: `express`, `find`, `look`, `read`, `record` (54/54 = 100% routing, 0% core over-search,
@@ -8,32 +8,15 @@
 //!   and arbitrary JSON key order supported cleanly.
 //! - `record` uses flat typed optional fields (never opaque `payload: object`) with clear 1-line
 //!   repair hints on missing required fields for a given `kind`.
-//! - `app_*` tools are physically omitted from `tools/list` unless `app:control` scope is held;
-//!   `didactum_command` and `app_kiosk` require `kiosk:admin`.
 
 use rmcp::model::Tool;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use stage::LookMode;
 
-use crate::scopes::ScopeSet;
-
-/// Core tutoring tool names visible in `tutor` scope (`express`, `find`, `look`, `read`,
-/// `record`, plus `plan` and `make` per Ruling 13).
+/// Core tutoring tool names (`express`, `find`, `look`, `read`, `record`, plus `plan` and `make`
+/// per Ruling 13). `tools()` also appends the typed control tools (`see`).
 pub const T5_TOOL_NAMES: &[&str] = &["express", "find", "look", "read", "record", "plan", "make"];
-
-/// Typed app control tool names visible only when `app:control` scope is granted.
-pub const APP_CONTROL_TOOL_NAMES: &[&str] = &[
-    "app_state",
-    "app_engines",
-    "app_select_engine",
-    "app_settings",
-    "app_profiles",
-    "app_ui_inspect",
-];
-
-/// Privileged admin tool names visible only when `kiosk:admin` scope is granted.
-pub const KIOSK_ADMIN_TOOL_NAMES: &[&str] = &["app_kiosk", "didactum_command"];
 
 // ---------------------------------------------------------------------------
 // Core T5 descriptions — tightened negative-constraint rubric from M0 eval
@@ -70,25 +53,15 @@ Do NOT call `read` to discover stage forms or create visuals.";
 const RECORD_DESC: &str = "\
 Save evidence you observed about the learner: a mastery update, a misconception with its correction, a link between two artifacts, where an artifact is filed, the learner profile, or a find-and-replace `patch` to one passage of a lesson. Artifacts are made with `make`; memory is read with `read`.";
 
-/// Builds the exact `Vec<rmcp::model::Tool>` visible for the given caller scopes.
-///
-/// In default `tutor` scope, returns EXACTLY the 5 T5 tools (`express`, `find`, `look`, `read`,
-/// `record`) and physically omits all `app_*` / `didactum_command` tools.
-pub fn tools_for_scopes(scopes: &ScopeSet) -> Vec<Tool> {
-    let mut specs = Vec::new();
-    if scopes.has_tutor() {
-        specs.extend(t5_tool_specs());
-    }
-    if scopes.has_app_control() {
-        specs.extend(app_control_tool_specs());
-    }
-    if scopes.has_kiosk_admin() {
-        specs.extend(kiosk_admin_tool_specs());
-    }
-    specs
+/// Builds the full `Vec<rmcp::model::Tool>` exposed by `didactum-mcp`:
+/// the 5 sheet/memory tools plus the typed control tools from [`crate::control_surface`].
+pub fn tools() -> Vec<Tool> {
+    let mut out: Vec<Tool> = t5_tool_specs()
         .into_iter()
         .map(|val| serde_json::from_value::<Tool>(val).expect("static tool spec must be valid rmcp Tool"))
-        .collect()
+        .collect();
+    out.extend(crate::control_surface::control_tools());
+    out
 }
 
 fn t5_tool_specs() -> Vec<Value> {
@@ -271,111 +244,6 @@ fn t5_tool_specs() -> Vec<Value> {
         }));
     }
     specs
-}
-
-fn app_control_tool_specs() -> Vec<Value> {
-    vec![
-        json!({
-            "name": "app_state",
-            "description": "Read live Didactum desktop app state: version, active profile, locale, kiosk status, offline mode, active engine/model, and window bounds.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-        }),
-        json!({
-            "name": "app_engines",
-            "description": "Inspect detected local and CLI inference engines (omlx, agy, claude), discovered models, and active selection.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-        }),
-        json!({
-            "name": "app_select_engine",
-            "description": "Select the active inference provider ('omlx', 'agy', or 'claude'), model, and reasoning effort.",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["provider"],
-                "properties": {
-                    "provider": { "type": "string", "enum": ["omlx", "agy", "claude"] },
-                    "model": { "type": "string" },
-                    "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] }
-                }
-            }
-        }),
-        json!({
-            "name": "app_settings",
-            "description": "Read or update typed desktop app settings (offlineMode, telemetryEnabled, theme, skin, thinkingEnabled, onboardingCompleted).",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "offlineMode": { "type": "boolean" },
-                    "telemetryEnabled": { "type": "boolean" },
-                    "theme": { "type": "string", "enum": ["light", "dark", "system"] },
-                    "skin": { "type": "string", "enum": ["classic", "modern", "minimalist"] },
-                    "thinkingEnabled": { "type": "boolean" },
-                    "onboardingCompleted": { "type": "boolean" }
-                }
-            }
-        }),
-        json!({
-            "name": "app_profiles",
-            "description": "Manage learner profiles: list, create, switch, rename, or delete.",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "action": { "type": "string", "enum": ["list", "create", "switch", "rename", "delete"] },
-                    "id": { "type": "string" },
-                    "name": { "type": "string" },
-                    "color": { "type": "string" },
-                    "switchTo": { "type": "boolean" }
-                }
-            }
-        }),
-        json!({
-            "name": "app_ui_inspect",
-            "description": "Inspect live desktop WebView bounds and overflow/clipping, or evaluate a diagnostic expression.",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "expression": { "type": "string" },
-                    "timeoutMs": { "type": "integer", "minimum": 250, "maximum": 30000 }
-                }
-            }
-        }),
-    ]
-}
-
-fn kiosk_admin_tool_specs() -> Vec<Value> {
-    vec![
-        json!({
-            "name": "app_kiosk",
-            "description": "Inspect or administer Didactum Kiosk Mode (requires kiosk:admin scope).",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "action": { "type": "string", "enum": ["status", "set_password", "set_auto_enter", "enable", "disable"] },
-                    "password": { "type": "string" },
-                    "currentPassword": { "type": "string" },
-                    "newPassword": { "type": "string" },
-                    "autoEnter": { "type": "boolean" }
-                }
-            }
-        }),
-        json!({
-            "name": "didactum_command",
-            "description": "Privileged kiosk:admin escape hatch to invoke a Didactum backend command by name.",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["name"],
-                "properties": {
-                    "name": { "type": "string" },
-                    "args": { "type": "object" }
-                }
-            }
-        }),
-    ]
 }
 
 // ---------------------------------------------------------------------------

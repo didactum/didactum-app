@@ -14,9 +14,8 @@ use didactum_mcp::ipc::{
 use didactum_mcp::pedagogy::UNIFIED_INSTRUCTIONS;
 use didactum_mcp::peer_auth::{self_cdhash, PeerAuthPolicy};
 use didactum_mcp::primitives::SHEET_PREVIEW_URI;
-use didactum_mcp::scopes::ScopeSet;
 use didactum_mcp::spoilers::strip_spoilers;
-use didactum_mcp::tools::{ExpressArgs, ReadArgs, ReadView, T5_TOOL_NAMES};
+use didactum_mcp::tools::{ExpressArgs, ReadArgs, ReadView};
 use didactum_mcp::DidactumMcpServer;
 use rmcp::model::ContentBlock;
 use serde_json::{json, Value};
@@ -128,7 +127,7 @@ async fn mcp_initialize_and_tutor_scope_exposes_exact_5_t5_tools_no_aim() {
     assert_eq!(result["capabilities"]["resources"]["subscribe"], true);
     assert!(result["capabilities"]["prompts"].is_object());
 
-    // Tutor scope: EXACTLY the 5 T5 tools, ZERO app_* tools, NO `aim` parameter!
+    // Surface: the 5 T5 tools plus `see`, ZERO app_* tools, NO `aim` parameter!
     let (tools_resp, _) = rpc
         .request_with_notifications(2, "tools/list", json!({}))
         .await;
@@ -139,8 +138,14 @@ async fn mcp_initialize_and_tutor_scope_exposes_exact_5_t5_tools_no_aim() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, T5_TOOL_NAMES);
+    assert_eq!(
+        names,
+        vec!["express", "find", "look", "read", "record", "plan", "make", "see"]
+    );
     assert!(!names.iter().any(|n| n.starts_with("app_") || *n == "didactum_command"));
+
+    let see_tool = tools.iter().find(|t| t["name"] == "see").unwrap();
+    assert_eq!(see_tool["annotations"]["readOnlyHint"], true);
 
     // Verify `express` has NO `aim` parameter and optional `edit`/`form`.
     let express = tools.iter().find(|t| t["name"] == "express").unwrap();
@@ -159,7 +164,7 @@ async fn mcp_initialize_and_tutor_scope_exposes_exact_5_t5_tools_no_aim() {
         .collect();
     assert_eq!(req, vec!["source"]);
 
-    // Tutor scope MUST refuse direct calls to app_* or didactum_command.
+    // Removed app_* and didactum_command tools MUST be rejected as unknown.
     let (denied, _) = rpc
         .request_with_notifications(
             3,
@@ -169,7 +174,7 @@ async fn mcp_initialize_and_tutor_scope_exposes_exact_5_t5_tools_no_aim() {
         .await;
     assert!(
         denied.get("error").is_some(),
-        "tutor scope must reject app_state call"
+        "removed app_state tool must be rejected"
     );
     let (denied_cmd, _) = rpc
         .request_with_notifications(
@@ -180,70 +185,14 @@ async fn mcp_initialize_and_tutor_scope_exposes_exact_5_t5_tools_no_aim() {
         .await;
     assert!(
         denied_cmd.get("error").is_some(),
-        "tutor scope must reject didactum_command escape hatch"
+        "removed didactum_command tool must be rejected"
     );
-}
-
-#[tokio::test]
-async fn scope_gating_app_control_and_kiosk_admin() {
-    // 1. app:control scope adds typed app_* tools, STILL omits didactum_command & app_kiosk.
-    let app_server = DidactumMcpServer::new(
-        Arc::new(InMemoryBackend::new()),
-        ScopeSet::with_app_control(),
-    );
-    let mut rpc = JsonRpcHarness::start(app_server).await;
-    rpc.initialize().await;
-
-    let (tools_resp, _) = rpc
-        .request_with_notifications(2, "tools/list", json!({}))
-        .await;
-    let names: Vec<&str> = tools_resp["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
-    assert!(names.contains(&"express"));
-    assert!(names.contains(&"app_state"));
-    assert!(names.contains(&"app_settings"));
-    assert!(
-        !names.contains(&"didactum_command"),
-        "didactum_command must NEVER appear without kiosk:admin"
-    );
-    assert!(
-        !names.contains(&"app_kiosk"),
-        "app_kiosk must NEVER appear without kiosk:admin"
-    );
-
-    // Calling app_state works in app:control scope.
-    let (state_resp, _) = rpc
-        .request_with_notifications(
-            3,
-            "tools/call",
-            json!({ "name": "app_state", "arguments": {} }),
-        )
-        .await;
-    assert_eq!(state_resp["result"]["isError"], false);
-    assert_eq!(state_resp["result"]["structuredContent"]["mode"], "standalone");
-
-    // 2. kiosk:admin scope unlocks app_kiosk and didactum_command.
-    let admin_server = DidactumMcpServer::new(
-        Arc::new(InMemoryBackend::new()),
-        ScopeSet::with_kiosk_admin(),
-    );
-    let admin_names: Vec<String> = admin_server
-        .visible_tools()
-        .into_iter()
-        .map(|t| t.name.to_string())
-        .collect();
-    assert!(admin_names.contains(&"app_kiosk".to_string()));
-    assert!(admin_names.contains(&"didactum_command".to_string()));
 }
 
 #[tokio::test]
 async fn express_arbitrary_key_order_optional_edit_multi_sensory_blend_and_progress() {
     let backend = Arc::new(InMemoryBackend::new());
-    let server = DidactumMcpServer::new(backend.clone(), ScopeSet::tutor_only());
+    let server = DidactumMcpServer::new(backend.clone());
     let mut rpc = JsonRpcHarness::start(server).await;
     rpc.initialize().await;
 
@@ -335,7 +284,7 @@ link node1 -> node2 \"half-wave\"";
 #[tokio::test]
 async fn express_wait_for_learner_returns_distilled_behavioral_atoms() {
     let backend = Arc::new(InMemoryBackend::new().with_wait_timeout(Duration::from_secs(2)));
-    let server = DidactumMcpServer::new(backend.clone(), ScopeSet::tutor_only());
+    let server = DidactumMcpServer::new(backend.clone());
 
     let backend_injector = backend.clone();
     tokio::spawn(async move {
@@ -414,7 +363,7 @@ async fn find_one_round_trip_unified_forms_and_playbooks_without_app_or_record_b
 #[tokio::test]
 async fn look_default_on_resvg_png_real_labels_overlap_contrast_and_strict_lie_redaction() {
     let backend = Arc::new(InMemoryBackend::new());
-    let server = DidactumMcpServer::new(backend.clone(), ScopeSet::tutor_only());
+    let server = DidactumMcpServer::new(backend.clone());
 
     // Create a sheet with a hidden misconception-hunt `lie why:` secret AND clear labels.
     let secret_why = "SECRET_RATIONALE_DIVIDE_BY_ZERO_A_MINUS_B";
@@ -541,7 +490,7 @@ async fn record_flat_validation_repair_hints_and_read_unconditional_spoiler_stri
             "nested": { "solution": "SECRET_SOL", "correct_index": 2 }
         }),
     );
-    let server = DidactumMcpServer::new(backend.clone(), ScopeSet::tutor_only());
+    let server = DidactumMcpServer::new(backend.clone());
 
     // 1. Opaque `payload` wrapper rejected with clear 1-line repair hint.
     let bad_opaque = server
@@ -1259,14 +1208,15 @@ async fn persistence_roundtrip_and_cli_config_parsing() {
         "127.0.0.1:8788",
         "--scope",
         "tutor,app:control",
+        "--reach",
+        "tutor",
         "--standalone",
     ])
     .expect("parse cli");
     assert_eq!(cfg.transport, Transport::Http("127.0.0.1:8788".into()));
     assert_eq!(cfg.backend, BackendMode::Standalone(None));
-    assert!(cfg.scopes.has_tutor());
-    assert!(cfg.scopes.has_app_control());
-    assert!(!cfg.scopes.has_kiosk_admin());
+    assert_eq!(cfg.reach.as_deref(), Some("tutor"));
+    assert!(CliConfig::parse(["--reach", "full"]).is_err());
 
     // File-backed InMemoryBackend persistence round-trip.
     let state_file = PathBuf::from(format!(
@@ -1276,7 +1226,7 @@ async fn persistence_roundtrip_and_cli_config_parsing() {
     let _ = std::fs::remove_file(&state_file);
     {
         let b1 = InMemoryBackend::with_persistence(state_file.clone());
-        let s1 = DidactumMcpServer::new(Arc::new(b1), ScopeSet::tutor_only());
+        let s1 = DidactumMcpServer::new(Arc::new(b1));
         let r = s1
             .execute_tool(
                 "record",
@@ -1293,7 +1243,7 @@ async fn persistence_roundtrip_and_cli_config_parsing() {
     }
     {
         let b2 = InMemoryBackend::with_persistence(state_file.clone());
-        let s2 = DidactumMcpServer::new(Arc::new(b2), ScopeSet::tutor_only());
+        let s2 = DidactumMcpServer::new(Arc::new(b2));
         let prof = s2
             .execute_tool("read", json!({ "view": "profile" }))
             .await
@@ -1579,22 +1529,8 @@ async fn registry_contract_guard_all_advertised_core_forms_express_look_security
 }
 
 #[test]
-fn scopes_parse_list_always_includes_tutor_and_ipc_enforces_0700_parent_dir() {
-    // 1. ScopeSet::parse_list always includes `tutor` even when only `app:control` or `kiosk:admin` is listed.
-    let app_only = ScopeSet::parse_list("app:control").expect("parse app:control");
-    assert!(app_only.has_tutor(), "parse_list must always include tutor");
-    assert!(app_only.has_app_control());
-    assert!(!app_only.has_kiosk_admin());
-
-    let admin_only = ScopeSet::parse_list("kiosk:admin").expect("parse kiosk:admin");
-    assert!(admin_only.has_tutor(), "parse_list must always include tutor");
-    assert!(admin_only.has_app_control());
-    assert!(admin_only.has_kiosk_admin());
-
-    let empty = ScopeSet::parse_list("   ").expect("parse empty");
-    assert!(empty.has_tutor());
-
-    // 2. ControlSockListener::bind sets and verifies 0700 parent dir + 0600 socket permissions.
+fn ipc_enforces_0700_parent_dir() {
+    // ControlSockListener::bind sets and verifies 0700 parent dir + 0600 socket permissions.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1845,8 +1781,10 @@ async fn v11_t5_exact_five_tools_and_find_routes_kinetic_and_stack_in_one_trip()
     let server = DidactumMcpServer::standalone_tutor();
     let tools = server.visible_tools();
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
-    assert_eq!(names, T5_TOOL_NAMES);
-    assert_eq!(names.len(), 7, "tutor MCP surface exposes 5 core tools plus plan and make");
+    assert_eq!(
+        names,
+        vec!["express", "find", "look", "read", "record", "plan", "make", "see"]
+    );
 
     let look_tool = tools.iter().find(|t| t.name == "look").expect("look tool");
     let mode_enum: Vec<&str> = look_tool.input_schema["properties"]["mode"]["enum"]

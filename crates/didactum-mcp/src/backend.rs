@@ -305,7 +305,7 @@ pub trait SheetHostBackend: Send + Sync {
     fn record(&self, args: RecordArgs) -> BoxFuture<'_, Result<Value, String>>;
     fn plan(&self, args: Value) -> BoxFuture<'_, Result<Value, String>>;
     fn make(&self, args: Value) -> BoxFuture<'_, Result<Value, String>>;
-    fn app_op(&self, name: &str, args: Value) -> BoxFuture<'_, Result<Value, String>>;
+    fn control(&self, method: &str, args: Value) -> BoxFuture<'_, Result<Value, String>>;
     fn sheet_snapshot(&self, sheet_id: Option<&str>) -> BoxFuture<'_, Option<SheetSnapshot>>;
     fn list_sheet_ids(&self) -> BoxFuture<'_, Vec<String>>;
     fn tier2_context(&self) -> BoxFuture<'_, Tier2Context>;
@@ -1512,87 +1512,8 @@ impl SheetHostBackend for InMemoryBackend {
         })
     }
 
-    fn app_op(&self, name: &str, args: Value) -> BoxFuture<'_, Result<Value, String>> {
-        let op = name.to_string();
-        Box::pin(async move {
-            let mut guard = self.state.lock().expect("backend state poisoned");
-            match op.as_str() {
-                "app_state" => Ok(json!({
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "mode": "standalone",
-                    "kioskEnabled": guard.memory.kiosk_enabled,
-                    "activeProvider": guard.memory.active_provider,
-                    "activeModel": guard.memory.active_model,
-                    "explainerCount": guard.memory.explainers.len(),
-                    "sheetCount": guard.stages.session_count(),
-                    "settings": guard.memory.app_settings
-                })),
-                "app_engines" => Ok(json!({
-                    "active": {
-                        "provider": guard.memory.active_provider,
-                        "model": guard.memory.active_model
-                    },
-                    "engines": ["omlx", "agy", "claude"]
-                })),
-                "app_select_engine" => {
-                    let provider = args
-                        .get("provider")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| "app_select_engine requires 'provider'".to_string())?;
-                    guard.memory.active_provider = provider.to_string();
-                    if let Some(model) = args.get("model").and_then(Value::as_str) {
-                        guard.memory.active_model = model.to_string();
-                    }
-                    Ok(json!({
-                        "ok": true,
-                        "provider": guard.memory.active_provider,
-                        "model": guard.memory.active_model
-                    }))
-                }
-                "app_settings" => {
-                    if let (Some(dst), Some(src)) =
-                        (guard.memory.app_settings.as_object_mut(), args.as_object())
-                    {
-                        for (k, v) in src {
-                            dst.insert(k.clone(), v.clone());
-                        }
-                    }
-                    Ok(guard.memory.app_settings.clone())
-                }
-                "app_profiles" => Ok(json!({
-                    "action": args.get("action").and_then(Value::as_str).unwrap_or("list"),
-                    "active": guard.memory.profile
-                })),
-                "app_ui_inspect" => Ok(json!({
-                    "headless": true,
-                    "sheets": guard.stages.session_count()
-                })),
-                "app_kiosk" => {
-                    let action = args
-                        .get("action")
-                        .and_then(Value::as_str)
-                        .unwrap_or("status");
-                    match action {
-                        "enable" => guard.memory.kiosk_enabled = true,
-                        "disable" => guard.memory.kiosk_enabled = false,
-                        _ => {}
-                    }
-                    Ok(json!({ "kioskEnabled": guard.memory.kiosk_enabled, "action": action }))
-                }
-                "didactum_command" => {
-                    let cmd = args
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| "didactum_command requires 'name'".to_string())?;
-                    Ok(json!({
-                        "ok": true,
-                        "command": cmd,
-                        "args": args.get("args").cloned().unwrap_or(json!({}))
-                    }))
-                }
-                other => Err(format!("unknown app operation '{other}'")),
-            }
-        })
+    fn control(&self, _method: &str, _args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async move { Err("no running app".to_string()) })
     }
 
     fn sheet_snapshot(&self, sheet_id: Option<&str>) -> BoxFuture<'_, Option<SheetSnapshot>> {
@@ -1788,11 +1709,11 @@ impl SheetHostBackend for ControlSockBackend {
         })
     }
 
-    fn app_op(&self, name: &str, args: Value) -> BoxFuture<'_, Result<Value, String>> {
-        let op = name.to_string();
+    fn control(&self, method: &str, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        let rpc_method = format!("control_{method}");
         Box::pin(async move {
             self.client
-                .call(&op, args)
+                .call(&rpc_method, args)
                 .await
                 .map_err(|e| e.to_string())
         })

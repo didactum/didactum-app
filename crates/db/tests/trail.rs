@@ -49,6 +49,8 @@ fn a_v13_library_gets_its_trail_and_open_kinds_with_nothing_lost() {
                 VALUES ('e-board', 'board1', 'Board 1', 'lesson', '[\"stage\"]', 1, 'board body', 100, 100);
              INSERT INTO explainers (id, slug, title, kind, tags_json, current_version, body_text, created_at, updated_at)
                 VALUES ('e-deck', 'deck1', 'Deck 1', 'lesson', '[\"slideshow\"]', 1, 'deck body', 100, 100);
+             INSERT INTO explainers (id, slug, title, kind, tags_json, current_version, body_text, created_at, updated_at)
+                VALUES ('e-bad-tags', 'bad-tags', 'Bad Tags', 'lesson', 'not-json', 1, 'bad tags body', 100, 100);
              INSERT INTO explainer_fts (explainer_id, title, summary, tags, subject_name, topic_name, body)
                 VALUES ('e1', 'Waves', '', '', '', '', 'v2 body'),
                        ('e-board', 'Board 1', '', 'stage', '', '', 'board body'),
@@ -65,6 +67,7 @@ fn a_v13_library_gets_its_trail_and_open_kinds_with_nothing_lost() {
                 VALUES ('m1', 'c1', 'assistant', 'Made it',
                         '[{\"id\":\"t1\",\"name\":\"create_explainer\",\"summary\":\"Created\",\"explainerId\":\"e1\",\"ok\":true}]', 110),
                        ('m-bad', 'c1', 'assistant', 'Bad json', 'not-json', 150),
+                       ('m-nonutf8', 'c1', 'assistant', 'Bad utf8', CAST(x'5bff5d' AS TEXT), 160),
                        ('m2', 'c1', 'assistant', 'Patched it',
                         '[{\"id\":\"t2\",\"name\":\"patch_explainer\",\"summary\":\"Updated\",\"explainerId\":\"e1\",\"ok\":true},{\"id\":\"t3\",\"name\":\"create_explainer\",\"summary\":\"Gone\",\"explainerId\":\"missing\",\"ok\":true}]', 210);",
         )
@@ -89,7 +92,7 @@ fn a_v13_library_gets_its_trail_and_open_kinds_with_nothing_lost() {
         ids.sort();
         ids
     };
-    assert_eq!(pre_upgrade_lessons, vec!["e-board", "e-deck", "e1"]);
+    assert_eq!(pre_upgrade_lessons, vec!["e-bad-tags", "e-board", "e-deck", "e1"]);
 
     let db = DidactumDb::open(&path).expect("upgrade v13 -> v15");
     // Relabelled boards and decks read back under their dedicated kinds and stay visible in every view.
@@ -113,7 +116,7 @@ fn a_v13_library_gets_its_trail_and_open_kinds_with_nothing_lost() {
         .expect("post lessons");
     assert_eq!(
         post_upgrade_lessons.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
-        vec!["e1"]
+        vec!["e1", "e-bad-tags"]
     );
     let post_upgrade_boards = db
         .list_explainers(&SearchQuery {
@@ -187,10 +190,12 @@ fn a_v13_library_gets_its_trail_and_open_kinds_with_nothing_lost() {
     let cards: i64 = conn.query_row("SELECT COUNT(*) FROM flashcards WHERE explainer_id = 'e1'", [], |r| r.get(0)).expect("cards");
     assert_eq!((versions, cards), (2, 1));
 
-    // T10 relabel: legacy stage-tagged lesson -> board, slideshow-tagged lesson -> slideshow.
+    // T10 relabel: legacy stage-tagged lesson -> board, slideshow-tagged lesson -> slideshow;
+    // unreadable tags_json keeps its kind and does not stop the upgrade.
     let board_kind: String = conn.query_row("SELECT kind FROM explainers WHERE id = 'e-board'", [], |r| r.get(0)).expect("board kind");
     let deck_kind: String = conn.query_row("SELECT kind FROM explainers WHERE id = 'e-deck'", [], |r| r.get(0)).expect("deck kind");
-    assert_eq!((board_kind.as_str(), deck_kind.as_str()), ("board", "slideshow"));
+    let bad_tags_kind: String = conn.query_row("SELECT kind FROM explainers WHERE id = 'e-bad-tags'", [], |r| r.get(0)).expect("bad tags kind");
+    assert_eq!((board_kind.as_str(), deck_kind.as_str(), bad_tags_kind.as_str()), ("board", "slideshow", "lesson"));
 
     // Open kinds: raw insert with kind = 'board' succeeds; difficulty CHECK still holds.
     conn.execute(
@@ -213,6 +218,25 @@ fn a_v13_library_gets_its_trail_and_open_kinds_with_nothing_lost() {
     assert_eq!(ic, "ok");
     let fk: i64 = conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).expect("fk");
     assert_eq!(fk, 0);
+
+    // Non-UTF-8 bytes in stored TEXT columns (tags_json, tool_calls_json) must not panic or stop migration 14/15.
+    let nonutf8_path = dir.path().join("nonutf8.db");
+    {
+        let raw = build_v13_db(&nonutf8_path);
+        raw.execute_batch(
+            "INSERT INTO explainers (id, slug, title, kind, tags_json, created_at, updated_at)
+                VALUES ('e-raw', 'e-raw', 'E', 'lesson', CAST(x'5b22ff225d' AS TEXT), 1, 1);
+             INSERT INTO conversations (id, title, created_at, updated_at) VALUES ('c-raw', 'C', 1, 1);
+             INSERT INTO messages (id, conversation_id, role, content, tool_calls_json, created_at)
+                VALUES ('m-raw', 'c-raw', 'assistant', 'x', CAST(x'5bff5d' AS TEXT), 2);",
+        )
+        .expect("seed non-utf8");
+    }
+    let _upgraded = DidactumDb::open(&nonutf8_path).expect("upgrade v13 -> v15 with non-utf8 text");
+    let raw = Connection::open(&nonutf8_path).expect("reopen non-utf8");
+    let nonutf8_kind: String = raw.query_row("SELECT kind FROM explainers WHERE id = 'e-raw'", [], |r| r.get(0)).expect("kind");
+    let nonutf8_uv: i64 = raw.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("uv");
+    assert_eq!((nonutf8_kind.as_str(), nonutf8_uv), ("lesson", 15));
 }
 
 #[test]
