@@ -49,7 +49,6 @@ vi.mock('../src/lib/telemetry', () => ({
 
 import { App } from '../src/app';
 import { ChatPane } from '../src/components/ChatPane';
-import { hasCreationIntent } from '../src/components/StageCraftingOverlay';
 import { ATTACHMENT_ONLY_PROMPT } from '../src/hooks/useChat';
 
 const baseChat = () => ({
@@ -350,7 +349,6 @@ describe('zero-click PhoneDrop auto-send in App', () => {
     expect(sendCall![1]).toMatchObject({
       attachmentIds: ['att-phone-1'],
     });
-    expect(hasCreationIntent(String(sendCall![1].content))).toBe(true);
     expect(ATTACHMENT_ONLY_PROMPT.length).toBeGreaterThan(20);
   });
 

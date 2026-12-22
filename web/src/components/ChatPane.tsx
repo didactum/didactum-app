@@ -133,7 +133,7 @@ const TOOLS = new Set([
   'save_learner_profile',
 ]);
 
-const runningLabel = (name: string): string =>
+export const runningLabel = (name: string): string =>
   TOOLS.has(name) ? t(`chat.tool.${name}` as MessageKey) : t('chat.toolRunning');
 
 function Thinking({ text, live }: { text: string; live: boolean }) {
