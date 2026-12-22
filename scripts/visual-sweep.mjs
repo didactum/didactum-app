@@ -210,6 +210,74 @@ function createMockServer() {
           { id: 'c1', title: 'Wave interference & superposition', updatedAt: Date.now() - 60_000 },
           { id: 'c2', title: 'Quadratic roots intuition', updatedAt: Date.now() - 3600_000 },
         ];
+      case 'list_conversation_trail': {
+        const nowSec = Math.floor(Date.now() / 1000);
+        const convId = body?.conversationId || 'c1';
+        return [
+          {
+            id: 'tr-1',
+            conversationId: convId,
+            seq: 1,
+            explainerId: 'exp-waves',
+            slug: 'standing-waves',
+            title: 'Standing Waves & Harmonics',
+            kind: 'lesson',
+            version: 1,
+            currentVersion: 1,
+            origin: 'made',
+            messageId: 'm1',
+            deleted: false,
+            createdAt: nowSec - 300,
+          },
+          {
+            id: 'tr-2',
+            conversationId: convId,
+            seq: 2,
+            explainerId: 'exp-quiz',
+            slug: 'harmonics-quiz',
+            title: 'Harmonics Quiz',
+            kind: 'quiz',
+            version: 1,
+            currentVersion: 2,
+            origin: 'made',
+            messageId: 'm2',
+            deleted: false,
+            createdAt: nowSec - 200,
+          },
+          {
+            id: 'tr-3',
+            conversationId: convId,
+            seq: 3,
+            explainerId: 'exp-quiz',
+            slug: 'harmonics-quiz',
+            title: 'Harmonics Quiz',
+            kind: 'quiz',
+            version: 2,
+            currentVersion: 2,
+            origin: 'made',
+            messageId: 'm3',
+            deleted: false,
+            createdAt: nowSec - 120,
+          },
+          {
+            id: 'tr-4',
+            conversationId: convId,
+            seq: 4,
+            explainerId: 'exp-cards',
+            slug: 'waves-flashcards',
+            title: 'Wave Equations Cards',
+            kind: 'flashcards',
+            version: 1,
+            currentVersion: 1,
+            origin: 'made',
+            messageId: 'm3',
+            deleted: false,
+            createdAt: nowSec - 60,
+          },
+        ];
+      }
+      case 'trail_visit':
+        return { ok: true };
       case 'list_messages':
         return [];
       case 'list_subjects_tree':
