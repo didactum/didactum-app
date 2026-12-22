@@ -471,6 +471,15 @@ async fn full_command_dispatcher_and_tutor_round_trip() {
     }
 
     // 3. send_chat_message -> streams tool calls + Done after assistant message is persisted
+    let starter_detail = dispatch_command(
+        &state,
+        "get_explainer",
+        json!({ "idOrSlug": db::FLAGSHIP_STARTER_SLUG }),
+    )
+    .await
+    .expect("flagship starter");
+    let starter_id = starter_detail["id"].as_str().unwrap().to_string();
+
     let mut events_rx = state.event_tx.subscribe();
     let send_res = dispatch_command(
         &state,
@@ -479,6 +488,7 @@ async fn full_command_dispatcher_and_tutor_round_trip() {
             "conversationId": conv_id,
             "content": "Teach me Fourier harmonic synthesis from my lecture handout",
             "attachmentIds": [pdf_att_id, png_att_id],
+            "activeExplainerId": starter_id,
         }),
     )
     .await
@@ -530,6 +540,28 @@ async fn full_command_dispatcher_and_tutor_round_trip() {
         .await
         .expect("list_conversations");
     assert_ne!(convs[0]["title"], "New Study Session");
+
+    // Verify conversation trail captured Opened (B1a), Made (B1b), and message attachment (B1c).
+    let trail_val = dispatch_command(
+        &state,
+        "list_conversation_trail",
+        json!({ "conversationId": conv_id }),
+    )
+    .await
+    .expect("list_conversation_trail");
+    let trail = trail_val.as_array().expect("trail array");
+    assert_eq!(trail.len(), 3, "expected opened starter + 2 made artifacts in trail: {trail_val}");
+    assert_eq!(trail[0]["origin"], "opened");
+    assert_eq!(trail[0]["explainerId"], starter_id);
+    assert!(trail[0]["messageId"].is_null());
+    let made_entries: Vec<&Value> = trail.iter().filter(|e| e["origin"] == "made").collect();
+    assert_eq!(made_entries.len(), 2);
+    assert!(
+        made_entries.iter().all(|e| e["messageId"] == done_id),
+        "all made trail entries must be attached to the saved assistant message: {trail_val}"
+    );
+    assert!(made_entries.iter().any(|e| e["slug"] == "fourier-harmonic-synthesis"));
+    assert!(made_entries.iter().any(|e| e["slug"] == "fourier-recall-deck"));
 
     // Verify multimodal PNG image_url + PDF extracted text reached mock oMLX
     {

@@ -176,9 +176,9 @@ impl DidactumDb {
                 .unwrap_or("Initial version")
                 .to_string();
             tx.execute(
-                "INSERT INTO explainer_versions (id, explainer_id, version, note, body_text, created_at)
-                 VALUES (?1, ?2, 1, ?3, ?4, ?5)",
-                params![ver_id, id, note, plain_text, now],
+                "INSERT INTO explainer_versions (id, explainer_id, version, note, title, body_text, created_at)
+                 VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6)",
+                params![ver_id, id, note, title, plain_text, now],
             )?;
 
             sync_explainer_fts(tx, &id)?;
@@ -219,10 +219,20 @@ impl DidactumDb {
                 note.trim().to_string()
             };
 
+            let clean_title = title.map(str::trim).filter(|s| !s.is_empty());
+            let effective_title: String = match clean_title {
+                Some(t) => t.to_string(),
+                None => tx.query_row(
+                    "SELECT title FROM explainers WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )?,
+            };
+
             tx.execute(
-                "INSERT INTO explainer_versions (id, explainer_id, version, note, body_text, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![ver_id, id, next_version, clean_note, plain_text, now],
+                "INSERT INTO explainer_versions (id, explainer_id, version, note, title, body_text, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![ver_id, id, next_version, clean_note, effective_title, plain_text, now],
             )?;
 
             tx.execute(
@@ -236,7 +246,7 @@ impl DidactumDb {
                 params![
                     next_version,
                     plain_text,
-                    title.map(str::trim).filter(|s| !s.is_empty()),
+                    clean_title,
                     summary.map(str::trim),
                     now,
                     id,
@@ -1030,21 +1040,45 @@ pub(crate) fn load_explainer_detail(
         .optional()?
         .ok_or_else(|| DbError::NotFound(format!("explainer '{explainer_id}' not found")))?;
 
-    let mut ver_stmt = conn.prepare(
-        "SELECT version, note, created_at
+    let versions = match conn.prepare(
+        "SELECT version, note, title, created_at
          FROM explainer_versions
          WHERE explainer_id = ?1
          ORDER BY version DESC",
-    )?;
-    let versions = ver_stmt
-        .query_map(params![explainer_id], |row| {
-            Ok(ExplainerVersion {
-                version: row.get(0)?,
-                note: row.get(1)?,
-                created_at: row.get(2)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    ) {
+        Ok(mut ver_stmt) => ver_stmt
+            .query_map(params![explainer_id], |row| {
+                Ok(ExplainerVersion {
+                    version: row.get(0)?,
+                    note: row.get(1)?,
+                    title: row.get(2)?,
+                    created_at: row.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?,
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+        | Err(rusqlite::Error::SqlInputError { ref msg, .. })
+            if msg.contains("no such column") =>
+        {
+            let mut ver_stmt = conn.prepare(
+                "SELECT version, note, created_at
+                 FROM explainer_versions
+                 WHERE explainer_id = ?1
+                 ORDER BY version DESC",
+            )?;
+            ver_stmt
+                .query_map(params![explainer_id], |row| {
+                    Ok(ExplainerVersion {
+                        version: row.get(0)?,
+                        note: row.get(1)?,
+                        title: None,
+                        created_at: row.get(2)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        Err(e) => return Err(e.into()),
+    };
 
     let mut link_stmt = conn.prepare(&format!(
         "SELECT l.source_id, l.target_id, t.slug, t.title, t.kind, {}, l.relation

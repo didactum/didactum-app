@@ -189,6 +189,13 @@ fn a_v13_library_gets_its_trail_and_open_kinds_with_nothing_lost() {
     let versions: i64 = conn.query_row("SELECT COUNT(*) FROM explainer_versions WHERE explainer_id = 'e1'", [], |r| r.get(0)).expect("versions");
     let cards: i64 = conn.query_row("SELECT COUNT(*) FROM flashcards WHERE explainer_id = 'e1'", [], |r| r.get(0)).expect("cards");
     assert_eq!((versions, cards), (2, 1));
+    let v1_title: Option<String> = conn
+        .query_row("SELECT title FROM explainer_versions WHERE id = 'v1'", [], |r| r.get(0))
+        .expect("v1 title");
+    let v2_title: Option<String> = conn
+        .query_row("SELECT title FROM explainer_versions WHERE id = 'v2'", [], |r| r.get(0))
+        .expect("v2 title");
+    assert_eq!((v1_title, v2_title.as_deref()), (None, Some("Waves")));
 
     // T10 relabel: legacy stage-tagged lesson -> board, slideshow-tagged lesson -> slideshow;
     // unreadable tags_json keeps its kind and does not stop the upgrade.
@@ -388,12 +395,15 @@ fn a_merge_keeps_each_trail_entry_on_its_page() {
     db.record_trail(&conv.id, &eid, Some(1), TrailOrigin::Made).expect("record").expect("some");
     let mut incoming = db.export_archive("Maya", None).expect("export");
     assert_eq!(incoming.version, 1, "legacy-only export must be archive version 1");
+    assert_eq!(incoming.explainer_versions[0]["title"], json!("Waves"));
     incoming.explainer_versions[0]["id"] = json!("aa-incoming");
 
     db.merge_archive(&incoming, None, None).expect("merge");
     let entries = db.list_trail(&conv.id).expect("list after merge");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].version, 1);
+    let merged_detail = db.get_explainer(&eid).expect("merged detail");
+    assert_eq!(merged_detail.versions[0].title.as_deref(), Some("Waves"));
 
     // Exporting a non-legacy kind bumps archive version to 2.
     drop(db);

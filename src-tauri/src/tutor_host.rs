@@ -2197,6 +2197,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bring_back_restores_state_title_and_keeps_renamed_states_title() {
+        use crate::state::LessonVersionMeta;
+
+        let (dir, state) = init_trail_test_state("didactum-bring-back-titles").await;
+        let profile = state.profiles.active();
+        // HTML <title> differs from the lesson title on purpose: bring-back must use the stored
+        // version title column, never the page's <title> tag.
+        let v1_html = "<!doctype html><html><head><title>Boilerplate HTML Tag</title></head><body><h1>v1</h1></body></html>";
+        let v1 = state
+            .persist_new_lesson(
+                &profile.db,
+                &profile.blobs,
+                CreateExplainerInput {
+                    title: "Original Waves Lesson".into(),
+                    slug: Some("waves-title-history".into()),
+                    kind: ExplainerKind::Lesson,
+                    html_body: v1_html.into(),
+                    version_note: Some("v1".into()),
+                    ..Default::default()
+                },
+                "v1 HTML",
+            )
+            .expect("create v1");
+        assert_eq!(v1.versions[0].title.as_deref(), Some("Original Waves Lesson"));
+
+        let v2_html = "<!doctype html><html><head><title>Other HTML Tag</title></head><body><h1>v2</h1></body></html>";
+        let v2 = state
+            .persist_lesson_version(
+                &profile.db,
+                &profile.blobs,
+                &v1.summary.id,
+                v2_html,
+                LessonVersionMeta {
+                    note: "renamed",
+                    title: Some("Renamed Standing Waves"),
+                    summary: None,
+                    what: "v2 HTML",
+                },
+            )
+            .expect("create v2");
+        assert_eq!(v2.summary.title, "Renamed Standing Waves");
+
+        // Bring back v1: lesson title returns to v1's title, while v2 keeps its own renamed title.
+        let v3 = state
+            .bring_back_version(&profile.db, &profile.blobs, &v1.summary.id, 1, "back to v1")
+            .expect("bring back v1");
+        assert_eq!(v3.summary.current_version, 3);
+        assert_eq!(v3.summary.title, "Original Waves Lesson");
+        let title_of = |d: &protocol::ExplainerDetail, ver: i64| {
+            d.versions
+                .iter()
+                .find(|v| v.version == ver)
+                .and_then(|v| v.title.clone())
+        };
+        assert_eq!(title_of(&v3, 1).as_deref(), Some("Original Waves Lesson"));
+        assert_eq!(title_of(&v3, 2).as_deref(), Some("Renamed Standing Waves"));
+        assert_eq!(title_of(&v3, 3).as_deref(), Some("Original Waves Lesson"));
+
+        // Bringing back v2 restores v2's renamed title.
+        let v4 = state
+            .bring_back_version(&profile.db, &profile.blobs, &v1.summary.id, 2, "back to v2")
+            .expect("bring back v2");
+        assert_eq!(v4.summary.current_version, 4);
+        assert_eq!(v4.summary.title, "Renamed Standing Waves");
+
+        // A state without a stored title (pre-upgrade older row) keeps the lesson's current title.
+        let db_path = dir.join("profiles").join("default").join("didactum.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("raw db");
+            conn.execute(
+                "UPDATE explainer_versions SET title = NULL WHERE explainer_id = ?1 AND version = 1",
+                rusqlite::params![v1.summary.id],
+            )
+            .expect("clear v1 title");
+        }
+        let v5 = state
+            .bring_back_version(&profile.db, &profile.blobs, &v1.summary.id, 1, "back to untitled")
+            .expect("bring back untitled v1");
+        assert_eq!(v5.summary.current_version, 5);
+        assert_eq!(
+            v5.summary.title, "Renamed Standing Waves",
+            "bringing back a state with no stored title must keep the lesson's current title"
+        );
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn a_turn_leaves_its_artifacts_in_the_conversation() {
         use crate::state::LessonVersionMeta;
         use serde_json::json;
