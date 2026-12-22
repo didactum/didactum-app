@@ -430,52 +430,39 @@ impl InMemoryArc {
             .position(|s| s.artifact_id.is_none() && s.done.is_none())
     }
 
-    fn now_line(&self) -> String {
-        if !self.steps.is_empty() && self.steps.iter().all(|s| s.done.is_some()) {
-            return "NOW: The arc is finished. Say in one line what they can do now. Make nothing."
-                .to_string();
-        }
-        if let Some(i) = self
-            .steps
+    fn as_view_steps(&self) -> Vec<protocol::arc_now::ArcStepView<'_>> {
+        self.steps
             .iter()
-            .position(|s| s.artifact_id.is_some() && s.done.is_none())
-        {
-            return format!(
-                "NOW: Step {} is on the canvas and not finished. Answer what they say. Make nothing new unless they ask.",
-                i + 1
-            );
-        }
-        if let Some(i) = self.next_unmade() {
-            let s = &self.steps[i];
-            if i == 0 {
-                return format!("NOW: Make step 1 ({}, {}): \"{}\".", s.purpose, s.kind, s.title);
-            }
-            let ev = self.steps[i - 1].done.as_deref().unwrap_or("finished");
-            return format!(
-                "NOW: Step {i} is done ({ev}). Make step {} ({}, {}): \"{}\".",
-                i + 1,
-                s.purpose,
-                s.kind,
-                s.title
-            );
-        }
-        "NOW: The arc is finished. Say in one line what they can do now. Make nothing.".to_string()
+            .map(|s| protocol::arc_now::ArcStepView {
+                purpose: &s.purpose,
+                kind: &s.kind,
+                title: &s.title,
+                has_artifact: s.artifact_id.is_some(),
+                done: s.done.as_deref(),
+                passive: matches!(s.kind.as_str(), "cheatsheet" | "explainer" | "board"),
+                learner_replied: false,
+            })
+            .collect()
+    }
+
+    fn now_line(&self) -> String {
+        let steps = self.as_view_steps();
+        protocol::arc_now::compute_arc_now_line(&protocol::arc_now::ArcNowView {
+            goal: &self.goal,
+            steps: &steps,
+            paused: false,
+            closed: false,
+        })
     }
 
     fn render_tail(&self) -> String {
-        let mut out = format!("[LESSON ARC] goal: {}\n", self.goal);
-        for (idx, s) in self.steps.iter().enumerate() {
-            let n = idx + 1;
-            if let Some(ev) = s.done.as_deref() {
-                out.push_str(&format!("{n}. {} {} \"{}\" - done: {ev}\n", s.purpose, s.kind, s.title));
-            } else if s.artifact_id.is_some() {
-                out.push_str(&format!("{n}. {} {} \"{}\" - made, not finished\n", s.purpose, s.kind, s.title));
-            } else {
-                out.push_str(&format!("{n}. {} {} \"{}\"\n", s.purpose, s.kind, s.title));
-            }
-        }
-        out.push_str(&self.now_line());
-        out
+        let steps = self.as_view_steps();
+        protocol::arc_now::render_arc_tail(&protocol::arc_now::ArcNowView {
+            goal: &self.goal,
+            steps: &steps,
+            paused: false,
+            closed: false,
+        })
     }
 }
 

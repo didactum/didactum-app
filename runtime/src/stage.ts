@@ -128,7 +128,112 @@ function stageUi() {
   return STAGE_UI[pageLocale()] ?? STAGE_UI.en;
 }
 
-const UNSAFE_SVG_TAGS = new Set(['script', 'foreignobject', 'iframe', 'object', 'embed', 'audio', 'video', 'link']);
+const ALLOWED_SVG_TAGS = new Set([
+  'svg',
+  'g',
+  'defs',
+  'symbol',
+  'title',
+  'desc',
+  'path',
+  'rect',
+  'circle',
+  'ellipse',
+  'line',
+  'polyline',
+  'polygon',
+  'text',
+  'tspan',
+  'marker',
+  'clippath',
+  'mask',
+  'lineargradient',
+  'radialgradient',
+  'stop',
+  'pattern',
+]);
+
+const ALLOWED_SVG_ATTRS = new Set([
+  'id',
+  'class',
+  'viewbox',
+  'xmlns',
+  'width',
+  'height',
+  'x',
+  'y',
+  'x1',
+  'y1',
+  'x2',
+  'y2',
+  'cx',
+  'cy',
+  'r',
+  'rx',
+  'ry',
+  'd',
+  'points',
+  'transform',
+  'preserveaspectratio',
+  'fill',
+  'fill-opacity',
+  'fill-rule',
+  'stroke',
+  'stroke-width',
+  'stroke-opacity',
+  'stroke-linecap',
+  'stroke-linejoin',
+  'stroke-dasharray',
+  'stroke-dashoffset',
+  'stroke-miterlimit',
+  'opacity',
+  'color',
+  'font-family',
+  'font-size',
+  'font-weight',
+  'font-style',
+  'text-anchor',
+  'dominant-baseline',
+  'alignment-baseline',
+  'letter-spacing',
+  'dx',
+  'dy',
+  'rotate',
+  'textlength',
+  'marker-start',
+  'marker-mid',
+  'marker-end',
+  'markerwidth',
+  'markerheight',
+  'refx',
+  'refy',
+  'orient',
+  'markerunits',
+  'offset',
+  'stop-color',
+  'stop-opacity',
+  'gradientunits',
+  'gradienttransform',
+  'spreadmethod',
+  'fx',
+  'fy',
+  'clip-path',
+  'clip-rule',
+  'mask',
+  'role',
+  'aria-label',
+  'aria-hidden',
+  'data-id',
+  'data-label',
+  'data-kind',
+  'vector-effect',
+  'paint-order',
+  'shape-rendering',
+  'visibility',
+  'display',
+]);
+
+const SAFE_LOCAL_URL_RE = /^url\(\s*#[a-zA-Z0-9_-]+\s*\)$/;
 
 function parseSafeSvgElement(rawSvg: string, label: string, fallbackW: number, fallbackH: number): SVGSVGElement | null {
   if (typeof DOMParser !== 'function') return null;
@@ -139,7 +244,7 @@ function parseSafeSvgElement(rawSvg: string, label: string, fallbackW: number, f
   }
   const sanitizeNode = (node: Element) => {
     for (const child of [...node.children]) {
-      if (UNSAFE_SVG_TAGS.has(child.localName.toLowerCase())) {
+      if (!ALLOWED_SVG_TAGS.has(child.localName.toLowerCase())) {
         child.remove();
       } else {
         sanitizeNode(child);
@@ -147,12 +252,12 @@ function parseSafeSvgElement(rawSvg: string, label: string, fallbackW: number, f
     }
     for (const attr of [...node.attributes]) {
       const name = attr.name.toLowerCase();
-      const val = attr.value.trim().toLowerCase();
-      if (
-        name.startsWith('on') ||
-        ((name === 'href' || name === 'xlink:href' || name === 'src') &&
-          (val.startsWith('javascript:') || val.startsWith('data:text/html') || /^https?:|^\/\//.test(val)))
-      ) {
+      const val = attr.value.trim();
+      if (!ALLOWED_SVG_ATTRS.has(name)) {
+        node.removeAttribute(attr.name);
+        continue;
+      }
+      if (/url\s*\(/i.test(val) && !SAFE_LOCAL_URL_RE.test(val)) {
         node.removeAttribute(attr.name);
       }
     }
@@ -1946,6 +2051,12 @@ export class DidactumStage extends BASE_ELEMENT {
   /** Applies one streaming `StageDelta` immediately, buffering post-gate ops until the gate resolves. */
   applyDelta(delta: StageDelta): void {
     if (!this._mounted) this._mountDom();
+    if ((delta as { refused?: boolean }).refused === true) {
+      this._resetScene('');
+      this._syncDomFromState(this._state);
+      this._syncScrubber();
+      return;
+    }
     const sid = delta.stageId ?? delta.stage_id ?? '';
     const dedupKey = `${sid}:${delta.seq}:${delta.frame}`;
     const ops = delta.ops ?? [];

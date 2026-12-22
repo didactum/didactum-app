@@ -775,10 +775,18 @@ async function runPromptRep(opts, prompt, rep, promptsData) {
 
     const messages = await cmdCall(server.baseUrl, 'list_messages', { conversationId: conv.id });
     const toolCalls = messages.flatMap((m) => Array.isArray(m.toolCalls) ? m.toolCalls : []);
+    const buildSha = (() => {
+      try {
+        return execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim();
+      } catch {
+        return null;
+      }
+    })();
     const transcript = {
       arm: opts.arm,
       engine: opts.engine,
       model: opts.model || null,
+      build: buildSha,
       prompt,
       rep,
       conversation_id: conv.id,

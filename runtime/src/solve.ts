@@ -4,7 +4,7 @@
  */
 import { compileExpression, expressionVariables } from './expression.js';
 import { kitText, testText } from './i18n.js';
-import { appendRichText, renderMath } from './math.js';
+import { appendRichText } from './math.js';
 import type { ConceptScore, DidactumSdk, TrapMiss } from './types.js';
 
 const sdk = (): Partial<DidactumSdk> | undefined => (window as any).Didactum;
@@ -616,26 +616,7 @@ function mountScratchpad(host: HTMLElement): void {
     sdk()?.askTutor?.(host.getAttribute('data-prompt') ?? 'Where does my working go wrong?', context)?.catch?.(() => {});
   });
   const promptText = host.getAttribute('data-prompt')?.trim() ?? '';
-  const promptNodes: Node[] = [];
-  if (promptText) {
-    const promptEl = richEl('p', { class: 'dk-prompt' }, promptText);
-    const norm = (s: string) => s.replace(/\s+/g, ' ').trim();
-    const want = norm(promptEl.textContent ?? '');
-    const prev = host.previousElementSibling;
-    let matchesPrev = false;
-    if (prev && want) {
-      if (norm(prev.textContent ?? '') === want) {
-        matchesPrev = true;
-      } else if (prev.querySelector('.math')) {
-        const clone = prev.cloneNode(true) as Element;
-        for (const node of clone.querySelectorAll('.math')) renderMath(node);
-        matchesPrev = norm(clone.textContent ?? '') === want;
-      }
-    }
-    if (!matchesPrev) {
-      promptNodes.push(promptEl);
-    }
-  }
+  const promptNodes: Node[] = promptText ? [richEl('p', { class: 'dk-prompt' }, promptText)] : [];
   host.replaceChildren(...promptNodes, canvas, el('div', { class: 'dk-row' }, undo, clear, ask));
   paint();
   new MutationObserver(paint).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-skin'] });

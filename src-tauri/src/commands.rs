@@ -5129,6 +5129,16 @@ impl PartialReply {
     }
 }
 
+fn external_mcp_tools_for_provider(
+    provider: CliProvider,
+    mcp_binary_resolved: bool,
+) -> &'static [&'static str] {
+    match provider {
+        CliProvider::Claude if mcp_binary_resolved => didactum_mcp::tools::IN_APP_TOOL_NAMES,
+        _ => &[],
+    }
+}
+
 async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let conversation_id = req_str(&args, "conversationId")?.to_string();
     let content = args
@@ -5188,7 +5198,6 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let supports_vision = backend_supports_vision(&backend);
 
     let db_turn = db.clone();
-    let blobs_turn = profile.blobs.clone();
     let conv_id_turn = conversation_id.clone();
     let content_turn = content.clone();
     let active_explainer_lookup = active_explainer_id.clone();
@@ -5221,17 +5230,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                         arc.paused = false;
                         changed = true;
                     }
-                    if arc.complete_passive_step_on_go_on(&content_turn, |eid| {
-                        let detail = db_turn.get_explainer(eid).ok()?;
-                        let file = blobs_turn
-                            .read_explainer_file(
-                                &detail.summary.id,
-                                detail.summary.current_version,
-                                "index.html",
-                            )
-                            .ok()?;
-                        String::from_utf8(file.bytes).ok()
-                    }) {
+                    if !content_turn.trim().is_empty() && arc.note_learner_message() {
                         changed = true;
                     }
                     if changed {
@@ -5525,10 +5524,8 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                     CliProvider::Agy => model.clone(),
                     CliProvider::Claude => format!("claude:{model}"),
                 };
-                let external_mcp_tools: &'static [&'static str] = match provider {
-                    CliProvider::Claude => didactum_mcp::tools::IN_APP_TOOL_NAMES,
-                    CliProvider::Agy => &[],
-                };
+                let mcp_resolved = crate::claude_cli::resolve_didactum_mcp_binary().is_some();
+                let external_mcp_tools = external_mcp_tools_for_provider(provider, mcp_resolved);
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
                     .for_conversation(bg_conv_id.clone())
                     .for_model(host_model, effort != "low")
@@ -8063,5 +8060,19 @@ mod tests {
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_external_mcp_tools_require_resolved_mcp_binary() {
+        assert_eq!(
+            external_mcp_tools_for_provider(CliProvider::Claude, true),
+            didactum_mcp::tools::IN_APP_TOOL_NAMES
+        );
+        assert!(
+            external_mcp_tools_for_provider(CliProvider::Claude, false).is_empty(),
+            "Claude prompt must not claim MCP tools when didactum-mcp binary did not resolve"
+        );
+        assert!(external_mcp_tools_for_provider(CliProvider::Agy, true).is_empty());
+        assert!(external_mcp_tools_for_provider(CliProvider::Agy, false).is_empty());
     }
 }

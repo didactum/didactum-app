@@ -1384,6 +1384,29 @@ pub fn verify_math_lie(steps: &[&str], lie_index: usize) -> TruthVerdict {
     }
 
     let decidable: Vec<bool> = steps.iter().map(|s| is_decidable_math_step(s)).collect();
+    let decidable_count = decidable.iter().filter(|&&d| d).count();
+
+    // If the marked line is the sole decidable math line on a mixed board, decide it on its own
+    // so a true equation/identity is refuted, a false constant is accepted, and a symbolic physics
+    // formula (e.g. `F = m/a`) beside prose is not mistaken for an initial derivation premise.
+    if decidable_count == 1 {
+        return match verify_standalone_math_lie(steps[lie_index]) {
+            TruthVerdict::Refuted {
+                reason,
+                expected,
+                got,
+                fix_hint,
+                ..
+            } => TruthVerdict::Refuted {
+                line: lie_index + 1,
+                reason,
+                expected,
+                got,
+                fix_hint,
+            },
+            other => other,
+        };
+    }
 
     // Track simple premises like `a = b` from step 0 so later legitimate substitutions (`a + b = b => 2*b = b`) pass.
     let mut assumptions: Vec<(String, String)> = Vec::new();
@@ -1397,12 +1420,21 @@ pub fn verify_math_lie(steps: &[&str], lie_index: usize) -> TruthVerdict {
             continue;
         }
 
-        // Any standalone constant equation (e.g. `$3 \times 4 = 12$` or `$17 - 9 = 8$`) can be
-        // decided directly regardless of whether sibling steps carry prose annotations.
+        // Any standalone constant equation (e.g. `3 * 4 = 12` or `17 - 9 = 8`) or universal
+        // algebraic identity (e.g. `(x + 1)^2 = x^2 + 2*x + 1`) is decided on its own regardless
+        // of what other lines on the board contain.
         if let Some((l, r)) = split_equation(steps[i]) {
             if eval_constant_complex(l).is_some() && eval_constant_complex(r).is_some() {
                 step_verdicts.push(verify_equivalence(l, r).with_line(i + 1));
                 continue;
+            }
+            if i == lie_index {
+                if let v @ TruthVerdict::Verified { .. } =
+                    verify_equivalence(l, r).with_line(i + 1)
+                {
+                    step_verdicts.push(v);
+                    continue;
+                }
             }
         }
 

@@ -29,6 +29,13 @@ pub struct ArcStep {
     pub done: Option<String>,
     #[serde(default)]
     pub auto: bool,
+    /// True when the made artifact has no interactive completion gate (`cheatsheet`, `explainer`,
+    /// `board`, or a `lesson` with no interactive Study Kit elements).
+    #[serde(default)]
+    pub passive: bool,
+    /// True once the learner has sent a message after this step was made.
+    #[serde(default)]
+    pub learner_replied: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +128,8 @@ impl Arc {
                 artifact_id: None,
                 done: None,
                 auto: false,
+                passive: false,
+                learner_replied: false,
             });
         }
 
@@ -148,8 +157,65 @@ impl Arc {
 
     /// Record that `step` (0-based index) has been built with `artifact_id`.
     pub fn mark_made(&mut self, step: usize, artifact_id: impl Into<String>) {
+        if let Some(s) = self.steps.get(step) {
+            let passive = step_has_nothing_to_complete(&s.kind, None);
+            self.mark_made_with_passive(step, artifact_id, passive);
+        }
+    }
+
+    /// Record that `step` (0-based index) has been built with `artifact_id` and whether it has
+    /// no interactive completion gate (`passive`).
+    pub fn mark_made_with_passive(
+        &mut self,
+        step: usize,
+        artifact_id: impl Into<String>,
+        passive: bool,
+    ) {
         if let Some(s) = self.steps.get_mut(step) {
             s.artifact_id = Some(artifact_id.into());
+            s.passive = passive;
+            s.learner_replied = false;
+        }
+    }
+
+    /// Record that the learner sent a message while a step is made and unfinished.
+    /// The tutor reads the message; the server only records that one arrived.
+    pub fn note_learner_message(&mut self) -> bool {
+        if let Some(step) = self
+            .steps
+            .iter_mut()
+            .find(|s| s.artifact_id.is_some() && s.done.is_none())
+        {
+            if !step.learner_replied {
+                step.learner_replied = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` when step `idx` is a made-but-unfinished passive step and the learner has
+    /// sent a message since it was made, so the tutor may advance past it by making the next step.
+    pub fn can_advance_past_passive(&self, idx: usize, html: Option<&str>) -> bool {
+        let Some(step) = self.steps.get(idx) else {
+            return false;
+        };
+        if step.artifact_id.is_none() || step.done.is_some() || !step.learner_replied {
+            return false;
+        }
+        if html.is_some() {
+            step_has_nothing_to_complete(&step.kind, html)
+        } else {
+            step.passive || step_has_nothing_to_complete(&step.kind, None)
+        }
+    }
+
+    /// Marks passive step `idx` as done when the tutor makes the following step.
+    pub fn complete_passive_step(&mut self, idx: usize) {
+        if let Some(step) = self.steps.get_mut(idx) {
+            if step.done.is_none() {
+                step.done = Some("learner moved on".to_string());
+            }
         }
     }
 
@@ -226,130 +292,42 @@ impl Arc {
         false
     }
 
-    /// Computes the single imperative `NOW:` line for this arc state (T11).
+    fn as_now_views(&self) -> Vec<protocol::arc_now::ArcStepView<'_>> {
+        self.steps
+            .iter()
+            .map(|s| protocol::arc_now::ArcStepView {
+                purpose: &s.purpose,
+                kind: &s.kind,
+                title: &s.title,
+                has_artifact: s.artifact_id.is_some(),
+                done: s.done.as_deref(),
+                passive: s.passive || matches!(s.kind.as_str(), "cheatsheet" | "explainer" | "board"),
+                learner_replied: s.learner_replied,
+            })
+            .collect()
+    }
+
+    /// Computes the single imperative `NOW:` line for this arc state via the shared formatter.
     pub fn now_line(&self) -> String {
-        if self.paused {
-            let n = self
-                .next_unmade()
-                .map(|i| i + 1)
-                .unwrap_or_else(|| self.steps.len().max(1));
-            return format!(
-                "NOW: They stopped you. Answer what they say. Make step {n} only when they ask to go on."
-            );
-        }
-
-        if self.is_finished() {
-            if self.closed {
-                return "NOW: This arc is already closed. Do not repeat the closing summary. Briefly ask what they want to tackle next or answer their question. Make nothing."
-                    .to_string();
-            }
-            return "NOW: The arc is finished. In one line, note only what they practised or passed — never claim mastery of anything untested or missed. Make nothing."
-                .to_string();
-        }
-
-        if let Some(in_progress) = self
-            .steps
-            .iter()
-            .position(|s| s.artifact_id.is_some() && s.done.is_none())
-        {
-            let n = in_progress + 1;
-            return format!(
-                "NOW: Step {n} is on the canvas and not finished. Answer what they say. Make nothing new unless they ask."
-            );
-        }
-
-        if let Some(next_idx) = self.next_unmade() {
-            let next = &self.steps[next_idx];
-            let n = next_idx + 1;
-            if next_idx == 0 {
-                return format!(
-                    "NOW: Make step 1 ({}, {}): \"{}\".",
-                    next.purpose, next.kind, next.title
-                );
-            }
-            let prev_evidence = self.steps[next_idx - 1]
-                .done
-                .as_deref()
-                .unwrap_or("finished");
-            if evidence_names_misses(prev_evidence) {
-                return format!(
-                    "NOW: Step {} is done ({prev_evidence}). Make step {n} ({}, {}): \"{}\", narrowed to what they missed.",
-                    next_idx, next.purpose, next.kind, next.title
-                );
-            }
-            return format!(
-                "NOW: Step {} is done ({prev_evidence}). Make step {n} ({}, {}): \"{}\".",
-                next_idx, next.purpose, next.kind, next.title
-            );
-        }
-
-        "NOW: The arc is finished. Say in one line what they can do now. Make nothing.".to_string()
+        let steps = self.as_now_views();
+        protocol::arc_now::compute_arc_now_line(&protocol::arc_now::ArcNowView {
+            goal: &self.goal,
+            steps: &steps,
+            paused: self.paused,
+            closed: self.closed,
+        })
     }
 
-    /// If the current made-but-unfinished step has nothing interactive to complete (a cheatsheet,
-    /// explainer, finished board, or passive lesson) and the learner says to go on, mark it done
-    /// so the arc advances instead of blocking the next step.
-    pub fn complete_passive_step_on_go_on(
-        &mut self,
-        learner_message: &str,
-        load_html: impl FnOnce(&str) -> Option<String>,
-    ) -> bool {
-        if !is_go_on_message(learner_message) {
-            return false;
-        }
-        let Some(idx) = self
-            .steps
-            .iter()
-            .position(|s| s.artifact_id.is_some() && s.done.is_none())
-        else {
-            return false;
-        };
-        let kind = self.steps[idx].kind.as_str();
-        let html = if kind == "lesson" {
-            self.steps[idx]
-                .artifact_id
-                .as_deref()
-                .and_then(load_html)
-        } else {
-            None
-        };
-        if !step_has_nothing_to_complete(kind, html.as_deref()) {
-            return false;
-        }
-        self.steps[idx].done = Some("learner moved on".to_string());
-        true
-    }
-
-    /// Renders the `[LESSON ARC]` block and its `NOW:` line for the Tier-2 context tail (T11).
+    /// Renders the `[LESSON ARC]` block and its `NOW:` line via the shared formatter.
     pub fn render_tail(&self) -> String {
-        let mut out = format!("[LESSON ARC] goal: {}\n", self.goal);
-        for (idx, step) in self.steps.iter().enumerate() {
-            let n = idx + 1;
-            if let Some(ev) = step.done.as_deref() {
-                out.push_str(&format!(
-                    "{n}. {} {} \"{}\" - done: {ev}\n",
-                    step.purpose, step.kind, step.title
-                ));
-            } else if step.artifact_id.is_some() {
-                out.push_str(&format!(
-                    "{n}. {} {} \"{}\" - made, not finished\n",
-                    step.purpose, step.kind, step.title
-                ));
-            } else {
-                out.push_str(&format!(
-                    "{n}. {} {} \"{}\"\n",
-                    step.purpose, step.kind, step.title
-                ));
-            }
-        }
-        out.push_str(&self.now_line());
-        out
+        let steps = self.as_now_views();
+        protocol::arc_now::render_arc_tail(&protocol::arc_now::ArcNowView {
+            goal: &self.goal,
+            steps: &steps,
+            paused: self.paused,
+            closed: self.closed,
+        })
     }
-}
-
-fn evidence_names_misses(evidence: &str) -> bool {
-    let lower = evidence.to_ascii_lowercase();
-    lower.contains("miss") || lower.contains("again") || lower.contains("wrong")
 }
 
 /// Returns `true` when an artifact step has no interactive completion gate that emits
@@ -366,95 +344,6 @@ pub fn step_has_nothing_to_complete(kind: &str, html: Option<&str>) -> bool {
         }),
         _ => false,
     }
-}
-
-/// Returns `true` when a learner message is a concise "go on / next / ok" signal rather than
-/// a question or attempt on the current page.
-pub fn is_go_on_message(msg: &str) -> bool {
-    let normalized = msg
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    let trimmed = normalized.trim_matches(|c: char| matches!(c, '.' | '!' | ',' | ';' | '…' | ' '));
-    if trimmed.is_empty() || trimmed.len() > 120 {
-        return false;
-    }
-    const EXACT: &[&str] = &[
-        "ok",
-        "okay",
-        "k",
-        "yes",
-        "yep",
-        "yeah",
-        "sure",
-        "got it",
-        "understood",
-        "makes sense",
-        "done",
-        "finished",
-        "ready",
-        "next",
-        "continue",
-        "go on",
-        "keep going",
-        "move on",
-        "carry on",
-        "proceed",
-        "next step",
-        "what's next",
-        "whats next",
-        "what's next?",
-        "whats next?",
-        "im ready",
-        "i'm ready",
-        "all set",
-        "sounds good",
-        "cool",
-        "great",
-        "thanks",
-        "thank you",
-        "ok next",
-        "ok go on",
-        "ok continue",
-        "ok ready",
-        "si",
-        "sí",
-        "vale",
-        "listo",
-        "lista",
-        "siguiente",
-        "continua",
-        "continúa",
-        "adelante",
-        "entendido",
-        "hecho",
-        "bien",
-        "de acuerdo",
-        "d'accord",
-        "weiter",
-        "fertig",
-    ];
-    if EXACT.contains(&trimmed) {
-        return true;
-    }
-    if trimmed.contains('?') {
-        return false;
-    }
-    const PHRASES: &[&str] = &[
-        "go on",
-        "move on",
-        "next step",
-        "keep going",
-        "let's continue",
-        "lets continue",
-        "ready for the next",
-        "ready to move on",
-        "siguiente paso",
-        "podemos continuar",
-        "sigamos",
-    ];
-    PHRASES.iter().any(|p| trimmed.contains(p))
 }
 
 #[cfg(test)]
@@ -514,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn test_passive_step_completes_when_learner_says_go_on() {
+    fn test_passive_step_advances_only_after_learner_message_with_no_word_list() {
         let mut arc = Arc::from_plan(
             &json!({
                 "goal": "Learn periodic table",
@@ -529,36 +418,44 @@ mod tests {
         )
         .expect("valid arc");
 
-        // Step 1 (cheatsheet): asking a question does NOT mark it done.
+        // Step 1 (cheatsheet): before any learner message, cannot advance past it.
         arc.mark_made(0, "cs-1");
-        assert!(!arc.complete_passive_step_on_go_on("why is neon noble?", |_| None));
-        assert!(arc.steps[0].done.is_none());
+        assert!(!arc.can_advance_past_passive(0, None));
+        assert!(arc.now_line().contains("on the canvas and not finished"));
 
-        // Saying "ok" marks the cheatsheet step done and advances NOW: to step 2.
-        assert!(arc.complete_passive_step_on_go_on("ok", |_| None));
+        // After ANY learner message (server does not inspect words or language),
+        // the tutor is allowed to read it and advance by making step 2.
+        assert!(arc.note_learner_message());
+        assert!(arc.can_advance_past_passive(0, None));
+        assert!(arc.now_line().contains("has no completion gate"));
+        assert!(arc.now_line().contains("make step 2"));
+        arc.complete_passive_step(0);
         assert!(arc.steps[0].done.is_some());
-        assert!(arc.now_line().contains("Make step 2"));
 
-        // Step 2 (finished board): saying "go on" marks it done.
+        // Step 2 (board): passive once a learner message arrives.
         arc.mark_made(1, "bd-2");
-        assert!(arc.complete_passive_step_on_go_on("go on", |_| None));
-        assert!(arc.steps[1].done.is_some());
+        assert!(!arc.can_advance_past_passive(1, None));
+        assert!(arc.note_learner_message());
+        assert!(arc.can_advance_past_passive(1, None));
+        arc.complete_passive_step(1);
 
-        // Step 3 (lesson): with a stepper, "ok" does NOT mark it done; without one, "siguiente" DOES.
-        arc.mark_made(2, "les-3");
-        assert!(!arc.complete_passive_step_on_go_on("ok", |_| {
-            Some("<didactum-stepper><section>1</section></didactum-stepper>".into())
-        }));
-        assert!(arc.steps[2].done.is_none());
-        assert!(arc.complete_passive_step_on_go_on("siguiente", |_| {
-            Some("<article><p>Passive reading page</p></article>".into())
-        }));
-        assert!(arc.steps[2].done.is_some());
+        // Step 3 (lesson): interactive lesson (stepper) cannot advance passively; passive reading lesson can.
+        arc.mark_made_with_passive(2, "les-3", false);
+        assert!(arc.note_learner_message());
+        assert!(!arc.can_advance_past_passive(
+            2,
+            Some("<didactum-stepper><section>1</section></didactum-stepper>")
+        ));
+        assert!(arc.can_advance_past_passive(
+            2,
+            Some("<article><p>Passive reading page</p></article>")
+        ));
+        arc.complete_passive_step(2);
 
-        // Step 4 (quiz): interactive kind is NEVER marked done by "ok".
+        // Step 4 (quiz): interactive kind NEVER advances passively even after a learner message.
         arc.mark_made(3, "qz-4");
-        assert!(!arc.complete_passive_step_on_go_on("ok", |_| None));
-        assert!(arc.steps[3].done.is_none());
+        assert!(arc.note_learner_message());
+        assert!(!arc.can_advance_past_passive(3, None));
     }
 
     #[test]

@@ -210,6 +210,13 @@ impl TutorEngine {
             None => None,
         };
         let mut arc = host.load_arc().await;
+        if !req.user_text.trim().is_empty() {
+            if let Some(arc_ref) = arc.as_mut() {
+                if arc_ref.note_learner_message() {
+                    host.save_arc(arc_ref).await;
+                }
+            }
+        }
         let mut turn_made = TurnMade::new();
         let active_prior_stage = prior_stage_from_read(active_explainer_read.as_ref());
         let recent_forms = extract_recent_forms(active_prior_stage.as_ref(), &req.history);
@@ -458,6 +465,7 @@ impl TutorEngine {
             let mut saved_stage_id: Option<String> = None;
             if let Some(capture) = stage_capture {
                 if !capture.truth_errors.is_empty() {
+                    emit_stage_refused_clear(event_tx, &conv_id, capture.session.stage_id());
                     let details = capture
                         .truth_errors
                         .iter()
@@ -2422,6 +2430,20 @@ async fn persist_stage_capture(
             if let Some(arc_ref) = arc.as_mut() {
                 if let Some(idx) = arc_ref.next_unmade() {
                     if arc_ref.steps[idx].kind == "board" {
+                        if idx > 0 {
+                            let prev = &arc_ref.steps[idx - 1];
+                            let prev_html = if prev.kind == "lesson" && !prev.passive {
+                                match prev.artifact_id.as_deref() {
+                                    Some(id) => host.get_explainer(id).await.ok().map(|r| r.html),
+                                    None => None,
+                                }
+                            } else {
+                                None
+                            };
+                            if arc_ref.can_advance_past_passive(idx - 1, prev_html.as_deref()) {
+                                arc_ref.complete_passive_step(idx - 1);
+                            }
+                        }
                         arc_ref.mark_made(idx, &res.explainer_id);
                         host.save_arc(arc_ref).await;
                     }
@@ -3015,33 +3037,23 @@ where
     .await
 }
 
-fn board_unavailable_fallback(locale: protocol::locale::Locale, next_step_title: Option<&str>) -> String {
-    match (locale.code, next_step_title) {
-        ("es", Some(t)) => format!("Pasemos directamente a \"{t}\" aquí en el chat. Dime cuando quieras seguir."),
-        ("zh-Hans", Some(t)) => format!("我们直接在对话里进入「{t}」吧。准备好了告诉我。"),
-        ("hi", Some(t)) => format!("चलिए सीधे चैट में \"{t}\" पर चलते हैं। तैयार हों तो बताएं।"),
-        ("ar", Some(t)) => format!("لننتقل مباشرة إلى \"{t}\" هنا في المحادثة. أخبرني عندما تكون مستعداً."),
-        ("fr", Some(t)) => format!("Passons directement à « {t} » ici dans la discussion. Dis-moi quand tu es prêt."),
-        ("pt", Some(t)) => format!("Vamos direto para \"{t}\" aqui no chat. Avise quando estiver pronto."),
-        ("de", Some(t)) => format!("Gehen wir hier im Chat direkt weiter zu „{t}“. Sag Bescheid, wenn du bereit bist."),
-        ("ja", Some(t)) => format!("このままチャットで「{t}」に進みましょう。準備ができたら教えてください。"),
-        ("ko", Some(t)) => format!("채팅에서 바로 \"{t}\"(으)로 넘어갈게요. 준비되면 말씀해 주세요."),
-        ("ru", Some(t)) => format!("Перейдём сразу к «{t}» прямо здесь в чате. Скажите, когда будете готовы."),
-        ("id", Some(t)) => format!("Mari langsung lanjut ke \"{t}\" di obrolan ini. Beri tahu kalau sudah siap."),
-        (_, Some(t)) => format!("Let's move straight to \"{t}\" here in chat. Tell me when you're ready."),
-        ("es", None) => "Trabajémoslo paso a paso aquí en el chat. ¿Qué crees que ocurre primero?".to_string(),
-        ("zh-Hans", None) => "我们直接在对话里一步步推演吧。你觉得第一步会发生什么？".to_string(),
-        ("hi", None) => "आइए इसे चैट में चरण-दर-चरण समझते हैं। आपके हिसाब से पहले क्या होता है?".to_string(),
-        ("ar", None) => "لنتناول هذا خطوة بخطوة هنا في المحادثة. ماذا تعتقد أنه يحدث أولاً؟".to_string(),
-        ("fr", None) => "Avançons étape par étape ici dans la discussion. Que penses-tu qu'il se passe en premier ?".to_string(),
-        ("pt", None) => "Vamos resolver isso passo a passo aqui no chat. O que você acha que acontece primeiro?".to_string(),
-        ("de", None) => "Gehen wir das Schritt für Schritt hier im Chat durch. Was glaubst du, passiert zuerst?".to_string(),
-        ("ja", None) => "このままチャットで一歩ずつ考えていきましょう。最初に何が起こると思いますか？".to_string(),
-        ("ko", None) => "채팅에서 차근차근 함께 살펴볼게요. 가장 먼저 어떤 일이 일어날 것 같나요?".to_string(),
-        ("ru", None) => "Разберём это шаг за шагом прямо в чате. Как вы думаете, что происходит сначала?".to_string(),
-        ("id", None) => "Mari kita bahas langkah demi langkah di obrolan ini. Menurutmu apa yang terjadi pertama kali?".to_string(),
-        (_, None) => "Let's work through this step by step here in chat instead. What do you think happens first?".to_string(),
-    }
+fn emit_stage_refused_clear(
+    event_tx: &mpsc::UnboundedSender<TutorStreamEvent>,
+    conv_id: &str,
+    stage_id: &str,
+) {
+    let _ = event_tx.send(TutorStreamEvent::StageOps {
+        conversation_id: conv_id.to_string(),
+        delta: serde_json::json!({
+            "stageId": stage_id,
+            "seq": 0,
+            "ir": 1,
+            "frame": "",
+            "ops": [{ "op": "clear" }],
+            "refused": true
+        }),
+        bet_gate: false,
+    });
 }
 
 /// Executes a multimodal tutor turn through an external CLI provider, passing normalized visual
@@ -3114,6 +3126,13 @@ where
         },
     );
     let mut arc = host.load_arc().await;
+    if !req.user_text.trim().is_empty() {
+        if let Some(arc_ref) = arc.as_mut() {
+            if arc_ref.note_learner_message() {
+                host.save_arc(arc_ref).await;
+            }
+        }
+    }
     let mut turn_made = TurnMade::new();
     let recent_forms = extract_recent_forms(active_prior_stage.as_ref(), &req.history);
     let tier2_tail = build_tier2_context_tail(
@@ -3297,6 +3316,7 @@ where
 
             if let Some(ref cap) = stage_cap {
                 if !cap.truth_errors.is_empty() && attempt == 0 && !req.cancel.is_cancelled() {
+                    emit_stage_refused_clear(event_tx, &conv_id, cap.session.stage_id());
                     let repair_errors = cap
                         .truth_errors
                         .iter()
@@ -3351,6 +3371,7 @@ where
                     continue;
                 }
                 if !cap.truth_errors.is_empty() {
+                    emit_stage_refused_clear(event_tx, &conv_id, cap.session.stage_id());
                     board_failed_twice = true;
                 }
             }
@@ -3464,21 +3485,94 @@ where
     });
 
     let mut content = visible_text.trim().to_string();
-    if board_failed_twice && saved_stage_id.is_none() && turn_made.new_artifacts == 0 {
+    if board_failed_twice
+        && saved_stage_id.is_none()
+        && turn_made.new_artifacts == 0
+        && !req.cancel.is_cancelled()
+    {
         if let Some(arc_ref) = arc.as_mut() {
             if let Some(step_idx) = arc_ref.next_unmade() {
                 if arc_ref.steps[step_idx].kind == "board" {
-                    arc_ref.steps[step_idx].done = Some("board unavailable; moved on".to_string());
+                    arc_ref.steps[step_idx].done = Some("board unavailable; taught in chat".to_string());
                     host.save_arc(arc_ref).await;
                 }
             }
         }
-        // Any chat text written alongside a dropped `<stage>` block assumes that board is on
-        // screen (in any language or phrasing). Always replace it with a clean localized handoff.
-        let next_title = arc
+        // Ruling 36b: run one more text-only pass on the same engine, in the learner's language,
+        // told that no board exists and to teach the point in chat. That text replaces the reply.
+        let next_step_note = arc
             .as_ref()
-            .and_then(|a| a.next_unmade().map(|idx| a.steps[idx].title.as_str()));
-        content = board_unavailable_fallback(locale, next_title);
+            .and_then(|a| a.next_unmade().map(|idx| a.steps[idx].title.as_str()))
+            .map(|t| format!(" After teaching the point, invite the learner to move on to \"{t}\"."))
+            .unwrap_or_default();
+        let text_only_prompt = format!(
+            "{current_user_part}\n\n\
+             [NO BOARD EXISTS — TEXT-ONLY REPLY REQUIRED]\n\
+             Both <stage> board drafts failed verification and were removed from the screen. There is NO board on screen.\n\
+             Write a concise, helpful reply in {} (matching the learner's language) that teaches the point directly in chat.\n\
+             Emit NO <stage> block and NO <didactum_tool> block, and do NOT mention any board, canvas, stage, or verification error.{next_step_note}",
+            locale.native
+        );
+        turns_used += 1;
+        let fallback_filter = std::sync::Arc::new(std::sync::Mutex::new(
+            ExternalActionFilter::with_stage_id(format!("stage-{conv_id}-ext-textonly"))
+                .with_conversation(&conv_id),
+        ));
+        let fallback_filter_cb = std::sync::Arc::clone(&fallback_filter);
+        let fallback_reasoning = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let fallback_reasoning_cb = std::sync::Arc::clone(&fallback_reasoning);
+        let on_fallback_event: Box<dyn FnMut(ExternalDelta) + Send> =
+            Box::new(move |ev: ExternalDelta| match ev {
+                ExternalDelta::Text(chunk) => {
+                    if let Ok(mut guard) = fallback_filter_cb.lock() {
+                        guard.push_with_stage(&chunk, |_| {}, |_, _| {});
+                    }
+                }
+                ExternalDelta::Thinking(chunk) => {
+                    if !chunk.is_empty() {
+                        if let Ok(mut guard) = fallback_reasoning_cb.lock() {
+                            guard.push_str(&chunk);
+                        }
+                    }
+                }
+                ExternalDelta::Draft { .. } => {}
+            });
+        if let Ok(fb_res) = generate(
+            system_part.clone(),
+            text_only_prompt,
+            external_images.clone(),
+            on_fallback_event,
+        )
+        .await
+        {
+            host.record_inference(InferenceSample {
+                usage: fb_res.usage,
+                timing: fb_res.timing,
+                finish_reason: Some("stop".to_string()),
+                tool_calls: 0,
+            });
+            let (fb_vis, _, _) = {
+                let taken = match fallback_filter.lock() {
+                    Ok(mut guard) => std::mem::take(&mut *guard),
+                    Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+                };
+                taken.finish_with_stage(|_| {}, |_, _| {})
+            };
+            let fb_reasoning = match fallback_reasoning.lock() {
+                Ok(mut guard) => std::mem::take(&mut *guard),
+                Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+            };
+            if !fb_reasoning.is_empty() {
+                if !accumulated_reasoning.is_empty() {
+                    accumulated_reasoning.push('\n');
+                }
+                accumulated_reasoning.push_str(&fb_reasoning);
+            }
+            let cleaned = strip_protocol_artifacts(fb_vis.trim());
+            if !cleaned.is_empty() {
+                content = cleaned;
+            }
+        }
     }
     if let Some(arc_ref) = arc.as_mut() {
         if arc_ref.mark_closed_if_finished() {
@@ -4569,8 +4663,12 @@ beat wait:lie"#;
         let arc1 = host1.saved_arc.lock().unwrap().clone().expect("arc saved");
         assert!(arc1.steps[0].artifact_id.is_some(), "repaired board must mark step 1 made");
         let mut seen_stage_ids: Vec<String> = Vec::new();
+        let mut saw_refused_clear = false;
         while let Ok(ev) = rx1.try_recv() {
             if let TutorStreamEvent::StageOps { delta, .. } = ev {
+                if delta.get("refused").and_then(Value::as_bool) == Some(true) {
+                    saw_refused_clear = true;
+                }
                 if let Some(sid) = delta.get("stageId").and_then(Value::as_str) {
                     if !seen_stage_ids.iter().any(|s| s == sid) {
                         seen_stage_ids.push(sid.to_string());
@@ -4579,15 +4677,22 @@ beat wait:lie"#;
             }
         }
         assert!(
+            saw_refused_clear,
+            "refused first attempt must emit a refused clear delta so its board leaves the screen"
+        );
+        assert!(
             seen_stage_ids.len() >= 2,
             "repaired retry must stream under a fresh stage_id so live <didactum-stage> does not dedup it, saw: {seen_stage_ids:?}"
         );
 
-        // Case 2: both attempts fail board verification -> never point at missing board and advance arc.
+        // Case 2: both attempts fail board verification -> refused clear emitted, arc advances,
+        // and one text-only pass on the same engine in the learner's language replaces the reply.
         let host2 = RecordingBoardHost::new();
-        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
         let calls2 = Arc::new(AtomicUsize::new(0));
+        let prompts2 = Arc::new(Mutex::new(Vec::<String>::new()));
         let calls2_cb = Arc::clone(&calls2);
+        let prompts2_cb = Arc::clone(&prompts2);
         let req2 = TurnRequest {
             conversation_id: "conv-retry-fail".into(),
             history: Vec::new(),
@@ -4601,12 +4706,13 @@ beat wait:lie"#;
             req2,
             &host2,
             &tx2,
-            move |_sys, _usr, _imgs, mut on_ev| {
+            move |_sys, usr, _imgs, mut on_ev| {
                 let n = calls2_cb.fetch_add(1, Ordering::SeqCst);
-                let reply = if n == 0 {
-                    format!("{plan_tag}\n{broken_stage}")
-                } else {
-                    broken_stage.to_string()
+                prompts2_cb.lock().unwrap().push(usr);
+                let reply = match n {
+                    0 => format!("{plan_tag}\n{broken_stage}"),
+                    1 => broken_stage.to_string(),
+                    _ => "Dividing by zero breaks arithmetic because multiplying by zero erases every number. Ready for \"Why it fails\"?".to_string(),
                 };
                 async move {
                     on_ev(ExternalDelta::Text(reply));
@@ -4616,13 +4722,27 @@ beat wait:lie"#;
         )
         .await
         .expect("double-failed board turn recovers cleanly");
-        assert_eq!(calls2.load(Ordering::SeqCst), 2, "must attempt exactly one retry");
+        assert_eq!(calls2.load(Ordering::SeqCst), 3, "must run attempt 0, retry 1, then text-only pass");
         assert!(host2.saved_boards.lock().unwrap().is_empty(), "broken board must not be persisted");
+        assert!(
+            prompts2.lock().unwrap()[2].contains("NO BOARD EXISTS"),
+            "text-only pass must be told that no board exists"
+        );
         assert!(
             !out2.content.to_ascii_lowercase().contains("board"),
             "chat must not point at a missing board, got: {}",
             out2.content
         );
+        assert!(out2.content.contains("Dividing by zero breaks arithmetic"));
+        let mut refused_clears2 = 0usize;
+        while let Ok(ev) = rx2.try_recv() {
+            if let TutorStreamEvent::StageOps { delta, .. } = ev {
+                if delta.get("refused").and_then(Value::as_bool) == Some(true) {
+                    refused_clears2 += 1;
+                }
+            }
+        }
+        assert!(refused_clears2 >= 2, "both refused attempts must clear the screen");
         let arc2 = host2.saved_arc.lock().unwrap().clone().expect("arc saved");
         assert_eq!(
             arc2.next_unmade(),
@@ -4630,20 +4750,41 @@ beat wait:lie"#;
             "arc must continue past the unbuildable board step"
         );
 
-        // Case 3: non-English (Spanish) and unlisted English phrasings on double failure are also
-        // replaced cleanly in the learner's locale instead of relying on an English needle list.
-        for (lang, trailing_chat, forbidden, expected_sub) in [
-            ("es", "Toca la mentira en el tablero.", "tablero", "Pasemos directamente"),
-            ("ja", "ボードの間違いをタップしてください。", "ボード", "チャット"),
-            ("en", "Which of these steps is wrong?", "which of these steps", "Why it fails"),
+        // Case 3: non-English (Spanish, Japanese) and unlisted English phrasings on double failure
+        // all get replaced by the text-only pass in the learner's language (no phrase lists).
+        for (lang, native_name, trailing_chat, text_only_reply, forbidden) in [
+            (
+                "es",
+                "Español",
+                "Toca la mentira en el tablero.",
+                "Dividir entre cero no tiene inverso único. Cuando quieras seguimos con «Why it fails».",
+                "tablero",
+            ),
+            (
+                "ja",
+                "日本語",
+                "ボードの間違いをタップしてください。",
+                "ゼロで割ると元の数が決まらなくなります。準備ができたら次へ進みましょう。",
+                "ボード",
+            ),
+            (
+                "en",
+                "English",
+                "Which of these steps is wrong?",
+                "Zero has no multiplicative inverse, so division by zero is undefined.",
+                "which of these steps",
+            ),
         ] {
             let host_l = RecordingBoardHost::with_language(lang);
             let (tx_l, _rx_l) = mpsc::unbounded_channel();
             let calls_l = Arc::new(AtomicUsize::new(0));
+            let prompts_l = Arc::new(Mutex::new(Vec::<String>::new()));
             let calls_l_cb = Arc::clone(&calls_l);
+            let prompts_l_cb = Arc::clone(&prompts_l);
             let bad_local = format!(
                 "<stage>\nscene \"Bad math lie\"\nwrite s1 \"$2x = 10$\"\nwrite s2 \"$x = 5$\" below s1\nmark s2 lie why:\"Valid step\"\n</stage>\n{trailing_chat}"
             );
+            let fb_reply = text_only_reply.to_string();
             let out_l = run_external_turn_multimodal(
                 TurnRequest {
                     conversation_id: format!("conv-retry-fail-{lang}"),
@@ -4656,12 +4797,13 @@ beat wait:lie"#;
                 },
                 &host_l,
                 &tx_l,
-                move |_sys, _usr, _imgs, mut on_ev| {
+                move |_sys, usr, _imgs, mut on_ev| {
                     let n = calls_l_cb.fetch_add(1, Ordering::SeqCst);
-                    let reply = if n == 0 {
-                        format!("{plan_tag}\n{bad_local}")
-                    } else {
-                        bad_local.clone()
+                    prompts_l_cb.lock().unwrap().push(usr);
+                    let reply = match n {
+                        0 => format!("{plan_tag}\n{bad_local}"),
+                        1 => bad_local.clone(),
+                        _ => fb_reply.clone(),
                     };
                     async move {
                         on_ev(ExternalDelta::Text(reply));
@@ -4671,22 +4813,17 @@ beat wait:lie"#;
             )
             .await
             .expect("localized double-failed turn recovers cleanly");
+            assert_eq!(calls_l.load(Ordering::SeqCst), 3);
+            assert!(
+                prompts_l.lock().unwrap()[2].contains(native_name),
+                "locale={lang}: text-only pass prompt must name learner language `{native_name}`"
+            );
             assert!(
                 !out_l.content.to_lowercase().contains(forbidden),
                 "locale={lang}: dropped-board prompt leaked `{forbidden}` in: {}",
                 out_l.content
             );
-            assert!(
-                out_l.content.contains(expected_sub),
-                "locale={lang}: expected localized handoff containing `{expected_sub}`, got: {}",
-                out_l.content
-            );
-        }
-
-        // All 12 shipped locales have dedicated non-empty fallback messages.
-        for loc in protocol::locale::LOCALES {
-            assert!(!board_unavailable_fallback(loc, Some("Step 2")).is_empty());
-            assert!(!board_unavailable_fallback(loc, None).is_empty());
+            assert_eq!(out_l.content, text_only_reply);
         }
     }
 

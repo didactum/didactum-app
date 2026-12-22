@@ -1478,12 +1478,11 @@ pub fn compile_notebook_html(
                 }
             }
             "explain" => {
-                if !cell.text.trim().is_empty() {
-                    body.push_str(&format!("<p>{}</p>\n", rich_text_html(cell.text.trim())));
-                }
+                // Emit the prompt once on the scratchpad itself so it renders with full math/bold
+                // formatting above the ink canvas without duplicating a preceding `<p>`.
                 body.push_str(&format!(
                     "<didactum-scratchpad data-prompt=\"{}\"></didactum-scratchpad>\n",
-                    escape_html(&cell.text)
+                    escape_html(cell.text.trim())
                 ));
             }
             _ => {
@@ -4010,6 +4009,36 @@ mod tests {
         assert!(notebook.contains("<didactum-plot "));
         assert!(notebook.contains("<didactum-quiz>"));
         assert!(notebook.contains("<didactum-scratchpad "));
+        // Ruling 36d: explain cell emits the prompt once (only on data-prompt, never duplicated in <p>).
+        let explain_nb = compile_notebook_html(
+            "Explain Once",
+            "",
+            &[NotebookCell {
+                id: "exp1".into(),
+                cell_type: "explain".into(),
+                text: "Explain why $\\alpha$ matters.".into(),
+                steps: Vec::new(),
+                answer: None,
+                tolerance: None,
+                hint: None,
+                why: None,
+                expr: None,
+                params: None,
+                choices: Vec::new(),
+                lang: None,
+                code: None,
+            }],
+            DEFAULT_LOCALE,
+        );
+        assert_eq!(
+            explain_nb.matches("Explain why").count(),
+            2, // once in <didactum-scratchpad data-prompt="..."> and once in #dk-source JSON
+            "explain cell HTML must emit prompt once on scratchpad and never as a duplicate <p>: {explain_nb}"
+        );
+        assert!(
+            !explain_nb.contains("<p>Explain why"),
+            "explain cell must not emit a duplicate <p> before <didactum-scratchpad>"
+        );
         assert!(test_page.contains("<didactum-test "));
         assert!(test_page.contains("data-minutes=\"15\""));
         assert!(sheet.contains("<section class=\"dk-sheet\">"));

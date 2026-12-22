@@ -32,6 +32,17 @@ describe('tutor stream', () => {
     const turn = reduceTurn(newTurn(), ev);
     expect(turn.stageOps).toHaveLength(1);
     expect(turn.betGateActive).toBe(true);
+    const cleared = reduceTurn(
+      turn,
+      normalizeTutorEvent({
+        type: 'stage_ops',
+        conversation_id: 'c2',
+        delta: { stageId: 's1', seq: 0, ir: 1, frame: '', ops: [{ op: 'clear' }], refused: true },
+        bet_gate: false,
+      })!,
+    );
+    expect(cleared.stageOps).toEqual([]);
+    expect(cleared.betGateActive).toBe(false);
     expect(splitBetHold('Make your guess first. The answer is 50.7%.')).toEqual({
       first: 'Make your guess first.',
       rest: 'The answer is 50.7%.',

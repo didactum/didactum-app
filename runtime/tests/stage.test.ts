@@ -1217,7 +1217,7 @@ describe('<didactum-stage>', () => {
           label: 'SVG (320x260)',
           width: 320,
           height: 260,
-          svg: '<svg viewBox="0 0 320 260" xmlns="http://www.w3.org/2000/svg"><rect x="10" y="10" width="100" height="100" onclick="evil()"/><text x="60" y="60">x²</text><script>alert(1)</script></svg>',
+          svg: '<svg viewBox="0 0 320 260" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="g1"><stop offset="0%" stop-color="#fff"/></linearGradient></defs><rect x="10" y="10" width="100" height="100" fill="url(#g1)" onclick="evil()" style="fill:url(https://evil.example/x)"/><path d="M0 0 L10 10" fill="url(https://evil.example/y)"/><text x="60" y="60">x²</text><script>alert(1)</script><foreignObject><div>nope</div></foreignObject><animate attributeName="x" from="0" to="10"/><style>rect{fill:red}</style><a href="https://evil.example"><circle cx="5" cy="5" r="5"/></a><image href="https://evil.example/i.png"/></svg>',
         },
         { op: 'text', id: 's1', text: 'Paso 1' },
         { op: 'mark', target: 's1', mark: 'lie', why: 'Falso' },
@@ -1230,8 +1230,16 @@ describe('<didactum-stage>', () => {
     expect(renderedSvg?.getAttribute('height')).toBe('260');
     expect(stage.querySelector('.ds-canvas')?.classList.contains('has-svgs')).toBe(true);
     expect(renderedSvg?.querySelector('rect')).not.toBeNull();
+    expect(renderedSvg?.querySelector('rect')?.getAttribute('fill')).toBe('url(#g1)');
     expect(renderedSvg?.querySelector('rect')?.hasAttribute('onclick')).toBe(false);
+    expect(renderedSvg?.querySelector('rect')?.hasAttribute('style')).toBe(false);
+    expect(renderedSvg?.querySelector('path')?.hasAttribute('fill')).toBe(false);
     expect(renderedSvg?.querySelector('script')).toBeNull();
+    expect(renderedSvg?.querySelector('foreignObject')).toBeNull();
+    expect(renderedSvg?.querySelector('animate')).toBeNull();
+    expect(renderedSvg?.querySelector('style')).toBeNull();
+    expect(renderedSvg?.querySelector('a')).toBeNull();
+    expect(renderedSvg?.querySelector('image')).toBeNull();
     expect(renderedSvg?.textContent).toContain('x²');
 
     const huntText = stage.querySelector('.ds-hunt')?.textContent ?? '';
@@ -1285,6 +1293,17 @@ describe('<didactum-stage>', () => {
     svgText = stage.querySelector('svg')?.textContent ?? '';
     expect(svgText).toContain('fresh stage id board');
     expect(svgText).not.toContain('repaired board');
+
+    // A refused clear delta immediately wipes the board from the live stage.
+    stage.applyDelta({
+      stageId: 'stage-conv-ext-r1',
+      seq: 0,
+      ir: 1,
+      frame: '',
+      ops: [{ op: 'clear' }],
+      refused: true,
+    } as any);
+    expect(stage.querySelector('svg')?.textContent ?? '').not.toContain('fresh stage id board');
     stage.destroy();
   });
 });

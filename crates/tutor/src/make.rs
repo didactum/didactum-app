@@ -181,6 +181,7 @@ pub async fn execute_make(
     let requested_step = args.get("step").and_then(Value::as_u64).map(|n| n as usize);
     let companion = matches!(kind, ExplainerKind::Flashcards | ExplainerKind::Cheatsheet);
     let mut fulfilled_step_idx: Option<usize> = None;
+    let mut complete_prev_passive_idx: Option<usize> = None;
 
     if !is_update {
         if arc.is_none() && turn.new_artifacts >= 1 && !companion {
@@ -189,6 +190,22 @@ pub async fn execute_make(
 
         if let Some(arc_ref) = arc.as_deref() {
             let next = arc_ref.next_unmade();
+            let check_prev = |expected_idx: usize| -> Option<(usize, Option<String>)> {
+                if expected_idx == 0 {
+                    return None;
+                }
+                let prev = &arc_ref.steps[expected_idx - 1];
+                if prev.artifact_id.is_some() && prev.done.is_none() {
+                    let need_html = prev.kind == "lesson" && !prev.passive;
+                    Some((
+                        expected_idx - 1,
+                        if need_html { prev.artifact_id.clone() } else { None },
+                    ))
+                } else {
+                    None
+                }
+            };
+
             if let Some(step_1based) = requested_step {
                 let Some(expected_idx) = next else {
                     return make_refusal(
@@ -199,9 +216,14 @@ pub async fn execute_make(
                 if step_1based != expected_n {
                     return make_refusal(format!("Step {expected_n} comes first."));
                 }
-                if expected_idx > 0 {
-                    let prev = &arc_ref.steps[expected_idx - 1];
-                    if prev.artifact_id.is_some() && prev.done.is_none() {
+                if let Some((prev_idx, lesson_id)) = check_prev(expected_idx) {
+                    let prev_html = match lesson_id {
+                        Some(id) => host.get_explainer(&id).await.ok().map(|r| r.html),
+                        None => None,
+                    };
+                    if arc_ref.can_advance_past_passive(prev_idx, prev_html.as_deref()) {
+                        complete_prev_passive_idx = Some(prev_idx);
+                    } else {
                         return make_refusal(format!(
                             "Step {expected_n} waits until they finish step {}.",
                             expected_idx
@@ -211,9 +233,14 @@ pub async fn execute_make(
                 fulfilled_step_idx = Some(expected_idx);
             } else if let Some(expected_idx) = next {
                 if !companion {
-                    if expected_idx > 0 {
-                        let prev = &arc_ref.steps[expected_idx - 1];
-                        if prev.artifact_id.is_some() && prev.done.is_none() {
+                    if let Some((prev_idx, lesson_id)) = check_prev(expected_idx) {
+                        let prev_html = match lesson_id {
+                            Some(id) => host.get_explainer(&id).await.ok().map(|r| r.html),
+                            None => None,
+                        };
+                        if arc_ref.can_advance_past_passive(prev_idx, prev_html.as_deref()) {
+                            complete_prev_passive_idx = Some(prev_idx);
+                        } else {
                             return make_refusal(format!(
                                 "Step {} waits until they finish step {}.",
                                 expected_idx + 1,
@@ -223,10 +250,16 @@ pub async fn execute_make(
                     }
                     fulfilled_step_idx = Some(expected_idx);
                 } else if arc_ref.steps[expected_idx].kind == kind.as_str() {
-                    let prev_unfinished = expected_idx > 0
-                        && arc_ref.steps[expected_idx - 1].artifact_id.is_some()
-                        && arc_ref.steps[expected_idx - 1].done.is_none();
-                    if !prev_unfinished {
+                    if let Some((prev_idx, lesson_id)) = check_prev(expected_idx) {
+                        let prev_html = match lesson_id {
+                            Some(id) => host.get_explainer(&id).await.ok().map(|r| r.html),
+                            None => None,
+                        };
+                        if arc_ref.can_advance_past_passive(prev_idx, prev_html.as_deref()) {
+                            complete_prev_passive_idx = Some(prev_idx);
+                            fulfilled_step_idx = Some(expected_idx);
+                        }
+                    } else {
                         fulfilled_step_idx = Some(expected_idx);
                     }
                 }
@@ -249,10 +282,17 @@ pub async fn execute_make(
         if let (Some(arc_ref), Some(step_idx), Some(explainer_id)) =
             (arc, fulfilled_step_idx, outcome.record.explainer_id.as_deref())
         {
+            if let Some(prev_idx) = complete_prev_passive_idx {
+                arc_ref.complete_passive_step(prev_idx);
+            }
             if let Some(step) = arc_ref.steps.get_mut(step_idx) {
                 step.kind = kind.as_str().to_string();
             }
-            arc_ref.mark_made(step_idx, explainer_id);
+            let is_passive = crate::arc::step_has_nothing_to_complete(
+                kind.as_str(),
+                args.get("html").and_then(Value::as_str),
+            );
+            arc_ref.mark_made_with_passive(step_idx, explainer_id, is_passive);
             host.save_arc(arc_ref).await;
         }
     }
@@ -2527,5 +2567,97 @@ mod tests {
         let updated_html = host.stored_html.lock().unwrap().get(&old_id).unwrap().clone();
         assert!(updated_html.contains("Chlorophyll pigments"), "merged notebook must keep old cells");
         assert!(updated_html.contains("Leaf stomata regulate"), "merged notebook must include new related cell");
+    }
+
+    #[tokio::test]
+    async fn passive_step_advances_when_tutor_makes_next_step_after_learner_message() {
+        let host = MockMakeHost::default();
+        let mut arc = Some(
+            Arc::from_plan(
+                &json!({
+                    "goal": "Learn periodic trends",
+                    "steps": [
+                        { "purpose": "keep", "kind": "cheatsheet", "title": "Trend summary" },
+                        { "purpose": "practise", "kind": "quiz", "title": "Trend check" },
+                        { "purpose": "keep", "kind": "flashcards", "title": "Trend cards" }
+                    ]
+                }),
+                None,
+            )
+            .expect("valid arc"),
+        );
+
+        // Make step 1 (passive cheatsheet).
+        let mut turn1 = TurnMade::new();
+        let s1 = execute_make(
+            &host,
+            &json!({
+                "kind": "cheatsheet",
+                "step": 1,
+                "title": "Trend summary",
+                "sections": [{ "title": "Radius", "items": [{ "term": "Across period", "text": "Decreases" }] }]
+            }),
+            DEFAULT_LOCALE,
+            arc.as_mut(),
+            &mut turn1,
+        )
+        .await;
+        assert!(s1.record.ok, "step 1 failed: {}", s1.compact_json);
+
+        // Making step 2 BEFORE any learner message is still refused.
+        let mut turn1_second = TurnMade::new();
+        let blocked = execute_make(
+            &host,
+            &json!({
+                "kind": "quiz",
+                "step": 2,
+                "title": "Trend check",
+                "questions": [{ "q": "Radius across a period?", "options": ["Decreases", "Increases"], "answer": 0, "explanation": "More protons pull electrons closer." }]
+            }),
+            DEFAULT_LOCALE,
+            arc.as_mut(),
+            &mut turn1_second,
+        )
+        .await;
+        assert!(!blocked.record.ok, "must block step 2 before any learner message");
+
+        // Once ANY learner message arrives (no word matching), making step 2 completes step 1 and advances.
+        assert!(arc.as_mut().unwrap().note_learner_message());
+        let mut turn2 = TurnMade::new();
+        let s2 = execute_make(
+            &host,
+            &json!({
+                "kind": "quiz",
+                "step": 2,
+                "title": "Trend check",
+                "questions": [{ "q": "Radius across a period?", "options": ["Decreases", "Increases"], "answer": 0, "explanation": "More protons pull electrons closer." }]
+            }),
+            DEFAULT_LOCALE,
+            arc.as_mut(),
+            &mut turn2,
+        )
+        .await;
+        assert!(s2.record.ok, "step 2 after learner message failed: {}", s2.compact_json);
+        let arc_ref = arc.as_ref().unwrap();
+        assert!(arc_ref.steps[0].done.is_some(), "passive step 1 must be marked done when step 2 is made");
+        assert!(arc_ref.steps[1].artifact_id.is_some(), "step 2 must be marked made");
+
+        // Step 2 (quiz) is NOT passive: even after a learner message, step 3 waits for quiz completion.
+        assert!(arc.as_mut().unwrap().note_learner_message());
+        let mut turn3 = TurnMade::new();
+        let blocked_quiz = execute_make(
+            &host,
+            &json!({
+                "kind": "flashcards",
+                "step": 3,
+                "title": "Trend cards",
+                "cards": [{ "front": "Atomic radius across a period", "back": "Decreases" }]
+            }),
+            DEFAULT_LOCALE,
+            arc.as_mut(),
+            &mut turn3,
+        )
+        .await;
+        assert!(!blocked_quiz.record.ok, "interactive quiz step must not advance passively");
     }
 }

@@ -885,4 +885,29 @@ fn verify_math_lie_leaves_non_math_and_undecidable_claims_unverified() {
         "genuinely false math step beside prose must pass: {:?}",
         verify_batch(&false_math_beside_prose).refutations
     );
+
+    // A symbolic physics claim (`F = m/a`) beside prose cannot be decided by pure algebra -> Unverified,
+    // whereas an algebraic identity (`x + x = 2*x`) beside prose IS decidably true -> Refuted.
+    let physics_formula_beside_prose = [
+        "scene \"Force law\"",
+        "write s1 \"F = m / a\"",
+        "write s2 \"p = mass times velocity\" below s1",
+        "mark s1 lie why:\"Newton's second law is F = m * a\"",
+    ];
+    assert!(
+        verify_batch(&physics_formula_beside_prose).refutations.is_empty(),
+        "symbolic physics formula marked as lie beside prose must stay unverified: {:?}",
+        verify_batch(&physics_formula_beside_prose).refutations
+    );
+
+    let identity_beside_prose = [
+        "scene \"Algebra\"",
+        "write s1 \"x + x = 2 * x\"",
+        "write s2 \"p = mass times velocity\" below s1",
+        "mark s1 lie why:\"valid identity\"",
+    ];
+    assert!(
+        !verify_batch(&identity_beside_prose).refutations.is_empty(),
+        "universal algebraic identity marked as lie beside prose must be refuted"
+    );
 }
