@@ -596,7 +596,9 @@ async fn pause_resume_foreground_yield_and_strict_offline_mode_safety() {
         .ingest_frame("Test iPad", Some("image/png"), make_slide_bytes(77))
         .expect("ingest frame");
 
-    wait_for(Duration::from_secs(2), || {
+    // The real analyzer reads the frame with Vision first. macOS compiles that model once per new
+    // binary, about 25 s, so the first run after a build waits for it.
+    wait_for(Duration::from_secs(90), || {
         let st = state.cast_sight.status();
         // Either offline_unavailable (when no oMLX is auto-discovered on host) or
         // analyzing/caught_up/error if a local oMLX server happened to be running on the Mac.

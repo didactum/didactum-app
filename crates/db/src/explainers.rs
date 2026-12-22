@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::db::{
-    new_id, now_secs, resolve_explainer_id, stamp_explainer, resolve_or_create_subject, resolve_or_create_topic,
+    explainer_floor, new_id, now_secs, resolve_explainer_id, stamp_explainer, resolve_or_create_subject, resolve_or_create_topic,
     sync_explainer_fts, DidactumDb,
 };
 use crate::error::DbError;
@@ -469,7 +469,8 @@ impl DidactumDb {
                 .optional()?
                 .ok_or_else(|| DbError::NotFound(format!("deleted explainer '{id_or_slug}' not found")))?;
 
-            let stamp = stamp_explainer(tx, &id)?;
+            // Past the delete's own stamp: on a tie a merge keeps the delete.
+            let stamp = stamp_explainer(tx, &id)?.max(explainer_floor(tx, &id)? + 1);
             tx.execute(
                 "UPDATE explainers SET deleted_at = NULL, updated_at = ?2 WHERE id = ?1",
                 params![id, stamp],
