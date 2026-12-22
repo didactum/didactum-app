@@ -316,9 +316,15 @@ export const en = {
   'review.askTutorHook': 'Ask {tutor} for a memory hook',
   'review.hookPrompt': 'I keep missing this flashcard ({n} times this session).\n\nFront: {front}\n\nBack: {back}\n\nGive me a brief memory hook or mental model so it sticks.',
   'review.hookHintPrompt': 'I keep missing this flashcard ({n} times this session).\n\nFront: {front}\n\nGive me a brief memory hook or cue without giving away the answer.',
-  'review.openLesson': 'Open lesson',
   'review.drillMissed.one': 'Drill {n} missed concept',
   'review.drillMissed.other': 'Drill {n} missed concepts',
+
+  'live.ready': 'Ready: {title}',
+  'live.open': 'Open',
+  'live.opened': 'Opened {title}',
+  'live.newVersion': 'New version of {title}',
+  'live.show': 'Show',
+  'live.more': '+{n} more',
 
   'search.label': 'Search your library',
   'search.placeholder': 'Search lessons, cards, chats and files',

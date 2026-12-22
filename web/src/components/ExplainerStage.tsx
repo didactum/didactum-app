@@ -265,6 +265,8 @@ export interface ExplainerStageProps {
   onBetCommit?: () => void;
   /** Optional non-destructive jump back to the live Living Sheet while live ops are active. */
   onReturnToLivingSheet?: () => void;
+  /** Reports whether the learner has interacted with the currently loaded lesson. */
+  onUse?: (used: boolean) => void;
 }
 
 function isBetCommitContext(stage?: string): boolean {
@@ -522,6 +524,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
   const [detail, setDetail] = useState<ExplainerDetail | null>(null);
   const [sources, setSources] = useState<ExplainerSourceLink[]>([]);
   const [version, setVersion] = useState(props.target.version);
+  const [frameVer, setFrameVer] = useState<number | undefined>(undefined);
   const [reload, setReload] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [fault, setFault] = useState<string | null>(null);
@@ -566,6 +569,25 @@ export function ExplainerStage(props: ExplainerStageProps) {
   detailRef.current = detail;
   const versionRef = useRef(version);
   versionRef.current = version;
+  const frameVerRef = useRef(frameVer);
+  frameVerRef.current = frameVer;
+  const usedRef = useRef(false);
+  const pinnedByUserRef = useRef(false);
+  const markUsed = useCallback(() => {
+    if (usedRef.current) return;
+    usedRef.current = true;
+    latest.current.onUse?.(true);
+  }, []);
+  useEffect(() => () => latest.current.onUse?.(false), []);
+  useEffect(() => {
+    const onBlur = () => {
+      if (document.activeElement === frame.current) {
+        markUsed();
+      }
+    };
+    window.addEventListener('blur', onBlur);
+    return () => window.removeEventListener('blur', onBlur);
+  }, [markUsed]);
   const live = useRef<{ deck: DeckState | null; widgets: StageContext; readable: string }>({
     deck: null,
     widgets: {},
@@ -579,12 +601,13 @@ export function ExplainerStage(props: ExplainerStageProps) {
     const d = detailRef.current;
     if (!d) return;
     const { deck, widgets } = live.current;
+    const shown = versionRef.current ?? frameVerRef.current;
     setStageFocus({
       explainerId: d.id,
       title: d.title,
       ...(deck ? { slide: deck.slideIndex + 1, slideCount: deck.slideCount, slideTitle: deck.title || undefined } : {}),
-      ...(versionRef.current !== undefined && versionRef.current !== d.currentVersion
-        ? { earlier: { shown: versionRef.current, latest: d.currentVersion } }
+      ...(shown !== undefined && shown !== d.currentVersion
+        ? { earlier: { shown, latest: d.currentVersion } }
         : {}),
       ...widgets,
     });
@@ -592,6 +615,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
 
   // Keep selected version in sync when the stage target is updated in-place (e.g. patched v1 -> v2).
   useEffect(() => {
+    pinnedByUserRef.current = false;
     setVersion(props.target.version);
     setZoomIdx(DEFAULT_ZOOM_IDX);
     stopTeachBackVoiceRef.current();
@@ -622,6 +646,13 @@ export function ExplainerStage(props: ExplainerStageProps) {
 
   useEffect(() => {
     let stale = false;
+    if (!pinnedByUserRef.current) {
+      usedRef.current = false;
+      latest.current.onUse?.(false);
+    } else {
+      usedRef.current = true;
+      latest.current.onUse?.(true);
+    }
     setError(null);
     setFault(null);
     setLink(null);
@@ -636,6 +667,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
         if (stale) return;
         generation.current += 1;
         setFrameReady(false);
+        if (version === undefined) setFrameVer(next.explainer.currentVersion);
         setShowing(next);
         setSources(Array.isArray(next.sources) ? next.sources : []);
         adopt(next.explainer);
@@ -672,6 +704,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
       },
       runAction: (explainerId, name, payload) => call('explainer_action', { explainerId, name, payload }),
       onAction: (name, payload) => {
+        markUsed();
         if (name === 'ask_tutor') {
           const prompt = (payload as { prompt?: unknown }).prompt;
           if (typeof prompt === 'string' && prompt.trim()) latest.current.onAskTutor(prompt, showing.explainer);
@@ -712,6 +745,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
         }
       },
       onDeckState: (deckState) => {
+        if (deckState && deckState.slideIndex > 0) markUsed();
         live.current.deck = deckState;
         publishFocus();
         void call('cast_update_deck_state', { deckState, explainerId: explainer.id }).catch(() => {});
@@ -761,7 +795,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
       }
       void call('cast_update_deck_state', { deckState: null }).catch(() => {});
     };
-  }, [showing, publishFocus]);
+  }, [showing, publishFocus, markUsed]);
 
   // A shared lesson follows what the Stage shows, so a new version reaches the followers too.
   useEffect(() => {
@@ -773,7 +807,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
   // The title is known once the lesson loads; the page's own context follows it.
   useEffect(() => {
     if (showing && detail) publishFocus();
-  }, [showing, detail?.id, detail?.title, detail?.currentVersion, version, publishFocus]);
+  }, [showing, detail?.id, detail?.title, detail?.currentVersion, version, frameVer, publishFocus]);
   useEffect(() => () => setStageFocus(null), []);
 
   useEffect(() => host.current?.setTheme({ theme: props.theme, skin: props.skin ?? 'classic' }), [props.theme, props.skin]);
@@ -810,8 +844,10 @@ export function ExplainerStage(props: ExplainerStageProps) {
         const prev = detailRef.current;
         const newer = prev ? next.currentVersion > prev.currentVersion : false;
         adopt(next);
-        if (newer && versionRef.current === undefined) setReload((n) => n + 1);
-        else if (newer && versionRef.current !== next.currentVersion) setVersion(next.currentVersion);
+        if (newer && !usedRef.current) {
+          if (versionRef.current === undefined) setReload((n) => n + 1);
+          else setVersion(next.currentVersion);
+        }
       },
       (reason) => {
         if (stale) return;
@@ -897,6 +933,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
         explainerId: detail.id,
       });
       if (res?.explainer) adopt(res.explainer);
+      pinnedByUserRef.current = false;
       setVersion(undefined);
       setReload((n) => n + 1);
       props.onLibraryChanged();
@@ -908,7 +945,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
     }
   };
 
-  const shownVersion = version ?? detail?.currentVersion;
+  const shownVersion = version ?? frameVer ?? detail?.currentVersion;
 
   const bringBack = async () => {
     if (!detail || shownVersion === undefined || shownVersion === detail.currentVersion || bringingBack) return;
@@ -922,6 +959,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
         note: t('timeline.note', { when }),
       });
       if (res?.explainer) adopt(res.explainer);
+      pinnedByUserRef.current = false;
       setVersion(undefined);
       setReload((n) => n + 1);
       props.onLibraryChanged();
@@ -1045,6 +1083,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
     }
     listeningRef.current = true;
     setListening(true);
+    markUsed();
     if (!live.current.deck && !live.current.readable.trim()) {
       waitingReadableRef.current = true;
       host.current?.requestReadableText();
@@ -1135,7 +1174,15 @@ export function ExplainerStage(props: ExplainerStageProps) {
             shown={shownVersion ?? detail.currentVersion}
             current={detail.currentVersion}
             busy={bringingBack}
-            onPick={(v) => setVersion(v === detail.currentVersion ? undefined : v)}
+            onPick={(chosen) => {
+              pinnedByUserRef.current = chosen !== detail.currentVersion;
+              markUsed();
+              const nextVersion = chosen === detail.currentVersion ? undefined : chosen;
+              if (nextVersion === undefined && version === undefined && frameVer !== chosen) {
+                setReload((n) => n + 1);
+              }
+              setVersion(nextVersion);
+            }}
             onBringBack={() => void bringBack()}
           />
         )}

@@ -744,6 +744,9 @@ export interface LibraryChanged {
   version?: number;
   /** The explainer is the recap of a Cast session that just ended. */
   castRecap?: boolean;
+  fresh?: boolean;
+  title?: string;
+  kind?: string;
 }
 
 export type AirPlayTrustPolicy = 'lan_peers' | 'paired_only' | 'disabled';

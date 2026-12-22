@@ -305,9 +305,15 @@ export const ko: Messages = {
   'review.askTutorHook': '{tutor}에게 암기 팁 묻기',
   'review.hookPrompt': '이 카드를 계속 틀리고 있습니다 (이번 세션에서 {n}회).\n\n앞면: {front}\n\n뒷면: {back}\n\n기억에 남는 짧은 연상 팁이나 핵심 모델을 알려주세요.',
   'review.hookHintPrompt': '이 카드를 계속 틀리고 있습니다 (이번 세션에서 {n}회).\n\n앞면: {front}\n\n정답을 말하지 말고 짧은 연상 팁이나 힌트를 알려주세요.',
-  'review.openLesson': '수업 열기',
   'review.drillMissed.one': '틀린 개념 {n}개 다시 연습',
   'review.drillMissed.other': '틀린 개념 {n}개 다시 연습',
+
+  'live.ready': '준비됨: {title}',
+  'live.open': '열기',
+  'live.opened': '{title} 열림',
+  'live.newVersion': '{title}의 새 버전',
+  'live.show': '보기',
+  'live.more': '외 {n}개',
 
   'search.label': '라이브러리 검색',
   'search.placeholder': '수업, 카드, 채팅, 파일 검색',

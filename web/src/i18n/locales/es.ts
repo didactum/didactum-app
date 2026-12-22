@@ -305,9 +305,15 @@ export const es: Messages = {
   'review.askTutorHook': 'Pedir un truco de memoria a {tutor}',
   'review.hookPrompt': 'Sigo fallando esta tarjeta ({n} veces en esta sesión).\n\nFrente: {front}\n\nReverso: {back}\n\nDame un truco de memoria breve o modelo mental para recordarla.',
   'review.hookHintPrompt': 'Sigo fallando esta tarjeta ({n} veces en esta sesión).\n\nFrente: {front}\n\nDame un truco de memoria breve o una pista sin revelar la respuesta.',
-  'review.openLesson': 'Abrir lección',
   'review.drillMissed.one': 'Practicar {n} concepto fallado',
   'review.drillMissed.other': 'Practicar {n} conceptos fallados',
+
+  'live.ready': 'Listo: {title}',
+  'live.open': 'Abrir',
+  'live.opened': 'Se abrió {title}',
+  'live.newVersion': 'Nueva versión de {title}',
+  'live.show': 'Mostrar',
+  'live.more': '+{n} más',
 
   'search.label': 'Buscar en tu biblioteca',
   'search.placeholder': 'Busca lecciones, tarjetas, chats y archivos',

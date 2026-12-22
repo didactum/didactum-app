@@ -305,9 +305,15 @@ export const de: Messages = {
   'review.askTutorHook': '{tutor} nach Eselsbrücke fragen',
   'review.hookPrompt': 'Ich verfehle diese Lernkarte immer wieder ({n} Mal in dieser Sitzung).\n\nVorderseite: {front}\n\nRückseite: {back}\n\nGib mir eine kurze Eselsbrücke oder ein klares Denkmodell dafür.',
   'review.hookHintPrompt': 'Ich verfehle diese Lernkarte immer wieder ({n} Mal in dieser Sitzung).\n\nVorderseite: {front}\n\nGib mir eine kurze Eselsbrücke oder einen Hinweis, ohne die Antwort zu verraten.',
-  'review.openLesson': 'Lektion öffnen',
   'review.drillMissed.one': '{n} verfehlten Begriff üben',
   'review.drillMissed.other': '{n} verfehlte Begriffe üben',
+
+  'live.ready': 'Fertig: {title}',
+  'live.open': 'Öffnen',
+  'live.opened': '{title} geöffnet',
+  'live.newVersion': 'Neue Version von {title}',
+  'live.show': 'Anzeigen',
+  'live.more': '+{n} weitere',
 
   'search.label': 'Deine Bibliothek durchsuchen',
   'search.placeholder': 'Lektionen, Karten, Chats und Dateien durchsuchen',

@@ -305,9 +305,15 @@ export const fr: Messages = {
   'review.askTutorHook': 'Demander un repère mnémotechnique à {tutor}',
   'review.hookPrompt': 'Je continue de manquer cette carte ({n} fois dans cette séance).\n\nRecto : {front}\n\nVerso : {back}\n\nDonnez-moi un repère mnémotechnique ou modèle mental bref pour la retenir.',
   'review.hookHintPrompt': 'Je continue de manquer cette carte ({n} fois dans cette séance).\n\nRecto : {front}\n\nDonnez-moi un repère mnémotechnique ou indice bref sans dévoiler la réponse.',
-  'review.openLesson': 'Ouvrir la leçon',
   'review.drillMissed.one': 'Travailler {n} notion manquée',
   'review.drillMissed.other': 'Travailler {n} notions manquées',
+
+  'live.ready': 'Prêt : {title}',
+  'live.open': 'Ouvrir',
+  'live.opened': '{title} ouvert',
+  'live.newVersion': 'Nouvelle version de {title}',
+  'live.show': 'Afficher',
+  'live.more': '+{n} autres',
 
   'search.label': 'Rechercher dans votre bibliothèque',
   'search.placeholder': 'Rechercher leçons, cartes, discussions et fichiers',

@@ -307,9 +307,15 @@ export const ru: Messages = {
   'review.askTutorHook': 'Спросить {tutor} приём для запоминания',
   'review.hookPrompt': 'Я снова ошибаюсь в этой карточке ({n} раз за сессию).\n\nЛицевая сторона: {front}\n\nОбратная сторона: {back}\n\nДай короткий приём запоминания или наглядную модель.',
   'review.hookHintPrompt': 'Я снова ошибаюсь в этой карточке ({n} раз за сессию).\n\nЛицевая сторона: {front}\n\nДай короткий приём запоминания или подсказку, не раскрывая ответ.',
-  'review.openLesson': 'Открыть урок',
   'review.drillMissed.one': 'Отработать {n} сложное понятие',
   'review.drillMissed.other': 'Отработать {n} сложных понятий',
+
+  'live.ready': 'Готово: {title}',
+  'live.open': 'Открыть',
+  'live.opened': 'Открыто: {title}',
+  'live.newVersion': 'Новая версия: {title}',
+  'live.show': 'Показать',
+  'live.more': 'ещё {n}',
 
   'search.label': 'Поиск по библиотеке',
   'search.placeholder': 'Ищите уроки, карточки, чаты и файлы',

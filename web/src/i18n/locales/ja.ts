@@ -305,9 +305,15 @@ export const ja: Messages = {
   'review.askTutorHook': '{tutor} に覚え方のコツを聞く',
   'review.hookPrompt': 'このカードで何度もつまずいています（このセッションで {n} 回）。\n\n表: {front}\n\n裏: {back}\n\n定着する短い覚え方やイメージを教えてください。',
   'review.hookHintPrompt': 'このカードで何度もつまずいています（このセッションで {n} 回）。\n\n表: {front}\n\n答えを明かさずに、短い覚え方のコツやヒントを教えてください。',
-  'review.openLesson': 'レッスンを開く',
   'review.drillMissed.one': '間違えた {n} 個の概念を練習',
   'review.drillMissed.other': '間違えた {n} 個の概念を練習',
+
+  'live.ready': '準備完了：{title}',
+  'live.open': '開く',
+  'live.opened': '{title}を開きました',
+  'live.newVersion': '{title}の新しいバージョン',
+  'live.show': '表示',
+  'live.more': 'ほか{n}件',
 
   'search.label': 'ライブラリを検索',
   'search.placeholder': 'レッスン・カード・チャット・ファイルを検索',

@@ -1,0 +1,34 @@
+{
+  "nudge": "ok",
+  "prompts": [
+    { "id": "q-fact",     "type": "quick",  "say": "what's the derivative of sin x" },
+    { "id": "q-why",      "type": "quick",  "say": "why is the sky blue? short answer please" },
+    { "id": "q-check",    "type": "quick",  "say": "is this right? 3/4 + 2/3 = 5/7" },
+    { "id": "q-howto",    "type": "quick",  "say": "how do I turn 0.35 into a fraction" },
+    { "id": "q-term",     "type": "quick",  "say": "what does p-value mean again" },
+    { "id": "l-concept",  "type": "lesson", "say": "teach me how photosynthesis works" },
+    { "id": "l-procedure","type": "lesson", "say": "teach me to solve quadratic equations by completing the square" },
+    { "id": "l-memorise", "type": "lesson", "say": "I need to memorise the first 20 elements of the periodic table" },
+    { "id": "l-exam",     "type": "lesson", "say": "I have a statistics exam in a week on hypothesis testing. help me get ready", "seed": { "exam_in_days": 7 } },
+    { "id": "l-pdf",      "type": "lesson", "say": "teach me this", "attach": "fixtures/cell-respiration.pdf" },
+    { "id": "l-belief",   "type": "lesson", "say": "heavier things fall faster, right? a bowling ball beats a feather every time. help me understand" },
+    { "id": "l-code",     "type": "lesson", "say": "teach me how recursion works in Python" },
+    { "id": "l-story",    "type": "lesson", "say": "enséñame las causas de la Primera Guerra Mundial", "locale": "es" },
+    { "id": "l-open",     "type": "lesson", "say": "what should I study today?", "seed": { "exam_in_days": 5, "due_cards": 12, "open_misconception": "dividing by a fraction makes a number smaller" } }
+  ],
+  "learner": {
+    "quick":  { "nudges": 0, "rounds": 1 },
+    "lesson": { "nudges": 3, "rounds": 6 },
+    "use": {
+      "quiz":       "quiz_submit: all right except question 2; missedConcepts = that question's concept",
+      "test":       "quiz_submit: 70% right; every question of the first concept wrong",
+      "flashcards": "flashcard_rate: first card again, the rest good",
+      "notebook":   "step_complete on the last cell; first try cell wrong once, then right",
+      "lesson":     "step_complete on the last step if the page has a stepper; else nothing",
+      "explainer":  "nothing",
+      "slideshow":  "step_complete on the last slide",
+      "cheatsheet": "nothing",
+      "board":      "arc_evidence gate passed (new arm); nothing on v1.2.0, which has no such command"
+    }
+  }
+}
