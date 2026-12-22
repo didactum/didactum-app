@@ -10,6 +10,7 @@ pub mod pptx;
 pub mod prompt;
 pub mod reply_json;
 pub mod sanitizer;
+pub mod sketch;
 pub mod skills;
 pub mod steward;
 pub mod tools;
