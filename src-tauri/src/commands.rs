@@ -8,7 +8,7 @@ use db::{AppendMessageInput, DbError, OrganizeExplainerInput, SaveAttachmentInpu
 use omlx::{OmlxInstaller, ProgressSink};
 use protocol::{
     ApiError, Difficulty, ErrorCode, ExplainerKind, FlashcardRating, ModelCatalogItem, SearchQuery,
-    SearchScope, ToolCallRecord, TutorStreamEvent,
+    SearchScope, ToolCallRecord, TrailOrigin, TutorStreamEvent,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -210,6 +210,13 @@ pub async fn dispatch_command(
         "organize_explainer" => off_state(state, move |s| cmd_organize_explainer(s, args)).await,
         "delete_explainer" => off_state(state, move |s| cmd_delete_explainer(s, args)).await,
         "restore_explainer" => off_state(state, move |s| cmd_restore_explainer(s, args)).await,
+        "list_conversation_trail" => {
+            off_state(state, move |s| cmd_list_conversation_trail(s, args)).await
+        }
+        "trail_visit" => off_state(state, move |s| cmd_trail_visit(s, args)).await,
+        "bring_back_explainer_version" => {
+            off_state(state, move |s| cmd_bring_back_explainer_version(s, args)).await
+        }
         "purge_explainer" => off_state(state, move |s| cmd_purge_explainer(s, args)).await,
         "list_recently_deleted" => off_state(state, cmd_list_recently_deleted).await,
         "list_concept_graph" => off_state(state, move |s| cmd_list_concept_graph(s, args)).await,
@@ -2844,6 +2851,45 @@ fn cmd_restore_explainer(state: &Arc<AppState>, args: Value) -> Result<Value, Ap
     to_json(detail)
 }
 
+fn cmd_list_conversation_trail(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let conversation_id = req_str(&args, "conversationId")?;
+    to_json(state.db().list_trail(conversation_id)?)
+}
+
+fn cmd_trail_visit(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let conversation_id = req_str(&args, "conversationId")?;
+    let explainer_id = req_str(&args, "explainerId")?;
+    let db = state.db();
+    if !db.trail_has(conversation_id, explainer_id)? {
+        return Ok(json!({ "ok": false }));
+    }
+    db.update_conversation(conversation_id, None, None, Some(Some(explainer_id)))?;
+    Ok(json!({ "ok": true }))
+}
+
+fn cmd_bring_back_explainer_version(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let explainer_id = opt_str(&args, "explainerId")
+        .or_else(|| opt_str(&args, "id"))
+        .ok_or_else(|| ApiError::bad_request("missing required field 'explainerId'"))?;
+    let version = args
+        .get("version")
+        .and_then(Value::as_i64)
+        .filter(|&v| v >= 1)
+        .ok_or_else(|| {
+            ApiError::bad_request("missing required positive integer field 'version'")
+        })?;
+    let note = opt_str(&args, "note").unwrap_or("");
+    let detail = state
+        .bring_back_version(&state.db(), &state.blobs(), explainer_id, version, note)
+        .map_err(ApiError::internal)?;
+    state.announce_lesson(&detail);
+    let current_version = detail.summary.current_version;
+    Ok(json!({
+        "explainer": detail,
+        "version": current_version,
+    }))
+}
+
 fn cmd_purge_explainer(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let explainer_id = opt_str(&args, "explainerId")
         .or_else(|| opt_str(&args, "id"))
@@ -4902,6 +4948,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         let history = db_turn.list_messages(&conv_id_turn)?;
         if let Some(ref eid) = active_explainer_lookup {
             let _ = db_turn.update_conversation(&conv_id_turn, None, None, Some(Some(eid.as_str())));
+            let _ = db_turn.record_trail(&conv_id_turn, eid, None, TrailOrigin::Opened);
         }
         let user_message = db_turn.append_message(AppendMessageInput {
             conversation_id: conv_id_turn,
@@ -5068,10 +5115,27 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     tokio::spawn(async move {
         let (turn_tx, mut turn_rx) = tokio::sync::mpsc::unbounded_channel::<TutorStreamEvent>();
         let fwd_state = Arc::clone(&bg_state);
+        let db_fwd = db.clone();
         let fwd_handle = tokio::spawn(async move {
             let mut partial = PartialReply::default();
             while let Some(ev) = turn_rx.recv().await {
                 partial.record(&ev);
+                if let TutorStreamEvent::ExplainerUpdated {
+                    conversation_id,
+                    explainer_id,
+                    version,
+                    ..
+                } = &ev
+                {
+                    let db_rec = db_fwd.clone();
+                    let conv_id = conversation_id.clone();
+                    let eid = explainer_id.clone();
+                    let ver = *version;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = db_rec.record_trail(&conv_id, &eid, Some(ver), TrailOrigin::Made);
+                    })
+                    .await;
+                }
                 // Hold the ending until the assistant reply is durably written to SQLite.
                 match ev {
                     TutorStreamEvent::Done { .. } => {}
@@ -5172,7 +5236,9 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         // The title and open lesson follow a saved reply, whole or partial.
         let follow_reply = move |db: &db::DidactumDb,
                                  conv_id: &str,
-                                 last_explainer: Option<String>| {
+                                 last_explainer: Option<String>,
+                                 message_id: &str| {
+            let _ = db.attach_trail_to_message(conv_id, message_id);
             let new_title = if is_first_turn
                 && (original_title == DEFAULT_CONVERSATION_TITLE
                     || original_title == "New Conversation")
@@ -5205,7 +5271,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                         tool_calls: output.tool_calls,
                         attachment_ids: Vec::new(),
                     })?;
-                    follow_reply(&db_save, &conv_id_save, last_explainer);
+                    follow_reply(&db_save, &conv_id_save, last_explainer, &saved.id);
                     Ok::<_, db::DbError>(saved)
                 })
                 .await;
@@ -5255,7 +5321,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                         if !still_latest {
                             return Ok(());
                         }
-                        db_save.append_message(AppendMessageInput {
+                        let saved = db_save.append_message(AppendMessageInput {
                             conversation_id: conv_id_save.clone(),
                             role: "assistant".to_string(),
                             content,
@@ -5263,7 +5329,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                             tool_calls,
                             attachment_ids: Vec::new(),
                         })?;
-                        follow_reply(&db_save, &conv_id_save, last_explainer);
+                        follow_reply(&db_save, &conv_id_save, last_explainer, &saved.id);
                         Ok::<_, db::DbError>(())
                     })
                     .await;
