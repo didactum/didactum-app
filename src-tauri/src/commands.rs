@@ -7381,11 +7381,12 @@ mod tests {
 
         let oversized = crate::control::ControlView {
             mode: "studio".to_string(),
-            title: Some(format!("{} [evil]", "x".repeat(400))),
+            title: Some(format!("[evil] {}", "x".repeat(400))),
             version: Some(1),
             ..Default::default()
         };
         let bounded = learner_view_note(&oversized, None).expect("bounded line");
+        assert!(bounded.contains("evil"), "prefix must include sanitized text: {bounded}");
         assert!(bounded.chars().count() <= LEARNER_VIEW_MAX_CHARS);
         assert_eq!(bounded.matches('[').count(), 1);
         assert_eq!(bounded.matches(']').count(), 1);

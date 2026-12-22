@@ -802,6 +802,20 @@ impl AppTutorHost {
         let inferred = infer_stage_category(title, summary, syllabus.as_ref(), &library);
         Ok((inferred.subject, inferred.topic))
     }
+
+    async fn maybe_await_render(
+        &self,
+        explainer_id: &str,
+        version: i64,
+    ) -> Option<tutor::RenderReceipt> {
+        if !self.state.control.can_render() {
+            return None;
+        }
+        self.state
+            .control
+            .await_render(explainer_id, version, std::time::Duration::from_millis(450))
+            .await
+    }
 }
 
 impl TutorHost for AppTutorHost {
@@ -914,16 +928,12 @@ impl TutorHost for AppTutorHost {
                 )
                 .map_err(TutorError::Host)?;
             self.link_sources_to_explainer(&detail.summary.id);
-            self.state.control.begin_render_watch();
+            self.state
+                .control
+                .begin_render_watch(&detail.summary.id, detail.summary.current_version);
             self.state.announce_lesson(&detail);
             let rendered = self
-                .state
-                .control
-                .await_render(
-                    &detail.summary.id,
-                    detail.summary.current_version,
-                    std::time::Duration::from_millis(1500),
-                )
+                .maybe_await_render(&detail.summary.id, detail.summary.current_version)
                 .await;
 
             Ok(ExplainerWriteResult {
@@ -975,16 +985,12 @@ impl TutorHost for AppTutorHost {
                 )
                 .map_err(TutorError::Host)?;
             self.link_sources_to_explainer(&detail.summary.id);
-            self.state.control.begin_render_watch();
+            self.state
+                .control
+                .begin_render_watch(&detail.summary.id, detail.summary.current_version);
             self.state.announce_lesson(&detail);
             let rendered = self
-                .state
-                .control
-                .await_render(
-                    &detail.summary.id,
-                    detail.summary.current_version,
-                    std::time::Duration::from_millis(1500),
-                )
+                .maybe_await_render(&detail.summary.id, detail.summary.current_version)
                 .await;
 
             Ok(ExplainerWriteResult {
@@ -1065,16 +1071,12 @@ impl TutorHost for AppTutorHost {
             }
 
             self.link_sources_to_explainer(&detail.summary.id);
-            self.state.control.begin_render_watch();
+            self.state
+                .control
+                .begin_render_watch(&detail.summary.id, detail.summary.current_version);
             self.state.announce_lesson(&detail);
             let rendered = self
-                .state
-                .control
-                .await_render(
-                    &detail.summary.id,
-                    detail.summary.current_version,
-                    std::time::Duration::from_millis(1500),
-                )
+                .maybe_await_render(&detail.summary.id, detail.summary.current_version)
                 .await;
 
             Ok(ExplainerWriteResult {
