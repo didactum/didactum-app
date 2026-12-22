@@ -4048,6 +4048,7 @@ mark s2 lie why:\"bad\"";
                         subject_name: None,
                         topic_name: None,
                         rerouted: None,
+                        rendered: None,
                     }))
                 })
             }
