@@ -23,8 +23,8 @@ use crate::showing::{Showing, ShowingRegistry};
 use crate::store::{BlobStore, StoreSlot, StoredBlob};
 use crate::{
     new_runtime_override_slot, read_runtime_override, write_runtime_override,
-    RuntimeAssetsOverride, RuntimeAssetsSlot, ASK_JS, KIT_CSS, KIT_JS, LABS_JS, RUNTIME_JS,
-    RUNTIME_VERSION, SOLVE_JS, STAGE_CSS, STAGE_JS,
+    active_sibling, RuntimeAssetsOverride, RuntimeAssetsSlot, KIT_CSS, KIT_JS, LAZY_SIBLINGS,
+    RUNTIME_JS, RUNTIME_VERSION,
 };
 
 const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -475,21 +475,23 @@ fn percent_decode(segment: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The embedded lazy sibling (`solve`, `labs`, `ask`, `stage`) that `name` asks for under version `ver`.
-fn lazy_sibling(name: &str, ver: &str) -> Option<(&'static [u8], &'static str)> {
-    if name == format!("solve.{ver}.js") {
-        Some((SOLVE_JS, "text/javascript; charset=utf-8"))
-    } else if name == format!("labs.{ver}.js") {
-        Some((LABS_JS, "text/javascript; charset=utf-8"))
-    } else if name == format!("ask.{ver}.js") {
-        Some((ASK_JS, "text/javascript; charset=utf-8"))
-    } else if name == format!("stage.{ver}.js") {
-        (!STAGE_JS.is_empty()).then_some((STAGE_JS, "text/javascript; charset=utf-8"))
-    } else if name == format!("stage.{ver}.css") {
-        (!STAGE_CSS.is_empty()).then_some((STAGE_CSS, "text/css; charset=utf-8"))
+/// The lazy sibling (`solve`, `labs`, `ask`, `stage`) that `name` asks for under version `ver`.
+fn lazy_sibling<'a>(
+    name: &str,
+    ver: &str,
+    hot: Option<&'a RuntimeAssetsOverride>,
+) -> Option<(&'a [u8], &'static str)> {
+    let file = LAZY_SIBLINGS.iter().find(|file| {
+        file.split_once('.')
+            .is_some_and(|(stem, ext)| name == format!("{stem}.{ver}.{ext}"))
+    })?;
+    let bytes = active_sibling(hot, file);
+    let content_type = if file.ends_with(".css") {
+        "text/css; charset=utf-8"
     } else {
-        None
-    }
+        "text/javascript; charset=utf-8"
+    };
+    (!bytes.is_empty()).then_some((bytes, content_type))
 }
 
 /// The embedded or hot-swapped runtime and study kit. Only the active version exists,
@@ -499,14 +501,13 @@ fn shared_asset(name: &str, context: &Context) -> Response {
     if let Some(ov) = read_runtime_override(&context.runtime_override) {
         let ver = sanitize_runtime_version(&ov.version);
         let found = if name == format!("runtime.{ver}.js") {
-            Some((ov.runtime_js, "text/javascript; charset=utf-8"))
+            Some((Arc::clone(&ov.runtime_js), "text/javascript; charset=utf-8"))
         } else if name == format!("kit.{ver}.js") {
-            Some((ov.kit_js, "text/javascript; charset=utf-8"))
+            Some((Arc::clone(&ov.kit_js), "text/javascript; charset=utf-8"))
         } else if name == format!("kit.{ver}.css") {
-            Some((ov.kit_css, "text/css; charset=utf-8"))
+            Some((Arc::clone(&ov.kit_css), "text/css; charset=utf-8"))
         } else {
-            // A hot update that predates a sibling keeps serving the embedded one.
-            lazy_sibling(name, &ver).map(|(bytes, ct)| (Arc::new(bytes.to_vec()), ct))
+            lazy_sibling(name, &ver, Some(&ov)).map(|(bytes, ct)| (Arc::new(bytes.to_vec()), ct))
         };
         return match found {
             Some((bytes, content_type)) => Response::new(200, (*bytes).clone())
@@ -517,7 +518,7 @@ fn shared_asset(name: &str, context: &Context) -> Response {
         };
     }
 
-    if let Some((bytes, content_type)) = lazy_sibling(name, RUNTIME_VERSION) {
+    if let Some((bytes, content_type)) = lazy_sibling(name, RUNTIME_VERSION, None) {
         return Response::new(200, bytes.to_vec())
             .with("Content-Type", content_type)
             .with("Cache-Control", IMMUTABLE)
@@ -633,15 +634,16 @@ fn html_page(context: &Context, host: &str, showing: Showing, blob: &StoredBlob)
         locale: Some(locale.code.to_string()),
         dir: Some(locale.dir().to_string()),
     };
-    let active_version = read_runtime_override(&context.runtime_override)
-        .map(|ov| ov.version)
-        .unwrap_or_else(|| RUNTIME_VERSION.to_string());
+    let hot = read_runtime_override(&context.runtime_override);
+    let active_version = hot
+        .as_ref()
+        .map_or_else(|| RUNTIME_VERSION.to_string(), |ov| ov.version.clone());
     let mut tags = build_bootstrap_tags(&bootstrap, &active_version, &content_origin);
-    if !STAGE_JS.is_empty() && needs_stage_bundle(&String::from_utf8_lossy(&blob.bytes)) {
+    if !active_sibling(hot.as_ref(), "stage.js").is_empty() && needs_stage_bundle(&String::from_utf8_lossy(&blob.bytes)) {
         let origin = protocol::escape::escape_html(&content_origin);
         let safe_ver = sanitize_runtime_version(&active_version);
         let base = format!("{origin}{}", brand::RUNTIME_PATH_PREFIX);
-        if !STAGE_CSS.is_empty() {
+        if !active_sibling(hot.as_ref(), "stage.css").is_empty() {
             tags.push_str(&format!("<link rel=\"stylesheet\" href=\"{base}/stage.{safe_ver}.css\">"));
         }
         tags.push_str(&format!("<script defer src=\"{base}/stage.{safe_ver}.js\"></script>"));

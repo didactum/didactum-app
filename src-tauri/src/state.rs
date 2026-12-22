@@ -1365,6 +1365,8 @@ impl AppState {
         &self,
         next: ActiveProfile,
     ) -> Result<(ProfileSummary, ProfileSwitchCleanup), ApiError> {
+        // Switch, create, delete and restore all pass here.
+        self.control.end_for_profile_switch();
         self.active_continuation_turns
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

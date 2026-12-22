@@ -374,7 +374,7 @@ pub async fn dispatch_command(
             let view: crate::control::ControlView = serde_json::from_value(args)
                 .map_err(|e| ApiError::bad_request(format!("invalid control_view: {e}")))?;
             state.control.update_view(view, by_agent);
-            Ok(json!({ "ok": true }))
+            Ok(json!({ "ok": true, "live": state.control.live() }))
         }
 
         unknown => Err(ApiError::not_found(format!("unknown command '{unknown}'"))),
@@ -3073,12 +3073,17 @@ fn standalone_html(state: &Arc<AppState>, detail: &protocol::ExplainerDetail, ra
     let kit_js = std::str::from_utf8(&kit_js_bytes).unwrap_or("");
 
     let settings = state.get_settings().unwrap_or_default();
+    // The same copies the content server serves, so an export never mixes two builds.
     let siblings = [
-        ("solve", std::str::from_utf8(content::SOLVE_JS).unwrap_or("")),
-        ("labs", std::str::from_utf8(content::LABS_JS).unwrap_or("")),
-        ("stage", std::str::from_utf8(content::STAGE_JS).unwrap_or("")),
-        ("stage.css", std::str::from_utf8(content::STAGE_CSS).unwrap_or("")),
-    ];
+        ("solve", "solve.js"),
+        ("labs", "labs.js"),
+        ("stage", "stage.js"),
+        ("stage.css", "stage.css"),
+    ]
+    .map(|(name, file)| {
+        let bytes = content::active_sibling(runtime_override.as_ref(), file);
+        (name, std::str::from_utf8(bytes).unwrap_or(""))
+    });
     db::export_standalone_html(
         detail,
         raw_html,
@@ -6905,7 +6910,11 @@ pub async fn didactum_invoke(
             }
             Ok(result)
         }
-        "share_app_via_airdrop" => share_app_via_airdrop_native(&app, &state).await,
+        "share_app_via_airdrop" => {
+            // The one arm that reaches the system without passing `dispatch_command`'s hold.
+            state.control.on_command(&cmd, &args)?;
+            share_app_via_airdrop_native(&app, &state).await
+        }
         _ => dispatch_command(&state, &cmd, args).await,
     }
 }

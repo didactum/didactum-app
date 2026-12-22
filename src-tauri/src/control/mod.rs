@@ -34,6 +34,8 @@ const RENDER_TELEMETRY_MAX_AGE: Duration = Duration::from_secs(5);
 const RENDER_FAULT_GRACE: Duration = Duration::from_millis(120);
 const RENDER_OUTLINE_TIMEOUT: Duration = Duration::from_millis(500);
 const RENDER_FIRST_TEXT_MAX_CHARS: usize = 400;
+/// The learner's own input this recent holds back an agent's act (S7).
+const LEARNER_ACTIVE_SECS: f64 = 1.5;
 const AGENT_SHOW_GRACE: Duration = Duration::from_millis(800);
 
 #[derive(Debug, Clone)]
@@ -180,19 +182,45 @@ struct ControlReply {
     error: Option<String>,
 }
 
+/// Who holds control and who is asking, as of `rev`. Labels can collide, so the UI takes
+/// this instead of counting `ended` events.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Live {
+    pub rev: u64,
+    pub active: Vec<String>,
+    /// The oldest request still waiting for the learner.
+    pub request: Option<LiveRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveRequest {
+    pub id: String,
+    pub label: String,
+}
+
+/// An act waits while the learner is using the app. Input no newer than the learner's Allow is
+/// the Allow click itself, so it does not count.
+pub fn learner_is_active(input_age_secs: f64, since_allow: Option<Duration>) -> bool {
+    input_age_secs < LEARNER_ACTIVE_SECS
+        && since_allow.is_none_or(|since| input_age_secs < since.as_secs_f64())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ControlEvent {
     Request {
         id: String,
         label: String,
+        live: Live,
     },
     Granted {
         label: String,
+        live: Live,
     },
     Ended {
         label: String,
         reason: String,
+        live: Live,
     },
     Pointer {
         mode: String,
@@ -216,13 +244,16 @@ pub struct Grant {
     pub pid: i32,
     pub by_click: bool,
     pub last_call: Instant,
+    pub allowed_at: Instant,
 }
 
 struct PendingRequest {
     peer: [u8; 32],
     pid: i32,
     label: String,
-    tx: oneshot::Sender<Result<(), Refusal>>,
+    asked_at: Instant,
+    /// Every call from this peer that is waiting on the one prompt.
+    waiters: Vec<oneshot::Sender<Result<(), Refusal>>>,
 }
 
 struct HubInner {
@@ -243,6 +274,7 @@ struct HubInner {
     env_full: bool,
     idle_timeout: Duration,
     reaper_running: AtomicBool,
+    live_rev: Mutex<u64>,
 }
 
 pub struct ControlHub {
@@ -256,31 +288,9 @@ impl ControlHub {
         let env_full = env_full_allowed(
             std::env::var("DIDACTUM_CONTROL").ok().as_deref(),
             data_dir,
-            &default,
+            &policy::real_libraries(default),
         );
-        let hub = Self {
-            inner: Arc::new(HubInner {
-                grants: Mutex::new(HashMap::new()),
-                pending: Mutex::new(HashMap::new()),
-                show_waiters: Mutex::new(HashMap::new()),
-                showing: Mutex::new(None),
-                view: Mutex::new(None),
-                activity: Mutex::new(ActivityState::new()),
-                activity_notify: Arc::new(Notify::new()),
-                render_telemetry: Mutex::new(VecDeque::with_capacity(RENDER_TELEMETRY_CAP)),
-                render_notify: Arc::new(Notify::new()),
-                turn_running: AtomicBool::new(false),
-                has_internal_tap: AtomicBool::new(false),
-                agent_show_until: Mutex::new(None),
-                app_handle: Mutex::new(None),
-                event_tx,
-                env_full,
-                idle_timeout: GRANT_IDLE_TIMEOUT,
-                reaper_running: AtomicBool::new(false),
-            }),
-        };
-        hub.spawn_tutor_event_tap();
-        hub
+        Self::with_env_full_and_events(env_full, event_tx)
     }
 
     pub fn with_env_full(env_full: bool) -> Self {
@@ -311,6 +321,7 @@ impl ControlHub {
                 env_full,
                 idle_timeout: GRANT_IDLE_TIMEOUT,
                 reaper_running: AtomicBool::new(false),
+                live_rev: Mutex::new(0),
             }),
         };
         hub.spawn_tutor_event_tap();
@@ -376,6 +387,26 @@ impl ControlHub {
 
     pub fn emit_control(&self, event: ControlEvent) {
         let _ = self.inner.event_tx.send(AppEvent::Control(event));
+    }
+
+    /// Who holds control and who is asking, for a UI that has just loaded.
+    pub fn live(&self) -> Live {
+        let rev = self
+            .inner
+            .live_rev
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.inner.snapshot(*rev)
+    }
+
+    /// How long ago the learner clicked Allow for `peer`; `None` without a grant.
+    pub fn since_allow(&self, peer: &[u8; 32]) -> Option<Duration> {
+        self.inner
+            .grants
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(peer)
+            .map(|g| g.allowed_at.elapsed())
     }
 
     pub fn emit_pointer(&self, mode: &str, x: f64, y: f64, w: Option<f64>, h: Option<f64>) {
@@ -1001,7 +1032,8 @@ impl ControlHub {
 
         if let Some(point_raw) = req.point.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let app = app.ok_or_else(|| "no window".to_string())?;
-            let stage_val = native::eval(app, 0, "stage", serde_json::json!({})).await?;
+            let source = serde_json::json!({ "source": level == Level::Full });
+            let stage_val = native::eval(app, 0, "stage", source).await?;
             let iframe_offset = stage_val
                 .get("iframe")
                 .or(Some(&stage_val))
@@ -1025,7 +1057,7 @@ impl ControlHub {
                 .await
                 {
                     Ok(v) => (1, v),
-                    Err(_) if point_raw.starts_with('#') => {
+                    Err(_) if point_raw.starts_with('#') && level == Level::Full => {
                         let v = native::eval(
                             app,
                             0,
@@ -1121,10 +1153,7 @@ impl ControlHub {
             }
         };
         if let Some(label) = expired_label {
-            self.emit_control(ControlEvent::Ended {
-                label,
-                reason: "timeout".to_string(),
-            });
+            self.inner.emit_ended(label, "timeout");
         }
         let granted = has_grant || self.inner.env_full;
         let level = authorize(verb, granted, kiosk_active)?;
@@ -1151,7 +1180,7 @@ impl ControlHub {
         if self.inner.env_full {
             return Ok(());
         }
-        {
+        let expired = {
             let mut grants = self
                 .inner
                 .grants
@@ -1162,38 +1191,45 @@ impl ControlHub {
                     grant.last_call = Instant::now();
                     return Ok(());
                 }
-                let removed = grants.remove(&peer);
-                if let Some(g) = removed {
-                    let _ = self.inner.event_tx.send(AppEvent::Control(ControlEvent::Ended {
-                        label: g.label,
-                        reason: "timeout".to_string(),
-                    }));
-                }
             }
+            grants.remove(&peer)
+        };
+        if let Some(grant) = expired {
+            self.inner.emit_ended(grant.label, "timeout");
         }
 
-        let id = uuid::Uuid::new_v4().simple().to_string();
         let (tx, rx) = oneshot::channel::<Result<(), Refusal>>();
-        {
+        let (id, label, raised) = {
             let mut pending = self
                 .inner
                 .pending
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            pending.insert(
-                id.clone(),
-                PendingRequest {
-                    peer,
-                    pid,
-                    label: label.clone(),
-                    tx,
-                },
-            );
+            if let Some((id, asked)) = pending.iter_mut().find(|(_, req)| req.peer == peer) {
+                asked.waiters.push(tx);
+                (id.clone(), asked.label.clone(), false)
+            } else {
+                let id = uuid::Uuid::new_v4().simple().to_string();
+                pending.insert(
+                    id.clone(),
+                    PendingRequest {
+                        peer,
+                        pid,
+                        label: label.clone(),
+                        asked_at: Instant::now(),
+                        waiters: vec![tx],
+                    },
+                );
+                (id, label, true)
+            }
+        };
+        if raised {
+            self.inner.emit_live(|live| ControlEvent::Request {
+                id: id.clone(),
+                label: label.clone(),
+                live,
+            });
         }
-        self.emit_control(ControlEvent::Request {
-            id: id.clone(),
-            label: label.clone(),
-        });
 
         match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {
             Ok(Ok(result)) => result,
@@ -1204,10 +1240,7 @@ impl ControlHub {
             Err(_elapsed) => {
                 let removed = self.remove_pending_quietly(&id);
                 if removed {
-                    self.emit_control(ControlEvent::Ended {
-                        label,
-                        reason: "timeout".to_string(),
-                    });
+                    self.inner.emit_ended(label, "timeout");
                 }
                 Err(Refusal::Declined)
             }
@@ -1249,23 +1282,28 @@ impl ControlHub {
                         pid: req.pid,
                         by_click: true,
                         last_call: Instant::now(),
+                        allowed_at: Instant::now(),
                     },
                 );
             }
             self.ensure_reaper();
-            self.emit_control(ControlEvent::Granted { label: req.label });
-            let _ = req.tx.send(Ok(()));
+            self.inner.emit_live(|live| ControlEvent::Granted {
+                label: req.label,
+                live,
+            });
+            for tx in req.waiters {
+                let _ = tx.send(Ok(()));
+            }
         } else {
             let (refusal, reason) = if kiosk_active {
                 (Refusal::Kiosk, "kiosk")
             } else {
                 (Refusal::Declined, "declined")
             };
-            self.emit_control(ControlEvent::Ended {
-                label: req.label,
-                reason: reason.to_string(),
-            });
-            let _ = req.tx.send(Err(refusal));
+            self.inner.emit_ended(req.label, reason);
+            for tx in req.waiters {
+                let _ = tx.send(Err(refusal));
+            }
         }
         true
     }
@@ -1273,6 +1311,11 @@ impl ControlHub {
     /// Immediately ends every click-grant and cancels any pending request (`control_stop`, app quit).
     pub fn stop(&self) {
         self.clear_click_grants_and_pending("stopped", Refusal::Declined);
+    }
+
+    /// A grant was given by the learner who was there, so it does not outlive them (S4).
+    pub fn end_for_profile_switch(&self) {
+        self.clear_click_grants_and_pending("profile_switch", Refusal::Declined);
     }
 
     fn clear_click_grants_and_pending(&self, reason: &str, pending_refusal: Refusal) {
@@ -1304,18 +1347,13 @@ impl ControlHub {
         };
 
         for label in removed_grants {
-            self.emit_control(ControlEvent::Ended {
-                label,
-                reason: reason.to_string(),
-            });
+            self.inner.emit_ended(label, reason);
         }
         for req in pending_reqs {
-            let label = req.label.clone();
-            let _ = req.tx.send(Err(pending_refusal));
-            self.emit_control(ControlEvent::Ended {
-                label,
-                reason: reason.to_string(),
-            });
+            for tx in req.waiters {
+                let _ = tx.send(Err(pending_refusal));
+            }
+            self.inner.emit_ended(req.label, reason);
         }
     }
 
@@ -1386,14 +1424,8 @@ impl ControlHub {
         if refuses(any_click_grant, cmd, args) {
             return Err(ApiError::bad_request("control_held"));
         }
-        match cmd {
-            "kiosk_enable" => {
-                self.clear_click_grants_and_pending("kiosk", Refusal::Kiosk);
-            }
-            "profiles_switch" => {
-                self.clear_click_grants_and_pending("profile_switch", Refusal::Declined);
-            }
-            _ => {}
+        if cmd == "kiosk_enable" {
+            self.clear_click_grants_and_pending("kiosk", Refusal::Kiosk);
         }
 
         self.tap_command_activity(cmd, args);
@@ -1622,6 +1654,7 @@ impl ControlHub {
                 pid,
                 by_click: true,
                 last_call: Instant::now(),
+                allowed_at: Instant::now(),
             },
         );
     }
@@ -1640,6 +1673,49 @@ impl ControlHub {
 }
 
 impl HubInner {
+    fn snapshot(&self, rev: u64) -> Live {
+        let mut held: Vec<(Instant, String)> = self
+            .grants
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .map(|g| (g.allowed_at, g.label.clone()))
+            .collect();
+        held.sort();
+        let request = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .min_by_key(|(_, req)| req.asked_at)
+            .map(|(id, req)| LiveRequest {
+                id: id.clone(),
+                label: req.label.clone(),
+            });
+        Live {
+            rev,
+            active: held.into_iter().map(|(_, label)| label).collect(),
+            request,
+        }
+    }
+
+    /// Sends a consent event stamped with the live state. The `rev` lock is held across the send,
+    /// so events arrive in `rev` order. Callers hold neither `grants` nor `pending`.
+    fn emit_live(&self, event: impl FnOnce(Live) -> ControlEvent) {
+        let mut rev = self.live_rev.lock().unwrap_or_else(PoisonError::into_inner);
+        *rev += 1;
+        let live = self.snapshot(*rev);
+        let _ = self.event_tx.send(AppEvent::Control(event(live)));
+    }
+
+    fn emit_ended(&self, label: String, reason: &str) {
+        self.emit_live(|live| ControlEvent::Ended {
+            label,
+            reason: reason.to_string(),
+            live,
+        });
+    }
+
     fn record_activity(
         &self,
         kind: impl Into<String>,
@@ -1676,10 +1752,7 @@ impl HubInner {
         }
         let count = ended.len();
         for (label, reason) in ended {
-            let _ = self.event_tx.send(AppEvent::Control(ControlEvent::Ended {
-                label,
-                reason: reason.to_string(),
-            }));
+            self.emit_ended(label, reason);
         }
         count
     }
@@ -1988,12 +2061,51 @@ mod tests {
             hub.level(&peer, Verb::Act, false, None),
             Err(Refusal::NeedsAllow)
         );
+    }
 
-        // profiles_switch also clears click grants.
-        hub.insert_click_grant(peer, "Claude Code");
-        hub.on_command("profiles_switch", &json!({}))
-            .expect("profiles_switch must succeed and clear click grants");
-        assert!(hub.active_grant_labels().is_empty());
+    #[test]
+    fn learner_is_active_ignores_the_allow_click_but_not_later_input() {
+        let since = Some(Duration::from_millis(300));
+        // The Allow click came before `decide()`, so it is older than the grant.
+        assert!(!learner_is_active(0.4, since));
+        assert!(learner_is_active(0.1, since));
+        // No grant (env_full): the plain 1.5 s rule.
+        assert!(learner_is_active(0.4, None));
+        assert!(!learner_is_active(1.6, None));
+    }
+
+    #[tokio::test]
+    async fn live_keeps_the_holder_while_a_second_peer_comes_and_goes() {
+        let hub = Arc::new(ControlHub::with_env_full(false));
+        let pid = std::process::id() as i32;
+        hub.insert_click_grant([1; 32], "Claude Code");
+        let mut rx = hub.subscribe_events();
+
+        let ask = |hub: Arc<ControlHub>| async move {
+            hub.request([2; 32], pid, "Claude Code".to_string(), false)
+                .await
+        };
+        let first = tokio::spawn(ask(Arc::clone(&hub)));
+        let (id, rev) = match rx.recv().await.expect("request event") {
+            AppEvent::Control(ControlEvent::Request { id, live, .. }) => (id, live.rev),
+            other => panic!("expected ControlEvent::Request, got {other:?}"),
+        };
+        // A second call from the same pending peer joins the prompt.
+        let joined = tokio::spawn(ask(Arc::clone(&hub)));
+        tokio::task::yield_now().await;
+        assert_eq!(hub.live().request.map(|r| r.id), Some(id.clone()));
+
+        assert!(hub.decide(&id, false, false));
+        match rx.recv().await.expect("ended event") {
+            AppEvent::Control(ControlEvent::Ended { live, .. }) => {
+                assert!(live.rev > rev);
+                assert_eq!(live.active, vec!["Claude Code".to_string()]);
+                assert_eq!(live.request, None);
+            }
+            other => panic!("expected ControlEvent::Ended, got {other:?}"),
+        }
+        assert_eq!(first.await.expect("join"), Err(Refusal::Declined));
+        assert_eq!(joined.await.expect("join"), Err(Refusal::Declined));
     }
 
     #[test]
@@ -2023,7 +2135,7 @@ mod tests {
         });
 
         let req_id = match rx.recv().await.expect("receive request event") {
-            AppEvent::Control(ControlEvent::Request { id, label }) => {
+            AppEvent::Control(ControlEvent::Request { id, label, .. }) => {
                 assert_eq!(label, "Claude Desktop");
                 assert_eq!(id.len(), 32);
                 id
@@ -2037,7 +2149,7 @@ mod tests {
             Ok(Level::Full)
         );
         match rx.recv().await.expect("receive granted event") {
-            AppEvent::Control(ControlEvent::Granted { label }) => {
+            AppEvent::Control(ControlEvent::Granted { label, .. }) => {
                 assert_eq!(label, "Claude Desktop");
             }
             other => panic!("expected ControlEvent::Granted, got {other:?}"),
@@ -2052,7 +2164,7 @@ mod tests {
             Err(Refusal::NeedsAllow)
         );
         match rx.recv().await.expect("receive kiosk ended event") {
-            AppEvent::Control(ControlEvent::Ended { label, reason }) => {
+            AppEvent::Control(ControlEvent::Ended { label, reason, .. }) => {
                 assert_eq!(label, "Claude Desktop");
                 assert_eq!(reason, "kiosk");
             }
@@ -2080,7 +2192,7 @@ mod tests {
             Err(Refusal::NeedsAllow)
         );
         match rx.recv().await.expect("receive peer_exited ended event") {
-            AppEvent::Control(ControlEvent::Ended { label, reason }) => {
+            AppEvent::Control(ControlEvent::Ended { label, reason, .. }) => {
                 assert_eq!(label, "Claude Code");
                 assert_eq!(reason, "peer_exited");
             }
@@ -2097,7 +2209,7 @@ mod tests {
         );
         assert!(hub.active_grant_labels().is_empty());
         match rx.recv().await.expect("receive timeout ended event") {
-            AppEvent::Control(ControlEvent::Ended { label, reason }) => {
+            AppEvent::Control(ControlEvent::Ended { label, reason, .. }) => {
                 assert_eq!(label, "Idle Agent");
                 assert_eq!(reason, "timeout");
             }

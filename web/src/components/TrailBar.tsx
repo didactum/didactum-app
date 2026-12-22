@@ -12,18 +12,26 @@ export function TrailBar(props: {
   const buttonsRef = useRef<(HTMLButtonElement | null)[]>([]);
   const currentIdx = props.items.findIndex((item) => item.explainerId === props.currentId);
   const [focusIdx, setFocusIdx] = useState(currentIdx >= 0 ? currentIdx : 0);
+  const navRef = useRef<HTMLElement>(null);
+  const shown = props.items.some((item) => item.explainerId !== props.currentId);
 
   useEffect(() => {
     setFocusIdx(currentIdx >= 0 ? currentIdx : 0);
   }, [currentIdx, props.items.length]);
 
+  // A notice arriving narrows the trail; the lesson on screen stays in view.
   useEffect(() => {
-    if (currentIdx >= 0) {
+    const reveal = () =>
       buttonsRef.current[currentIdx]?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
-    }
-  }, [props.currentId, currentIdx]);
+    reveal();
+    const nav = navRef.current;
+    if (!nav || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(reveal);
+    observer.observe(nav);
+    return () => observer.disconnect();
+  }, [props.currentId, currentIdx, shown]);
 
-  if (!props.items.some((item) => item.explainerId !== props.currentId)) return null;
+  if (!shown) return null;
 
   const safeFocusIdx = focusIdx >= 0 && focusIdx < props.items.length ? focusIdx : 0;
 
@@ -41,7 +49,7 @@ export function TrailBar(props: {
   };
 
   return (
-    <nav class="trail-bar" aria-label={t('trail.label')}>
+    <nav ref={navRef} class="trail-bar" aria-label={t('trail.label')}>
       <ul role="list">
         {props.items.map((item, idx) => {
           const current = item.explainerId === props.currentId;

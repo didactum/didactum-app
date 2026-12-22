@@ -45,7 +45,7 @@ static void didactum_ensure_real_input_monitor(void) {
     }
     NSEventMask mask = NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown |
                        NSEventMaskOtherMouseDown | NSEventMaskKeyDown |
-                       NSEventMaskScrollWheel;
+                       NSEventMaskScrollWheel | NSEventMaskLeftMouseDragged;
     g_real_input_monitor = [NSEvent
         addLocalMonitorForEventsMatchingMask:mask
                                      handler:^NSEvent *(NSEvent *event) {
@@ -58,6 +58,10 @@ static void didactum_ensure_real_input_monitor(void) {
 }
 
 double didactum_control_real_input_age(void) {
+    // A held, motionless drag sends no events, and the learner is still using the app.
+    if (CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft)) {
+        return 0.0;
+    }
     if (atomic_load(&g_has_real_input) == 0) {
         return 1e9;
     }

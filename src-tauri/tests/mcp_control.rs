@@ -583,6 +583,27 @@ async fn dispatch_command_enforces_control_held_and_kiosk_clears_grant() {
     assert!(dispatch_command(&state, "control_decide", json!({ "id": "x", "allow": true })).await.is_err());
     assert!(dispatch_command(&state, "control_stop", json!({})).await.is_err());
 
+    // Another learner never inherits the grant, however the profile changes.
+    dispatch_command(&state, "profiles_create", json!({ "name": "Ada", "switchTo": true }))
+        .await
+        .expect("create and switch");
+    assert!(state.control.active_grant_labels().is_empty());
+    let state_req = Arc::clone(&state);
+    let req_task = tokio::spawn(async move {
+        state_req
+            .control
+            .request(peer, self_pid, "Claude Desktop".to_string(), false)
+            .await
+    });
+    let req_id = loop {
+        match rx.recv().await.expect("receive control event") {
+            AppEvent::Control(ControlEvent::Request { id, .. }) => break id,
+            _ => continue,
+        }
+    };
+    assert!(state.control.decide(&req_id, true, false));
+    req_task.await.expect("join").expect("allowed again");
+
     // `kiosk_enable` through `dispatch_command` is never held and MUST clear the click-grant.
     dispatch_command(&state, "kiosk_enable", json!({}))
         .await
@@ -661,6 +682,65 @@ async fn control_sock_reach_tutor_lowers_env_full_library() {
         tutor_act_err.to_string().contains("\"code\":\"NeedsAllow\""),
         "expected NeedsAllow refusal for tutor-capped act, got: {tutor_act_err}"
     );
+
+    sock_server.shutdown().await;
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn express_never_records_a_reply_to_an_interactive_step() {
+    let dir = TestDir::new("express-reply");
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let sock_dir = PathBuf::from(format!("/tmp/didactum-cs-{short_id}"));
+    std::fs::create_dir_all(&sock_dir).expect("create short sock dir");
+    let _sock_dir_cleanup = TestDir(sock_dir.clone());
+
+    let _env_guard = INIT_ENV_LOCK.lock().await;
+    let state = Arc::new(
+        AppState::init(test_state_config(dir.path()))
+            .await
+            .expect("init state"),
+    );
+    drop(_env_guard);
+    let sock_server = ControlSockServer::spawn(
+        Arc::clone(&state),
+        ControlSockConfig::default_tutor_live(&sock_dir),
+        None,
+    )
+    .await
+    .expect("spawn control.sock server");
+    let client = didactum_mcp::ipc::ControlSockClient::new(sock_server.socket_path().to_path_buf());
+
+    for (method, params) in [
+        (
+            "plan",
+            json!({ "goal": "Read a wave", "steps": [
+                { "purpose": "check", "kind": "lesson", "title": "Check" },
+                { "purpose": "explain", "kind": "board", "title": "Sketch" },
+            ]}),
+        ),
+        (
+            "make",
+            json!({ "kind": "lesson", "title": "Check", "html":
+                "<h1>Check</h1><didactum-quiz><script type=\"application/json\">\
+                 {\"questions\":[{\"q\":\"Crest?\",\"choices\":[\"High\",\"Low\"],\"answer\":0}]}\
+                 </script></didactum-quiz>" }),
+        ),
+        (
+            "express",
+            json!({ "id": "sketch", "source": "scene \"Wave\"\nput a \"Crest\"", "wait_for_learner": false }),
+        ),
+    ] {
+        client.call(method, params).await.expect(method);
+    }
+
+    let conversation = state.db().list_conversations(None).expect("list")[0].id.clone();
+    let raw = state.db().get_conversation_arc(&conversation).expect("read arc").expect("arc");
+    let arc: Value = serde_json::from_str(&raw).expect("arc json");
+    // The express was saved against step 2, and step 1 still waits for the learner.
+    assert_eq!(arc["steps"][1]["artifact_id"], "sketch", "{arc}");
+    assert_eq!(arc["steps"][0]["learner_replied"], false, "{arc}");
+    assert!(arc["steps"][0]["done"].is_null(), "{arc}");
 
     sock_server.shutdown().await;
     state.shutdown().await;
