@@ -617,7 +617,20 @@ async fn execute_make_update(
                     return apply_patch(host, kind, req, sanitized.warnings).await;
                 }
             }
-            // Pre-R1 deck without dk-source: compile the incoming `slides` array as the full deck.
+            // Without an embedded dk-source (e.g., after a `slide_html` edit or on a pre-R1 deck),
+            // a partial `slides` update would silently drop the other slides. Refuse and ask for
+            // the whole `slides` array unless all slides are supplied.
+            let existing_slide_count = count_deck_slides(&existing.html);
+            let incoming_slide_count = args
+                .get("slides")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            if existing_slide_count > 0 && incoming_slide_count < existing_slide_count {
+                return make_refusal(format!(
+                    "This deck has {existing_slide_count} slides and no saved slide source to merge against. Pass the whole `slides` array (all {existing_slide_count} slides) so no slide is lost."
+                ));
+            }
             match tallied(host, |t| parse_create_slideshow_args_tallied(&merged_args, locale, t)) {
                 Ok(build) => {
                     let req = build_patch_request(target_id, args, build.request.html, "Updated slideshow");
@@ -1061,6 +1074,17 @@ fn with_source_alias(args: &Value, target_key: &str) -> Value {
     cloned
 }
 
+/// Counts `<didactum-slide>` elements in a saved slideshow HTML document.
+fn count_deck_slides(html: &str) -> usize {
+    html.match_indices("<didactum-slide")
+        .filter(|(idx, _)| {
+            html.as_bytes()
+                .get(idx + "<didactum-slide".len())
+                .is_some_and(|b| *b == b'>' || b.is_ascii_whitespace())
+        })
+        .count()
+}
+
 /// Extracts the embedded `<script type="application/json" id="dk-source">...</script>` payload
 /// from a compiled slideshow, notebook, test, or cheatsheet HTML document.
 fn extract_dk_source(html: &str) -> Option<Value> {
@@ -1089,6 +1113,8 @@ mod tests {
     #[derive(Default)]
     struct MockMakeHost {
         created: Mutex<Vec<CreateExplainerRequest>>,
+        patched: Mutex<Vec<PatchExplainerRequest>>,
+        stored_html: Mutex<std::collections::HashMap<String, String>>,
         quizzes: Mutex<Vec<CreateQuizRequest>>,
         flashcards: Mutex<Vec<CreateFlashcardsRequest>>,
         arc: Mutex<Option<Arc>>,
@@ -1107,6 +1133,10 @@ mod tests {
             let id = format!("exp-{}", created.len() + 1);
             let slug = req.slug.clone();
             let title = req.title.clone();
+            self.stored_html
+                .lock()
+                .unwrap()
+                .insert(id.clone(), req.html.clone());
             created.push(req);
             Box::pin(async move {
                 Ok(ExplainerWriteResult {
@@ -1124,11 +1154,18 @@ mod tests {
             &self,
             req: PatchExplainerRequest,
         ) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> {
+            self.stored_html
+                .lock()
+                .unwrap()
+                .insert(req.explainer_id.clone(), req.html.clone());
+            let id = req.explainer_id.clone();
+            let title = req.title.clone().unwrap_or_else(|| "Patched".into());
+            self.patched.lock().unwrap().push(req);
             Box::pin(async move {
                 Ok(ExplainerWriteResult {
-                    explainer_id: req.explainer_id,
+                    explainer_id: id,
                     slug: "patched".into(),
-                    title: req.title.unwrap_or_else(|| "Patched".into()),
+                    title,
                     version: 2,
                     subject_name: None,
                     topic_name: None,
@@ -1208,6 +1245,13 @@ mod tests {
             id: &str,
         ) -> BoxFuture<'_, Result<ExplainerReadResult, TutorError>> {
             let id = id.to_string();
+            let html = self
+                .stored_html
+                .lock()
+                .unwrap()
+                .get(&id)
+                .cloned()
+                .unwrap_or_default();
             Box::pin(async move {
                 Ok(ExplainerReadResult {
                     detail: ExplainerDetail {
@@ -1240,7 +1284,7 @@ mod tests {
                         links: vec![],
                         recent_quizzes: vec![],
                     },
-                    html: String::new(),
+                    html,
                 })
             })
         }
@@ -1386,5 +1430,106 @@ mod tests {
         )
         .await;
         assert!(cards.record.ok, "companion flashcards should be allowed: {}", cards.compact_json);
+    }
+
+    #[tokio::test]
+    async fn test_deck_patched_by_slide_html_does_not_lose_patched_slide_on_one_slide_make_update() {
+        let host = MockMakeHost::default();
+        let mut turn = TurnMade::new();
+
+        // 1. Create a 3-slide deck with `make`.
+        let created = execute_make(
+            &host,
+            &json!({
+                "kind": "slideshow",
+                "title": "Wave Basics",
+                "slides": [
+                    { "id": "intro", "title": "Intro", "bodyHtml": "<p>Waves carry energy.</p>" },
+                    { "id": "middle", "title": "Middle", "bodyHtml": "<p>Original middle slide.</p>" },
+                    { "id": "recap", "title": "Recap", "bodyHtml": "<p>v = f lambda.</p>" }
+                ]
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn,
+        )
+        .await;
+        assert!(created.record.ok, "create failed: {}", created.compact_json);
+        let deck_id = created.record.explainer_id.expect("deck id");
+
+        // 2. Patch `middle` via `slide_html` (`replace_slide`), which strips `dk-source`.
+        let original_html = host.stored_html.lock().unwrap().get(&deck_id).unwrap().clone();
+        assert!(extract_dk_source(&original_html).is_some());
+        let slide_html = r#"<didactum-slide data-title="Patched Middle"><header><h2>Patched Middle</h2></header><p>Hand-tuned diagram.</p></didactum-slide>"#;
+        let patched_html = crate::sanitizer::replace_slide(&original_html, "middle", slide_html)
+            .expect("replace_slide succeeds");
+        assert!(extract_dk_source(&patched_html).is_none(), "replace_slide must drop stale dk-source");
+        assert!(patched_html.contains("Hand-tuned diagram."));
+        host.stored_html
+            .lock()
+            .unwrap()
+            .insert(deck_id.clone(), patched_html.clone());
+
+        // 3. Updating with only ONE slide via `make` must refuse and ask for the whole `slides`
+        //    array rather than silently dropping the patched slide.
+        let one_slide_update = execute_make(
+            &host,
+            &json!({
+                "kind": "slideshow",
+                "update": deck_id,
+                "title": "Wave Basics",
+                "slides": [
+                    { "id": "intro", "title": "Intro v2", "bodyHtml": "<p>Updated intro.</p>" }
+                ]
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn,
+        )
+        .await;
+        assert!(
+            !one_slide_update.record.ok,
+            "partial make update without dk-source must refuse: {}",
+            one_slide_update.compact_json
+        );
+        assert!(
+            one_slide_update.compact_json.contains("whole `slides` array"),
+            "refusal must ask for the whole slides array: {}",
+            one_slide_update.compact_json
+        );
+        assert!(
+            host.patched.lock().unwrap().is_empty(),
+            "refused update must not overwrite the deck"
+        );
+        let still_saved = host.stored_html.lock().unwrap().get(&deck_id).unwrap().clone();
+        assert!(
+            still_saved.contains("Hand-tuned diagram."),
+            "patched slide must remain intact"
+        );
+
+        // 4. Sending the whole `slides` array (all 3 slides) succeeds and restores `dk-source`.
+        let full_update = execute_make(
+            &host,
+            &json!({
+                "kind": "slideshow",
+                "update": deck_id,
+                "title": "Wave Basics",
+                "slides": [
+                    { "id": "intro", "title": "Intro v2", "bodyHtml": "<p>Updated intro.</p>" },
+                    { "id": "middle", "title": "Patched Middle", "bodyHtml": "<p>Hand-tuned diagram.</p>" },
+                    { "id": "recap", "title": "Recap", "bodyHtml": "<p>v = f lambda.</p>" }
+                ]
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn,
+        )
+        .await;
+        assert!(full_update.record.ok, "full slides array update should succeed: {}", full_update.compact_json);
+        let updated_html = host.stored_html.lock().unwrap().get(&deck_id).unwrap().clone();
+        assert!(updated_html.contains("Updated intro."));
+        assert!(updated_html.contains("Hand-tuned diagram."));
+        assert!(updated_html.contains("v = f lambda."));
+        assert!(extract_dk_source(&updated_html).is_some());
     }
 }
