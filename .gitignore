@@ -18,6 +18,7 @@ assets/kit.css.gz
 assets/manifest.json
 .DS_Store
 .pasture/
+.dev-library/
 *.swp
 *.swo
 assets/solve.js

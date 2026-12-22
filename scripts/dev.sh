@@ -2,6 +2,7 @@
 # Developer entry point.
 #   up          check the toolchain and the JS dependencies
 #   gate        the same checks CI runs, in the same order
+#   app [name]  build and run a local desktop instance on an isolated library
 #   verify-mcp  build headless + MCP binaries and run live MCP verification
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -41,6 +42,83 @@ gate() {
   echo "GATE PASSED"
 }
 
+app() {
+  local name="${1:-}"
+  local data_dir
+  if [[ -n "$name" ]]; then
+    data_dir="$PWD/.dev-library/$name"
+  elif [[ -n "${DIDACTUM_DATA_DIR:-}" ]]; then
+    data_dir="$DIDACTUM_DATA_DIR"
+  else
+    data_dir="$PWD/.dev-library/default"
+  fi
+
+  local platform_data_dir
+  if [[ -n "${DIDACTUM_PLATFORM_DATA_DIR:-}" ]]; then
+    platform_data_dir="$DIDACTUM_PLATFORM_DATA_DIR"
+  elif [[ "$(uname -s)" == Darwin ]]; then
+    platform_data_dir="${HOME:?HOME must be set}/Library/Application Support/didactum"
+  else
+    platform_data_dir="${XDG_DATA_HOME:-${HOME:?HOME must be set}/.local/share}/didactum"
+  fi
+
+  # Guard: never allow dev launch to resolve to or inside the learner's platform data folder.
+  data_dir="$(node -e '
+    const fs = require("node:fs");
+    const path = require("node:path");
+    function canonical(target) {
+      let cur = path.resolve(target);
+      const tail = [];
+      while (!fs.existsSync(cur)) {
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        tail.unshift(path.basename(cur));
+        cur = parent;
+      }
+      const base = fs.existsSync(cur) ? fs.realpathSync(cur) : cur;
+      return path.join(base, ...tail);
+    }
+    const resolvedData = canonical(process.argv[1]);
+    const resolvedPlatform = canonical(process.argv[2]);
+    const rel = path.relative(resolvedPlatform, resolvedData);
+    const sameOrInside = rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+    if (sameOrInside) {
+      console.error(`refusing to launch dev app against platform data dir: ${resolvedData}`);
+      process.exit(1);
+    }
+    process.stdout.write(resolvedData);
+  ' "$data_dir" "$platform_data_dir")"
+
+  if [[ ! -f assets/runtime.js || ! -f assets/kit.js || ! -f assets/kit.css || ! -f web/dist/index.html ]]; then
+    node scripts/build-assets.mjs
+  fi
+
+  cargo build \
+    -p didactum-desktop --bin didactum-desktop --features tauri/custom-protocol \
+    -p didactum-mcp --bin didactum-mcp \
+    --locked
+
+  local inbox_dir="$data_dir/inbox"
+  local sock_path="$data_dir/control.sock"
+  mkdir -p "$inbox_dir"
+
+  echo "socket: $sock_path"
+  echo "attach: didactum-mcp --stdio --socket $sock_path"
+
+  export DIDACTUM_DATA_DIR="$data_dir"
+  export DIDACTUM_AIRDROP_DIR="$inbox_dir"
+  export DIDACTUM_CONTROL="full"
+  export DIDACTUM_UPDATE_URL="http://127.0.0.1:9/none"
+  export DIDACTUM_TELEMETRY_URL="${DIDACTUM_TELEMETRY_URL:-off}"
+  if [[ -n "${DIDACTUM_OMLX_URL:-}" ]]; then
+    export DIDACTUM_OMLX_URL
+  else
+    unset DIDACTUM_OMLX_URL
+  fi
+
+  exec "$PWD/target/debug/didactum-desktop"
+}
+
 verify_mcp() {
   local step
   run() { step="$1"; shift; echo "==> $step"; "$@"; }
@@ -57,6 +135,7 @@ verify_mcp() {
 case "${1:-}" in
   up) up ;;
   gate) gate ;;
+  app) shift; app "$@" ;;
   verify-mcp) shift; verify_mcp "$@" ;;
-  *) echo "usage: scripts/dev.sh up|gate|verify-mcp" >&2; exit 2 ;;
+  *) echo "usage: scripts/dev.sh up|gate|app [name]|verify-mcp" >&2; exit 2 ;;
 esac
