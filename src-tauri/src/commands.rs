@@ -5189,6 +5189,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let supports_vision = backend_supports_vision(&backend);
 
     let db_turn = db.clone();
+    let blobs_turn = profile.blobs.clone();
     let conv_id_turn = conversation_id.clone();
     let content_turn = content.clone();
     let active_explainer_lookup = active_explainer_id.clone();
@@ -5216,8 +5217,25 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         } else {
             if let Ok(Some(raw)) = db_turn.get_conversation_arc(&conv_id_turn) {
                 if let Ok(mut arc) = serde_json::from_str::<tutor::Arc>(&raw) {
+                    let mut changed = false;
                     if arc.paused {
                         arc.paused = false;
+                        changed = true;
+                    }
+                    if arc.complete_passive_step_on_go_on(&content_turn, |eid| {
+                        let detail = db_turn.get_explainer(eid).ok()?;
+                        let file = blobs_turn
+                            .read_explainer_file(
+                                &detail.summary.id,
+                                detail.summary.current_version,
+                                "index.html",
+                            )
+                            .ok()?;
+                        String::from_utf8(file.bytes).ok()
+                    }) {
+                        changed = true;
+                    }
+                    if changed {
                         if let Ok(updated) = serde_json::to_string(&arc) {
                             let _ = db_turn.set_conversation_arc(&conv_id_turn, Some(&updated));
                         }

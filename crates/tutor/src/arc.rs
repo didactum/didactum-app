@@ -264,6 +264,40 @@ impl Arc {
         "NOW: The arc is finished. Say in one line what they can do now. Make nothing.".to_string()
     }
 
+    /// If the current made-but-unfinished step has nothing interactive to complete (a cheatsheet,
+    /// explainer, finished board, or passive lesson) and the learner says to go on, mark it done
+    /// so the arc advances instead of blocking the next step.
+    pub fn complete_passive_step_on_go_on(
+        &mut self,
+        learner_message: &str,
+        load_html: impl FnOnce(&str) -> Option<String>,
+    ) -> bool {
+        if !is_go_on_message(learner_message) {
+            return false;
+        }
+        let Some(idx) = self
+            .steps
+            .iter()
+            .position(|s| s.artifact_id.is_some() && s.done.is_none())
+        else {
+            return false;
+        };
+        let kind = self.steps[idx].kind.as_str();
+        let html = if kind == "lesson" {
+            self.steps[idx]
+                .artifact_id
+                .as_deref()
+                .and_then(load_html)
+        } else {
+            None
+        };
+        if !step_has_nothing_to_complete(kind, html.as_deref()) {
+            return false;
+        }
+        self.steps[idx].done = Some("learner moved on".to_string());
+        true
+    }
+
     /// Renders the `[LESSON ARC]` block and its `NOW:` line for the Tier-2 context tail (T11).
     pub fn render_tail(&self) -> String {
         let mut out = format!("[LESSON ARC] goal: {}\n", self.goal);
@@ -294,6 +328,111 @@ impl Arc {
 fn evidence_names_misses(evidence: &str) -> bool {
     let lower = evidence.to_ascii_lowercase();
     lower.contains("miss") || lower.contains("again") || lower.contains("wrong")
+}
+
+/// Returns `true` when an artifact step has no interactive completion gate that emits
+/// `quiz_submit`, `flashcard_rate`, `step_complete`, or `arc_evidence`.
+pub fn step_has_nothing_to_complete(kind: &str, html: Option<&str>) -> bool {
+    match kind {
+        "cheatsheet" | "explainer" | "board" => true,
+        "lesson" => html.is_none_or(|h| {
+            let lower = h.to_ascii_lowercase();
+            !lower.contains("<didactum-stepper")
+                && !lower.contains("<didactum-quiz")
+                && !lower.contains("<didactum-test")
+                && !lower.contains("<didactum-flashcards")
+        }),
+        _ => false,
+    }
+}
+
+/// Returns `true` when a learner message is a concise "go on / next / ok" signal rather than
+/// a question or attempt on the current page.
+pub fn is_go_on_message(msg: &str) -> bool {
+    let normalized = msg
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let trimmed = normalized.trim_matches(|c: char| matches!(c, '.' | '!' | ',' | ';' | '…' | ' '));
+    if trimmed.is_empty() || trimmed.len() > 120 {
+        return false;
+    }
+    const EXACT: &[&str] = &[
+        "ok",
+        "okay",
+        "k",
+        "yes",
+        "yep",
+        "yeah",
+        "sure",
+        "got it",
+        "understood",
+        "makes sense",
+        "done",
+        "finished",
+        "ready",
+        "next",
+        "continue",
+        "go on",
+        "keep going",
+        "move on",
+        "carry on",
+        "proceed",
+        "next step",
+        "what's next",
+        "whats next",
+        "what's next?",
+        "whats next?",
+        "im ready",
+        "i'm ready",
+        "all set",
+        "sounds good",
+        "cool",
+        "great",
+        "thanks",
+        "thank you",
+        "ok next",
+        "ok go on",
+        "ok continue",
+        "ok ready",
+        "si",
+        "sí",
+        "vale",
+        "listo",
+        "lista",
+        "siguiente",
+        "continua",
+        "continúa",
+        "adelante",
+        "entendido",
+        "hecho",
+        "bien",
+        "de acuerdo",
+        "d'accord",
+        "weiter",
+        "fertig",
+    ];
+    if EXACT.contains(&trimmed) {
+        return true;
+    }
+    if trimmed.contains('?') {
+        return false;
+    }
+    const PHRASES: &[&str] = &[
+        "go on",
+        "move on",
+        "next step",
+        "keep going",
+        "let's continue",
+        "lets continue",
+        "ready for the next",
+        "ready to move on",
+        "siguiente paso",
+        "podemos continuar",
+        "sigamos",
+    ];
+    PHRASES.iter().any(|p| trimmed.contains(p))
 }
 
 #[cfg(test)]
@@ -350,5 +489,53 @@ mod tests {
         // 7. Cap reached (`continued == steps.len() - 1`) -> None.
         arc.continued = 2;
         assert_eq!(arc.may_continue(), None);
+    }
+
+    #[test]
+    fn test_passive_step_completes_when_learner_says_go_on() {
+        let mut arc = Arc::from_plan(
+            &json!({
+                "goal": "Learn periodic table",
+                "steps": [
+                    { "purpose": "keep", "kind": "cheatsheet", "title": "First 20 elements" },
+                    { "purpose": "explore", "kind": "board", "title": "Group patterns" },
+                    { "purpose": "explain", "kind": "lesson", "title": "Shell filling" },
+                    { "purpose": "practise", "kind": "quiz", "title": "Element recall" }
+                ]
+            }),
+            None,
+        )
+        .expect("valid arc");
+
+        // Step 1 (cheatsheet): asking a question does NOT mark it done.
+        arc.mark_made(0, "cs-1");
+        assert!(!arc.complete_passive_step_on_go_on("why is neon noble?", |_| None));
+        assert!(arc.steps[0].done.is_none());
+
+        // Saying "ok" marks the cheatsheet step done and advances NOW: to step 2.
+        assert!(arc.complete_passive_step_on_go_on("ok", |_| None));
+        assert!(arc.steps[0].done.is_some());
+        assert!(arc.now_line().contains("Make step 2"));
+
+        // Step 2 (finished board): saying "go on" marks it done.
+        arc.mark_made(1, "bd-2");
+        assert!(arc.complete_passive_step_on_go_on("go on", |_| None));
+        assert!(arc.steps[1].done.is_some());
+
+        // Step 3 (lesson): with a stepper, "ok" does NOT mark it done; without one, "siguiente" DOES.
+        arc.mark_made(2, "les-3");
+        assert!(!arc.complete_passive_step_on_go_on("ok", |_| {
+            Some("<didactum-stepper><section>1</section></didactum-stepper>".into())
+        }));
+        assert!(arc.steps[2].done.is_none());
+        assert!(arc.complete_passive_step_on_go_on("siguiente", |_| {
+            Some("<article><p>Passive reading page</p></article>".into())
+        }));
+        assert!(arc.steps[2].done.is_some());
+
+        // Step 4 (quiz): interactive kind is NEVER marked done by "ok".
+        arc.mark_made(3, "qz-4");
+        assert!(!arc.complete_passive_step_on_go_on("ok", |_| None));
+        assert!(arc.steps[3].done.is_none());
     }
 }
