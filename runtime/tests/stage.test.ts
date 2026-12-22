@@ -1363,4 +1363,59 @@ describe('<didactum-stage>', () => {
     expect(stage.querySelector('svg')?.textContent ?? '').not.toContain('fresh stage id board');
     stage.destroy();
   });
+
+  it('keeps every op and title when an edited saved stage_html page receives its own live deltas with reordered JSON keys', () => {
+    // Embedded log written by `stage_html` (`serde_json::to_string(&session.log())` — Rust struct field order).
+    const savedLog = [
+      {
+        stageId: 'board-edited',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'scene', title: 'Cell Respiration' },
+          { op: 'put', id: 'glyc', label: 'Glycolysis', kind: 'box', style: { fill: '#38bdf8', stroke: '#0284c7' } },
+          { op: 'beat', n: 1 },
+        ],
+      },
+      {
+        stageId: 'board-edited',
+        seq: 2,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'put', id: 'krebs', label: 'Krebs Cycle', kind: 'box', style: { fill: '#a855f7', stroke: '#7e22ce' } },
+          { op: 'link', id: 'l1', from: 'glyc', to: 'krebs', label: 'pyruvate' },
+          { op: 'beat', n: 2 },
+        ],
+      },
+    ];
+    const host = document.createElement('div');
+    host.innerHTML = `<didactum-stage data-ir="1"><script type="application/json">${JSON.stringify(savedLog)}</script></didactum-stage>`;
+    document.body.append(host);
+    const stage = host.querySelector('didactum-stage') as DidactumStage;
+
+    // Live delta re-sent via `emit_stage_delta` (`serde_json::to_value` — BTreeMap alphabetical key order).
+    stage.applyDelta({
+      frame: '',
+      ir: 1,
+      ops: [
+        { id: 'krebs', kind: 'box', label: 'Krebs Cycle', op: 'put', style: { stroke: '#7e22ce', fill: '#a855f7' } },
+        { from: 'glyc', id: 'l1', label: 'pyruvate', op: 'link', to: 'krebs' },
+        { n: 2, op: 'beat' },
+      ],
+      seq: 2,
+      stageId: 'board-edited',
+    } as any);
+
+    expect(stage.state.title).toBe('Cell Respiration');
+    expect(stage.querySelector('.ds-title')?.textContent).toBe('Cell Respiration');
+    expect(stage.deltas).toHaveLength(2);
+    const svgText = stage.querySelector('svg')?.textContent ?? '';
+    expect(svgText).toContain('Glycolysis');
+    expect(svgText).toContain('Krebs Cycle');
+    expect(stage.state.links.has('l1')).toBe(true);
+    stage.destroy();
+    host.remove();
+  });
 });

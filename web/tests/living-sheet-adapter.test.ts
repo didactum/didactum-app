@@ -223,7 +223,8 @@ describe('adaptLiveStageOps', () => {
       { id: 'r1', body: 'repaired board' },
     ]);
 
-    // Multi-scene board in the same stageId keeps maxBeat across scenes while clearing prior drawn ops.
+    // Multi-scene board in the same stageId keeps prior beats and seen seqs when a later scene
+    // has no beat op of its own, while clearing prior drawn ops (Ruling 38e).
     const twoScenes = adaptLiveStageOps([
       {
         stageId: 'stage-multi',
@@ -231,7 +232,7 @@ describe('adaptLiveStageOps', () => {
         ops: [
           { op: 'scene', title: 'Scene 1' },
           { op: 'text', id: 'a1', text: 'First scene' },
-          { op: 'beat', n: 1 },
+          { op: 'beat', n: 3 },
         ],
       },
       {
@@ -240,13 +241,48 @@ describe('adaptLiveStageOps', () => {
         ops: [
           { op: 'scene', title: 'Scene 2' },
           { op: 'text', id: 'a2', text: 'Second scene' },
-          { op: 'beat', n: 2 },
         ],
+      },
+      // Identical re-send of seq 1 with reordered keys must deduplicate (proving seenSeq survived
+      // scene 2 AND signature sorts keys).
+      {
+        ops: [
+          { title: 'Scene 1', op: 'scene' },
+          { text: 'First scene', id: 'a1', op: 'text' },
+          { op: 'beat', n: 3 },
+        ],
+        seq: 1,
+        stageId: 'stage-multi',
       },
     ]);
     expect(twoScenes.title).toBe('Scene 2');
-    expect(twoScenes.maxBeat).toBe(2);
+    expect(twoScenes.maxBeat).toBe(3);
+    expect(twoScenes.hasTimeline).toBe(true);
     expect(twoScenes.liveOps.map((o) => o.id)).toEqual(['a2']);
+
+    // Re-sent delta for an edited board with reordered JSON keys deduplicates without wiping prior ops/title.
+    const editedResend = adaptLiveStageOps([
+      {
+        stageId: 'stage-edit',
+        seq: 1,
+        ops: [
+          { op: 'scene', title: 'Edited Title' },
+          { op: 'text', id: 'p1', text: 'Original node' },
+        ],
+      },
+      {
+        stageId: 'stage-edit',
+        seq: 2,
+        ops: [{ op: 'text', id: 'p2', text: 'Added node' }],
+      },
+      {
+        ops: [{ text: 'Added node', op: 'text', id: 'p2' }],
+        seq: 2,
+        stageId: 'stage-edit',
+      },
+    ]);
+    expect(editedResend.title).toBe('Edited Title');
+    expect(editedResend.liveOps.map((o) => o.id)).toEqual(['p1', 'p2']);
 
     // Conflicting re-send of seen stageId:seq resets prior beats and drawn ops.
     const conflictingResend = adaptLiveStageOps([

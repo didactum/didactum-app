@@ -21,6 +21,7 @@ import {
   type StackInteractEvent,
   type StackSpec,
 } from './living-sheet/stack.js';
+import { stageDeltaIdentity } from './stageSignature.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const MSG_PREFIX = 'didactum:';
@@ -2130,14 +2131,12 @@ export class DidactumStage extends BASE_ELEMENT {
     const sid = delta.stageId ?? delta.stage_id ?? '';
     const ops = delta.ops ?? [];
     const frame = delta.frame ?? '';
-    const hasSeq = typeof delta.seq === 'number' && delta.seq > 0;
-    const seqKey = `${sid}:${delta.seq}`;
-    const opsSig = hasSeq ? `${frame}\0${JSON.stringify(ops)}` : '';
+    const ident = stageDeltaIdentity(sid, delta.seq, frame, ops);
 
-    if (hasSeq) {
-      const prevSig = this._seenSeq.get(seqKey);
+    if (ident) {
+      const prevSig = this._seenSeq.get(ident.seqKey);
       if (prevSig !== undefined) {
-        if (prevSig === opsSig) return;
+        if (prevSig === ident.opsSig) return;
         this._resetScene(sid);
       } else if (sid && this._state.stageId && sid !== this._state.stageId && this._log.length > 0) {
         this._resetScene(sid);
@@ -2146,7 +2145,7 @@ export class DidactumStage extends BASE_ELEMENT {
       this._resetScene(sid);
     }
 
-    if (hasSeq) this._seenSeq.set(seqKey, opsSig);
+    if (ident) this._seenSeq.set(ident.seqKey, ident.opsSig);
 
     this._log.push(delta);
     this._applyOrBuffer(delta);

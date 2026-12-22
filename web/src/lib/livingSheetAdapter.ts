@@ -23,6 +23,7 @@ import type {
   UniformFieldSpec,
   UniformFieldType,
 } from '../../../runtime/src/living-sheet/shader.ts';
+import { stageDeltaIdentity } from '../../../runtime/src/stageSignature.ts';
 import type {
   LiveSheetOpItem,
   PinnedStudyKitArtifact,
@@ -563,18 +564,17 @@ export function adaptLiveStageOps(
     const ops = extractOpsFromDelta(delta);
     const seq = asFiniteNumber(delta.seq);
     const frame = asString(delta.frame) ?? '';
-    if (seq !== undefined && seq > 0) {
-      const sidForKey = dSheet ?? activeStageId ?? '';
-      const seqKey = `${sidForKey}:${seq}`;
-      const opsSig = `${frame}\0${JSON.stringify(ops)}`;
-      const prevSig = seenSeq.get(seqKey);
+    const sidForKey = dSheet ?? activeStageId ?? '';
+    const ident = stageDeltaIdentity(sidForKey, seq, frame, ops);
+    if (ident) {
+      const prevSig = seenSeq.get(ident.seqKey);
       if (prevSig !== undefined) {
-        if (prevSig === opsSig) continue;
+        if (prevSig === ident.opsSig) continue;
         resetAll();
       } else if (dSheet && activeStageId && dSheet !== activeStageId) {
         resetAll();
       }
-      seenSeq.set(seqKey, opsSig);
+      seenSeq.set(ident.seqKey, ident.opsSig);
     } else if (dSheet && activeStageId && dSheet !== activeStageId) {
       resetAll();
     }
