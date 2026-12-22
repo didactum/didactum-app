@@ -287,6 +287,33 @@ impl stage::StageHost for LiveSheetStageHost<'_> {
     }
 }
 
+/// An outside agent holds the learner's conversation, so making the next step is the learner
+/// moving on from the one before (Ruling 37f). Only a passive predecessor counts as answered: an
+/// interactive one still waits for them, and nothing is recorded in their name. Returns the step
+/// that may now be completed.
+fn move_past_passive_step(state: &Arc<AppState>, arc: &mut tutor::Arc) -> Option<usize> {
+    let prev = arc.next_unmade()?.checked_sub(1)?;
+    let step = &arc.steps[prev];
+    let artifact = step.artifact_id.as_deref().filter(|_| step.done.is_none())?;
+    let html = if step.kind == "lesson" && !step.passive {
+        let detail = state.db().get_explainer(artifact).ok()?;
+        let file = state
+            .blobs()
+            .read_explainer_file(&detail.summary.id, detail.summary.current_version, "index.html")
+            .ok()?;
+        Some(String::from_utf8(file.bytes).ok()?)
+    } else {
+        None
+    };
+    let replied = std::mem::replace(&mut arc.steps[prev].learner_replied, true);
+    if arc.can_advance_past_passive(prev, html.as_deref()) {
+        Some(prev)
+    } else {
+        arc.steps[prev].learner_replied = replied;
+        None
+    }
+}
+
 /// Shared `sheet_express` implementation used by both `control.sock` (`express`) and
 /// `dispatch_command("sheet_express", ...)`. Runs Class-B `crates/truth` pre-flight verification
 /// before committing any ops to `state.stages`.
@@ -1384,6 +1411,7 @@ async fn dispatch_control_sock_rpc(
                 Err(e) => return ControlRpcResponse::err(format!("invalid express params: {e}")),
             };
             let since_seq = ctx.state.control.current_seq();
+            let removes = args.edit == didactum_mcp::tools::ExpressEdit::Remove;
             match exec_sheet_express(&ctx.state, args) {
                 Ok(mut outcome) => {
                     if outcome.ok && !outcome.sheet_id.is_empty() {
@@ -1411,32 +1439,15 @@ async fn dispatch_control_sock_rpc(
                             let db = ctx.state.db();
                             if let Ok(Some(raw)) = db.get_conversation_arc(&cid) {
                                 if let Ok(mut arc) = serde_json::from_str::<tutor::Arc>(&raw) {
-                                    if let Some(idx) = arc.next_unmade() {
+                                    // Redrawing or removing a sheet makes no new step.
+                                    let is_update = removes
+                                        || arc.steps.iter().any(|step| {
+                                            step.artifact_id.as_deref() == Some(&outcome.sheet_id)
+                                        });
+                                    if let Some(idx) = arc.next_unmade().filter(|_| !is_update) {
                                         if arc.steps[idx].kind == "board" {
-                                            if idx > 0 {
-                                                arc.note_learner_message();
-                                                let prev_html = if arc.steps[idx - 1].kind == "lesson"
-                                                    && !arc.steps[idx - 1].passive
-                                                {
-                                                    arc.steps[idx - 1].artifact_id.as_deref().and_then(|id| {
-                                                        db.get_explainer(id).ok().and_then(|d| {
-                                                            ctx.state
-                                                                .blobs()
-                                                                .read_explainer_file(
-                                                                    &d.summary.id,
-                                                                    d.summary.current_version,
-                                                                    "index.html",
-                                                                )
-                                                                .ok()
-                                                                .and_then(|f| String::from_utf8(f.bytes).ok())
-                                                        })
-                                                    })
-                                                } else {
-                                                    None
-                                                };
-                                                if arc.can_advance_past_passive(idx - 1, prev_html.as_deref()) {
-                                                    arc.complete_passive_step(idx - 1);
-                                                }
+                                            if let Some(prev) = move_past_passive_step(&ctx.state, &mut arc) {
+                                                arc.complete_passive_step(prev);
                                             }
                                             arc.mark_made(idx, &outcome.sheet_id);
                                             if let Ok(updated) = serde_json::to_string(&arc) {
@@ -1639,10 +1650,15 @@ async fn dispatch_control_sock_rpc(
             let host = crate::tutor_host::AppTutorHost::new(Arc::clone(&ctx.state))
                 .for_conversation(conv_id.clone());
             let mut arc = host.load_arc().await;
-            if let Some(arc_ref) = arc.as_mut() {
-                // Outside MCP agents hold the learner conversation externally, so any passive
-                // prior step may advance when the agent makes the next step (Ruling 37f).
-                arc_ref.note_learner_message();
+            let is_update = ["update", "explainer_id", "explainerId"].iter().any(|key| {
+                req.params
+                    .get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.trim().is_empty())
+            });
+            if let Some(arc_ref) = arc.as_mut().filter(|_| !is_update) {
+                // `execute_make` completes the step; this only lets it.
+                move_past_passive_step(&ctx.state, arc_ref);
             }
             let mut turn = tutor::TurnMade::new();
             let outcome = tutor::execute_make(
