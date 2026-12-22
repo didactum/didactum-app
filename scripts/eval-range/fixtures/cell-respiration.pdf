@@ -1,0 +1,123 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R 10 0 R] /Count 4 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>
+endobj
+5 0 obj
+<< /Length 965 >>
+stream
+BT
+/F1 12 Tf
+72 740 Td (Cellular Respiration - Page 1: Glycolysis) Tj
+0 -20 Td (Location: Cytosol \(outside the mitochondrion\). Does not require oxygen.) Tj
+0 -20 Td (Starting molecule: One 6-carbon glucose \(C6H12O6\).) Tj
+0 -20 Td (Investment phase: 2 ATP are spent to phosphorylate glucose and split it) Tj
+0 -20 Td (into two 3-carbon glyceraldehyde-3-phosphate \(G3P\) molecules.) Tj
+0 -20 Td (Payoff phase: Each G3P is oxidized to pyruvate, producing 4 ATP total) Tj
+0 -20 Td (via substrate-level phosphorylation and 2 NADH electron carriers.) Tj
+0 -20 Td (Net outputs of glycolysis per glucose:) Tj
+0 -20 Td (- 2 pyruvate \(3 carbons each\)) Tj
+0 -20 Td (- 2 net ATP \(4 produced minus 2 invested\)) Tj
+0 -20 Td (- 2 NADH \(carrying high-energy electrons to the transport chain\)) Tj
+0 -20 Td (Key regulatory enzyme: Phosphofructokinase-1 \(PFK-1\), inhibited by) Tj
+0 -20 Td (high ATP and citrate, and activated by AMP and fructose-2,6-bisphosphate.) Tj
+ET
+endstream
+endobj
+6 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R >>
+endobj
+7 0 obj
+<< /Length 1040 >>
+stream
+BT
+/F1 12 Tf
+72 740 Td (Cellular Respiration - Page 2: The Krebs Cycle \(Citric Acid Cycle\)) Tj
+0 -20 Td (Location: Mitochondrial matrix \(requires oxygen indirectly via NAD+ regeneration\).) Tj
+0 -20 Td (Link reaction \(pyruvate oxidation\): Each pyruvate loses 1 CO2, forms an) Tj
+0 -20 Td (acetyl group attached to CoA \(acetyl-CoA\), and reduces 1 NAD+ to NADH.) Tj
+0 -20 Td (Per glucose \(2 pyruvates\), the link reaction yields 2 acetyl-CoA, 2 NADH, 2 CO2.) Tj
+0 -20 Td (Cycle steps: Each 2-carbon acetyl-CoA joins 4-carbon oxaloacetate to form) Tj
+0 -20 Td (6-carbon citrate. Through two decarboxylations and four redox steps,) Tj
+0 -20 Td (oxaloacetate is regenerated to keep the cycle turning.) Tj
+0 -20 Td (Outputs per turn \(1 acetyl-CoA\): 3 NADH, 1 FADH2, 1 GTP \(or ATP\), 2 CO2.) Tj
+0 -20 Td (Total per glucose \(2 turns of the Krebs cycle\):) Tj
+0 -20 Td (- 6 NADH, 2 FADH2, 2 ATP \(via substrate-level phosphorylation\), 4 CO2.) Tj
+0 -20 Td (Notice how all 6 carbons from the original glucose have now left as CO2.) Tj
+ET
+endstream
+endobj
+8 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 9 0 R >>
+endobj
+9 0 obj
+<< /Length 1053 >>
+stream
+BT
+/F1 12 Tf
+72 740 Td (Cellular Respiration - Page 3: The Electron Transport Chain) Tj
+0 -20 Td (Location: Inner mitochondrial membrane \(cristae\).) Tj
+0 -20 Td (Complexes I through IV pass electrons from NADH and FADH2 toward oxygen.) Tj
+0 -20 Td (NADH donates electrons at Complex I; FADH2 donates at Complex II \(bypassing I\).) Tj
+0 -20 Td (As electrons move down the redox gradient to higher-affinity carriers,) Tj
+0 -20 Td (Complexes I, III, and IV pump protons \(H+\) from the matrix into the) Tj
+0 -20 Td (intermembrane space, creating an electrochemical proton gradient \(proton-motive force\).) Tj
+0 -20 Td (Final electron acceptor: Molecular oxygen \(O2\), which combines with electrons) Tj
+0 -20 Td (and protons at Complex IV to form water \(H2O\). Without O2, the chain backs up) Tj
+0 -20 Td (and stops regenerating NAD+ and FAD, halting both the Krebs cycle and link step.) Tj
+0 -20 Td (Chemiosmosis: Protons flow back into the matrix through ATP synthase,) Tj
+0 -20 Td (driving rotational catalysis that joins ADP + Pi into ATP.) Tj
+ET
+endstream
+endobj
+10 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 11 0 R >>
+endobj
+11 0 obj
+<< /Length 1072 >>
+stream
+BT
+/F1 12 Tf
+72 740 Td (Cellular Respiration - Page 4: Total ATP Yield and Regulation) Tj
+0 -20 Td (Oxidative phosphorylation \(electron transport + chemiosmosis\) produces the) Tj
+0 -20 Td (vast majority of cellular ATP compared with substrate-level phosphorylation.) Tj
+0 -20 Td (Approximate yield per NADH: ~2.5 ATP; per FADH2: ~1.5 ATP.) Tj
+0 -20 Td (Accounting per glucose molecule \(eukaryotic shuttle average\):) Tj
+0 -20 Td (- Glycolysis: 2 net ATP + 2 NADH \(~3 to 5 ATP depending on shuttle\)) Tj
+0 -20 Td (- Pyruvate oxidation: 2 NADH \(~5 ATP\)) Tj
+0 -20 Td (- Krebs cycle: 2 ATP + 6 NADH \(~15 ATP\) + 2 FADH2 \(~3 ATP\)) Tj
+0 -20 Td (Total yield: about 30 to 32 ATP per glucose molecule in aerobic respiration.) Tj
+0 -20 Td (Anaerobic comparison: Without oxygen, fermentation regenerates NAD+ from NADH) Tj
+0 -20 Td (so glycolysis can continue alone, yielding only 2 net ATP per glucose.) Tj
+0 -20 Td (Metabolic integration: High ATP/NADH slows PFK-1, pyruvate dehydrogenase,) Tj
+0 -20 Td (and isocitrate dehydrogenase; high ADP/AMP accelerates them.) Tj
+ET
+endstream
+endobj
+xref
+0 12
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000134 00000 n 
+0000000204 00000 n 
+0000000330 00000 n 
+0000001345 00000 n 
+0000001471 00000 n 
+0000002562 00000 n 
+0000002688 00000 n 
+0000003792 00000 n 
+0000003920 00000 n 
+trailer
+<< /Size 12 /Root 1 0 R >>
+startxref
+5044
+%%EOF

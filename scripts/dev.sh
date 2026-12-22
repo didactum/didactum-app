@@ -27,6 +27,8 @@ up() {
 
 gate() {
   local step
+  # One test thread per core, each with its own library: macOS's default of 256 open files is too few.
+  ulimit -n 10240 2>/dev/null || true
   run() { step="$1"; shift; echo "==> $step"; "$@"; }
   trap 'echo "GATE FAILED at: $step" >&2' ERR
   run "build assets"   node scripts/build-assets.mjs

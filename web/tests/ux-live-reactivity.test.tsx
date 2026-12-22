@@ -172,7 +172,14 @@ const emitTutor = async (event: unknown) => {
   await settle();
 };
 
-const emitLibraryChanged = async (payload: { explainerId?: string; slug?: string; version?: number }) => {
+const emitLibraryChanged = async (payload: {
+  explainerId?: string;
+  slug?: string;
+  version?: number;
+  fresh?: boolean;
+  title?: string;
+  kind?: string;
+}) => {
   await act(async () => {
     for (const sub of [...subscribers]) sub.libraryChanged?.(payload);
   });
@@ -340,17 +347,27 @@ afterEach(() => {
 });
 
 describe('UX live reactivity', () => {
-  it('auto-renders explainers on tutorEvent(explainer_updated) without clicking in chat and reloads on v1 -> v2', async () => {
+  it('auto-renders explainers on fresh libraryChanged without clicking in chat and reloads on v1 -> v2', async () => {
     await act(() => void render(<App />, root));
     await settle();
     expect(root.querySelector('iframe')).toBeNull();
 
+    // Non-arrival tutorEvent(explainer_updated) refreshes library without opening.
     await emitTutor({
       type: 'explainer_updated',
       conversation_id: 'conv-1',
       explainer_id: 'exp-1',
       slug: 'gravity',
       version: 1,
+    });
+    expect(root.querySelector('iframe')).toBeNull();
+
+    await emitLibraryChanged({
+      explainerId: 'exp-1',
+      slug: 'gravity',
+      version: 1,
+      fresh: true,
+      title: 'Gravity & Orbits',
     });
 
     const frameV1 = root.querySelector<HTMLIFrameElement>('iframe');
@@ -360,12 +377,12 @@ describe('UX live reactivity', () => {
 
     // Patching the same explainer from v1 -> v2 reloads the stage smoothly in-place.
     explainersDb.set('exp-1', makeExplainer('exp-1', 'gravity', 'Gravity & Orbits (Updated)', 2));
-    await emitTutor({
-      type: 'explainer_updated',
-      conversation_id: 'conv-1',
-      explainer_id: 'exp-1',
+    await emitLibraryChanged({
+      explainerId: 'exp-1',
       slug: 'gravity',
       version: 2,
+      fresh: true,
+      title: 'Gravity & Orbits (Updated)',
     });
 
     const frameV2 = root.querySelector<HTMLIFrameElement>('iframe');
@@ -374,16 +391,16 @@ describe('UX live reactivity', () => {
     expect(call).toHaveBeenCalledWith('open_explainer_showing', expect.objectContaining({ idOrSlug: 'exp-1', version: 2 }));
   });
 
-  it('auto-renders on libraryChanged({ explainerId, slug, version }), reloads on v2, and ignores versionless deletes', async () => {
+  it('auto-renders on libraryChanged({ explainerId, slug, version, fresh: true }), reloads on v2, and ignores versionless deletes', async () => {
     await act(() => void render(<App />, root));
     await settle();
     expect(root.querySelector('iframe')).toBeNull();
 
-    await emitLibraryChanged({ explainerId: 'exp-2', slug: 'photosynthesis', version: 1 });
+    await emitLibraryChanged({ explainerId: 'exp-2', slug: 'photosynthesis', version: 1, fresh: true, title: 'Photosynthesis' });
     expect(root.querySelector<HTMLIFrameElement>('iframe')?.src).toBe('http://127.0.0.1:4123/s/tok-exp-2-v1/v/1/');
 
     explainersDb.set('exp-2', makeExplainer('exp-2', 'photosynthesis', 'Photosynthesis v2', 2));
-    await emitLibraryChanged({ explainerId: 'exp-2', slug: 'photosynthesis', version: 2 });
+    await emitLibraryChanged({ explainerId: 'exp-2', slug: 'photosynthesis', version: 2, fresh: true, title: 'Photosynthesis v2' });
     expect(root.querySelector<HTMLIFrameElement>('iframe')?.src).toBe('http://127.0.0.1:4123/s/tok-exp-2-v2/v/2/');
 
     // Deletion emits libraryChanged without a version and must never open the deleted item.
@@ -462,12 +479,12 @@ describe('UX live reactivity', () => {
     )!;
     await act(() => void chatBtn.click());
     await settle();
-    await emitTutor({
-      type: 'explainer_updated',
-      conversation_id: 'conv-1',
-      explainer_id: 'exp-1',
+    await emitLibraryChanged({
+      explainerId: 'exp-1',
       slug: 'gravity',
       version: 1,
+      fresh: true,
+      title: 'Gravity & Orbits',
     });
     expect(root.querySelector('.kiosk-pill')).not.toBeNull();
     expect(root.querySelector('iframe')).not.toBeNull();

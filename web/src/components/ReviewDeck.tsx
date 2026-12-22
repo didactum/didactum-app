@@ -440,9 +440,6 @@ export function ReviewDeck(props: {
   onStartLesson?: (prompt: string) => void;
   onExit: () => void;
   onOpenExplainer: (id: string, version?: number) => void;
-  /** Repair or tutor-built lesson ready to open without interrupting the active session. */
-  pendingLesson?: { idOrSlug: string; version?: number } | null;
-  onOpenPendingLesson?: (lesson: { idOrSlug: string; version?: number }) => void;
   /** Stuck on a card: hand its front (and any attempt) to the tutor without leaking unflipped answers. */
   onAskTutor: (card: Flashcard, prompt?: string) => void;
   /** `cardId` is set when that card was scheduled forward and is no longer due. */
@@ -1154,20 +1151,6 @@ export function ReviewDeck(props: {
           {!trap && !exam && traps.length > 0 && (
             <button type="button" class="button small trap-open" onClick={() => startTraps(false)}>
               {t('trap.open', { n: traps.length })}
-            </button>
-          )}
-          {props.pendingLesson && (
-            <button
-              type="button"
-              class="badge due review-pill review-open-lesson"
-              onClick={() =>
-                props.onOpenPendingLesson
-                  ? props.onOpenPendingLesson(props.pendingLesson!)
-                  : props.onOpenExplainer(props.pendingLesson!.idOrSlug, props.pendingLesson!.version)
-              }
-            >
-              <Icon name="link" size={13} />
-              {t('review.openLesson')}
             </button>
           )}
           <button type="button" class="button ghost" onClick={props.onExit}>
