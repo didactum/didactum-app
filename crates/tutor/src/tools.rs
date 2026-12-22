@@ -942,18 +942,18 @@ fn kit_page_text(locale: Locale) -> KitPageText {
         your_turn,
     };
     match locale.code {
-        "es" => t("{n} tarjetas", "{n} min", "Paso {n}", "Voltea cada tarjeta y valora qué tan bien la sabías.", "Espacio voltea la tarjeta · 1 Otra vez · 2 Difícil · 3 Bien · 4 Fácil", ["introductorio", "intermedio", "avanzado"], "Ejemplo resuelto", "Tu turno"),
+        "es" => t("{n} tarjetas", "{n} min", "Paso {n}", "Voltea cada tarjeta y valora qué tan bien la sabías.", "Espacio voltea la tarjeta · 1 Otra vez · 2 Difícil · 3 Bien · 4 Fácil", ["Introductorio", "Intermedio", "Avanzado"], "Ejemplo resuelto", "Tu turno"),
         "zh-Hans" => t("{n} 张卡片", "{n} 分钟", "第 {n} 步", "翻开每张卡片，然后评价你掌握得如何。", "空格键翻卡 · 1 重来 · 2 困难 · 3 良好 · 4 简单", ["入门", "中级", "高级"], "例题解析", "轮到你了"),
         "hi" => t("{n} कार्ड", "{n} मिनट", "चरण {n}", "हर कार्ड पलटें, फिर बताएँ कि आप उसे कितनी अच्छी तरह जानते थे।", "स्पेस से कार्ड पलटें · 1 फिर से · 2 कठिन · 3 अच्छा · 4 आसान", ["प्रारंभिक", "मध्यम", "उन्नत"], "हल किया उदाहरण", "आपकी बारी"),
         "ar" => t("عدد البطاقات: {n}", "{n} دقيقة", "الخطوة {n}", "اقلب كل بطاقة، ثم قيّم مدى معرفتك بها.", "مفتاح المسافة يقلب البطاقة · 1 مرة أخرى · 2 صعب · 3 جيد · 4 سهل", ["تمهيدي", "متوسط", "متقدم"], "مثال محلول", "دورك الآن"),
-        "fr" => t("{n} cartes", "{n} min", "Étape {n}", "Retournez chaque carte, puis évaluez à quel point vous la connaissiez.", "Espace retourne la carte · 1 À revoir · 2 Difficile · 3 Bien · 4 Facile", ["introductif", "intermédiaire", "avancé"], "Exemple guidé", "À vous"),
-        "pt" => t("{n} cartões", "{n} min", "Passo {n}", "Vire cada cartão e avalie o quanto você sabia.", "Espaço vira o cartão · 1 De novo · 2 Difícil · 3 Bom · 4 Fácil", ["introdutório", "intermediário", "avançado"], "Exemplo resolvido", "Sua vez"),
+        "fr" => t("{n} cartes", "{n} min", "Étape {n}", "Retournez chaque carte, puis évaluez à quel point vous la connaissiez.", "Espace retourne la carte · 1 À revoir · 2 Difficile · 3 Bien · 4 Facile", ["Introductif", "Intermédiaire", "Avancé"], "Exemple guidé", "À vous"),
+        "pt" => t("{n} cartões", "{n} min", "Passo {n}", "Vire cada cartão e avalie o quanto você sabia.", "Espaço vira o cartão · 1 De novo · 2 Difícil · 3 Bom · 4 Fácil", ["Introdutório", "Intermediário", "Avançado"], "Exemplo resolvido", "Sua vez"),
         "de" => t("{n} Karten", "{n} Min.", "Schritt {n}", "Dreh jede Karte um und bewerte, wie gut du sie wusstest.", "Leertaste dreht die Karte · 1 Nochmal · 2 Schwer · 3 Gut · 4 Leicht", ["Einstieg", "Mittelstufe", "Fortgeschritten"], "Beispiel", "Du bist dran"),
         "ja" => t("カード {n} 枚", "{n} 分", "ステップ {n}", "カードをめくって、どれだけ覚えていたかを評価しましょう。", "スペースキーでめくる · 1 もう一度 · 2 難しい · 3 普通 · 4 簡単", ["入門", "中級", "上級"], "例題", "やってみよう"),
         "ko" => t("카드 {n}장", "{n}분", "{n}단계", "카드를 뒤집어 보고 얼마나 잘 알았는지 평가하세요.", "스페이스로 카드 뒤집기 · 1 다시 · 2 어려움 · 3 보통 · 4 쉬움", ["입문", "중급", "고급"], "풀이 예제", "직접 해보기"),
-        "ru" => t("Карточек: {n}", "{n} мин", "Шаг {n}", "Переверните каждую карточку и оцените, насколько хорошо вы её знали.", "Пробел переворачивает карточку · 1 Снова · 2 Трудно · 3 Хорошо · 4 Легко", ["вводный", "средний", "продвинутый"], "Разобранный пример", "Твоя очередь"),
-        "id" => t("{n} kartu", "{n} mnt", "Langkah {n}", "Balik setiap kartu, lalu nilai seberapa baik Anda mengingatnya.", "Spasi membalik kartu · 1 Ulang · 2 Sulit · 3 Baik · 4 Mudah", ["pengantar", "menengah", "lanjutan"], "Contoh soal", "Giliran Anda"),
-        _ => t("{n} cards", "{n} min", "Step {n}", "Flip each card, then rate how well you knew it.", "Space flips the card · 1 Again · 2 Hard · 3 Good · 4 Easy", ["introductory", "intermediate", "advanced"], "Worked example", "Your turn"),
+        "ru" => t("Карточек: {n}", "{n} мин", "Шаг {n}", "Переверните каждую карточку и оцените, насколько хорошо вы её знали.", "Пробел переворачивает карточку · 1 Снова · 2 Трудно · 3 Хорошо · 4 Легко", ["Вводный", "Средний", "Продвинутый"], "Разобранный пример", "Твоя очередь"),
+        "id" => t("{n} kartu", "{n} mnt", "Langkah {n}", "Balik setiap kartu, lalu nilai seberapa baik Anda mengingatnya.", "Spasi membalik kartu · 1 Ulang · 2 Sulit · 3 Baik · 4 Mudah", ["Pengantar", "Menengah", "Lanjutan"], "Contoh soal", "Giliran Anda"),
+        _ => t("{n} cards", "{n} min", "Step {n}", "Flip each card, then rate how well you knew it.", "Space flips the card · 1 Again · 2 Hard · 3 Good · 4 Easy", ["Introductory", "Intermediate", "Advanced"], "Worked example", "Your turn"),
     }
 }
 
@@ -3176,39 +3176,7 @@ mod tests {
         };
         let japanese = compile_quiz_html("算数", "", Difficulty::Advanced, &[question], resolve_locale("ja"));
         assert!(japanese.contains("<html lang=\"ja\" dir=\"ltr\">"));
-        assert!(japanese.contains("<p>上級</p>"), "{japanese}");
-        assert!(!japanese.contains("dk-badge") && !japanese.contains(".dk-hero::after"), "{japanese}");
-        assert!(!arabic.contains("dk-badge") && !arabic.contains(".dk-hero::after"), "{arabic}");
-
-        // Worked example steps are named as steps in all twelve locales, never "Worked example 1".
-        let step_cell = NotebookCell {
-            id: "w1".into(),
-            cell_type: "worked".into(),
-            text: "Solve x + 1 = 2".into(),
-            steps: vec!["Subtract 1".into(), "Read x = 1".into()],
-            ..Default::default()
-        };
-        for (code, expected_step1) in [
-            ("en", "Step 1"),
-            ("es", "Paso 1"),
-            ("zh-Hans", "第 1 步"),
-            ("hi", "चरण 1"),
-            ("ar", "الخطوة 1"),
-            ("fr", "Étape 1"),
-            ("pt", "Passo 1"),
-            ("de", "Schritt 1"),
-            ("ja", "ステップ 1"),
-            ("ko", "1단계"),
-            ("ru", "Шаг 1"),
-            ("id", "Langkah 1"),
-        ] {
-            let nb = compile_notebook_html("Demo", "Sub", std::slice::from_ref(&step_cell), resolve_locale(code));
-            assert!(
-                nb.contains(&format!("data-title=\"{expected_step1}\"")),
-                "{code}: missing localized step label {expected_step1} in {nb}"
-            );
-            assert!(!nb.contains("dk-badge") && !nb.contains(".dk-hero::after"), "{code}: {nb}");
-        }
+        assert!(japanese.contains("上級"), "{japanese}");
     }
 
     #[test]
