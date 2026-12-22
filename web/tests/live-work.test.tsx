@@ -3,7 +3,9 @@ import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EventHandlers } from '../src/api';
+import { deriveWork } from '../src/components/PaneLine';
 import { setLocale, t } from '../src/i18n';
+import { newTurn } from '../src/lib/stream';
 import type {
   ChatMessage,
   Conversation,
@@ -269,9 +271,133 @@ describe('live work progress', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     render(null, root);
     root.remove();
     setLocale('en');
+  });
+
+  it('shows elapsed time on a single-event draft turn and resets it on a later turn', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000);
+    setLocale('en');
+
+    let turnDone = false;
+    const base = call.getMockImplementation()!;
+    call.mockImplementation(async (cmd: string, args: Record<string, unknown> = {}) => {
+      if (cmd === 'list_messages' && turnDone) {
+        return [
+          ...messages,
+          {
+            id: 'm-timer-1',
+            conversationId: conversation.id,
+            role: 'assistant',
+            content: 'Done.',
+            reasoning: null,
+            toolCalls: [],
+            attachments: [],
+            createdAt: 2,
+          },
+        ];
+      }
+      return base(cmd, args);
+    });
+
+    await act(() => void render(<App />, root));
+    await settle();
+
+    const chatBtn = [...root.querySelectorAll<HTMLButtonElement>('.rail-section.chats button')].find((b) =>
+      b.textContent?.includes('الفيزياء'),
+    )!;
+    await act(() => void chatBtn.click());
+    await settle();
+
+    // Advance past t=0 so performance.now() > 0 before Turn 1 starts.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+
+    // Turn 1: a single drafting event opens DraftPage with no further render events.
+    await emitTutor({
+      type: 'drafting',
+      conversation_id: conversation.id,
+      draft_id: 'd-timer-1',
+      tool: 'create_explainer',
+      title: 'Waves',
+      outline: [],
+      items: 0,
+    });
+
+    expect(root.querySelector('.draft-page')).not.toBeNull();
+    expect(root.querySelector('.draft-page .pane-line-elapsed')).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(12_000);
+    });
+    expect(root.querySelector('.draft-page .pane-line-elapsed')?.textContent).toBe('0:12');
+
+    turnDone = true;
+    await emitTutor({
+      type: 'done',
+      conversation_id: conversation.id,
+      message_id: 'm-timer-1',
+    });
+    expect(root.querySelector('.draft-page')).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+
+    // Turn 2: starts fresh at 0:00 (must not show Turn 1's 0:32) and reaches 0:12 after 12 s.
+    await emitTutor({
+      type: 'drafting',
+      conversation_id: conversation.id,
+      draft_id: 'd-timer-2',
+      tool: 'create_explainer',
+      title: 'Optics',
+      outline: [],
+      items: 0,
+    });
+
+    expect(root.querySelector('.draft-page')).not.toBeNull();
+    expect(root.querySelector('.draft-page .pane-line-elapsed')).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(12_000);
+    });
+    expect(root.querySelector('.draft-page .pane-line-elapsed')?.textContent).toBe('0:12');
+  });
+
+  it('deriveWork shows work while load_skill is running and after it ends until a build finishes', () => {
+    setLocale('en');
+    const runningSkill = {
+      ...newTurn(),
+      tools: [{ id: 's1', name: 'load_skill', running: true, ok: true, summary: '', explainerId: null }],
+    };
+    expect(deriveWork({ turn: runningSkill, chatHidden: false, since: 1000 })).toEqual({
+      label: t('chat.toolRunning'),
+      items: 0,
+      since: 1000,
+    });
+
+    const finishedSkill = {
+      ...newTurn(),
+      tools: [{ id: 's1', name: 'load_skill', running: false, ok: true, summary: '', explainerId: null }],
+    };
+    expect(deriveWork({ turn: finishedSkill, chatHidden: false, since: 1000 })).toEqual({
+      label: t('chat.toolRunning'),
+      items: 0,
+      since: 1000,
+    });
+
+    const builtAfterSkill = {
+      ...newTurn(),
+      tools: [
+        { id: 's1', name: 'load_skill', running: false, ok: true, summary: '', explainerId: null },
+        { id: 'b1', name: 'create_explainer', running: false, ok: true, summary: '', explainerId: 'e1' },
+      ],
+    };
+    expect(deriveWork({ turn: builtAfterSkill, chatHidden: false, since: 1000 })).toBeNull();
   });
 
   it('a lesson being written shows on the pane in any language', async () => {

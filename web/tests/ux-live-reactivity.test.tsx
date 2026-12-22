@@ -640,4 +640,88 @@ describe('UX live reactivity', () => {
 
     expect(root.querySelector('.rail')?.textContent).toContain('Astronomy');
   });
+
+  it('clears hidden background explainer context from ChatPane when switching to Review or Concept Graph', async () => {
+    const base = call.getMockImplementation()!;
+    call.mockImplementation(async (cmd: string, args: Record<string, unknown> = {}) => {
+      if (cmd === 'list_due_flashcards') return [];
+      if (cmd === 'list_concept_graph') return { nodes: [], edges: [] };
+      if (cmd === 'send_chat_message') {
+        return {
+          userMessage: {
+            id: `u-${Date.now()}`,
+            conversationId: String(args.conversationId ?? 'conv-1'),
+            role: 'user',
+            content: String(args.content ?? ''),
+            reasoning: null,
+            toolCalls: [],
+            attachments: [],
+            createdAt: Date.now(),
+          },
+        };
+      }
+      return base(cmd, args);
+    });
+
+    const sendInComposer = async (text: string) => {
+      const textarea = root.querySelector<HTMLTextAreaElement>('.composer textarea')!;
+      textarea.value = text;
+      await act(() => void textarea.dispatchEvent(new Event('input', { bubbles: true })));
+      await act(async () => {
+        textarea.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      });
+      await settle();
+    };
+
+    await act(() => void render(<App />, root));
+    await settle();
+
+    // Open an explainer in Studio first.
+    await sendInComposer('Show gravity');
+    await emitLibraryChanged({
+      explainerId: 'exp-1',
+      slug: 'gravity',
+      version: 1,
+      fresh: true,
+      title: 'Gravity & Orbits',
+    });
+    await emitTutor({ type: 'done', conversation_id: 'conv-1', message_id: 'a1' });
+    expect(root.querySelector('.composer-context')?.textContent).toContain('Gravity & Orbits');
+
+    // Switch to Review while the lesson remains in Studio background.
+    const dueBtn = [...root.querySelectorAll<HTMLButtonElement>('.rail-item')].find((b) =>
+      b.textContent?.includes('Due Today'),
+    )!;
+    await act(() => void dueBtn.click());
+    await settle();
+
+    expect(root.querySelector('.composer-context')).toBeNull();
+    await sendInComposer('Help me review');
+    const reviewSend = call.mock.calls.filter(([cmd]) => cmd === 'send_chat_message').at(-1)![1] as {
+      activeExplainerId?: string;
+    };
+    expect(reviewSend.activeExplainerId).toBeUndefined();
+
+    // Returning to Studio from Review restores the active explainer binding.
+    const backBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('Back to the studio'),
+    )!;
+    await act(() => void backBtn.click());
+    await settle();
+    expect(root.querySelector('.composer-context')?.textContent).toContain('Gravity & Orbits');
+
+    // Switch to Concept Graph: still no stale Studio explainer bleed.
+    const graphBtn = [...root.querySelectorAll<HTMLButtonElement>('.rail-item')].find((b) =>
+      b.textContent?.includes('Concept Graph'),
+    )!;
+    await act(() => void graphBtn.click());
+    await settle();
+
+    expect(root.querySelector('.composer-context')).toBeNull();
+    await sendInComposer('What should I study next?');
+    const graphSend = call.mock.calls.filter(([cmd]) => cmd === 'send_chat_message').at(-1)![1] as {
+      activeExplainerId?: string;
+    };
+    expect(graphSend.activeExplainerId).toBeUndefined();
+  });
 });

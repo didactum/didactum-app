@@ -97,7 +97,7 @@ export function deriveWork(input: { turn: LiveTurn | null; chatHidden: boolean; 
 
   let lastSkillIndex = -1;
   for (let i = turn.tools.length - 1; i >= 0; i--) {
-    if (turn.tools[i]!.name === 'load_skill' && !turn.tools[i]!.running) {
+    if (turn.tools[i]!.name === 'load_skill') {
       lastSkillIndex = i;
       break;
     }
