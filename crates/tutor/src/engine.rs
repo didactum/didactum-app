@@ -30,10 +30,15 @@ use crate::tools::{
     parse_patch_explainer_args_tallied, parse_save_learner_profile_args, parse_search_library_args,
     repair_lesson_json, resolve_slide_patch, slide_patch_target, tutor_tool_definitions, InferenceSample,
     LibraryOutline, OrganizeLibraryResult, SanitizerTally, SaveStageSessionRequest, TurnFault, TutorHost,
-    TOOL_CREATE_EXPLAINER, TOOL_CREATE_FLASHCARDS, TOOL_CREATE_QUIZ, TOOL_CREATE_SLIDESHOW,
     TOOL_GET_EXPLAINER, TOOL_INSPECT_ATTACHMENT, TOOL_LINK_CONCEPTS, TOOL_LOAD_SKILL, TOOL_LOG_MASTERY,
-    TOOL_ORGANIZE_LIBRARY, TOOL_PATCH_EXPLAINER, TOOL_SAVE_LEARNER_PROFILE, TOOL_SEARCH_LIBRARY,
+    TOOL_ORGANIZE_LIBRARY, TOOL_SAVE_LEARNER_PROFILE, TOOL_SEARCH_LIBRARY,
 };
+// Temporary aliases for R2.5 compilation; deleted in R2.6.
+const TOOL_CREATE_EXPLAINER: &str = "create_explainer";
+const TOOL_CREATE_FLASHCARDS: &str = "create_flashcards";
+const TOOL_CREATE_QUIZ: &str = "create_quiz";
+const TOOL_CREATE_SLIDESHOW: &str = "create_slideshow";
+const TOOL_PATCH_EXPLAINER: &str = "patch_explainer";
 
 const MAX_GET_EXPLAINER_HTML_BYTES: usize = 64 * 1024;
 
@@ -212,6 +217,7 @@ impl TutorEngine {
             req.active_explainer.as_ref(),
             profile.as_ref(),
             &recent_forms,
+            None,
         );
         append_text(&mut user_message, &tier2_tail);
         let guard_ctx = AnswerGuardContext::extract(
@@ -3401,6 +3407,7 @@ where
         req.active_explainer.as_ref(),
         profile.as_ref(),
         &recent_forms,
+        None,
     );
     let (system_part, mut user_part) = build_external_prompt_parts(
         &system_prompt,

@@ -1,6 +1,7 @@
 use protocol::locale::{resolve_locale, Locale};
 use protocol::types::{ExplainerSummary, LearnerProfile};
 
+use crate::arc::Arc;
 use crate::skills::SkillRegistry;
 use crate::tools::{ActiveMisconception, LibraryOutline, SyllabusOutline};
 
@@ -235,6 +236,7 @@ pub fn build_tier2_context_tail(
     active_explainer: Option<&ExplainerSummary>,
     profile: Option<&LearnerProfile>,
     recent_forms: &[String],
+    arc: Option<&Arc>,
 ) -> String {
     let mut tail = String::with_capacity(1536);
     push_learner_profile(&mut tail, profile);
@@ -298,6 +300,11 @@ pub fn build_tier2_context_tail(
     push_misconceptions(&mut tail, &outline.active_misconceptions);
     push_analogy_bridges(&mut tail, &outline.recent_explainers);
     push_recent_forms(&mut tail, recent_forms);
+    if let Some(arc) = arc {
+        tail.push('\n');
+        tail.push_str(&arc.render_tail());
+        tail.push('\n');
+    }
 
     tail
 }
@@ -327,7 +334,7 @@ pub fn build_system_prompt_with_profile(
     active_explainer: Option<&ExplainerSummary>,
     profile: Option<&LearnerProfile>,
 ) -> String {
-    let tail = build_tier2_context_tail(outline, active_explainer, profile, &[]);
+    let tail = build_tier2_context_tail(outline, active_explainer, profile, &[], None);
     let mut prompt = String::with_capacity(DIDACTUM_STATIC_SYSTEM_PROMPT.len() + tail.len());
     prompt.push_str(DIDACTUM_STATIC_SYSTEM_PROMPT);
     prompt.push_str(&tail);
@@ -604,6 +611,7 @@ mod tests {
             None,
             Some(&profile_b),
             &["shader.wave".to_string(), "audio.strudel".to_string()],
+            None,
         );
         assert!(tail.contains("[LEARNER PROFILE]"));
         assert!(tail.contains("nurse"));

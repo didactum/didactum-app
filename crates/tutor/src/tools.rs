@@ -557,28 +557,45 @@ pub struct SaveStageSessionRequest {
     pub summary: String,
 }
 
-pub const TOOL_MAKE: &str = "make";
-pub const TOOL_PLAN: &str = "plan";
-pub const TOOL_CREATE_EXPLAINER: &str = "create_explainer";
-pub const TOOL_CREATE_FLASHCARDS: &str = "create_flashcards";
-pub const TOOL_CREATE_QUIZ: &str = "create_quiz";
-pub const TOOL_CREATE_SLIDESHOW: &str = "create_slideshow";
 pub const TOOL_GET_EXPLAINER: &str = "get_explainer";
 pub const TOOL_INSPECT_ATTACHMENT: &str = "inspect_attachment";
 pub const TOOL_LINK_CONCEPTS: &str = "link_concepts";
 pub const TOOL_LOAD_SKILL: &str = "load_skill";
 pub const TOOL_LOG_MASTERY: &str = "log_mastery";
+pub const TOOL_MAKE: &str = "make";
 pub const TOOL_ORGANIZE_LIBRARY: &str = "organize_library";
-pub const TOOL_PATCH_EXPLAINER: &str = "patch_explainer";
+pub const TOOL_PLAN: &str = "plan";
 pub const TOOL_SAVE_LEARNER_PROFILE: &str = "save_learner_profile";
 pub const TOOL_SEARCH_LIBRARY: &str = "search_library";
 
 /// The tag every compiled slideshow carries alongside `ExplainerKind::Slideshow`.
 pub const SLIDESHOW_TAG: &str = "slideshow";
-/// The most slides one `create_slideshow` call compiles.
+/// The most slides one `make` (`slideshow`) call compiles.
 pub const MAX_SLIDES: usize = 40;
 
-/// Return all 13 Didactum tutor tool definitions in deterministic alphabetical order
+const ARTIFACT_TOOLS_JSON: &str = include_str!("../../../skills/artifact_tools.json");
+
+fn artifact_tool_def(name: &str, board_note: &str) -> ToolDefinition {
+    let root: Value =
+        serde_json::from_str(ARTIFACT_TOOLS_JSON).expect("skills/artifact_tools.json must be valid JSON");
+    let spec = root
+        .get(name)
+        .unwrap_or_else(|| panic!("missing `{name}` in skills/artifact_tools.json"));
+    let description = spec["description"]
+        .as_str()
+        .expect("tool description")
+        .replace("{board}", board_note);
+    let order: Vec<&str> = spec["order"]
+        .as_array()
+        .expect("tool order")
+        .iter()
+        .map(|v| v.as_str().expect("order item must be string"))
+        .collect();
+    let parameters = spec["parameters"].clone();
+    ToolDefinition::function_ordered(name, description, parameters, &order)
+}
+
+/// Return all 10 Didactum tutor tool definitions in deterministic alphabetical order
 /// with canonical sorted JSON schema keys for maximum oMLX SSD KV prefix cache hits.
 pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
     let builtin_playbooks: Vec<&str> = all_skills().iter().map(|s| s.id).collect();
@@ -587,277 +604,14 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
         builtin_playbooks.join(", ")
     );
     let mut defs = vec![
-        ToolDefinition::function_ordered(
-            TOOL_CREATE_EXPLAINER,
-            "Create a new self-contained offline interactive HTML explainer, lesson, or cheatsheet in the Didactum library.",
-            json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["title", "summary", "html"],
-                "properties": {
-                    "title": {
-                        "type": "string",
-                        "description": "Clear, descriptive explainer title."
-                    },
-                    "summary": {
-                        "type": "string",
-                        "description": "Concise 1-2 sentence summary of what the learner will master."
-                    },
-                    "difficulty": {
-                        "type": "string",
-                        "enum": ["introductory", "intermediate", "advanced"],
-                        "description": "Pedagogical depth level."
-                    },
-                    "kind": {
-                        "type": "string",
-                        "enum": ["lesson", "explainer", "cheatsheet", "quiz", "flashcards"],
-                        "description": "Artifact kind; defaults to explainer."
-                    },
-                    "subject": {
-                        "type": "string",
-                        "description": "Subject name from the existing Subject -> Topic library tree (or a new broad discipline)."
-                    },
-                    "topic": {
-                        "type": "string",
-                        "description": "Topic name nested under the subject."
-                    },
-                    "tags": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Up to 20 short topical tags."
-                    },
-                    "slug": {
-                        "type": "string",
-                        "description": "Optional URL-safe lowercase slug; auto-generated from title if omitted."
-                    },
-                    "version_note": {
-                        "type": "string",
-                        "description": "Short changelog note for version 1."
-                    },
-                    "html": {
-                        "type": "string",
-                        "description": "Complete self-contained offline HTML document (no external CDNs, links, scripts, or iframes). May use inline <style>, <script>, <svg>, <canvas>, and <didactum-quiz>/<didactum-flashcards>/<didactum-stepper>/<didactum-plot>/<didactum-kinetic>/<didactum-stack>/<didactum-lab>/<didactum-deck>."
-                    }
-                }
-            }),
-            &[
-                "title",
-                "summary",
-                "difficulty",
-                "kind",
-                "subject",
-                "topic",
-                "tags",
-                "slug",
-                "version_note",
-                "html",
-            ],
+        artifact_tool_def(
+            TOOL_MAKE,
+            "A board is not made here: write a <stage> block in your reply.",
         ),
-        ToolDefinition::function_ordered(
-            TOOL_CREATE_FLASHCARDS,
-            "Persist SM-2 spaced-repetition flashcards to the library, optionally compiling an interactive offline <didactum-flashcards> study deck.",
-            json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["cards"],
-                "properties": {
-                    "title": {
-                        "type": "string",
-                        "description": "Title for a standalone flashcard deck."
-                    },
-                    "subject": {
-                        "type": "string",
-                        "description": "Subject name for a new flashcard deck."
-                    },
-                    "topic": {
-                        "type": "string",
-                        "description": "Topic name for a new flashcard deck."
-                    },
-                    "tags": {
-                        "type": "array",
-                        "items": { "type": "string" }
-                    },
-                    "slug": {
-                        "type": "string",
-                        "description": "Optional slug if creating a standalone flashcard deck."
-                    },
-                    "explainer_id": {
-                        "type": "string",
-                        "description": "Existing explainer ID to attach these flashcards to."
-                    },
-                    "create_deck_explainer": {
-                        "type": "boolean",
-                        "description": "When true (or when explainer_id is omitted), also compile an offline <didactum-flashcards> deck explainer."
-                    },
-                    "cards": {
-                        "type": "array",
-                        "minItems": 1,
-                        "items": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["front", "back"],
-                            "properties": {
-                                "front": { "type": "string", "description": "Active-recall prompt or question." },
-                                "back": { "type": "string", "description": "Concise answer or explanation." },
-                                "hint": { "type": "string", "description": "Optional subtle nudge before revealing the answer." }
-                            }
-                        },
-                        "description": "List of SM-2 flashcards to create."
-                    }
-                }
-            }),
-            &[
-                "title",
-                "subject",
-                "topic",
-                "tags",
-                "slug",
-                "explainer_id",
-                "create_deck_explainer",
-                "cards",
-            ],
-        ),
-        ToolDefinition::function_ordered(
-            TOOL_CREATE_QUIZ,
-            "Compile and save an interactive offline mastery quiz using <didactum-quiz> with explanations and concept tags.",
-            json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["title", "questions"],
-                "properties": {
-                    "title": { "type": "string" },
-                    "summary": { "type": "string" },
-                    "difficulty": {
-                        "type": "string",
-                        "enum": ["introductory", "intermediate", "advanced"]
-                    },
-                    "subject": { "type": "string" },
-                    "topic": { "type": "string" },
-                    "tags": {
-                        "type": "array",
-                        "items": { "type": "string" }
-                    },
-                    "slug": { "type": "string" },
-                    "source_explainer_id": {
-                        "type": "string",
-                        "description": "Optional source explainer ID this quiz assesses."
-                    },
-                    "questions": {
-                        "type": "array",
-                        "minItems": 1,
-                        "items": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["prompt", "choices", "correct_index", "explanation"],
-                            "properties": {
-                                "concept": {
-                                    "type": "string",
-                                    "description": "Short concept label tested by this question."
-                                },
-                                "prompt": {
-                                    "type": "string",
-                                    "description": "Question stem."
-                                },
-                                "choices": {
-                                    "type": "array",
-                                    "minItems": 2,
-                                    "items": { "type": "string" },
-                                    "description": "Multiple-choice options."
-                                },
-                                "correct_index": {
-                                    "type": "integer",
-                                    "minimum": 0,
-                                    "description": "0-based index of the correct choice."
-                                },
-                                "explanation": {
-                                    "type": "string",
-                                    "description": "Clear explanation shown after answering."
-                                }
-                            }
-                        }
-                    }
-                }
-            }),
-            &[
-                "title",
-                "summary",
-                "difficulty",
-                "subject",
-                "topic",
-                "tags",
-                "slug",
-                "source_explainer_id",
-                "questions",
-            ],
-        ),
-        ToolDefinition::function_ordered(
-            TOOL_CREATE_SLIDESHOW,
-            "Compile structured slides into a verified, offline, 16:9 interactive <didactum-deck> slideshow (manual builds, speaker notes, overview grid, inline SVG diagrams, embedded quizzes) and save it to the library.",
-            json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["title", "slides"],
-                "properties": {
-                    "title": { "type": "string" },
-                    "summary": { "type": "string" },
-                    "difficulty": {
-                        "type": "string",
-                        "enum": ["introductory", "intermediate", "advanced"]
-                    },
-                    "theme": { "type": "string", "enum": DECK_THEMES, "description": "Deck palette; omit to follow the learner's theme." },
-                    "subject": { "type": "string" },
-                    "topic": { "type": "string" },
-                    "tags": { "type": "array", "items": { "type": "string" } },
-                    "slug": { "type": "string" },
-                    "slides": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": MAX_SLIDES,
-                        "items": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["title"],
-                            "properties": {
-                                "id": { "type": "string", "description": "Stable kebab-case slide id, used to patch this slide later." },
-                                "layout": { "type": "string", "enum": SLIDE_LAYOUTS },
-                                "eyebrow": { "type": "string", "description": "Optional small kicker above the title." },
-                                "title": { "type": "string", "description": "The slide's headline: up to 8 words." },
-                                "bodyHtml": { "type": "string", "description": "Optional short HTML body: <p>, <ul>, <strong>, <span class=\"math\">. At most 3 short cues." },
-                                "builds": { "type": "array", "items": { "type": "string" }, "description": "Cues revealed one per advance, in order." },
-                                "visualSvg": { "type": "string", "description": "Optional inline <svg viewBox=...> diagram: the slide's dominant visual." },
-                                "quiz": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "required": ["q", "options", "answer"],
-                                    "properties": {
-                                        "concept": { "type": "string" },
-                                        "q": { "type": "string" },
-                                        "options": { "type": "array", "minItems": 2, "items": { "type": "string" } },
-                                        "answer": { "type": "integer", "minimum": 0, "description": "0-based index of the correct option." },
-                                        "explanation": { "type": "string" }
-                                    }
-                                },
-                                "notes": { "type": "string", "description": "Speaker or study notes (N key)." }
-                            }
-                        }
-                    }
-                }
-            }),
-            &[
-                "title",
-                "summary",
-                "difficulty",
-                "theme",
-                "subject",
-                "topic",
-                "tags",
-                "slug",
-                "slides",
-            ],
-        ),
+        artifact_tool_def(TOOL_PLAN, ""),
         ToolDefinition::function(
             TOOL_GET_EXPLAINER,
-            "Inspect an existing explainer's metadata, links, flashcards, and HTML before patching or building on it.",
+            "Read an existing artifact's metadata, links, flashcards and HTML before updating or building on it.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -993,7 +747,17 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "kind": {
                         "type": "string",
-                        "enum": ["lesson", "quiz", "flashcards", "explainer", "cheatsheet"],
+                        "enum": [
+                            "lesson",
+                            "quiz",
+                            "flashcards",
+                            "explainer",
+                            "cheatsheet",
+                            "board",
+                            "slideshow",
+                            "notebook",
+                            "test"
+                        ],
                         "description": "Filter by kind on list, or reclassify item kind on update_item."
                     },
                     "new_name": {
@@ -1037,55 +801,6 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         ToolDefinition::function_ordered(
-            TOOL_PATCH_EXPLAINER,
-            "Publish a new version of an existing explainer with updated offline HTML and optional metadata. For a slideshow, send slide_id + slide_html instead of html to replace just that slide.",
-            json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["explainer_id", "version_note"],
-                "properties": {
-                    "explainer_id": { "type": "string" },
-                    "version_note": {
-                        "type": "string",
-                        "description": "Short summary of what changed in this version."
-                    },
-                    "title": { "type": "string" },
-                    "summary": { "type": "string" },
-                    "difficulty": {
-                        "type": "string",
-                        "enum": ["introductory", "intermediate", "advanced"]
-                    },
-                    "tags": {
-                        "type": "array",
-                        "items": { "type": "string" }
-                    },
-                    "slide_id": {
-                        "type": "string",
-                        "description": "data-slide-id of the one slide to replace in a <didactum-deck>."
-                    },
-                    "slide_html": {
-                        "type": "string",
-                        "description": "One complete replacement <didactum-slide> element for slide_id."
-                    },
-                    "html": {
-                        "type": "string",
-                        "description": "Complete updated self-contained offline HTML document."
-                    }
-                }
-            }),
-            &[
-                "explainer_id",
-                "version_note",
-                "title",
-                "summary",
-                "difficulty",
-                "tags",
-                "slide_id",
-                "slide_html",
-                "html",
-            ],
-        ),
-        ToolDefinition::function_ordered(
             TOOL_SAVE_LEARNER_PROFILE,
             "Save the learner's profile (who they are, where they live, what they will use answers for, plus optional preferences and active syllabus exam_date) so every later answer is personal. Call once after the SETUP questions are answered, and again when the learner changes a setting or shares an exam target date.",
             json!({
@@ -1125,7 +840,17 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                     "due_only": { "type": "boolean" },
                     "kind": {
                         "type": "string",
-                        "enum": ["lesson", "quiz", "flashcards", "explainer", "cheatsheet"]
+                        "enum": [
+                            "lesson",
+                            "quiz",
+                            "flashcards",
+                            "explainer",
+                            "cheatsheet",
+                            "board",
+                            "slideshow",
+                            "notebook",
+                            "test"
+                        ]
                     },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
                     "max_mastery": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
@@ -2114,7 +1839,8 @@ fn reject_unrenderable(report: &SanitizeReport) -> Result<(), String> {
 /// Keys a lesson-writing call may carry. A quote inside `html` only ends the string when what
 /// follows is one of these (or the end of the document), so inline JSON in a page stays inline.
 const LESSON_KEYS: &[&str] = &[
-    "title", "slug", "kind", "difficulty", "summary", "subject", "topic", "tags", "html",
+    "title", "slug", "kind", "step", "update", "difficulty", "summary", "subject", "topic", "tags",
+    "source", "minutes", "html", "slides", "cells", "questions", "cards", "sections",
     "version_note", "versionNote", "explainer_id", "explainerId", "slide_id", "slideId",
     "slide_html", "slideHtml", "subject_color", "subjectColor", "subject_icon", "subjectIcon",
     "name", "arguments",
@@ -2213,99 +1939,9 @@ fn quote_ends_string(rest: &str, is_key: bool, open: &[char]) -> bool {
     }
 }
 
-/// Parse and normalize a `create_explainer` tool invocation payload.
+/// Parse and normalize an HTML explainer tool invocation payload.
 pub fn parse_create_explainer_args(args: &Value) -> Result<(CreateExplainerRequest, Vec<String>), String> {
     parse_create_explainer_args_tallied(args, &mut None)
-}
-
-const LESSON_HTML_PRIMITIVES: &[&str] = &[
-    "<didactum-deck",
-    "<didactum-stepper",
-    "<didactum-perspectives",
-];
-
-const LESSON_TEXT_INDICATORS: &[&str] = &[
-    "lesson",
-    "tutorial",
-    "walkthrough",
-    "crash course",
-    "study guide",
-    "module",
-];
-
-const NON_LESSON_TEXT_INDICATORS: &[&str] = &[
-    "quiz",
-    "quizzes",
-    "flashcard",
-    "flashcards",
-    "cheatsheet",
-    "cheat sheet",
-];
-
-/// Returns `true` when `phrase` (already lowercase) occurs in `haystack_lower` on word boundaries.
-fn contains_whole_phrase(haystack_lower: &str, phrase: &str) -> bool {
-    let is_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-    haystack_lower.match_indices(phrase).any(|(at, _)| {
-        !is_word(haystack_lower[..at].chars().next_back())
-            && !is_word(haystack_lower[at + phrase.len()..].chars().next())
-    })
-}
-
-/// Resolve `create_explainer`'s `kind` with smart lesson inference:
-/// - Explicit `lesson`, `quiz`, `flashcards`, and `cheatsheet` are always preserved.
-/// - Explicit `explainer` promotes to `Lesson` only when `title` or `tags` explicitly contains the
-///   whole word `"lesson"` (case-insensitive) and `title` does not explicitly say `"explainer"`.
-/// - When `kind` is omitted or unparseable, infer `Lesson` from structured lesson Study Kit HTML
-///   primitives or whole-word lesson indicators in `title`/`summary`/`tags` (unless quiz,
-///   flashcards, or cheatsheet indicators are also present); otherwise default to `Explainer`.
-fn infer_create_explainer_kind(
-    explicit: Option<ExplainerKind>,
-    title: &str,
-    summary: &str,
-    tags: &[String],
-    raw_html: &str,
-) -> ExplainerKind {
-    match explicit {
-        Some(ExplainerKind::Lesson) => ExplainerKind::Lesson,
-        Some(ExplainerKind::Quiz) => ExplainerKind::Quiz,
-        Some(ExplainerKind::Flashcards) => ExplainerKind::Flashcards,
-        Some(ExplainerKind::Cheatsheet) => ExplainerKind::Cheatsheet,
-        Some(other @ (ExplainerKind::Board | ExplainerKind::Slideshow | ExplainerKind::Notebook | ExplainerKind::Test)) => other,
-        Some(ExplainerKind::Explainer) => {
-            let title_lc = title.to_lowercase();
-            let title_says_explainer = contains_whole_phrase(&title_lc, "explainer");
-            let has_lesson = contains_whole_phrase(&title_lc, "lesson")
-                || tags
-                    .iter()
-                    .any(|t| contains_whole_phrase(&t.to_lowercase(), "lesson"));
-            if has_lesson && !title_says_explainer {
-                ExplainerKind::Lesson
-            } else {
-                ExplainerKind::Explainer
-            }
-        }
-        None => {
-            let html_lc = raw_html.to_ascii_lowercase();
-            if LESSON_HTML_PRIMITIVES.iter().any(|tag| html_lc.contains(tag)) {
-                return ExplainerKind::Lesson;
-            }
-            let title_lc = title.to_lowercase();
-            let summary_lc = summary.to_lowercase();
-            let tags_lc: Vec<String> = tags.iter().map(|t| t.to_lowercase()).collect();
-            let any_contains = |phrases: &[&str]| {
-                phrases.iter().any(|p| {
-                    contains_whole_phrase(&title_lc, p)
-                        || contains_whole_phrase(&summary_lc, p)
-                        || tags_lc.iter().any(|t| contains_whole_phrase(t, p))
-                })
-            };
-            if any_contains(LESSON_TEXT_INDICATORS) && !any_contains(NON_LESSON_TEXT_INDICATORS) {
-                ExplainerKind::Lesson
-            } else {
-                ExplainerKind::Explainer
-            }
-        }
-    }
 }
 
 /// [`parse_create_explainer_args`], also reporting what the sanitizer did.
@@ -2323,8 +1959,9 @@ pub fn parse_create_explainer_args_tallied(
     let subject_name = optional_trimmed(args, "subject");
     let topic_name = optional_trimmed(args, "topic");
     let tags = parse_tags(args.get("tags"));
-    let explicit_kind = optional_str(args, "kind").and_then(ExplainerKind::parse);
-    let kind = infer_create_explainer_kind(explicit_kind, &title, &summary, &tags, raw_html);
+    let kind = optional_str(args, "kind")
+        .and_then(ExplainerKind::parse)
+        .unwrap_or(ExplainerKind::Explainer);
     let version_note = optional_trimmed(args, "version_note")
         .unwrap_or_else(|| "Initial explainer".to_string());
 
@@ -2563,7 +2200,7 @@ fn parse_optional_kind(args: &Value) -> Result<Option<ExplainerKind>, String> {
     }
     ExplainerKind::parse(trimmed).map(Some).ok_or_else(|| {
         format!(
-            "invalid kind '{trimmed}'; choose one of: lesson, quiz, flashcards, explainer, cheatsheet"
+            "invalid kind '{trimmed}'; choose one of: lesson, quiz, flashcards, explainer, cheatsheet, board, slideshow, notebook, test"
         )
     })
 }
@@ -3437,24 +3074,21 @@ mod tests {
     use protocol::locale::{resolve_locale, DEFAULT_LOCALE};
 
     #[test]
-    fn thirteen_tool_schemas_are_sorted_and_complete() {
+    fn tool_schemas_are_sorted_and_byte_stable() {
         let defs = tutor_tool_definitions();
-        assert_eq!(defs.len(), 13);
+        assert_eq!(defs.len(), 10);
         let names: Vec<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
         assert_eq!(
             names,
             vec![
-                "create_explainer",
-                "create_flashcards",
-                "create_quiz",
-                "create_slideshow",
                 "get_explainer",
                 "inspect_attachment",
                 "link_concepts",
                 "load_skill",
                 "log_mastery",
+                "make",
                 "organize_library",
-                "patch_explainer",
+                "plan",
                 "save_learner_profile",
                 "search_library",
             ]
@@ -3636,115 +3270,6 @@ mod tests {
         assert!(profile.configured);
         assert_eq!((profile.who.as_str(), profile.location.as_str(), profile.level.as_str()), ("nurse", "Dallas", "advanced"));
         assert_eq!(profile.language, "en");
-    }
-
-    #[test]
-    fn create_explainer_kind_inference_preserves_explicit_kinds_and_promotes_lessons() {
-        let plain_html = "<!doctype html><html><body><p>Balanced equations.</p></body></html>";
-
-        // Explicit non-explainer kinds are NEVER overridden, even with "Lesson" in the title.
-        for (raw_kind, expected) in [
-            ("quiz", ExplainerKind::Quiz),
-            ("flashcards", ExplainerKind::Flashcards),
-            ("cheatsheet", ExplainerKind::Cheatsheet),
-            ("lesson", ExplainerKind::Lesson),
-        ] {
-            let args = json!({
-                "title": "Chemistry Lesson Review",
-                "summary": "A lesson tutorial",
-                "kind": raw_kind,
-                "tags": ["lesson"],
-                "html": "<didactum-perspectives><section data-label=\"Intuition\">A</section></didactum-perspectives>",
-            });
-            let (req, _) = parse_create_explainer_args(&args).unwrap();
-            assert_eq!(req.kind, expected, "explicit kind={raw_kind} must be preserved");
-        }
-
-        // Explicit "explainer" without "lesson" stays Explainer (including partial-word lookalikes).
-        for title in ["Wave Interference", "Interactive Optics Explainer", "Lessoning in Rhetoric", "Lesson Explainer"] {
-            let args = json!({
-                "title": title,
-                "summary": "Interactive walkthrough of optics",
-                "kind": "explainer",
-                "html": plain_html,
-            });
-            let (req, _) = parse_create_explainer_args(&args).unwrap();
-            assert_eq!(req.kind, ExplainerKind::Explainer, "title={title:?} must stay Explainer");
-        }
-
-        // Explicit "explainer" whose title or tags explicitly contains whole-word "lesson" promotes to Lesson.
-        let mut tally = None;
-        let (req, _) = parse_create_explainer_args_tallied(
-            &json!({
-                "title": "Interactive chemistry lesson on balancing chemical equations",
-                "summary": "Hands-on stoichiometry lab",
-                "kind": "explainer",
-                "html": plain_html,
-            }),
-            &mut tally,
-        )
-        .unwrap();
-        assert_eq!(req.kind, ExplainerKind::Lesson);
-        assert_eq!(tally.map(|t| t.kind), Some(ExplainerKind::Lesson));
-
-        let (req_tag, _) = parse_create_explainer_args(&json!({
-            "title": "Balancing Chemical Equations",
-            "summary": "Hands-on stoichiometry lab",
-            "kind": "explainer",
-            "tags": ["chemistry", "Lesson"],
-            "html": plain_html,
-        }))
-        .unwrap();
-        assert_eq!(req_tag.kind, ExplainerKind::Lesson);
-
-        // Omitted (or unparseable) kind promotes on lesson HTML primitives or lesson text indicators.
-        let deck_html = "<didactum-deck ratio=\"16:9\" theme=\"chalk\"><didactum-slide data-slide-id=\"intro\" data-title=\"Intro\" data-layout=\"hero\"><h1>Orbits</h1></didactum-slide></didactum-deck>";
-        let stepper_html = "<didactum-stepper><section data-title=\"Step 1\">Start</section></didactum-stepper>";
-        let perspectives_html = "<didactum-perspectives><section data-label=\"Intuition\">See it</section></didactum-perspectives>";
-        for html in [deck_html, stepper_html, perspectives_html] {
-            let (req, _) = parse_create_explainer_args(&json!({
-                "title": "Orbits",
-                "summary": "Visual model",
-                "html": html,
-            }))
-            .unwrap();
-            assert_eq!(req.kind, ExplainerKind::Lesson, "lesson HTML primitive must infer Lesson");
-        }
-
-        for (title, summary, tags) in [
-            ("Crash Course in Linear Algebra", "Vectors and matrices", json!([])),
-            ("Photosynthesis", "Step-by-step walkthrough of light reactions", json!([])),
-            ("Cell Division", "Core biology concepts", json!(["biology", "tutorial"])),
-            ("Module 4: Thermodynamics", "Entropy and heat", json!([])),
-            ("Calculus Study Guide", "Limits and derivatives", json!([])),
-        ] {
-            let (req, _) = parse_create_explainer_args(&json!({
-                "title": title,
-                "summary": summary,
-                "kind": "unknown-kind",
-                "tags": tags,
-                "html": plain_html,
-            }))
-            .unwrap();
-            assert_eq!(req.kind, ExplainerKind::Lesson, "omitted/unknown kind with {title:?} must infer Lesson");
-        }
-
-        // Omitted kind with quiz/flashcards/cheatsheet indicators does NOT promote to Lesson.
-        for (title, summary, tags) in [
-            ("Lesson 1 Quiz", "Check your knowledge", json!([])),
-            ("Tutorial Flashcards", "Active recall deck", json!([])),
-            ("Module 2 Cheatsheet", "Quick formulas", json!([])),
-            ("Wave Interference", "Interactive wave demo", json!(["physics"])),
-        ] {
-            let (req, _) = parse_create_explainer_args(&json!({
-                "title": title,
-                "summary": summary,
-                "tags": tags,
-                "html": plain_html,
-            }))
-            .unwrap();
-            assert_eq!(req.kind, ExplainerKind::Explainer, "{title:?} must remain Explainer");
-        }
     }
 
     #[test]
@@ -4073,29 +3598,26 @@ mod tests {
     #[test]
     fn cognitive_parameter_order_puts_planning_fields_before_payloads_and_drops_dead_profile_fields() {
         let defs = tutor_tool_definitions();
-        let raw = serde_json::to_string(&defs).unwrap();
-
-        for (tool_name, before, after) in [
-            (TOOL_CREATE_EXPLAINER, &["title", "summary", "difficulty"][..], "html"),
-            (TOOL_CREATE_FLASHCARDS, &["title", "subject"][..], "cards"),
-            (TOOL_CREATE_QUIZ, &["title", "summary", "difficulty"][..], "questions"),
-            (TOOL_CREATE_SLIDESHOW, &["title", "summary", "difficulty"][..], "slides"),
-        ] {
-            let def = defs.iter().find(|d| d.function.name == tool_name).unwrap();
-            let tool_json = serde_json::to_string(def).unwrap();
-            let after_pos = tool_json
-                .find(&format!("\"{after}\":{{"))
-                .unwrap_or_else(|| panic!("{tool_name}: missing {after}"));
-            for field in before {
-                let field_pos = tool_json
-                    .find(&format!("\"{field}\":{{"))
-                    .unwrap_or_else(|| panic!("{tool_name}: missing {field}"));
-                assert!(
-                    field_pos < after_pos,
-                    "{tool_name}: expected `{field}` before `{after}` in serialized schema"
-                );
-            }
-            assert!(raw.contains(tool_name));
+        let make_def = defs.iter().find(|d| d.function.name == TOOL_MAKE).unwrap();
+        let make_json = serde_json::to_string(make_def).unwrap();
+        let props_start = make_json.find("\"properties\":{").expect("make properties");
+        let props_slice = &make_json[props_start + "\"properties\":{".len()..];
+        assert!(
+            props_slice.starts_with("\"kind\":{"),
+            "make must list `kind` first in properties, got: {}",
+            &props_slice[..props_slice.len().min(60)]
+        );
+        let minutes_pos = make_json
+            .find("\"minutes\":{")
+            .expect("make missing minutes");
+        for body_field in ["html", "slides", "cells", "questions", "cards", "sections"] {
+            let field_pos = make_json
+                .find(&format!("\"{body_field}\":{{"))
+                .unwrap_or_else(|| panic!("make missing {body_field}"));
+            assert!(
+                minutes_pos < field_pos,
+                "make: expected `{body_field}` after `minutes` in serialized schema"
+            );
         }
 
         // `save_learner_profile` drops dead `risk` and `sources` fields.
