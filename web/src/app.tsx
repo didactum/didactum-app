@@ -1588,6 +1588,7 @@ function Studio(props: StudioProps) {
               mode={mode}
               activeExplainer={onStage && { id: onStage.id, title: onStage.title, hint: stewardHint(onStage.store) }}
               fallbackExplainerId={mode === 'review' ? (sideScope ? sideSession : reviewSession).queue?.[0]?.explainerId : undefined}
+              trail={trail.entries}
               onOpenExplainer={openExplainer}
               onOpenAttachment={openSource}
               onSetupAi={locked ? undefined : openSetup}
