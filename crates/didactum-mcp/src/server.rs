@@ -188,11 +188,13 @@ impl DidactumMcpServer {
                 ));
             }
         };
-        let text = find_unified(&args.need, Senses::ALL);
-        let mut res = CallToolResult::success(vec![ContentBlock::text(text.clone())]);
+        let raw_result = find_unified(&args.need, Senses::ALL);
+        let mut text = raw_result.clone();
+        self.append_tier2_tail(&mut text).await;
+        let mut res = CallToolResult::success(vec![ContentBlock::text(text)]);
         res.structured_content = Some(json!({
             "need": args.need,
-            "result": text,
+            "result": raw_result,
         }));
         Ok(res)
     }
@@ -333,7 +335,7 @@ impl DidactumMcpServer {
         let payload_args = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
         match self.backend.control("see", payload_args).await {
             Ok(payload) => {
-                let text = payload
+                let mut text = payload
                     .get("state")
                     .and_then(Value::as_str)
                     .map(str::to_string)
@@ -341,6 +343,7 @@ impl DidactumMcpServer {
                         serde_json::to_string_pretty(&payload)
                             .unwrap_or_else(|_| payload.to_string())
                     });
+                self.append_tier2_tail(&mut text).await;
                 let mut res = CallToolResult::success(vec![ContentBlock::text(text)]);
                 res.structured_content = Some(payload);
                 Ok(res)
