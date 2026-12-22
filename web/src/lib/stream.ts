@@ -51,7 +51,7 @@ function artifactFamily(tool: { name: string; kind?: string; summary?: string })
   }
   return 'lesson';
 }
-const READ_ONLY = new Set(['search_library', 'get_explainer', 'load_skill', 'plan', 'show', 'find', 'look', 'read', 'see', 'wait']);
+const READ_ONLY = new Set(['search_library', 'get_explainer', 'load_skill', 'plan', 'find', 'look', 'read', 'see', 'show', 'wait']);
 
 /** Tools that make or change something and therefore warrant a live draft entry. */
 const WRITING_TOOLS = new Set([
@@ -68,7 +68,6 @@ const WRITING_TOOLS = new Set([
   'link_concepts',
   'log_mastery',
   'save_learner_profile',
-  'show',
   'act',
 ]);
 

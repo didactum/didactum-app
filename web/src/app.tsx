@@ -1105,9 +1105,28 @@ function Studio(props: StudioProps) {
     else if (action === 'refresh_view') refreshView();
   };
 
+  const showView = useCallback(
+    (nextMode: Mode) => {
+      setFocus(false);
+      setFromGraph(false);
+      if (nextMode === 'review') {
+        startReview({});
+        setFilter({ view: 'due' });
+      } else if (nextMode === 'graph') {
+        setMode('graph');
+        modeRef.current = 'graph';
+        setFilter((prev) => ({ view: 'graph', subjectId: prev.subjectId }));
+      } else {
+        setMode('studio');
+        modeRef.current = 'studio';
+      }
+    },
+    [startReview],
+  );
+
   const control = useControl({
     mode,
-    setMode,
+    setMode: showView,
     target,
     source,
     locked,

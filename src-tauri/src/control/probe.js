@@ -494,21 +494,55 @@
       let finished = false;
       let quietTimer = null;
       let observer = null;
+      let frameTimer = null;
+      let rafId = null;
 
       function done() {
         if (finished) return;
         finished = true;
         if (quietTimer) clearTimeout(quietTimer);
         if (capTimer) clearTimeout(capTimer);
+        if (frameTimer) clearTimeout(frameTimer);
+        if (rafId !== null && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(rafId);
+        }
         if (observer) observer.disconnect();
+        window.removeEventListener("pagehide", done);
+        window.removeEventListener("beforeunload", done);
         resolve({ settled: true });
       }
 
+      window.addEventListener("pagehide", done, { once: true });
+      window.addEventListener("beforeunload", done, { once: true });
       const capTimer = setTimeout(done, Math.max(50, capMs));
 
+      // WebKit throttles or pauses requestAnimationFrame when a window is off-screen
+      // or occluded; race each frame hop against a short timer so settle still finishes
+      // after quiet_ms instead of stalling until cap_ms.
+      function nextFrame(cb) {
+        let called = false;
+        const run = () => {
+          if (called || finished) return;
+          called = true;
+          if (frameTimer) {
+            clearTimeout(frameTimer);
+            frameTimer = null;
+          }
+          if (rafId !== null && typeof cancelAnimationFrame === "function") {
+            cancelAnimationFrame(rafId);
+            rafId = null;
+          }
+          cb();
+        };
+        frameTimer = setTimeout(run, 32);
+        if (typeof requestAnimationFrame === "function") {
+          rafId = requestAnimationFrame(run);
+        }
+      }
+
       function afterFrames() {
-        requestAnimationFrame(() => {
-          requestAnimationFrame(() => {
+        nextFrame(() => {
+          nextFrame(() => {
             if (finished) return;
             const target = document.body || document.documentElement;
             if (target && typeof MutationObserver !== "undefined") {

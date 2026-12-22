@@ -440,7 +440,7 @@ impl ControlHub {
             .rev()
             .find(|e| {
                 !e.by_agent
-                    && !matches!(e.kind.as_str(), "turn_started" | "turn_done" | "said")
+                    && !matches!(e.kind.as_str(), "turn_started" | "turn_done" | "said" | "opened")
             })
             .cloned()
     }
@@ -2231,6 +2231,17 @@ mod tests {
         // 3. A clean render telemetry with no following fault resolves ok=true.
         let hub_bg = Arc::clone(&hub);
         tokio::spawn(async move {
+            // Faults of another page, another version and an unnamed page must not be taken.
+            for page in [
+                json!({ "explainerId": "other-exp", "version": 4 }),
+                json!({ "explainerId": "exp-1", "version": 5 }),
+                json!({}),
+            ] {
+                let mut fault = page;
+                fault["explainerKind"] = json!("lesson");
+                fault["kitFaultKind"] = json!("type_error");
+                let _ = hub_bg.on_command("telemetry_record_explainer", &fault);
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
             let _ = hub_bg.on_command(
                 "telemetry_record_explainer",
