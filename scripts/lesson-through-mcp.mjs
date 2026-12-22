@@ -93,14 +93,28 @@ function installedControlSock() {
   );
 }
 
+const MAX_SOCKET_PATH_LEN = 100; // macOS sockaddr_un.sun_path limit is 104 bytes incl. NUL
+
+function cargoTargetDirs() {
+  const envDir = process.env.CARGO_TARGET_DIR?.trim();
+  return [envDir ? resolve(ROOT, envDir) : null, join(ROOT, 'target')].filter(Boolean);
+}
+
+function makeTempDataDir(prefix) {
+  const base = tmpdir();
+  const probe = join(base, `${prefix}XXXXXX`, 'control.sock');
+  const root =
+    process.platform !== 'win32' && Buffer.byteLength(probe) >= MAX_SOCKET_PATH_LEN ? '/tmp' : base;
+  return mkdtempSync(join(root, prefix));
+}
+
 function findMcpBinary(explicitPath) {
   const envBin = process.env.DIDACTUM_MCP_BIN?.trim();
-  const candidates = [
-    explicitPath,
-    envBin,
-    join(ROOT, 'target', 'debug', 'didactum-mcp'),
-    join(ROOT, 'target', 'release', 'didactum-mcp'),
-  ].filter(Boolean);
+  const targetBins = cargoTargetDirs().flatMap((dir) => [
+    join(dir, 'debug', 'didactum-mcp'),
+    join(dir, 'release', 'didactum-mcp'),
+  ]);
+  const candidates = [explicitPath, envBin, ...targetBins].filter(Boolean);
   for (const p of candidates) {
     if (existsSync(p)) return p;
   }
@@ -110,6 +124,19 @@ function findMcpBinary(explicitPath) {
 function startMockOmlx(expectedKey) {
   let reqIndex = 0;
   const seenRequests = [];
+  const continuePrompts = [];
+  const makeResults = new Map();
+  let typedTurns = 0;
+
+  const extractText = (content) => {
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) {
+      return content
+        .map((part) => (typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : ''))
+        .join('\n');
+    }
+    return '';
+  };
 
   const sendSse = (res, id, chunks) => {
     res.writeHead(200, {
@@ -157,25 +184,52 @@ function startMockOmlx(expectedKey) {
         const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
         const lastMsg = messages[messages.length - 1];
         const userMsgs = messages.filter((m) => m.role === 'user');
-        const userTurn = userMsgs.length;
+        const lastUserText = extractText(userMsgs[userMsgs.length - 1]?.content);
 
         // Second half of any turn (after tool results come back).
         if (lastMsg?.role === 'tool') {
-          if (userTurn === 1) {
+          const turnToolMsgs = [];
+          for (let i = messages.length - 1; i >= 0 && messages[i]?.role === 'tool'; i--) {
+            turnToolMsgs.unshift(messages[i]);
+          }
+          for (const tm of turnToolMsgs) {
+            const callId = String(tm.tool_call_id || '');
+            if (callId.startsWith('call_deck_') || callId.startsWith('call_quiz_') || callId.startsWith('call_cards_')) {
+              const raw = extractText(tm.content);
+              let data = null;
+              try {
+                data = JSON.parse(raw);
+              } catch {}
+              makeResults.set(callId, { raw, parsed: data });
+            }
+          }
+          const ids = new Set(turnToolMsgs.map((tm) => String(tm.tool_call_id || '')));
+          if (ids.has('call_deck_1')) {
             sendSse(res, id, [
               [{ content: `I planned our arc and built **${DECK_TITLE}**. Click through to the last slide when ready.` }],
               [{}, 'stop'],
             ]);
+          } else if (ids.has('call_quiz_2')) {
+            sendSse(res, id, [
+              [{ content: `Step 1 is done — I added **${QUIZ_TITLE}** for you.` }],
+              [{}, 'stop'],
+            ]);
+          } else if (ids.has('call_cards_3')) {
+            sendSse(res, id, [
+              [{ content: `Step 2 is done — I added **${CARDS_TITLE}** for review.` }],
+              [{}, 'stop'],
+            ]);
           } else {
             sendSse(res, id, [
-              [{ content: `Step 1 is done — I added **${QUIZ_TITLE}** and **${CARDS_TITLE}** for you.` }],
+              [{ content: 'All steps in the arc are complete.' }],
               [{}, 'stop'],
             ]);
           }
           return;
         }
 
-        if (userTurn === 1) {
+        if (!lastUserText.includes('[CONTINUE]')) {
+          typedTurns += 1;
           // Turn 1: plan a 3-step arc and build step 1 (a 4-slide deck).
           sendSse(res, id, [
             [{}],
@@ -250,77 +304,102 @@ function startMockOmlx(expectedKey) {
           return;
         }
 
-        // Turn 2: after reaching the last slide completes step 1, make the quiz (step 2) and flashcards (step 3).
+        // Automatic [CONTINUE] turns: answer one arc step at a time.
+        continuePrompts.push(lastUserText);
+        if (continuePrompts.length === 1) {
+          // [CONTINUE] #1 (after step 1 slideshow completes): make step 2 (quiz) only.
+          sendSse(res, id, [
+            [{}],
+            [
+              {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'call_quiz_2',
+                    type: 'function',
+                    function: {
+                      name: 'make',
+                      arguments: JSON.stringify({
+                        kind: 'quiz',
+                        step: 2,
+                        title: QUIZ_TITLE,
+                        subject: 'Physics',
+                        topic: 'Wave Optics',
+                        difficulty: 'intermediate',
+                        summary: 'Quick check on destructive interference phase shift.',
+                        tags: ['waves', 'quiz'],
+                        questions: [
+                          {
+                            type: 'choice',
+                            concept: SECRET_CONCEPT,
+                            prompt: 'What path difference produces destructive interference between two coherent waves?',
+                            choices: [
+                              'A whole number of wavelengths',
+                              'Half a wavelength shift',
+                              'Zero path difference',
+                            ],
+                            correct_index: 1,
+                            explanation: SECRET_EXPLANATION,
+                          },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              },
+              'tool_calls',
+            ],
+          ]);
+          return;
+        }
+
+        if (continuePrompts.length === 2) {
+          // [CONTINUE] #2 (after step 2 quiz completes): make step 3 (flashcards) only.
+          sendSse(res, id, [
+            [{}],
+            [
+              {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'call_cards_3',
+                    type: 'function',
+                    function: {
+                      name: 'make',
+                      arguments: JSON.stringify({
+                        kind: 'flashcards',
+                        step: 3,
+                        title: CARDS_TITLE,
+                        subject: 'Physics',
+                        topic: 'Wave Optics',
+                        difficulty: 'intermediate',
+                        summary: 'Spaced-repetition cards for wave interference.',
+                        tags: ['waves', 'flashcards'],
+                        cards: [
+                          {
+                            front: 'What condition causes destructive interference?',
+                            back: 'A path difference of half a wavelength (odd multiples of lambda / 2).',
+                            hint: 'Crest meets trough',
+                          },
+                          {
+                            front: 'How does fringe spacing change if slit separation doubles?',
+                            back: 'Fringe spacing halves.',
+                          },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              },
+              'tool_calls',
+            ],
+          ]);
+          return;
+        }
+
         sendSse(res, id, [
-          [{}],
-          [
-            {
-              tool_calls: [
-                {
-                  index: 0,
-                  id: 'call_quiz_2',
-                  type: 'function',
-                  function: {
-                    name: 'make',
-                    arguments: JSON.stringify({
-                      kind: 'quiz',
-                      step: 2,
-                      title: QUIZ_TITLE,
-                      subject: 'Physics',
-                      topic: 'Wave Optics',
-                      difficulty: 'intermediate',
-                      summary: 'Quick check on destructive interference phase shift.',
-                      tags: ['waves', 'quiz'],
-                      questions: [
-                        {
-                          type: 'choice',
-                          concept: SECRET_CONCEPT,
-                          prompt: 'What path difference produces destructive interference between two coherent waves?',
-                          choices: [
-                            'A whole number of wavelengths',
-                            'Half a wavelength shift',
-                            'Zero path difference',
-                          ],
-                          correct_index: 1,
-                          explanation: SECRET_EXPLANATION,
-                        },
-                      ],
-                    }),
-                  },
-                },
-                {
-                  index: 1,
-                  id: 'call_cards_2',
-                  type: 'function',
-                  function: {
-                    name: 'make',
-                    arguments: JSON.stringify({
-                      kind: 'flashcards',
-                      step: 3,
-                      title: CARDS_TITLE,
-                      subject: 'Physics',
-                      topic: 'Wave Optics',
-                      difficulty: 'intermediate',
-                      summary: 'Spaced-repetition cards for wave interference.',
-                      tags: ['waves', 'flashcards'],
-                      cards: [
-                        {
-                          front: 'What condition causes destructive interference?',
-                          back: 'A path difference of half a wavelength (odd multiples of lambda / 2).',
-                          hint: 'Crest meets trough',
-                        },
-                        {
-                          front: 'How does fringe spacing change if slit separation doubles?',
-                          back: 'Fringe spacing halves.',
-                        },
-                      ],
-                    }),
-                  },
-                },
-              ],
-            },
-            'tool_calls',
-          ],
+          [{ content: 'All three steps of our wave interference arc are finished.' }],
+          [{}, 'stop'],
         ]);
       });
       return;
@@ -335,6 +414,11 @@ function startMockOmlx(expectedKey) {
       resolveServer({
         url: `http://127.0.0.1:${addr.port}`,
         seenRequests,
+        continuePrompts,
+        makeResults,
+        get typedTurns() {
+          return typedTurns;
+        },
         close: () => new Promise((r) => server.close(r)),
       });
     });
@@ -637,7 +721,7 @@ async function main() {
         console.log('[lesson] attached to installed app; click Allow in Didactum when prompted.');
       }
     } else {
-      tempDir = mkdtempSync(join(tmpdir(), 'da-lesson-mcp-'));
+      tempDir = makeTempDataDir('da-lesson-');
       const extraEnv = {};
       if (!opts.live) {
         const apiKey = 'didactum-lesson-mcp-mock-key';
@@ -761,7 +845,30 @@ async function main() {
     );
     console.log(`[lesson] step 4 ok: show(slide: 3) -> ${slide3Res.data?.state}`);
 
+    const assertNoChatLoadFailure = (outlineText, context) => {
+      assert.ok(
+        !/That lesson didn[’']t load|That step didn[’']t finish/i.test(outlineText),
+        `${context}: chat reported an unloaded lesson or failed step:\n${outlineText}`,
+      );
+    };
+
+    const assertMakeOk = (callId, expectedTitle) => {
+      if (!mockOmlx) return;
+      const entry = mockOmlx.makeResults.get(callId);
+      assert.ok(entry, `missing tool result for ${callId} (saw: ${[...mockOmlx.makeResults.keys()].join(', ')})`);
+      assert.ok(
+        entry.parsed && typeof entry.parsed === 'object' && !entry.parsed.error,
+        `${callId} returned error or invalid JSON: ${entry.raw}`,
+      );
+      const createdId = entry.parsed.explainerId || entry.parsed.id;
+      assert.ok(typeof createdId === 'string' && createdId.length > 0, `${callId} missing explainerId: ${entry.raw}`);
+      if (expectedTitle && entry.parsed.title) {
+        assert.equal(entry.parsed.title, expectedTitle, `${callId} unexpected title: ${entry.raw}`);
+      }
+    };
+
     // Step 5: Advance slide as a learner does, by clicking on the slide (Ruling 31c) -> slide 4/4 (last slide completes step 1).
+    const seqBeforeContinue1 = (await fullClient.callTool('wait', { for: 'idle', timeout_s: 5 })).data?.seq ?? 0;
     const slide3ClickRef =
       findRef(slide3See.text, 'heading', /Destructive Nodes/i, 's') ||
       findRef(slide3See.text, 'text', /destructive node/i, 's');
@@ -772,12 +879,10 @@ async function main() {
       fullClient,
       { of: 'stage', image: false },
       (r) => String(r.data?.state || '').includes('slide 4/4') && new RegExp(POINT_TERM, 'i').test(r.text),
-      5_000,
+      10_000,
       'slide 4/4 after click',
     );
     assert.match(String(slide4See.data?.state || ''), /slide 4\/4/);
-    // Allow kit.ts STEP_SETTLE_MS (500ms) so step_complete(4, 4) records step 1 completion on the arc.
-    await new Promise((r) => setTimeout(r, 650));
     console.log(`[lesson] step 5 ok: learner click advanced to slide 4/4 (${slide4See.data?.state})`);
 
     // Step 6: `show { point }` on a term on the current slide.
@@ -786,62 +891,65 @@ async function main() {
     assert.equal(pointRes.data?.outcome, 'opened', `expected show(point) outcome=opened, got: ${JSON.stringify(pointRes.data)}`);
     console.log(`[lesson] step 6 ok: show(point="${POINT_TERM}")`);
 
-    // Step 7: Turn 2 — mock tutor makes the quiz (and flashcards) after step 1 completes (Ruling 31c).
-    const seqBeforeTurn2 = (await fullClient.callTool('wait', { for: 'idle', timeout_s: 5 })).data?.seq ?? 0;
-    const sent2 = await timedAct(fullClient, {
-      on: chatTarget,
-      do: 'type',
-      text: 'I finished the slides. Quiz me and give me flashcards.',
-      submit: true,
-    });
-    assert.equal(sent2.isError, false, `chat submit turn 2 failed: ${sent2.text}`);
-
+    // Step 7: Wait for automatic [CONTINUE] turn after step 1 completes (no typed chat turn; mock makes quiz only).
     const turn2Wait = await fullClient.callTool(
       'wait',
-      { for: 'turn', since: seqBeforeTurn2, timeout_s: 30 },
+      { for: 'turn', since: seqBeforeContinue1, timeout_s: 30 },
       40_000,
     );
-    assert.equal(turn2Wait.isError, false, `wait(turn 2) failed: ${turn2Wait.text}`);
+    assert.equal(turn2Wait.isError, false, `wait([CONTINUE] #1) failed: ${turn2Wait.text}`);
+    const turn2Events = Array.isArray(turn2Wait.data?.events) ? turn2Wait.data.events : [];
+    assert.ok(
+      turn2Events.some((e) => /turn finished/i.test(e)),
+      `expected automatic [CONTINUE] turn to finish after step 1, got: ${JSON.stringify(turn2Events)}`,
+    );
     if (mockOmlx) {
-      const turn2Prompt = JSON.stringify(mockOmlx.seenRequests[mockOmlx.seenRequests.length - 1] || {});
+      assert.equal(mockOmlx.typedTurns, 1, `expected only 1 typed turn, got ${mockOmlx.typedTurns}`);
       assert.ok(
-        /reached the last slide|Wave Interference Slides/i.test(turn2Prompt),
-        'expected step 1 completion / arc context to reach mock tutor on turn 2',
+        mockOmlx.continuePrompts.length >= 1 && mockOmlx.continuePrompts[0].includes('[CONTINUE]'),
+        `expected [CONTINUE] prompt after step 1, got: ${JSON.stringify(mockOmlx.continuePrompts)}`,
       );
+      assertMakeOk('call_deck_1', DECK_TITLE);
+      assertMakeOk('call_quiz_2', QUIZ_TITLE);
     }
-    console.log('[lesson] step 7 ok: turn 2 created quiz and flashcards after step 1 completed');
+    console.log('[lesson] step 7 ok: automatic [CONTINUE] #1 created quiz after step 1 completed');
 
-    // Step 8: Open the quiz by `act click` on its trail entry.
+    const findTrailButtonRef = (outlineText, titleRe) => {
+      const lines = String(outlineText || '').split(/\r?\n/);
+      let navIndent = null;
+      for (const line of lines) {
+        const mNav = /^(\s*)m\d+\s+navigation\s+"((?:[^"\\]|\\.)*)"/.exec(line);
+        if (mNav) {
+          navIndent = /In this conversation|trail|history|lesson/i.test(mNav[2]) ? mNav[1].length : null;
+          continue;
+        }
+        if (navIndent !== null) {
+          const mIndent = /^(\s*)m\d+\s+/.exec(line);
+          if (!mIndent || mIndent[1].length <= navIndent) {
+            navIndent = null;
+            continue;
+          }
+          const mBtn = /^\s*(m\d+)\s+button\s+"((?:[^"\\]|\\.)*)"/.exec(line);
+          if (mBtn && titleRe.test(mBtn[2].replace(/\\"/g, '"'))) {
+            return mBtn[1];
+          }
+        }
+      }
+      return null;
+    };
+
+    // Step 8: Open the quiz by `act click` on its trail entry (and verify chat has no load failure notice).
     const withTrailSee = await pollSee(
       fullClient,
       { of: 'window', image: false },
-      (r) => Boolean(findRef(r.text, 'button', new RegExp(QUIZ_TITLE, 'i'), 'm')),
+      (r) =>
+        String(r.data?.state || '').includes('· tutor idle ·') &&
+        Boolean(findTrailButtonRef(r.text, new RegExp(QUIZ_TITLE, 'i'))),
       10_000,
       'quiz trail entry visible',
     );
-    // Prefer the button inside the trail bar (`navigation` section) if multiple buttons carry the title.
-    const trailLines = withTrailSee.text.split(/\r?\n/);
-    let quizTrailRef = null;
-    let inTrailNav = false;
-    for (const line of trailLines) {
-      if (/\bnavigation\b/i.test(line) && /trail|history|lesson/i.test(line)) {
-        inTrailNav = true;
-        continue;
-      }
-      if (inTrailNav && /^\s*m\d+\s+(main|region|complementary|banner|form)\b/.test(line)) {
-        inTrailNav = false;
-      }
-      if (inTrailNav) {
-        const m = /^\s*(m\d+)\s+button\s+"((?:[^"\\]|\\.)*)"/.exec(line);
-        if (m && new RegExp(QUIZ_TITLE, 'i').test(m[2])) {
-          quizTrailRef = m[1];
-          break;
-        }
-      }
-    }
-    if (!quizTrailRef) {
-      quizTrailRef = findRef(withTrailSee.text, 'button', new RegExp(QUIZ_TITLE, 'i'), 'm');
-    }
+    assertNoChatLoadFailure(withTrailSee.text, 'after [CONTINUE] #1');
+    const quizTrailRef = findTrailButtonRef(withTrailSee.text, new RegExp(QUIZ_TITLE, 'i'));
     assert.ok(quizTrailRef, `quiz trail button not found in outline:\n${withTrailSee.text}`);
     const openQuizRes = await timedAct(fullClient, { on: quizTrailRef, do: 'click' });
     assert.equal(openQuizRes.isError, false, `clicking quiz trail entry failed: ${openQuizRes.text}`);
@@ -905,7 +1013,30 @@ async function main() {
       learnerEvents.some((line) => typeof line === 'string' && /^answered\b/i.test(line)),
       `expected wait(learner) event starting "answered", got: ${JSON.stringify(learnerEvents)}`,
     );
-    console.log(`[lesson] step 10 ok: quiz answered -> wait(learner) returned ${JSON.stringify(learnerEvents)}`);
+    if (mockOmlx) {
+      // Completing step 2 (quiz) triggers automatic [CONTINUE] #2 to build step 3 (flashcards).
+      const turn3Wait = await fullClient.callTool(
+        'wait',
+        { for: 'turn', since: seqBeforeAnswer, timeout_s: 30 },
+        40_000,
+      );
+      assert.equal(turn3Wait.isError, false, `wait([CONTINUE] #2) failed: ${turn3Wait.text}`);
+      const turn3Events = Array.isArray(turn3Wait.data?.events) ? turn3Wait.data.events : [];
+      assert.ok(
+        turn3Events.some((e) => /turn finished/i.test(e)),
+        `expected automatic [CONTINUE] #2 turn to finish after quiz, got: ${JSON.stringify(turn3Events)}`,
+      );
+      assert.equal(mockOmlx.typedTurns, 1, `expected only 1 typed turn, got ${mockOmlx.typedTurns}`);
+      assert.ok(
+        mockOmlx.continuePrompts.length >= 2 && mockOmlx.continuePrompts[1].includes('[CONTINUE]'),
+        `expected second [CONTINUE] prompt after quiz, got: ${JSON.stringify(mockOmlx.continuePrompts)}`,
+      );
+      assertMakeOk('call_cards_3', CARDS_TITLE);
+      const afterCardsSee = await fullClient.callTool('see', { of: 'window', image: false });
+      assert.equal(afterCardsSee.isError, false, afterCardsSee.text);
+      assertNoChatLoadFailure(afterCardsSee.text, 'after [CONTINUE] #2');
+    }
+    console.log(`[lesson] step 10 ok: quiz answered -> wait(learner) returned ${JSON.stringify(learnerEvents)} and [CONTINUE] #2 created flashcards`);
 
     // Step 10b (mock/dev only): Verify Tauri IPC is unreachable from the sandboxed lesson frame at runtime.
     if (!opts.live && !opts.installed && !opts.socketPath) {

@@ -1119,7 +1119,6 @@ function Studio(props: StudioProps) {
       } else {
         setMode('studio');
         modeRef.current = 'studio';
-        setFilter((prev) => (prev.view === 'due' || prev.view === 'graph' ? { view: 'all' } : prev));
       }
     },
     [startReview],
