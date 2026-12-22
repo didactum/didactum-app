@@ -1136,6 +1136,7 @@ async fn exec_control_act(
                 "click" | "double" | "hover" => {
                     let (cx, cy, _) = resolve_target_point(app, &args.on, &stage, true).await?;
                     check_point_guard(app, cx, cy, &stage).await?;
+                    ctx.state.control.emit_pointer("act", cx, cy, None, None);
                     let kind = match verb.as_str() {
                         "click" => 0,
                         "double" => 1,
@@ -1150,6 +1151,7 @@ async fn exec_control_act(
                         .ok_or_else(|| "act(do='type') requires `text`".to_string())?;
                     let (cx, cy, _) = resolve_target_point(app, &args.on, &stage, true).await?;
                     check_point_guard(app, cx, cy, &stage).await?;
+                    ctx.state.control.emit_pointer("act", cx, cy, None, None);
                     crate::control::native::mouse(app, cx, cy, 0).await?;
                     tokio::time::sleep(Duration::from_millis(25)).await;
                     check_active_element_guard(app).await?;
@@ -1169,6 +1171,7 @@ async fn exec_control_act(
                         let (cx, cy, _) =
                             resolve_target_point(app, &args.on, &stage, true).await?;
                         check_point_guard(app, cx, cy, &stage).await?;
+                        ctx.state.control.emit_pointer("act", cx, cy, None, None);
                         crate::control::native::mouse(app, cx, cy, 0).await?;
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
@@ -1237,10 +1240,12 @@ async fn exec_control_act(
                     check_point_guard(app, sx, sy, &stage).await?;
                     let (tx, ty, _) = resolve_target_point(app, to, &stage, true).await?;
                     check_point_guard(app, tx, ty, &stage).await?;
+                    ctx.state.control.emit_pointer("act", sx, sy, None, None);
                     crate::control::native::mouse(app, sx, sy, 3).await?;
                     tokio::time::sleep(Duration::from_millis(15)).await;
                     crate::control::native::mouse(app, tx, ty, 4).await?;
                     tokio::time::sleep(Duration::from_millis(15)).await;
+                    ctx.state.control.emit_pointer("act", tx, ty, None, None);
                     crate::control::native::mouse(app, tx, ty, 5).await?;
                 }
                 _ => unreachable!(),
@@ -1699,6 +1704,29 @@ async fn dispatch_control_sock_rpc(
                 reach_cap,
             ) {
                 Ok(level) => level,
+                Err(Refusal::NeedsAllow)
+                    if reach_cap != Some(Level::Tutor) && ctx.desktop_handle.is_some() =>
+                {
+                    let label =
+                        crate::control::sanitize_client_label(req.client.as_deref(), peer.pid);
+                    if let Err(refusal) = ctx
+                        .state
+                        .control
+                        .request(peer.audit_token, peer.pid, label, kiosk_active)
+                        .await
+                    {
+                        return refusal_response(refusal);
+                    }
+                    match ctx.state.control.level(
+                        &peer.audit_token,
+                        Verb::Act,
+                        ctx.state.kiosk.is_active(),
+                        reach_cap,
+                    ) {
+                        Ok(level) => level,
+                        Err(refusal) => return refusal_response(refusal),
+                    }
+                }
                 Err(refusal) => return refusal_response(refusal),
             };
             if crate::control::native::real_input_age() < 1.5 {

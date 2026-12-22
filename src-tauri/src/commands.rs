@@ -6341,6 +6341,19 @@ pub async fn didactum_invoke(
     let state = state.wait().await?;
     let args = args.unwrap_or_else(|| json!({}));
     match cmd.as_str() {
+        "control_decide" => {
+            let id = req_str(&args, "id")?;
+            let allow = args
+                .get("allow")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| ApiError::bad_request("missing boolean field 'allow'"))?;
+            let handled = state.control.decide(id, allow, state.kiosk.is_active());
+            Ok(json!({ "ok": handled }))
+        }
+        "control_stop" => {
+            state.control.stop();
+            Ok(json!({ "ok": true }))
+        }
         "app_update_apply" => {
             let result = dispatch_command(&state, "app_update_apply", args).await?;
             if result.get("relaunching").and_then(Value::as_bool) == Some(true) {

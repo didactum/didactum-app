@@ -522,6 +522,12 @@ impl ServerHandler for DidactumMcpServer {
         call: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        if let Some(info) = ctx.peer.peer_info() {
+            let name = info.client_info.name.trim();
+            if !name.is_empty() {
+                self.backend.set_client_name(Some(name.to_string()));
+            }
+        }
         let arguments = call.arguments.map(Value::Object).unwrap_or_default();
         let result = self
             .execute_tool_with_context(&call.name, arguments, Some(&ctx))
