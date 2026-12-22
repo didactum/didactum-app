@@ -2262,18 +2262,28 @@ mod tests {
         assert_eq!(v4.summary.current_version, 4);
         assert_eq!(v4.summary.title, "Renamed Standing Waves");
 
-        // A state without a stored title (pre-upgrade older row) keeps the lesson's current title.
-        let db_path = dir.join("profiles").join("default").join("didactum.db");
-        {
-            let conn = rusqlite::Connection::open(&db_path).expect("raw db");
-            conn.execute(
-                "UPDATE explainer_versions SET title = NULL WHERE explainer_id = ?1 AND version = 1",
-                rusqlite::params![v1.summary.id],
-            )
-            .expect("clear v1 title");
-        }
-        let v5 = state
-            .bring_back_version(&profile.db, &profile.blobs, &v1.summary.id, 1, "back to untitled")
+        // A state without a stored title (pre-upgrade older row, e.g. from an older archive)
+        // keeps the lesson's current title when brought back.
+        let mut arc = profile
+            .db
+            .export_archive("Learner", Some(profile.blobs.root()))
+            .expect("export archive");
+        let v1_row = arc
+            .explainer_versions
+            .iter_mut()
+            .find(|v| v["explainer_id"] == v1.summary.id && v["version"] == 1)
+            .expect("v1 in archive");
+        assert_eq!(v1_row["title"], serde_json::json!("Original Waves Lesson"));
+        v1_row.remove("title");
+
+        let (dir2, state2) = init_trail_test_state("didactum-bring-back-legacy").await;
+        let profile2 = state2.profiles.active();
+        profile2
+            .db
+            .merge_archive(&arc, Some(profile2.blobs.root()), None)
+            .expect("merge archive");
+        let v5 = state2
+            .bring_back_version(&profile2.db, &profile2.blobs, &v1.summary.id, 1, "back to untitled")
             .expect("bring back untitled v1");
         assert_eq!(v5.summary.current_version, 5);
         assert_eq!(
@@ -2281,6 +2291,8 @@ mod tests {
             "bringing back a state with no stored title must keep the lesson's current title"
         );
 
+        state2.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir2);
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1046,16 +1046,19 @@ pub(crate) fn load_explainer_detail(
          WHERE explainer_id = ?1
          ORDER BY version DESC",
     ) {
-        Ok(mut ver_stmt) => ver_stmt
-            .query_map(params![explainer_id], |row| {
-                Ok(ExplainerVersion {
-                    version: row.get(0)?,
-                    note: row.get(1)?,
-                    title: row.get(2)?,
-                    created_at: row.get(3)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?,
+        Ok(mut ver_stmt) => {
+            let rows = ver_stmt
+                .query_map(params![explainer_id], |row| {
+                    Ok(ExplainerVersion {
+                        version: row.get(0)?,
+                        note: row.get(1)?,
+                        title: row.get(2)?,
+                        created_at: row.get(3)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        }
         Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
         | Err(rusqlite::Error::SqlInputError { ref msg, .. })
             if msg.contains("no such column") =>
@@ -1066,7 +1069,7 @@ pub(crate) fn load_explainer_detail(
                  WHERE explainer_id = ?1
                  ORDER BY version DESC",
             )?;
-            ver_stmt
+            let rows = ver_stmt
                 .query_map(params![explainer_id], |row| {
                     Ok(ExplainerVersion {
                         version: row.get(0)?,
@@ -1075,7 +1078,8 @@ pub(crate) fn load_explainer_detail(
                         created_at: row.get(2)?,
                     })
                 })?
-                .collect::<Result<Vec<_>, _>>()?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
         }
         Err(e) => return Err(e.into()),
     };
