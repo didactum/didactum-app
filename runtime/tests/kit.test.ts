@@ -292,7 +292,8 @@ describe('study kit', () => {
     expect(visible()).toBe(0);
   });
 
-  it('offers Ask for a prose selection only, after a pause, and sends the quote with its heading', () => {
+  it('offers Ask for a prose selection only, after a pause, and sends the quote with its heading', async () => {
+    await import('../src/ask.js');
     vi.useFakeTimers();
     const page = mount('<main><h2>Waves</h2><p id="p">A wave carries energy without carrying matter.</p><button id="b">Press this button</button></main>');
     const select = (node: Node) => {

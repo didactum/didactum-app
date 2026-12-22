@@ -23,5 +23,6 @@ assets/manifest.json
 *.swo
 assets/solve.js
 assets/labs.js
+assets/ask.js
 assets/stage.js
 assets/stage.css

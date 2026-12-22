@@ -80,6 +80,7 @@ fn main() {
     // Lazy siblings are optional: a missing one embeds empty and the server answers 404 for it.
     let sibling = |name: &str| fs::read(assets_dir.join(name)).unwrap_or_default();
     let (solve_bytes, labs_bytes) = (sibling("solve.js"), sibling("labs.js"));
+    let ask_bytes = sibling("ask.js");
     let (stage_js_bytes, stage_css_bytes) = (sibling("stage.js"), sibling("stage.css"));
 
     let mut code = String::new();
@@ -110,6 +111,10 @@ fn main() {
     code.push_str(&format!(
         "pub const LABS_JS: &[u8] = &[{}];\n",
         escape_bytes(&labs_bytes)
+    ));
+    code.push_str(&format!(
+        "pub const ASK_JS: &[u8] = &[{}];\n",
+        escape_bytes(&ask_bytes)
     ));
     code.push_str(&format!(
         "pub const STAGE_JS: &[u8] = &[{}];\n",

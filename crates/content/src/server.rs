@@ -23,8 +23,8 @@ use crate::showing::{Showing, ShowingRegistry};
 use crate::store::{BlobStore, StoreSlot, StoredBlob};
 use crate::{
     new_runtime_override_slot, read_runtime_override, write_runtime_override,
-    RuntimeAssetsOverride, RuntimeAssetsSlot, KIT_CSS, KIT_JS, LABS_JS, RUNTIME_JS, RUNTIME_VERSION,
-    SOLVE_JS, STAGE_CSS, STAGE_JS,
+    RuntimeAssetsOverride, RuntimeAssetsSlot, ASK_JS, KIT_CSS, KIT_JS, LABS_JS, RUNTIME_JS,
+    RUNTIME_VERSION, SOLVE_JS, STAGE_CSS, STAGE_JS,
 };
 
 const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -475,12 +475,14 @@ fn percent_decode(segment: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The embedded lazy sibling (`solve`, `labs`, `stage`) that `name` asks for under version `ver`.
+/// The embedded lazy sibling (`solve`, `labs`, `ask`, `stage`) that `name` asks for under version `ver`.
 fn lazy_sibling(name: &str, ver: &str) -> Option<(&'static [u8], &'static str)> {
     if name == format!("solve.{ver}.js") {
         Some((SOLVE_JS, "text/javascript; charset=utf-8"))
     } else if name == format!("labs.{ver}.js") {
         Some((LABS_JS, "text/javascript; charset=utf-8"))
+    } else if name == format!("ask.{ver}.js") {
+        Some((ASK_JS, "text/javascript; charset=utf-8"))
     } else if name == format!("stage.{ver}.js") {
         (!STAGE_JS.is_empty()).then_some((STAGE_JS, "text/javascript; charset=utf-8"))
     } else if name == format!("stage.{ver}.css") {
