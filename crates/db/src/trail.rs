@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use protocol::types::{TrailEntry, TrailOrigin};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, types::ValueRef, Connection, OptionalExtension, Row};
 use serde_json::Value;
 
 use crate::db::{new_id, now_secs, DidactumDb};
@@ -98,30 +98,48 @@ pub(crate) fn open_explainer_kinds(tx: &Connection) -> Result<(), DbError> {
     apply_explainer_schema_edit(tx, &new_sql)
 }
 
+fn ref_text_bytes<'a>(r: &'a Row<'_>, idx: usize) -> Option<&'a [u8]> {
+    match r.get_ref(idx).ok()? {
+        ValueRef::Text(bytes) => Some(bytes),
+        _ => None,
+    }
+}
+
+fn ref_utf8(r: &Row<'_>, idx: usize) -> Option<String> {
+    std::str::from_utf8(ref_text_bytes(r, idx)?)
+        .ok()
+        .map(str::to_string)
+}
+
 /// Relabels legacy boards (`stage`-tagged lessons) and decks (`slideshow`-tagged lessons)
 /// to their real kinds once the CHECK constraint has been removed (RANGE T10).
-/// Rows whose `tags_json` is unreadable or not a JSON array keep their kind.
+/// Rows whose `tags_json` is unreadable, non-UTF-8, or not a JSON array keep their kind.
 pub(crate) fn relabel_legacy_kinds(tx: &Connection) -> Result<(), DbError> {
     let mut updates: Vec<(String, &'static str)> = Vec::new();
     {
         let mut stmt = tx.prepare("SELECT id, tags_json FROM explainers WHERE kind = 'lesson'")?;
         let rows = stmt.query_map([], |r| {
-            let id: String = r.get(0)?;
-            let tags_raw: rusqlite::types::Value = r.get(1)?;
-            Ok((id, tags_raw))
+            let Some(id) = ref_utf8(r, 0) else {
+                return Ok(None);
+            };
+            let Some(raw) = ref_text_bytes(r, 1) else {
+                return Ok(None);
+            };
+            let Ok(Value::Array(tags)) = serde_json::from_slice::<Value>(raw) else {
+                return Ok(None);
+            };
+            let new_kind = if tags.iter().any(|t| t.as_str() == Some("stage")) {
+                Some("board")
+            } else if tags.iter().any(|t| t.as_str() == Some("slideshow")) {
+                Some("slideshow")
+            } else {
+                None
+            };
+            Ok(new_kind.map(|k| (id, k)))
         })?;
         for row in rows {
-            let (id, tags_raw) = row?;
-            let rusqlite::types::Value::Text(raw) = tags_raw else {
-                continue;
-            };
-            let Ok(Value::Array(tags)) = serde_json::from_str::<Value>(&raw) else {
-                continue;
-            };
-            if tags.iter().any(|t| t.as_str() == Some("stage")) {
-                updates.push((id, "board"));
-            } else if tags.iter().any(|t| t.as_str() == Some("slideshow")) {
-                updates.push((id, "slideshow"));
+            if let Some(pair) = row? {
+                updates.push(pair);
             }
         }
     }
@@ -145,14 +163,17 @@ pub(crate) fn backfill(tx: &Connection) -> Result<(), DbError> {
                ON v.explainer_id = e.id AND v.version = e.current_version",
         )?;
         let rows = stmt.query_map([], |r| {
-            let eid: String = r.get(0)?;
-            let vid: Option<String> = r.get(1)?;
-            let vts: Option<i64> = r.get(2)?;
-            Ok((eid, vid.zip(vts)))
+            let Some(eid) = ref_utf8(r, 0) else {
+                return Ok(None);
+            };
+            let vid = ref_utf8(r, 1);
+            let vts: Option<i64> = r.get(2).ok().flatten();
+            Ok(Some((eid, vid.zip(vts))))
         })?;
         for row in rows {
-            let (eid, cur) = row?;
-            explainer_current.insert(eid, cur);
+            if let Some((eid, cur)) = row? {
+                explainer_current.insert(eid, cur);
+            }
         }
     }
 
@@ -164,25 +185,27 @@ pub(crate) fn backfill(tx: &Connection) -> Result<(), DbError> {
              ORDER BY explainer_id, created_at ASC, version ASC",
         )?;
         let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
+            let (Some(vid), Some(eid), Ok(created_at)) =
+                (ref_utf8(r, 0), ref_utf8(r, 1), r.get::<_, i64>(2))
+            else {
+                return Ok(None);
+            };
+            Ok(Some((vid, eid, created_at)))
         })?;
         for row in rows {
-            let (vid, eid, created_at) = row?;
-            versions_by_explainer
-                .entry(eid)
-                .or_default()
-                .push((vid, created_at));
+            if let Some((vid, eid, created_at)) = row? {
+                versions_by_explainer
+                    .entry(eid)
+                    .or_default()
+                    .push((vid, created_at));
+            }
         }
     }
 
     struct MsgRow {
         id: String,
         role: String,
-        tool_calls_json: String,
+        tool_calls_bytes: Vec<u8>,
         created_at: i64,
     }
     let mut msgs_by_conv: HashMap<String, Vec<MsgRow>> = HashMap::new();
@@ -195,19 +218,31 @@ pub(crate) fn backfill(tx: &Connection) -> Result<(), DbError> {
              ORDER BY conversation_id, created_at ASC, rowid ASC",
         )?;
         let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(1)?,
+            let (Some(id), Some(cid), Some(role), Ok(created_at)) = (
+                ref_utf8(r, 0),
+                ref_utf8(r, 1),
+                ref_utf8(r, 2),
+                r.get::<_, i64>(4),
+            ) else {
+                return Ok(None);
+            };
+            let tool_calls_bytes = ref_text_bytes(r, 3)
+                .map(|b| b.to_vec())
+                .unwrap_or_default();
+            Ok(Some((
+                cid,
                 MsgRow {
-                    id: r.get(0)?,
-                    role: r.get(2)?,
-                    tool_calls_json: r.get(3)?,
-                    created_at: r.get(4)?,
+                    id,
+                    role,
+                    tool_calls_bytes,
+                    created_at,
                 },
-            ))
+            )))
         })?;
         for row in rows {
-            let (cid, msg) = row?;
-            msgs_by_conv.entry(cid).or_default().push(msg);
+            if let Some((cid, msg)) = row? {
+                msgs_by_conv.entry(cid).or_default().push(msg);
+            }
         }
     }
 
@@ -217,8 +252,20 @@ pub(crate) fn backfill(tx: &Connection) -> Result<(), DbError> {
              FROM conversations
              ORDER BY created_at ASC, rowid ASC",
         )?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        rows.collect::<Result<Vec<_>, _>>()?
+        let rows = stmt.query_map([], |r| {
+            let (Some(id), Ok(created_at)) = (ref_utf8(r, 0), r.get::<_, i64>(2)) else {
+                return Ok(None);
+            };
+            let active_explainer_id = ref_utf8(r, 1);
+            Ok(Some((id, active_explainer_id, created_at)))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(conv) = row? {
+                out.push(conv);
+            }
+        }
+        out
     };
 
     let mut insert_stmt = tx.prepare(
@@ -235,9 +282,9 @@ pub(crate) fn backfill(tx: &Connection) -> Result<(), DbError> {
 
         if let Some(msgs) = msgs_by_conv.remove(&conv_id) {
             for msg in msgs {
-                if msg.role == "assistant" && !msg.tool_calls_json.is_empty() {
+                if msg.role == "assistant" && !msg.tool_calls_bytes.is_empty() {
                     if let Ok(Value::Array(calls)) =
-                        serde_json::from_str::<Value>(&msg.tool_calls_json)
+                        serde_json::from_slice::<Value>(&msg.tool_calls_bytes)
                     {
                         for call in calls {
                             if call.get("ok").and_then(Value::as_bool) != Some(true) {
