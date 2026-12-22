@@ -13,7 +13,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
 use crate::commands;
-use crate::mcp_control::{ControlMode, McpControlConfig, McpControlServer};
+use crate::mcp_control::{ControlSockConfig, ControlSockServer};
 use crate::state::{AppEvent, AppState, AppStateConfig};
 
 /// Maximum HTTP request header size (32 KiB).
@@ -36,7 +36,7 @@ pub struct HeadlessServer {
     addr: SocketAddr,
     url: String,
     state: Arc<AppState>,
-    mcp_control: Option<McpControlServer>,
+    control_sock: Option<ControlSockServer>,
     stop_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
 }
@@ -70,10 +70,16 @@ impl HeadlessServer {
         if let Some(airdrop) = crate::airdrop::AirDropConfig::from_env_override() {
             state.start_airdrop_watcher(airdrop);
         }
-        let mcp_control = match McpControlConfig::from_env(ControlMode::Headless) {
-            Some(mcp_cfg) => Some(McpControlServer::spawn(Arc::clone(&state), mcp_cfg, None).await?),
-            None => None,
+        let sock_cfg = ControlSockConfig::default_tutor_live(&state.data_dir);
+        let control_sock = match ControlSockServer::spawn(Arc::clone(&state), sock_cfg, None).await
+        {
+            Ok(sock_server) => Some(sock_server),
+            Err(error) => {
+                tracing::warn!(%error, "could not start headless control.sock listener");
+                None
+            }
         };
+        let _ = std::fs::remove_file(state.data_dir.join("mcp-control.json"));
         let (stop_tx, stop_rx) = watch::channel(false);
 
         let ctx = Arc::new(ServerContext {
@@ -87,7 +93,7 @@ impl HeadlessServer {
             addr,
             url,
             state,
-            mcp_control,
+            control_sock,
             stop_tx,
             task: Some(task),
         })
@@ -109,19 +115,19 @@ impl HeadlessServer {
         &self.state
     }
 
-    pub fn mcp_control(&self) -> Option<&McpControlServer> {
-        self.mcp_control.as_ref()
+    pub fn control_sock(&self) -> Option<&ControlSockServer> {
+        self.control_sock.as_ref()
     }
 
-    /// Gracefully stops accepting requests, closes SSE streams, removes the MCP control
-    /// file (if enabled), and shuts down `AppState`.
+    /// Gracefully stops accepting requests, closes SSE streams, stops control.sock,
+    /// and shuts down `AppState`.
     pub async fn shutdown(mut self) {
         let _ = self.stop_tx.send(true);
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
-        if let Some(mcp) = self.mcp_control.take() {
-            mcp.shutdown().await;
+        if let Some(sock) = self.control_sock.take() {
+            sock.shutdown().await;
         }
         self.state.shutdown().await;
     }
