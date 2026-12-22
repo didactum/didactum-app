@@ -9,37 +9,12 @@
   :root { color-scheme: dark light; }
   .dk-page { max-width: 46rem; margin: 0 auto; }
   .dk-hero {
-    position: relative;
-    overflow: hidden;
     margin-bottom: 1.4rem;
     padding: 1.5rem 1.6rem;
     border: 1px solid var(--dk-line, #3a4f46);
     border-radius: 18px;
     background: linear-gradient(135deg, var(--dk-surface, #1d312a), var(--dk-bg, #15251f));
     color: var(--dk-fg, #f5f1e8);
-  }
-  .dk-hero::after {
-    content: '';
-    position: absolute;
-    right: -12%;
-    bottom: -70%;
-    width: 55%;
-    aspect-ratio: 1;
-    border-radius: 50%;
-    background: radial-gradient(closest-side, var(--dk-accent, #f7d16c), transparent);
-    opacity: 0.16;
-    pointer-events: none;
-  }
-  .dk-badge {
-    display: inline-block;
-    margin-bottom: 0.6rem;
-    padding: 0.15rem 0.7rem;
-    border: 1px solid var(--dk-accent, #f7d16c);
-    border-radius: 99px;
-    color: var(--dk-accent, #f7d16c);
-    font-size: 0.75rem;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
   }
   .dk-hero h1 { margin: 0 0 0.3rem; font-size: 1.7rem; color: var(--dk-fg, #f5f1e8); }
   .dk-hero p { margin: 0; color: var(--dk-muted, #bcc7bd); }
@@ -56,7 +31,6 @@
   .dk-code-notes li { margin-block: 0.25rem; }
 </style>
 <header class="dk-hero">
-<span class="dk-badge">دفتر ملاحظات</span>
 <h1>إكمال المربع</h1>
 <p>مثال محلول وتمرين متدرّج ورسم تفاعلي للقطع المكافئ.</p>
 </header>
@@ -67,8 +41,8 @@
 <p class="dk-cell-label">مثال محلول</p>
 <h2>حل المعادلة x² + 6x + 5 = 0</h2>
 <didactum-stepper>
-<section data-title="مثال محلول 1"><p>انقل الحد الثابت إلى الطرف الآخر.</p></section>
-<section data-title="مثال محلول 2"><p>أضف مربع نصف معامل x إلى الطرفين.</p></section>
+<section data-title="الخطوة 1"><p>انقل الحد الثابت إلى الطرف الآخر.</p></section>
+<section data-title="الخطوة 2"><p>أضف مربع نصف معامل x إلى الطرفين.</p></section>
 </didactum-stepper>
 </section>
 <section class="dk-cell" id="try-1">
