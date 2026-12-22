@@ -1825,6 +1825,44 @@ impl TutorHost for AppTutorHost {
             }
         })
     }
+
+    fn judge_write(
+        &self,
+        update_target: Option<&str>,
+        kind: ExplainerKind,
+        title: Option<&str>,
+        html: &str,
+    ) -> BoxFuture<'_, tutor::WriteCheckVerdict> {
+        let target_owned = update_target.map(str::to_string);
+        let title_owned = title.map(str::to_string);
+        let html_owned = html.to_string();
+        let db = self.profile.db.clone();
+        let conv_id = self.conversation_id.clone();
+        Box::pin(async move {
+            let intent = match target_owned.as_deref() {
+                Some(explainer_id) => db::WriteIntent::Update { explainer_id },
+                None => db::WriteIntent::New,
+            };
+            let draft = db::Draft {
+                kind,
+                title: title_owned.as_deref(),
+                html: &html_owned,
+            };
+            match db.judge_write(conv_id.as_deref(), intent, &draft) {
+                Ok(db::WriteVerdict::AsAsked) => tutor::WriteCheckVerdict::AsAsked,
+                Ok(db::WriteVerdict::SaveAsNew { instead_of_title }) => {
+                    tutor::WriteCheckVerdict::SaveAsNew { instead_of_title }
+                }
+                Ok(db::WriteVerdict::SaveAsUpdate { explainer_id, title }) => {
+                    tutor::WriteCheckVerdict::SaveAsUpdate { explainer_id, title }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "judge_write failed; proceeding as asked");
+                    tutor::WriteCheckVerdict::AsAsked
+                }
+            }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -2363,6 +2401,117 @@ mod tests {
         assert_eq!(profile.db.get_conversation(&conv.id).expect("conv").active_explainer_id.as_deref(), Some(lesson.summary.id.as_str()));
         let miss = crate::commands::dispatch_command(&state, "trail_visit", json!({ "conversationId": conv.id, "explainerId": "not-on-trail" })).await.expect("miss");
         assert_eq!(miss["ok"], json!(false));
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_patch_about_something_else_leaves_the_lesson_alone() {
+        use protocol::locale::DEFAULT_LOCALE;
+        use serde_json::json;
+
+        let (dir, state) = init_trail_test_state("didactum-judge-write-host").await;
+        let profile = state.profiles.active();
+        let conv = profile.db.create_conversation("Science", None, None).expect("conv");
+        let photo_html = "<!doctype html><html><head><title>Photosynthesis in Plants</title></head><body><article><h1>Photosynthesis in Plants</h1><p>Green plants absorb sunlight using chlorophyll molecules inside chloroplasts, converting carbon dioxide and water into glucose sugar and releasing oxygen gas into Earth's atmosphere during every bright daytime growth cycle.</p></article></body></html>";
+        let lesson = state
+            .persist_new_lesson(
+                &profile.db,
+                &profile.blobs,
+                CreateExplainerInput {
+                    title: "Photosynthesis in Plants".into(),
+                    slug: Some("photosynthesis-in-plants".into()),
+                    kind: ExplainerKind::Lesson,
+                    html_body: photo_html.into(),
+                    version_note: Some("v1".into()),
+                    ..Default::default()
+                },
+                "photo HTML",
+            )
+            .expect("create photo lesson");
+        let orig_bytes = profile
+            .blobs
+            .read_explainer_file(&lesson.summary.id, 1, "index.html")
+            .expect("photo v1 bytes")
+            .bytes;
+        profile
+            .db
+            .record_trail(&conv.id, &lesson.summary.id, Some(1), protocol::TrailOrigin::Made)
+            .expect("trail");
+
+        let host = AppTutorHost::for_profile(Arc::clone(&state), profile.clone())
+            .for_conversation(conv.id.clone());
+
+        // 1. Updating the photosynthesis lesson with an unrelated 30-word Roman aqueducts page
+        //    leaves the photosynthesis lesson untouched at v1 and creates a second artifact.
+        let rome_html = "<!doctype html><html><head><title>Roman Aqueduct Engineering</title></head><body><article><h1>Roman Aqueduct Engineering</h1><p>Ancient Roman engineers built arched masonry bridges and gentle gravity channels across deep mountain valleys to deliver clean spring water into bustling urban bathhouses, fountains, and public cisterns across imperial provinces.</p></article></body></html>";
+        let mut turn = tutor::TurnMade::new();
+        let rerouted_new = tutor::execute_make(
+            &host,
+            &json!({
+                "kind": "lesson",
+                "update": lesson.summary.id,
+                "title": "Roman Aqueduct Engineering",
+                "html": rome_html,
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn,
+        )
+        .await;
+        assert!(rerouted_new.record.ok, "{}", rerouted_new.compact_json);
+        let new_id = rerouted_new.record.explainer_id.clone().expect("new id");
+        assert_ne!(new_id, lesson.summary.id, "must save as a separate artifact");
+        let new_json: serde_json::Value = serde_json::from_str(&rerouted_new.compact_json).unwrap();
+        assert!(
+            new_json["rerouted"]
+                .as_str()
+                .is_some_and(|s| s.contains("Photosynthesis in Plants")),
+            "expected rerouted note, got: {new_json}"
+        );
+        assert!(rerouted_new.record.summary.starts_with("Created"));
+
+        let photo_after = profile.db.get_explainer(&lesson.summary.id).expect("photo still exists");
+        assert_eq!(photo_after.summary.current_version, 1);
+        assert_eq!(photo_after.summary.title, "Photosynthesis in Plants");
+        let photo_bytes_after = profile
+            .blobs
+            .read_explainer_file(&lesson.summary.id, 1, "index.html")
+            .expect("photo v1 bytes after")
+            .bytes;
+        assert_eq!(photo_bytes_after, orig_bytes, "original lesson bytes must stay intact");
+
+        let rome_saved = profile.db.get_explainer(&new_id).expect("new rome lesson");
+        assert_eq!(rome_saved.summary.title, "Roman Aqueduct Engineering");
+        assert_eq!(rome_saved.summary.current_version, 1);
+
+        // 2. Creating a twin of the photosynthesis lesson in the same conversation (without `update`)
+        //    reroutes to updating the existing lesson to version 2.
+        let mut turn2 = tutor::TurnMade::new();
+        let rerouted_upd = tutor::execute_make(
+            &host,
+            &json!({
+                "kind": "lesson",
+                "title": "How Plants Make Glucose",
+                "html": photo_html,
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn2,
+        )
+        .await;
+        assert!(rerouted_upd.record.ok, "{}", rerouted_upd.compact_json);
+        assert_eq!(rerouted_upd.record.explainer_id.as_deref(), Some(lesson.summary.id.as_str()));
+        let upd_json: serde_json::Value = serde_json::from_str(&rerouted_upd.compact_json).unwrap();
+        assert!(
+            upd_json["rerouted"]
+                .as_str()
+                .is_some_and(|s| s.contains("Photosynthesis in Plants")),
+            "expected rerouted note on twin update, got: {upd_json}"
+        );
+        assert_eq!(upd_json["version"], json!(2));
+        assert!(rerouted_upd.record.summary.starts_with("Updated"));
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
