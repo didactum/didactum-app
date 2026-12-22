@@ -112,7 +112,10 @@ publish() {
     writeFileSync(FILE, body);
     writeFileSync(`${DIST}/latest.json`, body);'
   version="$(node -p "JSON.parse(require('fs').readFileSync('$file','utf8')).version")"
-  if [[ "$channel" == stable ]]; then stable_gate "$tag"; fi
+  if [[ "$channel" == stable ]]; then
+    # OWNER_SHIPS_NOW=<version>: the owner's word for this one version, instead of the 24 h in Beta.
+    if [[ "${OWNER_SHIPS_NOW:-}" == "$version" ]]; then echo "Promotion gate: skipped for $version on the owner's word"; else stable_gate "$tag"; fi
+  fi
   assets=("$dist"/hot-bundle.tar.gz "$dist"/Didactum.app.tar.gz "$dist"/Didactum-Installer.dmg "$dist"/install.sh)
   if [[ -n "${DRY_RUN:-}" ]]; then echo "WOULD PUBLISH $channel $version $sha"; return; fi
   rolling="channel-$channel"
