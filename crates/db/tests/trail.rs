@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use db::{CreateExplainerInput, DidactumDb};
+use db::{CreateExplainerInput, DidactumDb, Draft, WriteIntent, WriteVerdict};
 use protocol::types::{ExplainerKind, SearchQuery, TrailOrigin};
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
@@ -497,4 +497,109 @@ fn a_copy_of_a_real_library_migrates_with_every_row_kept() {
     assert_eq!(before_counts, after_counts, "row counts must be unchanged");
     let ic: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
     assert_eq!(ic, "ok");
+}
+
+#[test]
+fn a_new_topic_written_over_an_old_lesson_is_saved_beside_it_and_a_twin_becomes_its_next_state() {
+    let db = DidactumDb::open_in_memory().expect("mem");
+    let conv = db.create_conversation("Science", None, None).expect("conv");
+    let photo_html = "<article><h1>Photosynthesis in Plants</h1><p>Green plants absorb sunlight using chlorophyll molecules inside chloroplasts, converting carbon dioxide and water into glucose sugar and releasing oxygen gas into Earth's atmosphere every daytime cycle.</p></article>";
+    let lesson = db
+        .create_explainer(CreateExplainerInput {
+            title: "Photosynthesis in Plants".into(),
+            kind: ExplainerKind::Lesson,
+            html_body: photo_html.into(),
+            ..Default::default()
+        })
+        .expect("lesson");
+    let lid = lesson.summary.id;
+    db.record_trail(&conv.id, &lid, Some(1), TrailOrigin::Made)
+        .expect("trail");
+
+    // 1. Unrelated text and title as Update (same kind family) -> SaveAsNew.
+    let rome_html = "<article><h1>Roman Aqueduct Engineering</h1><p>Ancient Roman engineers designed arched stone bridges and gentle gravity gradients across rugged valleys to carry clean mountain spring water into bustling urban bathhouses and fountains.</p></article>";
+    let unrelated = db
+        .judge_write(
+            Some(&conv.id),
+            WriteIntent::Update { explainer_id: &lid },
+            &Draft {
+                kind: ExplainerKind::Lesson,
+                title: Some("Roman Aqueduct Engineering"),
+                html: rome_html,
+            },
+        )
+        .expect("judge unrelated");
+    assert_eq!(
+        unrelated,
+        WriteVerdict::SaveAsNew {
+            instead_of_title: "Photosynthesis in Plants".into()
+        }
+    );
+
+    // Other kind family as Update -> SaveAsNew.
+    let other_kind = db
+        .judge_write(
+            Some(&conv.id),
+            WriteIntent::Update { explainer_id: &lid },
+            &Draft {
+                kind: ExplainerKind::Quiz,
+                title: Some("Photosynthesis Quiz"),
+                html: photo_html,
+            },
+        )
+        .expect("judge other kind");
+    assert_eq!(
+        other_kind,
+        WriteVerdict::SaveAsNew {
+            instead_of_title: "Photosynthesis in Plants".into()
+        }
+    );
+
+    // 2. A reworded take on the same topic as Update (Lesson/Explainer share a family) -> AsAsked.
+    let reworded_html = "<article><h1>Photosynthesis Basics</h1><p>Chloroplasts in green plants capture sunlight with chlorophyll, turning water and carbon dioxide into glucose sugar while releasing oxygen gas during daylight hours.</p></article>";
+    let reworded = db
+        .judge_write(
+            Some(&conv.id),
+            WriteIntent::Update { explainer_id: &lid },
+            &Draft {
+                kind: ExplainerKind::Explainer,
+                title: Some("Photosynthesis Basics"),
+                html: reworded_html,
+            },
+        )
+        .expect("judge reworded");
+    assert_eq!(reworded, WriteVerdict::AsAsked);
+
+    // 3. The same text as New in the same conversation -> SaveAsUpdate; with no conversation -> AsAsked.
+    let twin_in_conv = db
+        .judge_write(
+            Some(&conv.id),
+            WriteIntent::New,
+            &Draft {
+                kind: ExplainerKind::Lesson,
+                title: Some("How Plants Make Glucose"),
+                html: photo_html,
+            },
+        )
+        .expect("judge twin");
+    assert_eq!(
+        twin_in_conv,
+        WriteVerdict::SaveAsUpdate {
+            explainer_id: lid.clone(),
+            title: "Photosynthesis in Plants".into()
+        }
+    );
+
+    let twin_no_conv = db
+        .judge_write(
+            None,
+            WriteIntent::New,
+            &Draft {
+                kind: ExplainerKind::Lesson,
+                title: Some("How Plants Make Glucose"),
+                html: photo_html,
+            },
+        )
+        .expect("judge twin without conv");
+    assert_eq!(twin_no_conv, WriteVerdict::AsAsked);
 }
