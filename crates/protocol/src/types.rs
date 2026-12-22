@@ -133,6 +133,47 @@ pub struct ExplainerVersion {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum TrailOrigin {
+    Made,
+    Opened,
+}
+
+impl TrailOrigin {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Made => "made",
+            Self::Opened => "opened",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "opened" => Self::Opened,
+            _ => Self::Made,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrailEntry {
+    pub id: String,
+    pub conversation_id: String,
+    pub seq: i64,
+    pub explainer_id: String,
+    pub slug: String,
+    pub title: String,
+    pub kind: ExplainerKind,
+    pub version: i64,
+    pub current_version: i64,
+    pub origin: TrailOrigin,
+    pub message_id: Option<String>,
+    pub deleted: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LinkRelation {
     Prerequisite,
     Related,

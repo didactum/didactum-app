@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use protocol::types::{
-    AttachmentRecord, ChatMessage, Conversation, ExplainerKind, ExplainerSourceLink,
+    AttachmentRecord, ChatMessage, Conversation, ExplainerSourceLink,
     SourceLessonLink, SourcePageWork, SourceWorkState, ToolCallRecord,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -895,7 +895,7 @@ fn row_to_source_lesson_link(row: &rusqlite::Row<'_>) -> rusqlite::Result<Source
         explainer_id: row.get(2)?,
         explainer_slug: row.get(3)?,
         explainer_title: row.get(4)?,
-        explainer_kind: ExplainerKind::parse(&kind_str).unwrap_or(ExplainerKind::Explainer),
+        explainer_kind: crate::explainers::decode_explainer_kind(&kind_str),
         explainer_mastery: row.get(6)?,
         created_at: row.get(7)?,
     })

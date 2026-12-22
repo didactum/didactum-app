@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::db::{
-    new_id, now_secs, resolve_explainer_id, stamp_explainer, resolve_or_create_subject, resolve_or_create_topic,
+    explainer_floor, new_id, now_secs, resolve_explainer_id, stamp_explainer, resolve_or_create_subject, resolve_or_create_topic,
     sync_explainer_fts, DidactumDb,
 };
 use crate::error::DbError;
@@ -469,7 +469,8 @@ impl DidactumDb {
                 .optional()?
                 .ok_or_else(|| DbError::NotFound(format!("deleted explainer '{id_or_slug}' not found")))?;
 
-            let stamp = stamp_explainer(tx, &id)?;
+            // Past the delete's own stamp: on a tie a merge keeps the delete.
+            let stamp = stamp_explainer(tx, &id)?.max(explainer_floor(tx, &id)? + 1);
             tx.execute(
                 "UPDATE explainers SET deleted_at = NULL, updated_at = ?2 WHERE id = ?1",
                 params![id, stamp],
@@ -539,7 +540,7 @@ impl DidactumDb {
                     item_type: DeletedItemKind::Explainer,
                     id: row.get(0)?,
                     title: row.get(1)?,
-                    kind: ExplainerKind::parse(&kind_str),
+                    kind: parse_stored_explainer_kind(&kind_str),
                     summary: row.get(3)?,
                     subject_name: row.get(4)?,
                     subject_color: row.get(5)?,
@@ -949,6 +950,20 @@ fn validate_state_value(val: &Value) -> Result<(), DbError> {
     Ok(())
 }
 
+/// Parses a stored `explainers.kind` column value into `ExplainerKind`.
+/// Interim bridge: maps relabelled `'board'` and `'slideshow'` rows to `Lesson`
+/// until RANGE R1 adds dedicated `ExplainerKind` variants.
+pub(crate) fn parse_stored_explainer_kind(raw: &str) -> Option<ExplainerKind> {
+    match raw {
+        "board" | "slideshow" => Some(ExplainerKind::Lesson),
+        _ => ExplainerKind::parse(raw),
+    }
+}
+
+pub(crate) fn decode_explainer_kind(raw: &str) -> ExplainerKind {
+    parse_stored_explainer_kind(raw).unwrap_or(ExplainerKind::Explainer)
+}
+
 pub(crate) fn row_to_explainer_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExplainerSummary> {
     let kind_str: String = row.get(3)?;
     let diff_str: String = row.get(4)?;
@@ -959,7 +974,7 @@ pub(crate) fn row_to_explainer_summary(row: &rusqlite::Row<'_>) -> rusqlite::Res
         id: row.get(0)?,
         slug: row.get(1)?,
         title: row.get(2)?,
-        kind: ExplainerKind::parse(&kind_str).unwrap_or(ExplainerKind::Explainer),
+        kind: decode_explainer_kind(&kind_str),
         difficulty: Difficulty::parse(&diff_str),
         summary: row.get(5)?,
         subject_id: row.get(6)?,
@@ -986,7 +1001,7 @@ fn row_to_explainer_link(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExplainerL
         target_id: row.get(1)?,
         target_slug: row.get(2)?,
         target_title: row.get(3)?,
-        target_kind: ExplainerKind::parse(&kind_str).unwrap_or(ExplainerKind::Explainer),
+        target_kind: decode_explainer_kind(&kind_str),
         target_mastery: row.get(5)?,
         relation: LinkRelation::parse(&rel_str),
     })

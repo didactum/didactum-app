@@ -280,12 +280,12 @@ describe('SensoryPresence UI', () => {
     // Open an explainer on stage first.
     await act(async () => {
       for (const sub of [...subscribers]) {
-        sub.tutorEvent?.({
-          type: 'explainer_updated',
-          conversation_id: 'conv-1',
-          explainer_id: 'exp-1',
+        sub.libraryChanged?.({
+          explainerId: 'exp-1',
           slug: 'calculus',
           version: 1,
+          fresh: true,
+          title: 'Calculus',
         });
       }
     });

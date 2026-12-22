@@ -17,6 +17,7 @@ pub mod starters;
 pub mod syllabus;
 pub mod taxonomy;
 pub mod telemetry;
+pub mod trail;
 
 pub use archive::{Archive, ArchiveBlob, MergeReport, ARCHIVE_EXTENSION, ARCHIVE_FORMAT};
 pub use chat::{AppendMessageInput, SaveAttachmentInput, SaveSourceWorkInput};

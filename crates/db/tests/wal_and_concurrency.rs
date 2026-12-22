@@ -97,7 +97,10 @@ fn migration_013_preserves_existing_cards_and_indexes_due_counts() {
     let user_version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("user_version");
-    assert_eq!(user_version, 13);
+    assert!(
+        user_version >= 13,
+        "expected user_version >= 13 after migration 013, got {user_version}"
+    );
 
     // Verify EXPLAIN QUERY PLAN uses idx_flashcards_explainer_due for both list_explainers and get_explainer due subqueries.
     for query in [

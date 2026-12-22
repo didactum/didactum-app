@@ -1,0 +1,1 @@
+-- explainers.kind is validated by protocol::ExplainerKind; the CHECK is removed by trail::open_explainer_kinds (SQLite cannot alter a CHECK).

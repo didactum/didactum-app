@@ -1,0 +1,602 @@
+use std::collections::{HashMap, HashSet};
+
+use protocol::types::{TrailEntry, TrailOrigin};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
+
+use crate::db::{new_id, now_secs, DidactumDb};
+use crate::error::DbError;
+
+const KIND_CHECK: &str =
+    " CHECK (kind IN ('lesson', 'quiz', 'flashcards', 'explainer', 'cheatsheet'))";
+
+const BACKFILL_WRITE_TOOLS: &[&str] = &[
+    "create_explainer",
+    "patch_explainer",
+    "update_explainer",
+    "create_quiz",
+    "create_slideshow",
+    "create_flashcards",
+];
+
+type TableColumn = (i64, String, String, i64, Option<String>, i64);
+
+fn explainers_table_info(tx: &Connection) -> Result<Vec<TableColumn>, DbError> {
+    let mut stmt = tx.prepare("PRAGMA table_info(explainers)")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+        ))
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Applies a schema edit to `explainers` inside the caller's migration transaction,
+/// re-parses via `PRAGMA writable_schema = RESET`, verifies `table_info(explainers)` is
+/// unchanged, and probes a non-legacy kind insert inside a rolled-back savepoint.
+/// Any error leaves the caller to roll back the migration transaction with every row intact.
+pub fn apply_explainer_schema_edit(tx: &Connection, new_sql: &str) -> Result<(), DbError> {
+    let before_info = explainers_table_info(tx)?;
+    let cookie: i64 = tx.query_row("PRAGMA schema_version", [], |r| r.get(0))?;
+
+    tx.execute_batch("PRAGMA writable_schema = ON;")?;
+    let edit_res = (|| -> Result<(), DbError> {
+        tx.execute(
+            "UPDATE sqlite_schema SET sql = ?1 WHERE type = 'table' AND name = 'explainers'",
+            params![new_sql],
+        )?;
+        tx.execute_batch(&format!("PRAGMA schema_version = {};", cookie + 1))?;
+        Ok(())
+    })();
+    let reset_res = tx.execute_batch("PRAGMA writable_schema = RESET;");
+    edit_res?;
+    reset_res?;
+
+    let after_info = explainers_table_info(tx)?;
+    if after_info != before_info {
+        return Err(DbError::Conflict(
+            "explainers schema columns changed after edit".to_string(),
+        ));
+    }
+
+    let probe_id = new_id();
+    tx.execute_batch("SAVEPOINT open_kinds_probe;")?;
+    let probe_res = tx.execute(
+        "INSERT INTO explainers (id, slug, title, kind, created_at, updated_at)
+         VALUES (?1, ?1, '', 'board', 0, 0)",
+        params![probe_id],
+    );
+    let rollback_res = tx.execute_batch(
+        "ROLLBACK TO SAVEPOINT open_kinds_probe; RELEASE SAVEPOINT open_kinds_probe;",
+    );
+    probe_res?;
+    rollback_res?;
+
+    Ok(())
+}
+
+pub(crate) fn open_explainer_kinds(tx: &Connection) -> Result<(), DbError> {
+    let sql: String = tx.query_row(
+        "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'explainers'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !sql.contains(KIND_CHECK) {
+        if sql.contains("CHECK (kind") {
+            return Err(DbError::Conflict(
+                "explainers.kind has an unexpected CHECK".to_string(),
+            ));
+        }
+        return Ok(());
+    }
+    let new_sql = sql.replace(KIND_CHECK, "");
+    apply_explainer_schema_edit(tx, &new_sql)
+}
+
+/// Relabels legacy boards (`stage`-tagged lessons) and decks (`slideshow`-tagged lessons)
+/// to their real kinds once the CHECK constraint has been removed (RANGE T10).
+pub(crate) fn relabel_legacy_kinds(tx: &Connection) -> Result<(), DbError> {
+    tx.execute_batch(
+        "UPDATE explainers SET kind = 'board'
+          WHERE kind = 'lesson' AND EXISTS (SELECT 1 FROM json_each(explainers.tags_json) WHERE value = 'stage');
+         UPDATE explainers SET kind = 'slideshow'
+          WHERE kind = 'lesson' AND EXISTS (SELECT 1 FROM json_each(explainers.tags_json) WHERE value = 'slideshow');",
+    )?;
+    Ok(())
+}
+
+/// Populates `conversation_trail` from existing conversations and message tool calls.
+pub(crate) fn backfill(tx: &Connection) -> Result<(), DbError> {
+    let mut explainer_current: HashMap<String, Option<(String, i64)>> = HashMap::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT e.id, v.id, v.created_at
+             FROM explainers e
+             LEFT JOIN explainer_versions v
+               ON v.explainer_id = e.id AND v.version = e.current_version",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let eid: String = r.get(0)?;
+            let vid: Option<String> = r.get(1)?;
+            let vts: Option<i64> = r.get(2)?;
+            Ok((eid, vid.zip(vts)))
+        })?;
+        for row in rows {
+            let (eid, cur) = row?;
+            explainer_current.insert(eid, cur);
+        }
+    }
+
+    let mut versions_by_explainer: HashMap<String, Vec<(String, i64)>> = HashMap::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, explainer_id, created_at
+             FROM explainer_versions
+             ORDER BY explainer_id, created_at ASC, version ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (vid, eid, created_at) = row?;
+            versions_by_explainer
+                .entry(eid)
+                .or_default()
+                .push((vid, created_at));
+        }
+    }
+
+    struct MsgRow {
+        id: String,
+        role: String,
+        tool_calls_json: String,
+        created_at: i64,
+    }
+    let mut msgs_by_conv: HashMap<String, Vec<MsgRow>> = HashMap::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, conversation_id, role,
+                    CASE WHEN role = 'assistant' AND tool_calls_json != '[]' THEN tool_calls_json ELSE '' END,
+                    created_at
+             FROM messages
+             ORDER BY conversation_id, created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(1)?,
+                MsgRow {
+                    id: r.get(0)?,
+                    role: r.get(2)?,
+                    tool_calls_json: r.get(3)?,
+                    created_at: r.get(4)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (cid, msg) = row?;
+            msgs_by_conv.entry(cid).or_default().push(msg);
+        }
+    }
+
+    let conversations: Vec<(String, Option<String>, i64)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, active_explainer_id, created_at
+             FROM conversations
+             ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let mut insert_stmt = tx.prepare(
+        "INSERT OR IGNORE INTO conversation_trail
+            (id, conversation_id, seq, explainer_id, version_id, origin, message_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?;
+
+    for (conv_id, active_explainer_id, conv_created_at) in conversations {
+        let mut prev = conv_created_at;
+        let mut seq: i64 = 0;
+        let mut used_versions: HashSet<String> = HashSet::new();
+        let mut used_explainers: HashSet<String> = HashSet::new();
+
+        if let Some(msgs) = msgs_by_conv.remove(&conv_id) {
+            for msg in msgs {
+                if msg.role == "assistant" && !msg.tool_calls_json.is_empty() {
+                    if let Ok(Value::Array(calls)) =
+                        serde_json::from_str::<Value>(&msg.tool_calls_json)
+                    {
+                        for call in calls {
+                            if call.get("ok").and_then(Value::as_bool) != Some(true) {
+                                continue;
+                            }
+                            let Some(name) = call.get("name").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            if !BACKFILL_WRITE_TOOLS.contains(&name) {
+                                continue;
+                            }
+                            let Some(eid) = call
+                                .get("explainerId")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                continue;
+                            };
+                            if !explainer_current.contains_key(eid) {
+                                continue;
+                            }
+                            let Some(versions) = versions_by_explainer.get(eid) else {
+                                continue;
+                            };
+                            let upper = msg.created_at.saturating_add(2);
+                            let picked = versions
+                                .iter()
+                                .find(|(vid, vts)| {
+                                    !used_versions.contains(vid) && *vts > prev && *vts <= upper
+                                })
+                                .or_else(|| {
+                                    versions.iter().rev().find(|(vid, vts)| {
+                                        !used_versions.contains(vid) && *vts <= upper
+                                    })
+                                });
+                            let Some((vid, vts)) = picked else {
+                                continue;
+                            };
+                            seq += 1;
+                            let id = new_id();
+                            insert_stmt.execute(params![
+                                id,
+                                conv_id,
+                                seq,
+                                eid,
+                                vid,
+                                "made",
+                                msg.id,
+                                vts,
+                            ])?;
+                            used_versions.insert(vid.clone());
+                            used_explainers.insert(eid.to_string());
+                        }
+                    }
+                }
+                prev = msg.created_at;
+            }
+        }
+
+        if let Some(active_eid) = active_explainer_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !used_explainers.contains(active_eid) && explainer_current.contains_key(active_eid) {
+                let current_ver = explainer_current
+                    .get(active_eid)
+                    .and_then(|c| c.as_ref())
+                    .or_else(|| versions_by_explainer.get(active_eid).and_then(|v| v.last()));
+                if let Some((vid, _vts)) = current_ver {
+                    seq += 1;
+                    let id = new_id();
+                    insert_stmt.execute(params![
+                        id,
+                        conv_id,
+                        seq,
+                        active_eid,
+                        vid,
+                        "opened",
+                        Option::<&str>::None,
+                        conv_created_at,
+                    ])?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn is_missing_schema_object(err: &rusqlite::Error, needle: &str) -> bool {
+    match err {
+        rusqlite::Error::SqliteFailure(_, Some(msg)) => msg.contains(needle),
+        rusqlite::Error::SqlInputError { msg, .. } => msg.contains(needle),
+        _ => false,
+    }
+}
+
+impl DidactumDb {
+    /// Records an artifact visit or creation on a conversation's trail.
+    /// `version: None` resolves to the explainer's `current_version`.
+    /// `Opened` is a no-op if the conversation already has any entry for that explainer;
+    /// `Made` uses `INSERT OR IGNORE` on `(conversation_id, version_id)`.
+    pub fn record_trail(
+        &self,
+        conversation_id: &str,
+        explainer_id: &str,
+        version: Option<i64>,
+        origin: TrailOrigin,
+    ) -> Result<Option<TrailEntry>, DbError> {
+        self.write_tx(|tx| {
+            let conv_exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM conversations WHERE id = ?1",
+                    params![conversation_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if conv_exists.is_none() {
+                return Err(DbError::NotFound(format!(
+                    "conversation '{conversation_id}' not found"
+                )));
+            }
+
+            let exp = tx
+                .query_row(
+                    "SELECT id, slug, title, kind, current_version, deleted_at
+                     FROM explainers
+                     WHERE id = ?1 OR slug = ?1
+                     ORDER BY id = ?1 DESC
+                     LIMIT 1",
+                    params![explainer_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, Option<i64>>(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((eid, slug, title, kind_str, current_version, deleted_at)) = exp else {
+                return Err(DbError::NotFound(format!(
+                    "explainer '{explainer_id}' not found"
+                )));
+            };
+
+            let target_version = version.unwrap_or(current_version);
+            let version_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM explainer_versions WHERE explainer_id = ?1 AND version = ?2 LIMIT 1",
+                    params![eid, target_version],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(version_id) = version_id else {
+                return Ok(None);
+            };
+
+            if origin == TrailOrigin::Opened {
+                let already: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM conversation_trail WHERE conversation_id = ?1 AND explainer_id = ?2 LIMIT 1",
+                        params![conversation_id, eid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if already.is_some() {
+                    return Ok(None);
+                }
+            }
+
+            let seq: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM conversation_trail WHERE conversation_id = ?1",
+                params![conversation_id],
+                |r| r.get(0),
+            )?;
+            let id = new_id();
+            let created_at = now_secs();
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO conversation_trail
+                    (id, conversation_id, seq, explainer_id, version_id, origin, message_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+                params![
+                    id,
+                    conversation_id,
+                    seq,
+                    eid,
+                    version_id,
+                    origin.as_str(),
+                    created_at,
+                ],
+            )?;
+            if inserted == 0 {
+                return Ok(None);
+            }
+
+            Ok(Some(TrailEntry {
+                id,
+                conversation_id: conversation_id.to_string(),
+                seq,
+                explainer_id: eid,
+                slug,
+                title,
+                kind: crate::explainers::decode_explainer_kind(&kind_str),
+                version: target_version,
+                current_version,
+                origin,
+                message_id: None,
+                deleted: deleted_at.is_some(),
+                created_at,
+            }))
+        })
+    }
+
+    /// Lists all trail entries for a conversation in sequence order.
+    /// Returns an empty list on pre-migration read-only databases without `conversation_trail`.
+    pub fn list_trail(&self, conversation_id: &str) -> Result<Vec<TrailEntry>, DbError> {
+        self.read(|conn| {
+            let mut stmt = match conn.prepare(
+                "SELECT t.id, t.conversation_id, t.seq, t.explainer_id,
+                        e.slug, e.title, e.kind,
+                        COALESCE(v.version, e.current_version),
+                        e.current_version,
+                        t.origin, t.message_id,
+                        (e.deleted_at IS NOT NULL),
+                        t.created_at
+                 FROM conversation_trail t
+                 JOIN explainers e ON e.id = t.explainer_id
+                 LEFT JOIN explainer_versions v ON v.id = t.version_id
+                 WHERE t.conversation_id = ?1
+                 ORDER BY t.seq ASC",
+            ) {
+                Ok(stmt) => stmt,
+                Err(e) if is_missing_schema_object(&e, "no such table") => {
+                    return Ok(Vec::new());
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let rows = stmt.query_map(params![conversation_id], |r| {
+                let kind_str: String = r.get(6)?;
+                let origin_str: String = r.get(9)?;
+                let deleted_int: i64 = r.get(11)?;
+                Ok(TrailEntry {
+                    id: r.get(0)?,
+                    conversation_id: r.get(1)?,
+                    seq: r.get(2)?,
+                    explainer_id: r.get(3)?,
+                    slug: r.get(4)?,
+                    title: r.get(5)?,
+                    kind: crate::explainers::decode_explainer_kind(&kind_str),
+                    version: r.get(7)?,
+                    current_version: r.get(8)?,
+                    origin: TrailOrigin::parse(&origin_str),
+                    message_id: r.get(10)?,
+                    deleted: deleted_int != 0,
+                    created_at: r.get(12)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
+    /// Links unattached `made` trail entries in a conversation to the saved assistant message.
+    pub fn attach_trail_to_message(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> Result<usize, DbError> {
+        self.write_tx(|tx| {
+            let updated = tx.execute(
+                "UPDATE conversation_trail
+                 SET message_id = ?2
+                 WHERE conversation_id = ?1 AND message_id IS NULL AND origin = 'made'",
+                params![conversation_id, message_id],
+            )?;
+            Ok(updated)
+        })
+    }
+
+    /// Returns true if the conversation's trail contains any entry for `explainer_id`.
+    pub fn trail_has(&self, conversation_id: &str, explainer_id: &str) -> Result<bool, DbError> {
+        self.read(|conn| {
+            let res = conn
+                .query_row(
+                    "SELECT 1 FROM conversation_trail
+                     WHERE conversation_id = ?1 AND explainer_id = ?2
+                     LIMIT 1",
+                    params![conversation_id, explainer_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional();
+            match res {
+                Ok(opt) => Ok(opt.is_some()),
+                Err(e) if is_missing_schema_object(&e, "no such table") => Ok(false),
+                Err(e) => Err(e.into()),
+            }
+        })
+    }
+
+    /// Returns the stored JSON arc for `conversation_id`, if any (RANGE T10).
+    pub fn get_conversation_arc(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        self.read(|conn| {
+            let res = conn
+                .query_row(
+                    "SELECT arc_json FROM conversations WHERE id = ?1",
+                    params![conversation_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional();
+            match res {
+                Ok(opt) => Ok(opt.flatten()),
+                Err(e) if is_missing_schema_object(&e, "no such column") => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        })
+    }
+
+    /// Persists or clears the JSON arc for `conversation_id` (RANGE T10).
+    pub fn set_conversation_arc(
+        &self,
+        conversation_id: &str,
+        arc_json: Option<&str>,
+    ) -> Result<(), DbError> {
+        self.write_tx(|tx| {
+            let updated = tx.execute(
+                "UPDATE conversations SET arc_json = ?2 WHERE id = ?1",
+                params![conversation_id, arc_json],
+            )?;
+            if updated == 0 {
+                return Err(DbError::NotFound(format!(
+                    "conversation '{conversation_id}' not found"
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    /// Finds the active (non-deleted) conversation associated with `explainer_id` (RANGE T10).
+    /// Prefers the most recent conversation that made the artifact, then opened it, then
+    /// falls back to `conversations.active_explainer_id`.
+    pub fn conversation_for_artifact(
+        &self,
+        explainer_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        self.read(|conn| {
+            let from_trail = conn
+                .query_row(
+                    "SELECT t.conversation_id
+                     FROM conversation_trail t
+                     JOIN conversations c ON c.id = t.conversation_id
+                     WHERE t.explainer_id = ?1 AND c.deleted_at IS NULL
+                     ORDER BY (t.origin = 'made') DESC, t.created_at DESC, t.rowid DESC
+                     LIMIT 1",
+                    params![explainer_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional();
+            match from_trail {
+                Ok(Some(cid)) => return Ok(Some(cid)),
+                Ok(None) => {}
+                Err(e) if is_missing_schema_object(&e, "no such table") => {}
+                Err(e) => return Err(e.into()),
+            }
+
+            let from_active = conn
+                .query_row(
+                    "SELECT id FROM conversations
+                     WHERE active_explainer_id = ?1 AND deleted_at IS NULL
+                     ORDER BY updated_at DESC, rowid DESC
+                     LIMIT 1",
+                    params![explainer_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            Ok(from_active)
+        })
+    }
+}
