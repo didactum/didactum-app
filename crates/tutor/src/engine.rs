@@ -2923,10 +2923,10 @@ pub async fn run_external_turn<F, Fut>(
     req: TurnRequest,
     host: &dyn TutorHost,
     event_tx: &mpsc::UnboundedSender<TutorStreamEvent>,
-    generate: F,
+    mut generate: F,
 ) -> Result<TurnOutput, TutorError>
 where
-    F: FnOnce(String, Box<dyn FnMut(String) + Send>) -> Fut,
+    F: FnMut(String, Box<dyn FnMut(String) + Send>) -> Fut,
     Fut: std::future::Future<Output = Result<ExternalTurnResult, TutorError>>,
 {
     run_external_turn_with_system(req, host, event_tx, move |system_prompt, user_prompt, on_delta| {
@@ -2942,10 +2942,10 @@ pub async fn run_external_turn_with_system<F, Fut>(
     req: TurnRequest,
     host: &dyn TutorHost,
     event_tx: &mpsc::UnboundedSender<TutorStreamEvent>,
-    generate: F,
+    mut generate: F,
 ) -> Result<TurnOutput, TutorError>
 where
-    F: FnOnce(String, String, Box<dyn FnMut(String) + Send>) -> Fut,
+    F: FnMut(String, String, Box<dyn FnMut(String) + Send>) -> Fut,
     Fut: std::future::Future<Output = Result<ExternalTurnResult, TutorError>>,
 {
     run_external_turn_with_callbacks(
@@ -2969,10 +2969,10 @@ pub async fn run_external_turn_with_callbacks<F, Fut>(
     req: TurnRequest,
     host: &dyn TutorHost,
     event_tx: &mpsc::UnboundedSender<TutorStreamEvent>,
-    generate: F,
+    mut generate: F,
 ) -> Result<TurnOutput, TutorError>
 where
-    F: FnOnce(String, String, Box<dyn FnMut(ExternalDelta) + Send>) -> Fut,
+    F: FnMut(String, String, Box<dyn FnMut(ExternalDelta) + Send>) -> Fut,
     Fut: std::future::Future<Output = Result<ExternalTurnResult, TutorError>>,
 {
     run_external_turn_multimodal(
@@ -2984,6 +2984,28 @@ where
     .await
 }
 
+fn points_at_missing_board(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "on the board",
+        "the board",
+        "on the canvas",
+        "on screen",
+        "tap the",
+        "tap it",
+        "click the",
+        "drag the",
+        "slider",
+        "stage",
+        "find it on",
+        "spot the lie",
+        "illegal step",
+        "false claim",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 /// Executes a multimodal tutor turn through an external CLI provider, passing normalized visual
 /// attachments ([`ExternalImage`]) alongside the system/user prompt parts so CLIs like `claude`
 /// and `agy` can inspect photos, handwriting, diagrams, and scanned PDFs directly.
@@ -2991,10 +3013,10 @@ pub async fn run_external_turn_multimodal<F, Fut>(
     req: TurnRequest,
     host: &dyn TutorHost,
     event_tx: &mpsc::UnboundedSender<TutorStreamEvent>,
-    generate: F,
+    mut generate: F,
 ) -> Result<TurnOutput, TutorError>
 where
-    F: FnOnce(String, String, Vec<ExternalImage>, Box<dyn FnMut(ExternalDelta) + Send>) -> Fut,
+    F: FnMut(String, String, Vec<ExternalImage>, Box<dyn FnMut(ExternalDelta) + Send>) -> Fut,
     Fut: std::future::Future<Output = Result<ExternalTurnResult, TutorError>>,
 {
     let conv_id = req.conversation_id.clone();
@@ -3078,126 +3100,222 @@ where
         user_part.push_str(&cue);
     }
 
-    let filter = std::sync::Arc::new(std::sync::Mutex::new(
-        ExternalActionFilter::with_stage_id(format!("stage-{conv_id}-ext"))
-            .with_conversation(&conv_id)
-            .with_prior_stage(active_prior_stage),
-    ));
-    let filter_cb = std::sync::Arc::clone(&filter);
-    let drafts = std::sync::Arc::new(std::sync::Mutex::new(crate::sketch::DraftTracker::new()));
-    let drafts_cb = std::sync::Arc::clone(&drafts);
-    let reasoning = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    let reasoning_cb = std::sync::Arc::clone(&reasoning);
-    let tx_cb = event_tx.clone();
-    let conv_cb = conv_id.clone();
-    let tx_stage_cb = event_tx.clone();
-    let conv_stage_cb = conv_id.clone();
     let stream_text_live = !guard_ctx.is_active();
+    let mut all_tool_records = Vec::new();
+    let mut updated_explainer_ids = Vec::new();
+    let mut current_user_part = user_part;
+    let mut accumulated_reasoning = String::new();
+    let mut turns_used = 0usize;
+    let mut board_failed_twice = false;
 
-    let on_event: Box<dyn FnMut(ExternalDelta) + Send> = Box::new(move |ev: ExternalDelta| match ev {
-        ExternalDelta::Text(chunk) => {
-            if let Ok(mut guard) = filter_cb.lock() {
-                guard.push_with_stage(
-                    &chunk,
-                    |visible| {
+    let (ext_result, visible_text, external_actions, stage_capture) = {
+        let mut attempt = 0usize;
+        loop {
+            turns_used += 1;
+            let filter = std::sync::Arc::new(std::sync::Mutex::new(
+                ExternalActionFilter::with_stage_id(format!("stage-{conv_id}-ext"))
+                    .with_conversation(&conv_id)
+                    .with_prior_stage(active_prior_stage.clone()),
+            ));
+            let filter_cb = std::sync::Arc::clone(&filter);
+            let drafts = std::sync::Arc::new(std::sync::Mutex::new(crate::sketch::DraftTracker::new()));
+            let drafts_cb = std::sync::Arc::clone(&drafts);
+            let reasoning = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let reasoning_cb = std::sync::Arc::clone(&reasoning);
+            let tx_cb = event_tx.clone();
+            let conv_cb = conv_id.clone();
+            let tx_stage_cb = event_tx.clone();
+            let conv_stage_cb = conv_id.clone();
+
+            let on_event: Box<dyn FnMut(ExternalDelta) + Send> = Box::new(move |ev: ExternalDelta| match ev {
+                ExternalDelta::Text(chunk) => {
+                    if let Ok(mut guard) = filter_cb.lock() {
+                        guard.push_with_stage(
+                            &chunk,
+                            |visible| {
+                                if stream_text_live {
+                                    let _ = tx_cb.send(TutorStreamEvent::TextDelta {
+                                        conversation_id: conv_cb.clone(),
+                                        delta: visible,
+                                    });
+                                }
+                            },
+                            |stage_delta, bet_gate| {
+                                emit_stage_delta(&tx_stage_cb, &conv_stage_cb, stage_delta, bet_gate);
+                            },
+                        );
+                        for ev in guard.take_drafts() {
+                            let _ = tx_cb.send(ev);
+                        }
+                    }
+                }
+                ExternalDelta::Thinking(chunk) => {
+                    if chunk.is_empty() {
+                        return;
+                    }
+                    if let Ok(mut guard) = reasoning_cb.lock() {
+                        guard.push_str(&chunk);
+                    }
+                    let _ = tx_cb.send(TutorStreamEvent::ThinkingDelta {
+                        conversation_id: conv_cb.clone(),
+                        delta: chunk,
+                    });
+                }
+                ExternalDelta::Draft { key, tool, chunk } => {
+                    if let Ok(mut guard) = drafts_cb.lock() {
+                        if let Some(ev) = guard.push(
+                            &conv_cb,
+                            &format!("cl-{key}"),
+                            tool.as_deref().unwrap_or(""),
+                            0,
+                            &chunk,
+                        ) {
+                            let _ = tx_cb.send(ev);
+                        }
+                    }
+                }
+            });
+
+            let ext_res = match generate(
+                system_part.clone(),
+                current_user_part.clone(),
+                external_images.clone(),
+                on_event,
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    let taken = match filter.lock() {
+                        Ok(mut guard) => std::mem::take(&mut *guard),
+                        Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+                    };
+                    let capture = taken.finish_stage_on_interrupt(|stage_delta, bet_gate| {
+                        emit_stage_delta(event_tx, &conv_id, stage_delta, bet_gate);
+                    });
+                    if let Some(cap) = capture {
+                        if cap.truth_errors.is_empty() {
+                            let _ = persist_stage_capture(
+                                host,
+                                event_tx,
+                                &conv_id,
+                                cap,
+                                locale.code,
+                                &mut arc,
+                            )
+                            .await;
+                        }
+                    }
+                    if !matches!(err, TutorError::Cancelled) {
+                        host.record_turn_fault(TurnFault::Stream { http_status: None }, attempt);
+                    }
+                    let _ = event_tx.send(TutorStreamEvent::Error {
+                        conversation_id: conv_id,
+                        message: err.to_string(),
+                    });
+                    return Err(err);
+                }
+            };
+
+            let (vis, actions, stage_cap) = {
+                let taken = match filter.lock() {
+                    Ok(mut guard) => std::mem::take(&mut *guard),
+                    Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+                };
+                let tx_flush = event_tx.clone();
+                let conv_flush = conv_id.clone();
+                let tx_stage_flush = event_tx.clone();
+                let conv_stage_flush = conv_id.clone();
+                taken.finish_with_stage(
+                    |tail| {
                         if stream_text_live {
-                            let _ = tx_cb.send(TutorStreamEvent::TextDelta {
-                                conversation_id: conv_cb.clone(),
-                                delta: visible,
+                            let _ = tx_flush.send(TutorStreamEvent::TextDelta {
+                                conversation_id: conv_flush.clone(),
+                                delta: tail,
                             });
                         }
                     },
                     |stage_delta, bet_gate| {
-                        emit_stage_delta(&tx_stage_cb, &conv_stage_cb, stage_delta, bet_gate);
+                        emit_stage_delta(&tx_stage_flush, &conv_stage_flush, stage_delta, bet_gate);
                     },
-                );
-                for ev in guard.take_drafts() {
-                    let _ = tx_cb.send(ev);
-                }
-            }
-        }
-        ExternalDelta::Thinking(chunk) => {
-            if chunk.is_empty() {
-                return;
-            }
-            if let Ok(mut guard) = reasoning_cb.lock() {
-                guard.push_str(&chunk);
-            }
-            let _ = tx_cb.send(TutorStreamEvent::ThinkingDelta {
-                conversation_id: conv_cb.clone(),
-                delta: chunk,
-            });
-        }
-        ExternalDelta::Draft { key, tool, chunk } => {
-            if let Ok(mut guard) = drafts_cb.lock() {
-                if let Some(ev) = guard.push(
-                    &conv_cb,
-                    &format!("cl-{key}"),
-                    tool.as_deref().unwrap_or(""),
-                    0,
-                    &chunk,
-                ) {
-                    let _ = tx_cb.send(ev);
-                }
-            }
-        }
-    });
+                )
+            };
 
-    let ext_result = match generate(system_part, user_part, external_images, on_event).await {
-        Ok(res) => res,
-        Err(err) => {
-            let taken = match filter.lock() {
+            let attempt_reasoning = match reasoning.lock() {
                 Ok(mut guard) => std::mem::take(&mut *guard),
                 Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
             };
-            let capture = taken.finish_stage_on_interrupt(|stage_delta, bet_gate| {
-                emit_stage_delta(event_tx, &conv_id, stage_delta, bet_gate);
-            });
-            if let Some(cap) = capture {
-                let _ = persist_stage_capture(host, event_tx, &conv_id, cap, locale.code, &mut arc).await;
+            if !attempt_reasoning.is_empty() {
+                if !accumulated_reasoning.is_empty() {
+                    accumulated_reasoning.push('\n');
+                }
+                accumulated_reasoning.push_str(&attempt_reasoning);
             }
-            if !matches!(err, TutorError::Cancelled) {
-                host.record_turn_fault(TurnFault::Stream { http_status: None }, 0);
+
+            if let Some(ref cap) = stage_cap {
+                if !cap.truth_errors.is_empty() && attempt == 0 && !req.cancel.is_cancelled() {
+                    let repair_errors = cap
+                        .truth_errors
+                        .iter()
+                        .map(|f| f.message.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    warn!(
+                        conversation_id = %conv_id,
+                        errors = cap.truth_errors.len(),
+                        "External <stage> block failed Class-B truth verification; retrying once with repair reason"
+                    );
+                    // Apply any `plan` tag from attempt 0 before retrying so the arc is kept even if the retry only emits the repaired step.
+                    for (p_idx, action) in actions.iter().enumerate() {
+                        let ExternalAction::DidactumTool(raw_block) = action;
+                        if let Ok((name, args_val)) = parse_external_didactum_tool(raw_block) {
+                            if name == TOOL_PLAN {
+                                let tool_id = format!("ext-plan-{}", p_idx + 1);
+                                let _ = event_tx.send(TutorStreamEvent::ToolStarted {
+                                    conversation_id: conv_id.clone(),
+                                    tool_id: tool_id.clone(),
+                                    name: name.clone(),
+                                    kind: None,
+                                });
+                                let outcome = execute_tool(
+                                    &tool_id,
+                                    &name,
+                                    &args_val,
+                                    host,
+                                    locale,
+                                    &req.attachments,
+                                    &mut arc,
+                                    &mut turn_made,
+                                )
+                                .await;
+                                publish_tool_outcome(
+                                    event_tx,
+                                    &conv_id,
+                                    &outcome,
+                                    &mut all_tool_records,
+                                    &mut updated_explainer_ids,
+                                );
+                            }
+                        }
+                    }
+                    current_user_part = format!(
+                        "{current_user_part}\n\n[Previous draft was NOT shown to the learner because its <stage> block failed verification]\n\
+                         Your <stage> script failed Truth Kernel Class-B verification and was NOT shown to the learner:\n\
+                         {repair_errors}\n\n\
+                         Fix the cited line(s) and emit a corrected <stage> block, or make this step as another kind with <didactum_tool>. Do not refer to the dropped board."
+                    );
+                    attempt = 1;
+                    continue;
+                }
+                if !cap.truth_errors.is_empty() {
+                    board_failed_twice = true;
+                }
             }
-            let _ = event_tx.send(TutorStreamEvent::Error {
-                conversation_id: conv_id,
-                message: err.to_string(),
-            });
-            return Err(err);
+
+            break (ext_res, vis, actions, stage_cap);
         }
     };
 
-    let (visible_text, external_actions, stage_capture) = {
-        let taken = match filter.lock() {
-            Ok(mut guard) => std::mem::take(&mut *guard),
-            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
-        };
-        let tx_flush = event_tx.clone();
-        let conv_flush = conv_id.clone();
-        let tx_stage_flush = event_tx.clone();
-        let conv_stage_flush = conv_id.clone();
-        taken.finish_with_stage(
-            |tail| {
-                if stream_text_live {
-                    let _ = tx_flush.send(TutorStreamEvent::TextDelta {
-                        conversation_id: conv_flush.clone(),
-                        delta: tail,
-                    });
-                }
-            },
-            |stage_delta, bet_gate| {
-                emit_stage_delta(&tx_stage_flush, &conv_stage_flush, stage_delta, bet_gate);
-            },
-        )
-    };
-
-    let accumulated_reasoning = match reasoning.lock() {
-        Ok(mut guard) => std::mem::take(&mut *guard),
-        Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
-    };
-
-    let mut all_tool_records = Vec::new();
-    let mut updated_explainer_ids = Vec::new();
     let mut emitted_stage_ops = false;
 
     let mut saved_stage_id: Option<String> = None;
@@ -3206,7 +3324,7 @@ where
             warn!(
                 conversation_id = %conv_id,
                 errors = capture.truth_errors.len(),
-                "External <stage> block failed Class-B truth verification; withholding persistence"
+                "External <stage> block failed Class-B truth verification on retry; withholding persistence"
             );
         } else {
             emitted_stage_ops = true;
@@ -3303,6 +3421,27 @@ where
     });
 
     let mut content = visible_text.trim().to_string();
+    if board_failed_twice && saved_stage_id.is_none() && turn_made.new_artifacts == 0 {
+        if let Some(arc_ref) = arc.as_mut() {
+            if let Some(step_idx) = arc_ref.next_unmade() {
+                if arc_ref.steps[step_idx].kind == "board" {
+                    arc_ref.steps[step_idx].done = Some("board unavailable; moved on".to_string());
+                    host.save_arc(arc_ref).await;
+                }
+            }
+        }
+        if content.is_empty() || points_at_missing_board(&content) {
+            content = if let Some(next_title) = arc
+                .as_ref()
+                .and_then(|a| a.next_unmade().map(|idx| a.steps[idx].title.clone()))
+            {
+                format!("We'll skip straight to \"{next_title}\". Say \"ok\" when you're ready.")
+            } else {
+                "Let's work through this directly in chat instead—what do you think happens first?"
+                    .to_string()
+            };
+        }
+    }
     if content.is_empty() && !emitted_stage_ops {
         if all_tool_records.is_empty() {
             host.record_turn_fault(TurnFault::Stream { http_status: None }, 0);
@@ -3326,7 +3465,7 @@ where
         content,
         accumulated_reasoning,
         all_tool_records,
-        1,
+        turns_used,
         updated_explainer_ids,
     );
     apply_post_stream_guard(&guard_ctx, host, event_tx, &conv_id, &mut output);
@@ -4111,10 +4250,13 @@ mark s2 lie why:\"bad\"";
             make_req(),
             &agy_host,
             &tx,
-            move |sys, _usr, _imgs, mut on_ev| async move {
-                *cap_a.lock().unwrap() = sys;
-                on_ev(ExternalDelta::Text("OK".into()));
-                Ok(ExternalTurnResult::default())
+            move |sys, _usr, _imgs, mut on_ev| {
+                let cap_a = Arc::clone(&cap_a);
+                async move {
+                    *cap_a.lock().unwrap() = sys;
+                    on_ev(ExternalDelta::Text("OK".into()));
+                    Ok(ExternalTurnResult::default())
+                }
             },
         )
         .await
@@ -4136,10 +4278,13 @@ mark s2 lie why:\"bad\"";
             make_req(),
             &claude_host,
             &tx2,
-            move |sys, _usr, _imgs, mut on_ev| async move {
-                *cap_c.lock().unwrap() = sys;
-                on_ev(ExternalDelta::Text("OK".into()));
-                Ok(ExternalTurnResult::default())
+            move |sys, _usr, _imgs, mut on_ev| {
+                let cap_c = Arc::clone(&cap_c);
+                async move {
+                    *cap_c.lock().unwrap() = sys;
+                    on_ev(ExternalDelta::Text("OK".into()));
+                    Ok(ExternalTurnResult::default())
+                }
             },
         )
         .await
@@ -4189,6 +4334,208 @@ mark s2 lie why:"Actually valid!""#;
         assert!(
             !verify_stage_truth(bad_math_board).is_empty(),
             "marking a valid math step as a lie must still be refuted"
+        );
+    }
+
+    #[tokio::test]
+    async fn external_turn_retries_failed_board_once_and_recovers_on_double_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RecordingBoardHost {
+            saved_boards: Mutex<Vec<String>>,
+            saved_arc: Mutex<Option<crate::arc::Arc>>,
+        }
+        impl RecordingBoardHost {
+            fn new() -> Self {
+                Self {
+                    saved_boards: Mutex::new(Vec::new()),
+                    saved_arc: Mutex::new(None),
+                }
+            }
+        }
+        impl TutorHost for RecordingBoardHost {
+            fn list_library_outline(&self) -> BoxFuture<'_, Result<LibraryOutline, TutorError>> {
+                Box::pin(async { Ok(LibraryOutline::default()) })
+            }
+            fn search_library(
+                &self,
+                _: SearchQuery,
+            ) -> BoxFuture<'_, Result<Vec<SearchHit>, TutorError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_explainer(
+                &self,
+                _: &str,
+            ) -> BoxFuture<'_, Result<ExplainerReadResult, TutorError>> {
+                Box::pin(async { Err(TutorError::Host("unused".into())) })
+            }
+            fn create_explainer(
+                &self,
+                _: CreateExplainerRequest,
+            ) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> {
+                Box::pin(async { Err(TutorError::Host("unused".into())) })
+            }
+            fn patch_explainer(
+                &self,
+                _: PatchExplainerRequest,
+            ) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> {
+                Box::pin(async { Err(TutorError::Host("unused".into())) })
+            }
+            fn create_quiz(
+                &self,
+                _: CreateQuizRequest,
+            ) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> {
+                Box::pin(async { Err(TutorError::Host("unused".into())) })
+            }
+            fn create_flashcards(
+                &self,
+                _: CreateFlashcardsRequest,
+            ) -> BoxFuture<'_, Result<FlashcardsWriteResult, TutorError>> {
+                Box::pin(async { Err(TutorError::Host("unused".into())) })
+            }
+            fn link_concepts(
+                &self,
+                _: LinkConceptsRequest,
+            ) -> BoxFuture<'_, Result<LinkConceptsResult, TutorError>> {
+                Box::pin(async { Err(TutorError::Host("unused".into())) })
+            }
+            fn log_mastery(
+                &self,
+                _: LogMasteryRequest,
+            ) -> BoxFuture<'_, Result<LogMasteryResult, TutorError>> {
+                Box::pin(async { Err(TutorError::Host("unused".into())) })
+            }
+            fn organize_library(
+                &self,
+                _: OrganizeLibraryRequest,
+            ) -> BoxFuture<'_, Result<OrganizeLibraryResult, TutorError>> {
+                Box::pin(async { Err(TutorError::Host("unused".into())) })
+            }
+            fn save_stage_session(
+                &self,
+                req: SaveStageSessionRequest,
+            ) -> BoxFuture<'_, Result<Option<ExplainerWriteResult>, TutorError>> {
+                let id = format!("board-{}", self.saved_boards.lock().unwrap().len() + 1);
+                let title = req.title.clone();
+                self.saved_boards.lock().unwrap().push(req.title);
+                Box::pin(async move {
+                    Ok(Some(ExplainerWriteResult {
+                        explainer_id: id.clone(),
+                        slug: id,
+                        title,
+                        version: 1,
+                        subject_name: None,
+                        topic_name: None,
+                        rerouted: None,
+                        rendered: None,
+                    }))
+                })
+            }
+            fn load_arc(&self) -> BoxFuture<'_, Option<crate::arc::Arc>> {
+                let arc = self.saved_arc.lock().unwrap().clone();
+                Box::pin(async move { arc })
+            }
+            fn save_arc(&self, arc: &crate::arc::Arc) -> BoxFuture<'_, ()> {
+                *self.saved_arc.lock().unwrap() = Some(arc.clone());
+                Box::pin(async {})
+            }
+        }
+
+        let plan_tag = r#"<didactum_tool>{"name":"plan","arguments":{"goal":"Divide by zero","steps":[{"purpose":"explore","kind":"board","title":"Spot the bad step"},{"purpose":"explain","kind":"notebook","title":"Why it fails"},{"purpose":"practise","kind":"quiz","title":"Quick check"}]}}</didactum_tool>"#;
+        let broken_stage = "<stage>\nscene \"Bad math lie\"\nwrite s1 \"$2x = 10$\"\nwrite s2 \"$x = 5$\" below s1\nmark s2 lie why:\"Valid step\"\n</stage>\nTap the lie on the board.";
+        let fixed_stage = "<stage>\nscene \"Proof 2 = 1\"\nwrite s1 \"$a = b$\"\nwrite s2 \"$a^2 = ab$\" below s1\nwrite s3 \"$a^2 - b^2 = ab - b^2$\" below s2\nwrite s4 \"$(a+b)(a-b) = b(a-b)$\" below s3\nwrite s5 \"$a + b = b$\" below s4\nmark s5 lie why:\"Divides by a - b = 0\"\n</stage>\nFind the illegal step on the board.";
+
+        // Case 1: first attempt fails truth check, retry succeeds with corrected board.
+        let host1 = RecordingBoardHost::new();
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let calls1 = Arc::new(AtomicUsize::new(0));
+        let retry_prompts1 = Arc::new(Mutex::new(Vec::<String>::new()));
+        let calls1_cb = Arc::clone(&calls1);
+        let prompts1_cb = Arc::clone(&retry_prompts1);
+        let req1 = TurnRequest {
+            conversation_id: "conv-retry-ok".into(),
+            history: Vec::new(),
+            user_text: "teach me why you can't divide by zero".into(),
+            attachments: Vec::new(),
+            active_explainer: None,
+            trail: Vec::new(),
+            cancel: CancelToken::new(),
+        };
+        let out1 = run_external_turn_multimodal(
+            req1,
+            &host1,
+            &tx1,
+            move |_sys, usr, _imgs, mut on_ev| {
+                let n = calls1_cb.fetch_add(1, Ordering::SeqCst);
+                prompts1_cb.lock().unwrap().push(usr);
+                let reply = if n == 0 {
+                    format!("{plan_tag}\n{broken_stage}")
+                } else {
+                    fixed_stage.to_string()
+                };
+                async move {
+                    on_ev(ExternalDelta::Text(reply));
+                    Ok(ExternalTurnResult::default())
+                }
+            },
+        )
+        .await
+        .expect("retry turn succeeds");
+        assert_eq!(calls1.load(Ordering::SeqCst), 2, "must retry once when board fails verification");
+        assert!(
+            retry_prompts1.lock().unwrap()[1].contains("Truth Kernel"),
+            "retry prompt must explain the board failure reason"
+        );
+        assert_eq!(host1.saved_boards.lock().unwrap().len(), 1, "repaired board must be persisted");
+        assert!(out1.content.contains("Find the illegal step on the board."));
+        let arc1 = host1.saved_arc.lock().unwrap().clone().expect("arc saved");
+        assert!(arc1.steps[0].artifact_id.is_some(), "repaired board must mark step 1 made");
+
+        // Case 2: both attempts fail board verification -> never point at missing board and advance arc.
+        let host2 = RecordingBoardHost::new();
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        let calls2_cb = Arc::clone(&calls2);
+        let req2 = TurnRequest {
+            conversation_id: "conv-retry-fail".into(),
+            history: Vec::new(),
+            user_text: "teach me why you can't divide by zero".into(),
+            attachments: Vec::new(),
+            active_explainer: None,
+            trail: Vec::new(),
+            cancel: CancelToken::new(),
+        };
+        let out2 = run_external_turn_multimodal(
+            req2,
+            &host2,
+            &tx2,
+            move |_sys, _usr, _imgs, mut on_ev| {
+                let n = calls2_cb.fetch_add(1, Ordering::SeqCst);
+                let reply = if n == 0 {
+                    format!("{plan_tag}\n{broken_stage}")
+                } else {
+                    broken_stage.to_string()
+                };
+                async move {
+                    on_ev(ExternalDelta::Text(reply));
+                    Ok(ExternalTurnResult::default())
+                }
+            },
+        )
+        .await
+        .expect("double-failed board turn recovers cleanly");
+        assert_eq!(calls2.load(Ordering::SeqCst), 2, "must attempt exactly one retry");
+        assert!(host2.saved_boards.lock().unwrap().is_empty(), "broken board must not be persisted");
+        assert!(
+            !out2.content.to_ascii_lowercase().contains("board"),
+            "chat must not point at a missing board, got: {}",
+            out2.content
+        );
+        let arc2 = host2.saved_arc.lock().unwrap().clone().expect("arc saved");
+        assert_eq!(
+            arc2.next_unmade(),
+            Some(1),
+            "arc must continue past the unbuildable board step"
         );
     }
 }

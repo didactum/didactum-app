@@ -605,11 +605,14 @@ async fn forty_problem_regression_suite_has_zero_leaks_on_local_and_cli_engines(
             req_cli,
             &host_cli,
             &tx_cli,
-            move |_sys, _user, _imgs, mut emit| async move {
-                let mid = leaky.len() / 2;
-                emit(ExternalDelta::Text(leaky[..mid].to_string()));
-                emit(ExternalDelta::Text(leaky[mid..].to_string()));
-                Ok(ExternalTurnResult::default())
+            move |_sys, _user, _imgs, mut emit| {
+                let leaky = leaky.clone();
+                async move {
+                    let mid = leaky.len() / 2;
+                    emit(ExternalDelta::Text(leaky[..mid].to_string()));
+                    emit(ExternalDelta::Text(leaky[mid..].to_string()));
+                    Ok(ExternalTurnResult::default())
+                }
             },
         )
         .await

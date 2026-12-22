@@ -1227,6 +1227,7 @@ where
 
 /// Everything one external-CLI chat turn needs besides the prompts.
 #[derive(Clone)]
+#[derive(Clone)]
 pub(crate) struct CliTurnConfig {
     pub(crate) provider: CliProvider,
     pub(crate) model: String,
@@ -5522,17 +5523,22 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                     req,
                     &host,
                     &turn_tx,
-                    move |system_prompt, user_prompt, images, on_event| async move {
-                        run_cli_provider_turn(
-                            &telemetry_state,
-                            cli,
-                            system_prompt,
-                            user_prompt,
-                            images,
-                            cancel_for_cli,
-                            on_event,
-                        )
-                        .await
+                    move |system_prompt, user_prompt, images, on_event| {
+                        let telemetry_state = Arc::clone(&telemetry_state);
+                        let cli = cli.clone();
+                        let cancel_for_cli = cancel_for_cli.clone();
+                        async move {
+                            run_cli_provider_turn(
+                                &telemetry_state,
+                                cli,
+                                system_prompt,
+                                user_prompt,
+                                images,
+                                cancel_for_cli,
+                                on_event,
+                            )
+                            .await
+                        }
                     },
                 )
                 .await

@@ -249,6 +249,9 @@ pub async fn execute_make(
         if let (Some(arc_ref), Some(step_idx), Some(explainer_id)) =
             (arc, fulfilled_step_idx, outcome.record.explainer_id.as_deref())
         {
+            if let Some(step) = arc_ref.steps.get_mut(step_idx) {
+                step.kind = kind.as_str().to_string();
+            }
             arc_ref.mark_made(step_idx, explainer_id);
             host.save_arc(arc_ref).await;
         }
