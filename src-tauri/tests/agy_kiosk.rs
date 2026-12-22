@@ -252,7 +252,7 @@ fi
 echo "ran" > "{}"
 echo '{{"event":"init","init":{{"model":"gemini-4-neon-medium"}}}}'
 echo '{{"event":"step_update","step_update":{{"step_type":"agent_response","state":"ACTIVE","text_delta":"Here is a quick Ohm'\''s law guide! "}}}}'
-echo '{{"event":"step_update","step_update":{{"step_type":"agent_response","state":"ACTIVE","text_delta":"<explainer_json>{{\"title\":\"Ohm'\''s Law Lab\",\"kind\":\"lesson\",\"difficulty\":\"introductory\",\"summary\":\"V = I * R\",\"subject\":\"Physics\",\"topic\":\"Electricity & Magnetism\",\"tags\":[\"circuits\"],\"html\":\"<section><h1>Ohm'\''s Law</h1><p>V = I * R</p></section>\"}}</explainer_json>"}}}}'
+echo '{{"event":"step_update","step_update":{{"step_type":"agent_response","state":"ACTIVE","text_delta":"<didactum_tool>{{\"name\":\"make\",\"arguments\":{{\"kind\":\"lesson\",\"title\":\"Ohm'\''s Law Lab\",\"difficulty\":\"introductory\",\"summary\":\"V = I * R\",\"subject\":\"Physics\",\"topic\":\"Electricity & Magnetism\",\"tags\":[\"circuits\"],\"html\":\"<section><h1>Ohm'\''s Law</h1><p>V = I * R</p></section>\"}}}}</didactum_tool>"}}}}'
 echo '{{"event":"step_update","step_update":{{"step_type":"agent_response","state":"DONE","text_delta":"Try adjusting resistance."}}}}'
 echo '{{"event":"result","result":{{"status":"SUCCESS","response":"done","usage":{{"input_tokens":320,"output_tokens":95,"thinking_tokens":12,"cache_read_tokens":150}}}}}}'
 "#,
@@ -346,12 +346,12 @@ echo '{{"event":"result","result":{{"status":"SUCCESS","response":"done","usage"
         "Here is a quick Ohm's law guide! Try adjusting resistance."
     );
     assert!(
-        !streamed_text.contains("<explainer_json>"),
-        "raw explainer JSON must never leak to visible chat deltas"
+        !streamed_text.contains("<didactum_tool>"),
+        "raw tool JSON must never leak to visible chat deltas"
     );
     assert!(
         created_explainer_id.is_some(),
-        "expected <explainer_json> block to create an explainer in the library"
+        "expected <didactum_tool> make block to create an explainer in the library"
     );
 
     // Assistant message persisted to SQLite.

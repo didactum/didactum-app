@@ -260,10 +260,21 @@ async fn spawn_mock_omlx_serving(model_id: &'static str) -> (String, Arc<Mutex<V
                     let turn = turns.fetch_add(1, Ordering::SeqCst);
 
                     let sse_body = if turn == 0 {
+                        let plan_args = json!({
+                            "goal": "Understand Fourier harmonic synthesis",
+                            "steps": [
+                                { "purpose": "explain", "kind": "explainer", "title": "Fourier Harmonic Synthesis" },
+                                { "purpose": "practise", "kind": "quiz", "title": "Fourier Mastery Quiz" },
+                                { "purpose": "keep", "kind": "flashcards", "title": "Fourier Recall Deck" }
+                            ]
+                        })
+                        .to_string();
+
                         let explainer_args = json!({
+                            "kind": "explainer",
+                            "step": 1,
                             "title": "Fourier Harmonic Synthesis",
                             "slug": "fourier-harmonic-synthesis",
-                            "kind": "explainer",
                             "difficulty": "intermediate",
                             "summary": "Build periodic waveforms interactively from sinusoidal harmonics.",
                             "subject": "Mathematics",
@@ -274,34 +285,8 @@ async fn spawn_mock_omlx_serving(model_id: &'static str) -> (String, Arc<Mutex<V
                         })
                         .to_string();
 
-                        let quiz_args = json!({
-                            "title": "Fourier Mastery Quiz",
-                            "slug": "fourier-mastery-quiz",
-                            "summary": "Check understanding of Fourier harmonics.",
-                            "difficulty": "intermediate",
-                            "subject": "Mathematics",
-                            "topic": "Fourier Analysis",
-                            "tags": ["fourier", "quiz"],
-                            "questions": [
-                                {
-                                    "prompt": "Which harmonics compose a symmetric square wave?",
-                                    "choices": ["Odd harmonics only", "Even harmonics only"],
-                                    "correct_index": 0,
-                                    "explanation": "Odd symmetry cancels even harmonic coefficients.",
-                                    "concept": "square-wave-symmetry"
-                                },
-                                {
-                                    "prompt": "What decays as 1/n in a square wave series?",
-                                    "choices": ["Harmonic amplitude", "Fundamental period"],
-                                    "correct_index": 0,
-                                    "explanation": "The nth odd harmonic amplitude scales as 4/(pi*n).",
-                                    "concept": "amplitude-decay"
-                                }
-                            ]
-                        })
-                        .to_string();
-
                         let flashcards_args = json!({
+                            "kind": "flashcards",
                             "title": "Fourier Recall Deck",
                             "slug": "fourier-recall-deck",
                             "subject": "Mathematics",
@@ -335,9 +320,9 @@ async fn spawn_mock_omlx_serving(model_id: &'static str) -> (String, Arc<Mutex<V
                             "choices": [{"delta": {"reasoning_content": "Planning explainer, quiz, flashcards, and taxonomy."}}]
                         })));
                         for (idx, (id, name, args)) in [
-                            ("call_1", "create_explainer", explainer_args),
-                            ("call_2", "create_quiz", quiz_args),
-                            ("call_3", "create_flashcards", flashcards_args),
+                            ("call_1", "plan", plan_args),
+                            ("call_2", "make", explainer_args),
+                            ("call_3", "make", flashcards_args),
                             ("call_4", "organize_library", organize_args),
                         ]
                         .into_iter()
@@ -595,6 +580,44 @@ async fn full_command_dispatcher_and_tutor_round_trip() {
     assert!(body_str.contains("Fourier Harmonic Synthesis"));
 
     // 5. explainer_action: quiz_submit + flashcard_rate + step_complete + ask_tutor
+    {
+        let host = didactum_desktop_lib::tutor_host::AppTutorHost::new(Arc::clone(&state));
+        let mut turn = tutor::TurnMade::new();
+        let quiz_out = tutor::execute_make(
+            &host,
+            &json!({
+                "kind": "quiz",
+                "title": "Fourier Mastery Quiz",
+                "slug": "fourier-mastery-quiz",
+                "summary": "Check understanding of Fourier harmonics.",
+                "difficulty": "intermediate",
+                "subject": "Mathematics",
+                "topic": "Fourier Analysis",
+                "tags": ["fourier", "quiz"],
+                "questions": [
+                    {
+                        "prompt": "Which harmonics compose a symmetric square wave?",
+                        "choices": ["Odd harmonics only", "Even harmonics only"],
+                        "correct_index": 0,
+                        "explanation": "Odd symmetry cancels even harmonic coefficients.",
+                        "concept": "square-wave-symmetry"
+                    },
+                    {
+                        "prompt": "What decays as 1/n in a square wave series?",
+                        "choices": ["Harmonic amplitude", "Fundamental period"],
+                        "correct_index": 0,
+                        "explanation": "The nth odd harmonic amplitude scales as 4/(pi*n).",
+                        "concept": "amplitude-decay"
+                    }
+                ]
+            }),
+            protocol::locale::DEFAULT_LOCALE,
+            None,
+            &mut turn,
+        )
+        .await;
+        assert!(quiz_out.record.ok, "make quiz failed: {}", quiz_out.compact_json);
+    }
     let quiz_res = dispatch_command(
         &state,
         "explainer_action",

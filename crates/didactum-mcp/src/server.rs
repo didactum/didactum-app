@@ -142,6 +142,8 @@ impl DidactumMcpServer {
             "look" => self.handle_look(arguments).await?,
             "read" => self.handle_read(arguments).await?,
             "record" => self.handle_record(arguments).await?,
+            "plan" => self.handle_plan(arguments).await?,
+            "make" => self.handle_make(arguments).await?,
             op if APP_CONTROL_TOOL_NAMES.contains(&op) || KIOSK_ADMIN_TOOL_NAMES.contains(&op) => {
                 self.handle_app_op(op, arguments).await?
             }
@@ -288,7 +290,7 @@ impl DidactumMcpServer {
                 return Ok(tool_error(
                     "INVALID_RECORD_ARGS",
                     format!(
-                        "Repair: invalid `record` arguments ({e}). Pass `kind` (mastery|flashcards|quiz|explainer|patch|link|organize|profile) with flat typed fields."
+                        "Repair: invalid `record` arguments ({e}). Pass `kind` (mastery|patch|link|organize|profile) with flat typed fields. Artifacts are made with `make`."
                     ),
                 ));
             }
@@ -305,6 +307,42 @@ impl DidactumMcpServer {
                 Ok(res)
             }
             Err(err) => Ok(tool_error("RECORD_FAILED", err)),
+        }
+    }
+
+    async fn handle_plan(&self, arguments: Value) -> Result<CallToolResult, McpError> {
+        match self.backend.plan(arguments).await {
+            Ok(payload) => {
+                let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                let mut text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+                self.append_tier2_tail(&mut text).await;
+                let mut res = if ok {
+                    CallToolResult::success(vec![ContentBlock::text(text)])
+                } else {
+                    CallToolResult::error(vec![ContentBlock::text(text)])
+                };
+                res.structured_content = Some(payload);
+                Ok(res)
+            }
+            Err(err) => Ok(tool_error("PLAN_FAILED", err)),
+        }
+    }
+
+    async fn handle_make(&self, arguments: Value) -> Result<CallToolResult, McpError> {
+        match self.backend.make(arguments).await {
+            Ok(payload) => {
+                let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                let mut text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+                self.append_tier2_tail(&mut text).await;
+                let mut res = if ok {
+                    CallToolResult::success(vec![ContentBlock::text(text)])
+                } else {
+                    CallToolResult::error(vec![ContentBlock::text(text)])
+                };
+                res.structured_content = Some(payload);
+                Ok(res)
+            }
+            Err(err) => Ok(tool_error("MAKE_FAILED", err)),
         }
     }
 
@@ -428,7 +466,7 @@ impl DidactumMcpServer {
                 candidates.push(format!("didactum://sheet/{sid}/log"));
             }
             candidates.push(SHEET_PREVIEW_URI.to_string());
-        } else if tool_name == "record" {
+        } else if tool_name == "record" || tool_name == "make" {
             candidates.push("didactum://study/stats".to_string());
             candidates.push("didactum://study/due-cards".to_string());
             candidates.push("didactum://study/misconceptions".to_string());

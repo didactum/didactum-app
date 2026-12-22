@@ -1528,6 +1528,33 @@ struct ControlSockContext {
     desktop_handle: Option<tauri::AppHandle>,
     known_sheets: Mutex<Vec<String>>,
     recent_forms: Mutex<sheet_log::FormHistory>,
+    conversation_id: Mutex<Option<String>>,
+}
+
+/// Ensures the active MCP session has a persistent conversation row so its artifacts have a trail
+/// and a lesson arc (Ruling 13).
+fn ensure_mcp_conversation(ctx: &ControlSockContext) -> Result<String, String> {
+    let db = ctx.state.db();
+    {
+        let guard = ctx
+            .conversation_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = guard.as_deref() {
+            if db.get_conversation(existing).is_ok() {
+                return Ok(existing.to_string());
+            }
+        }
+    }
+    let created = db
+        .create_conversation("MCP Tutoring Session", None, None)
+        .map_err(|e| format!("failed to create MCP conversation: {e}"))?;
+    let mut guard = ctx
+        .conversation_id
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    *guard = Some(created.id.clone());
+    Ok(created.id)
 }
 
 /// Running zero-config Unix-domain socket control server (`control.sock`).
@@ -1565,6 +1592,7 @@ impl ControlSockServer {
             desktop_handle,
             known_sheets: Mutex::new(Vec::new()),
             recent_forms: Mutex::new(sheet_log::FormHistory::new()),
+            conversation_id: Mutex::new(None),
         });
 
         tracing::info!(
@@ -2064,6 +2092,27 @@ async fn dispatch_control_sock_rpc(
                         for f in &outcome.forms_used {
                             forms.record(f);
                         }
+                        drop(forms);
+                        let conv_id = ctx
+                            .conversation_id
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone();
+                        if let Some(cid) = conv_id {
+                            let db = ctx.state.db();
+                            if let Ok(Some(raw)) = db.get_conversation_arc(&cid) {
+                                if let Ok(mut arc) = serde_json::from_str::<tutor::Arc>(&raw) {
+                                    if let Some(idx) = arc.next_unmade() {
+                                        if arc.steps[idx].kind == "board" {
+                                            arc.mark_made(idx, &outcome.sheet_id);
+                                            if let Ok(updated) = serde_json::to_string(&arc) {
+                                                let _ = db.set_conversation_arc(&cid, Some(&updated));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     match serde_json::to_value(outcome) {
                         Ok(v) => ControlRpcResponse::ok(v),
@@ -2155,93 +2204,6 @@ async fn dispatch_control_sock_rpc(
                     .await
                     .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
                 }
-                RecordKind::Flashcards => {
-                    let cards: Vec<tutor::FlashcardInput> = args
-                        .cards
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|c| tutor::FlashcardInput {
-                            front: c.front,
-                            back: c.back,
-                            hint: c.hint,
-                        })
-                        .collect();
-                    let title = args.title.clone();
-                    let deck_html = title.as_deref().map(|t| {
-                        tutor::compile_flashcards_html(t, &cards, ctx.state.showings.locale())
-                    });
-                    host.create_flashcards(tutor::CreateFlashcardsRequest {
-                        explainer_id: args.id,
-                        title,
-                        slug: None,
-                        subject_name: args.subject,
-                        topic_name: args.topic,
-                        tags: Vec::new(),
-                        cards,
-                        deck_html,
-                    })
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
-                }
-                RecordKind::Quiz => {
-                    let questions: Vec<tutor::QuizQuestionInput> = args
-                        .questions
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|q| tutor::QuizQuestionInput {
-                            prompt: q.prompt,
-                            choices: q.choices,
-                            correct_index: q.correct_index,
-                            explanation: q.explanation.unwrap_or_default(),
-                            concept: args.concept.clone(),
-                        })
-                        .collect();
-                    let title = args.title.unwrap_or_else(|| "Quiz".to_string());
-                    let summary = args.summary.unwrap_or_default();
-                    let slug = protocol::validation::slugify(&title);
-                    let html = tutor::compile_quiz_html(
-                        &title,
-                        &summary,
-                        protocol::Difficulty::Intermediate,
-                        &questions,
-                        ctx.state.showings.locale(),
-                    );
-                    host.create_quiz(tutor::CreateQuizRequest {
-                        title,
-                        slug,
-                        subject_name: args.subject,
-                        topic_name: args.topic,
-                        summary,
-                        difficulty: protocol::Difficulty::Intermediate,
-                        tags: Vec::new(),
-                        source_explainer_id: args.id,
-                        questions,
-                        html,
-                    })
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
-                }
-                RecordKind::Explainer => {
-                    let title = args.title.unwrap_or_else(|| "Explainer".to_string());
-                    let slug = protocol::validation::slugify(&title);
-                    host.create_explainer(tutor::CreateExplainerRequest {
-                        title,
-                        slug,
-                        kind: protocol::ExplainerKind::Explainer,
-                        difficulty: protocol::Difficulty::Intermediate,
-                        summary: args.summary.unwrap_or_default(),
-                        subject_name: args.subject,
-                        topic_name: args.topic,
-                        tags: Vec::new(),
-                        html: args.content.unwrap_or_default(),
-                        version_note: "Recorded via MCP".to_string(),
-                    })
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
-                }
                 RecordKind::Patch => {
                     host.patch_explainer(tutor::PatchExplainerRequest {
                         explainer_id: args.id.unwrap_or_default(),
@@ -2301,6 +2263,48 @@ async fn dispatch_control_sock_rpc(
             match res {
                 Ok(v) => ControlRpcResponse::ok(v),
                 Err(e) => ControlRpcResponse::err(e),
+            }
+        }
+        "plan" => {
+            let conv_id = match ensure_mcp_conversation(ctx) {
+                Ok(id) => id,
+                Err(e) => return ControlRpcResponse::err(e),
+            };
+            let host = crate::tutor_host::AppTutorHost::new(Arc::clone(&ctx.state))
+                .for_conversation(conv_id);
+            let outcome = tutor::execute_plan(&host, &req.params).await;
+            match serde_json::from_str::<Value>(&outcome.compact_json) {
+                Ok(v) => ControlRpcResponse::ok(v),
+                Err(e) => ControlRpcResponse::err(e.to_string()),
+            }
+        }
+        "make" => {
+            use tutor::TutorHost;
+            let conv_id = match ensure_mcp_conversation(ctx) {
+                Ok(id) => id,
+                Err(e) => return ControlRpcResponse::err(e),
+            };
+            let host = crate::tutor_host::AppTutorHost::new(Arc::clone(&ctx.state))
+                .for_conversation(conv_id.clone());
+            let mut arc = host.load_arc().await;
+            let mut turn = tutor::TurnMade::new();
+            let outcome = tutor::execute_make(
+                &host,
+                &req.params,
+                ctx.state.showings.locale(),
+                arc.as_mut(),
+                &mut turn,
+            )
+            .await;
+            if outcome.record.ok {
+                if let Some(eid) = outcome.record.explainer_id.as_deref() {
+                    let db = ctx.state.db();
+                    let _ = db.record_trail(&conv_id, eid, None, protocol::types::TrailOrigin::Made);
+                }
+            }
+            match serde_json::from_str::<Value>(&outcome.compact_json) {
+                Ok(v) => ControlRpcResponse::ok(v),
+                Err(e) => ControlRpcResponse::err(e.to_string()),
             }
         }
         "sheet_snapshot" => {
@@ -2373,10 +2377,23 @@ async fn dispatch_control_sock_rpc(
                 .unwrap_or_else(PoisonError::into_inner)
                 .last_forms(8);
             let learner_state = (due_cards > 0).then(|| format!("due_cards={due_cards}"));
+            let conv_id = ctx
+                .conversation_id
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let lesson_arc = conv_id.and_then(|cid| {
+                db.get_conversation_arc(&cid)
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str::<tutor::Arc>(&raw).ok())
+                    .map(|arc| arc.render_tail())
+            });
             let t2 = didactum_mcp::pedagogy::Tier2Context {
                 recent_forms,
                 learner_state,
                 active_misconceptions,
+                lesson_arc,
             };
             match serde_json::to_value(t2) {
                 Ok(v) => ControlRpcResponse::ok(v),

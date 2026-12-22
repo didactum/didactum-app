@@ -462,7 +462,7 @@ async fn control_sock_peer_auth_tutor_live_scope_kiosk_tutoring_and_unified_dida
         .into_iter()
         .map(|t| t.name.to_string())
         .collect();
-    assert_eq!(tool_names, vec!["express", "find", "look", "read", "record"]);
+    assert_eq!(tool_names, vec!["express", "find", "look", "read", "record", "plan", "make"]);
 
     // Live `express` over peer-authenticated control.sock works inside Kiosk Mode!
     let expr = mcp_server
@@ -586,7 +586,7 @@ async fn control_sock_peer_auth_tutor_live_scope_kiosk_tutoring_and_unified_dida
                 .iter()
                 .filter_map(|t| t["name"].as_str())
                 .collect();
-            assert_eq!(names, vec!["express", "find", "look", "read", "record"]);
+            assert_eq!(names, vec!["express", "find", "look", "read", "record", "plan", "make"]);
 
             let call = send_recv(
                 &mut stdin,
