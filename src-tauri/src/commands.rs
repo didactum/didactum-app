@@ -3215,9 +3215,7 @@ fn record_flashcard_arc_progress(
 ) -> Option<Value> {
     let db = state.db();
     let conv_id = db.conversation_for_artifact(explainer_id).ok().flatten()?;
-    if db.get_conversation_arc(&conv_id).ok().flatten().is_none() {
-        return None;
-    }
+    db.get_conversation_arc(&conv_id).ok().flatten()?;
     let detail = db.get_explainer(explainer_id).ok()?;
     let prev = detail.store.get("arc_fc_tally").and_then(|v| {
         v.as_str()
