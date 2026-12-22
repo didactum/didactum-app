@@ -301,10 +301,15 @@ function Studio(props: StudioProps) {
   const viewingCastStageRef = useRef(false);
   const draftViewRef = useRef(false);
   const turnStartedAt = useRef(0);
+  const prevTurnKeyRef = useRef<string | null>(null);
+  const activeTurnKey = isStreaming ? (chat.activeId ?? '__active__') : null;
+  if (activeTurnKey !== prevTurnKeyRef.current) {
+    turnStartedAt.current = activeTurnKey ? performance.now() : 0;
+    prevTurnKeyRef.current = activeTurnKey;
+  }
   const prevStreamingRef = useRef(false);
   useEffect(() => {
     if (isStreaming && !prevStreamingRef.current) {
-      turnStartedAt.current = performance.now();
       setCraftingDismissed(false);
     }
     if (!isStreaming) {

@@ -124,6 +124,8 @@ export const id: Messages = {
   'chat.tool.get_explainer': 'Membaca pelajaran…',
   'chat.tool.log_mastery': 'Mencatat kemajuan Anda…',
   'chat.tool.save_learner_profile': 'Menyimpan profil belajar Anda…',
+  'chat.tool.express': 'Menggambar di papan…',
+  'chat.tool.record': 'Menyimpan ke perpustakaanmu…',
   'chat.mic': 'Mikrofon',
   'chat.micStop': 'Matikan mik',
   'chat.micUnavailable': 'Input suara tidak tersedia di browser ini.',

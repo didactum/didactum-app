@@ -126,6 +126,8 @@ export const ar: Messages = {
   'chat.tool.get_explainer': 'جارٍ قراءة درس…',
   'chat.tool.log_mastery': 'جارٍ تسجيل تقدّمك…',
   'chat.tool.save_learner_profile': 'جارٍ حفظ ملف التعلّم…',
+  'chat.tool.express': 'يرسم على السبورة…',
+  'chat.tool.record': 'يحفظ في مكتبتك…',
   'chat.mic': 'الميكروفون',
   'chat.micStop': 'إيقاف الميكروفون',
   'chat.micUnavailable': 'الإدخال الصوتي غير متاح في هذا المتصفح.',

@@ -124,6 +124,8 @@ export const fr: Messages = {
   'chat.tool.get_explainer': 'Lecture d’une leçon…',
   'chat.tool.log_mastery': 'Enregistrement de vos progrès…',
   'chat.tool.save_learner_profile': 'Enregistrement de votre profil d’apprentissage…',
+  'chat.tool.express': 'Dessine au tableau…',
+  'chat.tool.record': 'Enregistre dans ta bibliothèque…',
   'chat.mic': 'Micro',
   'chat.micStop': 'Couper le micro',
   'chat.micUnavailable': 'La saisie vocale n’est pas disponible dans ce navigateur.',

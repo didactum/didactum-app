@@ -104,7 +104,7 @@ export function deriveWork(input: { turn: LiveTurn | null; chatHidden: boolean; 
 
   let lastPrepIndex = -1;
   for (let i = turn.tools.length - 1; i >= 0; i--) {
-    if (PREP_TOOLS.has(turn.tools[i]!.name) && !turn.tools[i]!.running) {
+    if (PREP_TOOLS.has(turn.tools[i]!.name)) {
       lastPrepIndex = i;
       break;
     }

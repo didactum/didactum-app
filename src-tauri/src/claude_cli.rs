@@ -468,6 +468,11 @@ pub enum ClaudeStreamEvent {
     Init,
     ThinkingDelta(String),
     TextDelta(String),
+    ToolDraft {
+        index: u64,
+        name: Option<String>,
+        partial_json: String,
+    },
     ToolViolation { tool_name: String },
     Result {
         is_error: bool,
@@ -524,7 +529,15 @@ pub fn parse_claude_ndjson_line(line: &str) -> Option<ClaudeStreamEvent> {
                             .and_then(Value::as_str)
                             .unwrap_or("unknown");
                         if is_allowed_claude_mcp_tool(tool_name) {
-                            return Some(ClaudeStreamEvent::Ignored);
+                            let index = ev.get("index").and_then(Value::as_u64).unwrap_or(0);
+                            let short = tool_name
+                                .strip_prefix("mcp__didactum__")
+                                .unwrap_or(tool_name);
+                            return Some(ClaudeStreamEvent::ToolDraft {
+                                index,
+                                name: Some(short.to_string()),
+                                partial_json: String::new(),
+                            });
                         }
                         return Some(ClaudeStreamEvent::ToolViolation {
                             tool_name: tool_name.to_string(),
@@ -548,6 +561,15 @@ pub fn parse_claude_ndjson_line(line: &str) -> Option<ClaudeStreamEvent> {
                                     thinking.to_string(),
                                 ));
                             }
+                        }
+                    } else if delta_type == "input_json_delta" {
+                        if let Some(partial) = delta.get("partial_json").and_then(Value::as_str) {
+                            let index = ev.get("index").and_then(Value::as_u64).unwrap_or(0);
+                            return Some(ClaudeStreamEvent::ToolDraft {
+                                index,
+                                name: None,
+                                partial_json: partial.to_string(),
+                            });
                         }
                     }
                     Some(ClaudeStreamEvent::Ignored)
@@ -734,6 +756,7 @@ struct ClaudeEngine {
     prompt: String,
     system_prompt: Option<String>,
     images: Vec<tutor::ExternalImage>,
+    tool_blocks: std::collections::HashMap<u64, (u32, String)>,
 }
 
 impl CliEngine for ClaudeEngine {
@@ -821,11 +844,48 @@ impl CliEngine for ClaudeEngine {
         })
     }
 
-    fn parse_line(&self, line: &str) -> Option<CliEvent<ClaudeUsage>> {
+    fn parse_line(&mut self, line: &str) -> Option<CliEvent<ClaudeUsage>> {
         Some(match parse_claude_ndjson_line(line)? {
             ClaudeStreamEvent::ToolViolation { tool_name } => CliEvent::ToolViolation(tool_name),
             ClaudeStreamEvent::ThinkingDelta(d) => CliEvent::Thinking(d),
             ClaudeStreamEvent::TextDelta(d) => CliEvent::Text(d),
+            ClaudeStreamEvent::ToolDraft {
+                index,
+                name,
+                partial_json,
+            } => {
+                let (key, tool) = match name {
+                    Some(n) => {
+                        let gen = self
+                            .tool_blocks
+                            .get(&index)
+                            .map_or(0, |(prev_gen, _)| prev_gen + 1);
+                        self.tool_blocks.insert(index, (gen, n.clone()));
+                        let key = if gen == 0 {
+                            index.to_string()
+                        } else {
+                            format!("{index}-{gen}")
+                        };
+                        (key, Some(n))
+                    }
+                    None => match self.tool_blocks.get(&index) {
+                        Some((gen, n)) => {
+                            let key = if *gen == 0 {
+                                index.to_string()
+                            } else {
+                                format!("{index}-{gen}")
+                            };
+                            (key, Some(n.clone()))
+                        }
+                        None => (index.to_string(), None),
+                    },
+                };
+                CliEvent::Draft {
+                    key,
+                    tool,
+                    chunk: partial_json,
+                }
+            }
             ClaudeStreamEvent::Result {
                 is_error,
                 subtype,
@@ -859,6 +919,7 @@ where
         prompt: req.prompt,
         system_prompt: req.system_prompt,
         images: req.images,
+        tool_blocks: std::collections::HashMap::new(),
     };
     let out = run_cli_turn(
         &mut engine,
@@ -1101,6 +1162,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Energy = m
             |ev| match ev {
                 ExternalDelta::Thinking(t) => thinking_chunks.push(t),
                 ExternalDelta::Text(t) => text_chunks.push(t),
+                ExternalDelta::Draft { .. } => {}
             },
         )
         .await
@@ -1289,9 +1351,16 @@ echo escaped > {}
             let line = format!(
                 r#"{{"type":"stream_event","event":{{"type":"content_block_start","index":1,"content_block":{{"type":"mcp_tool_use","id":"t1","name":"{allowed}","input":{{}}}}}}}}"#
             );
+            let short = allowed
+                .strip_prefix("mcp__didactum__")
+                .unwrap_or(allowed);
             assert_eq!(
                 parse_claude_ndjson_line(&line),
-                Some(ClaudeStreamEvent::Ignored),
+                Some(ClaudeStreamEvent::ToolDraft {
+                    index: 1,
+                    name: Some(short.to_string()),
+                    partial_json: String::new(),
+                }),
                 "{allowed} must be allowlisted"
             );
         }
@@ -1314,5 +1383,83 @@ echo escaped > {}
                 "{forbidden} must trigger immediate Layer 2 ToolViolation"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn streams_allowed_mcp_tool_input_json_deltas_remembering_tool_per_index() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let delta = parse_claude_ndjson_line(
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"title\":\"Orbits\"}"}}}"#,
+        );
+        assert_eq!(
+            delta,
+            Some(ClaudeStreamEvent::ToolDraft {
+                index: 2,
+                name: None,
+                partial_json: r#"{"title":"Orbits"}"#.to_string(),
+            })
+        );
+
+        let tmp = TempWorkDir::create("claude-draft-stream").expect("tmp");
+        let script = write_executable_script(
+            tmp.path(),
+            "mock-claude",
+            r#"#!/bin/sh
+cat >/dev/null
+echo '{"type":"system","subtype":"init"}'
+echo '{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"mcp_tool_use","id":"t1","name":"mcp__didactum__express","input":{}}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"title\":\"Kepler\"}"}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_start","index":2,"content_block":{"type":"mcp_tool_use","id":"t2","name":"mcp__didactum__record","input":{}}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"kind\":\"quiz\"}"}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":",\"html\":\"<h1>Law</h1>\""}}}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"Done","usage":{"input_tokens":10,"output_tokens":5}}'
+"#,
+        );
+
+        let cancel = CancelToken::new();
+        let mut drafts = Vec::new();
+        let resp = stream_claude_chat_events(
+            ClaudeChatRequest {
+                prompt: "Draw Kepler orbits".to_string(),
+                system_prompt: None,
+                model: "sonnet".to_string(),
+                effort: "medium".to_string(),
+                offline_mode: false,
+                binary_path: Some(script),
+                images: Vec::new(),
+            },
+            &cancel,
+            |ev| {
+                if let ExternalDelta::Draft { key, tool, chunk } = ev {
+                    drafts.push((key, tool, chunk));
+                }
+            },
+        )
+        .await
+        .expect("stream succeeds");
+
+        assert_eq!(resp.text, "Done");
+        assert_eq!(
+            drafts,
+            vec![
+                ("1".to_string(), Some("express".to_string()), String::new()),
+                (
+                    "1".to_string(),
+                    Some("express".to_string()),
+                    r#"{"title":"Kepler"}"#.to_string(),
+                ),
+                ("2".to_string(), Some("record".to_string()), String::new()),
+                (
+                    "2".to_string(),
+                    Some("record".to_string()),
+                    r#"{"kind":"quiz"}"#.to_string(),
+                ),
+                (
+                    "1".to_string(),
+                    Some("express".to_string()),
+                    r#","html":"<h1>Law</h1>""#.to_string(),
+                ),
+            ]
+        );
     }
 }

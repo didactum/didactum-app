@@ -128,6 +128,8 @@ const TOOLS = new Set([
   'get_explainer',
   'log_mastery',
   'save_learner_profile',
+  'express',
+  'record',
 ]);
 
 const MAKE_KINDS = new Set([

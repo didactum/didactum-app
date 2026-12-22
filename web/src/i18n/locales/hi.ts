@@ -124,6 +124,8 @@ export const hi: Messages = {
   'chat.tool.get_explainer': 'पाठ पढ़ा जा रहा है…',
   'chat.tool.log_mastery': 'आपकी प्रगति दर्ज हो रही है…',
   'chat.tool.save_learner_profile': 'आपकी सीखने की प्रोफ़ाइल सहेजी जा रही है…',
+  'chat.tool.express': 'बोर्ड पर बना रहा है…',
+  'chat.tool.record': 'आपकी लाइब्रेरी में सहेज रहा है…',
   'chat.mic': 'माइक',
   'chat.micStop': 'माइक बंद करें',
   'chat.micUnavailable': 'इस ब्राउज़र में वॉइस इनपुट उपलब्ध नहीं है।',

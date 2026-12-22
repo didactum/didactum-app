@@ -124,6 +124,8 @@ export const ja: Messages = {
   'chat.tool.get_explainer': 'レッスンを読んでいます…',
   'chat.tool.log_mastery': '進捗を記録中…',
   'chat.tool.save_learner_profile': '学習プロフィールを保存中…',
+  'chat.tool.express': 'ボードに描いています…',
+  'chat.tool.record': 'ライブラリに保存しています…',
   'chat.mic': 'マイク',
   'chat.micStop': 'マイク停止',
   'chat.micUnavailable': 'このブラウザでは音声入力を利用できません。',

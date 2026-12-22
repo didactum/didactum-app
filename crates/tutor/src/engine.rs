@@ -1831,6 +1831,11 @@ pub struct ExternalTurnResult {
 pub enum ExternalDelta {
     Text(String),
     Thinking(String),
+    Draft {
+        key: String,
+        tool: Option<String>,
+        chunk: String,
+    },
 }
 
 const EXTERNAL_EXPLAINER_PROTOCOL_NOTE: &str = "\n\n\
@@ -3036,6 +3041,8 @@ where
             .with_prior_stage(active_prior_stage),
     ));
     let filter_cb = std::sync::Arc::clone(&filter);
+    let drafts = std::sync::Arc::new(std::sync::Mutex::new(crate::sketch::DraftTracker::new()));
+    let drafts_cb = std::sync::Arc::clone(&drafts);
     let reasoning = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let reasoning_cb = std::sync::Arc::clone(&reasoning);
     let tx_cb = event_tx.clone();
@@ -3077,6 +3084,19 @@ where
                 conversation_id: conv_cb.clone(),
                 delta: chunk,
             });
+        }
+        ExternalDelta::Draft { key, tool, chunk } => {
+            if let Ok(mut guard) = drafts_cb.lock() {
+                if let Some(ev) = guard.push(
+                    &conv_cb,
+                    &format!("cl-{key}"),
+                    tool.as_deref().unwrap_or(""),
+                    0,
+                    &chunk,
+                ) {
+                    let _ = tx_cb.send(ev);
+                }
+            }
         }
     });
 
@@ -3529,6 +3549,67 @@ mod tests {
         }
         assert_eq!(thinking, "6 times 7 is 42.");
         assert_eq!(text, "The answer is 42.");
+    }
+
+    #[tokio::test]
+    async fn external_turn_draft_deltas_emit_drafting_progress() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let out = run_external_turn_with_callbacks(
+            TurnRequest {
+                conversation_id: "c-ext-draft".into(),
+                history: Vec::new(),
+                user_text: "Teach me about waves".into(),
+                attachments: Vec::new(),
+                active_explainer: None,
+                cancel: CancelToken::new(),
+            },
+            &Quiet,
+            &tx,
+            |_sys, _user, mut emit| async move {
+                emit(ExternalDelta::Draft {
+                    key: "1".into(),
+                    tool: Some("express".into()),
+                    chunk: String::new(),
+                });
+                std::thread::sleep(std::time::Duration::from_millis(260));
+                emit(ExternalDelta::Draft {
+                    key: "1".into(),
+                    tool: Some("express".into()),
+                    chunk: r#"{"title":"Standing Waves","html":"<h1>Overview</h1>"}"#.into(),
+                });
+                emit(ExternalDelta::Text("Done.".into()));
+                Ok(ExternalTurnResult::default())
+            },
+        )
+        .await
+        .expect("external turn succeeds");
+
+        assert_eq!(out.content, "Done.");
+        let mut drafts = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let TutorStreamEvent::Drafting {
+                draft_id,
+                tool,
+                title,
+                outline,
+                ..
+            } = ev
+            {
+                drafts.push((draft_id, tool, title, outline));
+            }
+        }
+        assert_eq!(
+            drafts,
+            vec![
+                ("cl-1".to_string(), "express".to_string(), None, vec![]),
+                (
+                    "cl-1".to_string(),
+                    "express".to_string(),
+                    Some("Standing Waves".to_string()),
+                    vec!["Overview".to_string()],
+                ),
+            ]
+        );
     }
 
     #[tokio::test]
