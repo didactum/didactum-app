@@ -3877,17 +3877,19 @@ async fn recently_deleted_restores_lessons_chats_and_blobs_until_30_day_purge() 
         .await
         .unwrap();
 
-    let deleted_at = state
+    // The two deletes can fall in different seconds.
+    let deleted: Vec<i64> = state
         .db()
         .list_recently_deleted()
         .unwrap()
         .iter()
         .map(|i| i.deleted_at)
-        .max()
-        .unwrap();
+        .collect();
+    let first_deleted_at = *deleted.iter().min().unwrap();
+    let deleted_at = *deleted.iter().max().unwrap();
 
     let under = state
-        .purge_expired_deleted_at(deleted_at + RETENTION_SECS - 1)
+        .purge_expired_deleted_at(first_deleted_at + RETENTION_SECS - 1)
         .expect("under 30d");
     assert!(under.explainer_ids.is_empty());
     assert!(under.conversation_ids.is_empty());
