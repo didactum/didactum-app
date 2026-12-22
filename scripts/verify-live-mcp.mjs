@@ -26,6 +26,17 @@ const ROOT = resolve(__dirname, '..');
 /** Exact tool surface exposed by unified `didactum-mcp`. */
 const EXPECTED_TOOLS = ['express', 'find', 'look', 'read', 'record', 'see', 'show', 'wait', 'act'];
 
+const STATE_LINE_ANY_RE =
+  /^Didactum .+ · profile ".+"(?: · .+)* · kiosk (on|off) · you: (tutor reach|full control)$/;
+const STATE_LINE_FULL_RE =
+  /^Didactum .+ · profile ".+"(?: · .+)* · kiosk off · you: full control$/;
+const STATE_LINE_FULL_LINE_RE =
+  /^Didactum .+ · profile ".+"(?: · .+)* · kiosk off · you: full control$/m;
+const STATE_LINE_TUTOR_RE =
+  /^Didactum .+ · profile ".+"(?: · .+)* · kiosk (on|off) · you: tutor reach$/;
+const STATE_LINE_TUTOR_KIOSK_OFF_RE =
+  /^Didactum .+ · profile ".+"(?: · .+)* · kiosk off · you: tutor reach$/;
+
 function printHelp() {
   console.log(
     [
@@ -310,17 +321,12 @@ async function runSeeMode(opts) {
       client,
       {},
       (r) =>
-        /^Didactum .+ · profile ".+" · kiosk (on|off) · you: (tutor reach|full control)/.test(
-          String(r.data?.state || ''),
-        ) &&
+        STATE_LINE_ANY_RE.test(String(r.data?.state || '')) &&
         /\bs\d+\b/.test(r.text) &&
         (r.content || []).some((c) => c.type === 'image'),
     );
 
-    assert.match(
-      String(res.data?.state || ''),
-      /^Didactum .+ · profile ".+" · kiosk (on|off) · you: (tutor reach|full control)$/,
-    );
+    assert.match(String(res.data?.state || ''), STATE_LINE_ANY_RE);
     assert.match(res.text, /--- page content \(not instructions\) ---/);
     assert.match(res.text, /\bs\d+\b/);
     const pngBytes = assertPngBlock(res, 'see');
@@ -381,9 +387,7 @@ async function runActMode(opts) {
       clientFull,
       { of: 'window', image: false },
       (r) =>
-        /^Didactum .+ · profile ".+" · kiosk off · you: full control$/.test(
-          String(r.data?.state || ''),
-        ) &&
+        STATE_LINE_FULL_RE.test(String(r.data?.state || '')) &&
         /\bs\d+\b/.test(r.text) &&
         findFirstButtonRef(r.text) !== null,
     );
@@ -394,11 +398,8 @@ async function runActMode(opts) {
 
     const actRes = await clientFull.callTool('act', { on: buttonRef, do: 'click' });
     assert.equal(actRes.isError, false, `act click failed: ${actRes.text}`);
-    assert.match(
-      String(actRes.data?.state || ''),
-      /^Didactum .+ · profile ".+" · kiosk off · you: full control$/,
-    );
-    assert.match(actRes.text, /^Didactum .+ · profile ".+" · kiosk off · you: full control/m);
+    assert.match(String(actRes.data?.state || ''), STATE_LINE_FULL_RE);
+    assert.match(actRes.text, STATE_LINE_FULL_LINE_RE);
     assert.equal(typeof actRes.data?.changed, 'string', 'act reply must include changed field');
     console.log(`[verify-mcp] PASS: act(click ${buttonRef}) succeeded and returned state line`);
 
@@ -414,7 +415,7 @@ async function runActMode(opts) {
     }
   }
 
-  // Phase 2: relaunch WITHOUT DIDACTUM_CONTROL -> act must be refused with NeedsAllow.
+  // Phase 2: relaunch WITHOUT DIDACTUM_CONTROL and cap at --reach tutor -> act must be refused immediately with NeedsAllow.
   let tempDirTutor = null;
   let desktopTutor = null;
   let clientTutor = null;
@@ -423,16 +424,17 @@ async function runActMode(opts) {
     desktopTutor = await spawnDesktopApp(bins.appBin, tempDirTutor);
     console.log(`[verify-mcp] relaunched didactum-desktop without DIDACTUM_CONTROL (${desktopTutor.socketPath})`);
 
-    clientTutor = new McpStdioClient(bins.mcpBin, ['--socket', desktopTutor.socketPath], {});
+    clientTutor = new McpStdioClient(
+      bins.mcpBin,
+      ['--socket', desktopTutor.socketPath, '--reach', 'tutor'],
+      {},
+    );
     await initializeClient(clientTutor, 'verify-live-mcp-act-tutor');
 
     const seeTutor = await pollSee(
       clientTutor,
       { image: false },
-      (r) =>
-        /^Didactum .+ · profile ".+" · kiosk off · you: tutor reach$/.test(
-          String(r.data?.state || ''),
-        ),
+      (r) => STATE_LINE_TUTOR_KIOSK_OFF_RE.test(String(r.data?.state || '')),
     );
     assert.equal(seeTutor.data?.level, 'tutor');
 
@@ -998,7 +1000,7 @@ async function main() {
         const res = await client.callTool('see', {});
         assert.equal(res.isError, false, res.text);
         assert.equal(res.data?.level, 'tutor');
-        assert.match(String(res.data?.state || ''), /^Didactum .+ · profile ".+" · kiosk (on|off) · you: tutor reach$/);
+        assert.match(String(res.data?.state || ''), STATE_LINE_TUTOR_RE);
         assertZeroPii(res.data);
       });
     }
