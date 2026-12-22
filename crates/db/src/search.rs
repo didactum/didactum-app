@@ -253,9 +253,15 @@ pub(crate) fn append_explainer_filters(
     }
 
     if let Some(kind) = parsed.kind {
-        let idx = params.len() + 1;
-        params.push(SqlValue::Text(kind.as_str().to_string()));
-        clauses.push(format!("e.kind = ?{idx}"));
+        // Interim bridge: relabelled `'board'` and `'slideshow'` rows stay in the
+        // Lessons view until RANGE R1 adds dedicated `ExplainerKind` variants.
+        if kind == ExplainerKind::Lesson {
+            clauses.push("e.kind IN ('lesson', 'board', 'slideshow')".to_string());
+        } else {
+            let idx = params.len() + 1;
+            params.push(SqlValue::Text(kind.as_str().to_string()));
+            clauses.push(format!("e.kind = ?{idx}"));
+        }
     }
 
     if let Some(ref tag) = parsed.tag {
@@ -425,7 +431,7 @@ fn search_explainers(
             snippet: row.get(3)?,
             subject_name: row.get(4)?,
             topic_name: row.get(5)?,
-            kind: ExplainerKind::parse(&kind_str),
+            kind: crate::explainers::parse_stored_explainer_kind(&kind_str),
             tags: serde_json::from_str(&tags_json).unwrap_or_default(),
             mastery_score: Some(row.get(8)?),
             rank: row.get(9)?,
@@ -527,7 +533,7 @@ fn search_flashcards(
             snippet: row.get(4)?,
             subject_name: row.get(5)?,
             topic_name: row.get(6)?,
-            kind: ExplainerKind::parse(&kind_str),
+            kind: crate::explainers::parse_stored_explainer_kind(&kind_str),
             tags: serde_json::from_str(&tags_json).unwrap_or_default(),
             mastery_score: Some(row.get(9)?),
             rank: row.get(10)?,
