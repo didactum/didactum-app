@@ -10,6 +10,12 @@ const PATHS = {
   flashcards: 'M7 8h13a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1ZM3 15V5a1 1 0 0 1 1-1h13',
   explainer: 'M3 12c3 0 3-6 6-6s3 12 6 12 3-6 6-6',
   cheatsheet: 'M6 3h9l4 4v14H6zM15 3v4h4M9 12h7M9 16h7M9 8h3',
+  board: 'M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z',
+  slideshow: 'M3 5h18v14H3zM9 5v14',
+  notebook: 'M6 3h9l4 4v14H6zM15 3v4h4',
+  test: 'm5 12 5 5 9-10',
+  play: 'M8 5v14l11-7z',
+  pause: 'M7 5h3v14H7zM14 5h3v14h-3z',
   weak: 'M4 4v16h16M7 9l4 4 3-3 5 6M19 12v4h-4',
   pin: 'M9 3h6l-1 6 3 3v2H7v-2l3-3zM12 14v7',
   graph: 'M6 7a2.5 2.5 0 1 0 0-.1zM18 9a2.5 2.5 0 1 0 0-.1zM11 19a2.5 2.5 0 1 0 0-.1zM8.4 7.3l7.2 1.2M7 9.3l3 7.4M16.5 11l-4 6',
@@ -52,6 +58,9 @@ const PATHS = {
 } as const;
 
 export type IconName = keyof typeof PATHS;
+
+export const hasIcon = (name: string): name is IconName =>
+  Object.prototype.hasOwnProperty.call(PATHS, name);
 
 export function Icon({ name, size = 16, class: className }: { name: IconName; size?: number; class?: string }) {
   return (

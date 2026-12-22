@@ -224,7 +224,23 @@ describe('shortcuts typed inside a lesson', () => {
     type({ key: 'n', ctrlKey: true });
     type({ key: '\\', metaKey: true });
     type({ key: 'F', metaKey: true, shiftKey: true });
-    await vi.waitFor(() => expect(deps.onShortcut.mock.calls.map((c) => c[0])).toEqual(['escape', 'search', 'newChat', 'sidebar', 'focus']));
+    type({ key: '[', metaKey: true });
+    type({ key: ']', metaKey: true });
+    type({ key: 'Tab', ctrlKey: true });
+    type({ key: 'Tab', ctrlKey: true, shiftKey: true });
+    await vi.waitFor(() =>
+      expect(deps.onShortcut.mock.calls.map((c) => c[0])).toEqual([
+        'escape',
+        'search',
+        'newChat',
+        'sidebar',
+        'focus',
+        'trailBack',
+        'trailNext',
+        'trailNext',
+        'trailBack',
+      ]),
+    );
 
     // Ordinary typing, other chords and a key the page already used never reach the app.
     deps.onShortcut.mockClear();

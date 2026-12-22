@@ -32,9 +32,10 @@ pub fn escape_attr_text(value: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// Keeps inline `<script>` source from closing its `<script>` element.
+/// Keeps inline `<script>` source from closing its `<script>` element or entering
+/// the HTML parser's script data escaped / double-escaped state.
 pub fn escape_script_end_tags(js: &str) -> String {
-    escape_end_tag_ci(js, "</script", "<\\/script")
+    escape_end_tag_ci(js, "</script", "<\\/script").replace("<!--", "<\\u0021--")
 }
 
 /// Keeps inline `<style>` source from closing its `<style>` element.

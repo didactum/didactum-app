@@ -1,7 +1,16 @@
 // Mirrors the serde shapes of crates/protocol/src/types.rs and the omlx/db crates.
 // Timestamps are Unix seconds. Mastery scores are 0..1; Topic.masteryPct is 0..100.
 
-export type ExplainerKind = 'lesson' | 'quiz' | 'flashcards' | 'explainer' | 'cheatsheet';
+export type ExplainerKind =
+  | 'lesson'
+  | 'quiz'
+  | 'flashcards'
+  | 'explainer'
+  | 'cheatsheet'
+  | 'board'
+  | 'slideshow'
+  | 'notebook'
+  | 'test';
 export type Difficulty = 'introductory' | 'intermediate' | 'advanced';
 export type LinkRelation = 'prerequisite' | 'related' | 'next_step' | 'deep_dive';
 export type SearchScope = 'all' | 'explainers' | 'flashcards' | 'messages' | 'attachments';
@@ -144,6 +153,24 @@ export interface ExplainerSummary {
 export interface ExplainerVersion {
   version: number;
   note: string;
+  createdAt: number;
+}
+
+export type TrailOrigin = 'made' | 'opened';
+
+export interface TrailEntry {
+  id: string;
+  conversationId: string;
+  seq: number;
+  explainerId: string;
+  slug: string;
+  title: string;
+  kind: ExplainerKind;
+  version: number;
+  currentVersion: number;
+  origin: TrailOrigin;
+  messageId: string | null;
+  deleted: boolean;
   createdAt: number;
 }
 

@@ -128,7 +128,7 @@ async fn mcp_initialize_and_tutor_scope_exposes_exact_5_t5_tools_no_aim() {
     assert_eq!(result["capabilities"]["resources"]["subscribe"], true);
     assert!(result["capabilities"]["prompts"].is_object());
 
-    // Surface: the 5 T5 tools plus `see`, ZERO app_* tools, NO `aim` parameter!
+    // Surface: the 5 T5 tools plus `see` and `act`, ZERO app_* tools, NO `aim` parameter!
     let (tools_resp, _) = rpc
         .request_with_notifications(2, "tools/list", json!({}))
         .await;
@@ -139,7 +139,7 @@ async fn mcp_initialize_and_tutor_scope_exposes_exact_5_t5_tools_no_aim() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, vec!["express", "find", "look", "read", "record", "see"]);
+    assert_eq!(names, vec!["express", "find", "look", "read", "record", "see", "act"]);
     assert!(!names.iter().any(|n| n.starts_with("app_") || *n == "didactum_command"));
 
     let see_tool = tools.iter().find(|t| t["name"] == "see").unwrap();
@@ -1761,7 +1761,7 @@ async fn v11_t5_exact_five_tools_and_find_routes_kinetic_and_stack_in_one_trip()
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert_eq!(
         names,
-        vec!["express", "find", "look", "read", "record", "see"]
+        vec!["express", "find", "look", "read", "record", "see", "act"]
     );
 
     let look_tool = tools.iter().find(|t| t.name == "look").expect("look tool");

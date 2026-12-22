@@ -1728,7 +1728,7 @@ impl TutorHost for AppTutorHost {
                             CreateExplainerInput {
                                 title: req.title.clone(),
                                 slug: Some(slug),
-                                kind: ExplainerKind::Lesson,
+                                kind: ExplainerKind::Board,
                                 difficulty: protocol::Difficulty::Intermediate,
                                 summary: req.summary.clone(),
                                 subject: inferred.subject,
@@ -1754,7 +1754,7 @@ impl TutorHost for AppTutorHost {
                         CreateExplainerInput {
                             title: req.title.clone(),
                             slug: Some(slug),
-                            kind: ExplainerKind::Lesson,
+                            kind: ExplainerKind::Board,
                             difficulty: protocol::Difficulty::Intermediate,
                             summary: req.summary.clone(),
                             subject: inferred.subject,
@@ -1983,6 +1983,11 @@ mod tests {
             written.explainer_id, kit.summary.id,
             "editing a non-stage kit lesson must create a new lesson rather than overwriting it"
         );
+        let saved_board = profile
+            .db
+            .get_explainer(&written.explainer_id)
+            .expect("saved stage board exists");
+        assert_eq!(saved_board.summary.kind, ExplainerKind::Board);
         let reloaded_kit = profile
             .db
             .get_explainer(&kit.summary.id)

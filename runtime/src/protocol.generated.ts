@@ -23,5 +23,6 @@ export const PROTOCOL = {
 export const LAZY_ELEMENTS: Readonly<Record<string, string>> = {
   "didactum-solve": "solve",
   "didactum-scratchpad": "solve",
+  "didactum-test": "solve",
   "didactum-lab": "labs"
 };

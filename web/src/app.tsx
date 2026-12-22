@@ -21,11 +21,13 @@ import { type MasteryUpdate, type ReviewScope, ReviewDeck, restoredReviewScope, 
 import { routeHit, SearchPalette } from './components/SearchPalette';
 import { SourceWorkbench } from './components/SourceWorkbench';
 import { StudioMenu } from './components/StudioMenu';
+import { TrailBar } from './components/TrailBar';
 import { IconButton, notify, Toasts } from './components/ui';
 import { loadCheckpoints, takeRestored, useCheckpoint } from './lib/checkpoint';
 import { adaptLiveStageOps, buildPinnedExplainerArtifact } from './lib/livingSheetAdapter';
 import { consumeHotReloadState, useAppUpdate, useHotUpdateReload } from './hooks/useAppUpdate';
 import { useChat } from './hooks/useChat';
+import { useTrail } from './hooks/useTrail';
 import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLocale, t, tn, useLocale } from './i18n';
 import {
   activeCli,
@@ -202,6 +204,7 @@ function Studio(props: StudioProps) {
   const [libraryReady, setLibraryReady] = useState(false);
   const [stats, setStats] = useState<StudyStats | null>(null);
   const [revision, setRevision] = useState(0);
+  const trail = useTrail(chat.activeId, revision);
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [progress, setProgress] = useState<InstallProgress | null>(null);
   const [mode, setMode] = useState<Mode>('studio');
@@ -1090,13 +1093,6 @@ function Studio(props: StudioProps) {
 
   /** Shortcuts typed inside a lesson's frame arrive here; the window's own keys are handled below. */
   const shortcutRef = useRef<(shortcut: Shortcut) => void>(() => {});
-  shortcutRef.current = (shortcut) => {
-    if (shortcut === 'search') setSearching((open) => !open);
-    else if (shortcut === 'newChat') newChat();
-    else if (shortcut === 'sidebar') setRailCollapsed((c) => !c);
-    else if (shortcut === 'focus') setFocus((f) => !f);
-    else if (!document.querySelector('dialog[open]')) setFocus(false);
-  };
 
   // While locked there is no inspector and no context menu to escape through.
   useEffect(() => {
@@ -1133,6 +1129,9 @@ function Studio(props: StudioProps) {
       } else if (command && key === '\\') {
         event.preventDefault();
         setRailCollapsed((c) => !c);
+      } else if (command && !event.altKey && (key === '[' || key === ']' || key === 'tab')) {
+        event.preventDefault();
+        shortcutRef.current(key === '[' || (key === 'tab' && event.shiftKey) ? 'trailBack' : 'trailNext');
       } else if (event.key === '/' && !command && !typing(event.target) && !document.querySelector('dialog[open]')) {
         event.preventDefault();
         setSearching(true);
@@ -1444,6 +1443,29 @@ function Studio(props: StudioProps) {
   const onStage =
     mode === 'studio' && !source && target && explainer && (explainer.id === target.idOrSlug || explainer.slug === target.idOrSlug) ? explainer : null;
 
+  useEffect(() => {
+    if (onStage) trail.markSeen(onStage.id);
+  }, [onStage?.id, trail.markSeen]);
+
+  const openFromTrail = (id: string) => {
+    openExplainer(id);
+    if (chat.activeId) void Promise.resolve(call('trail_visit', { conversationId: chat.activeId, explainerId: id })).catch(() => {});
+  };
+
+  const trailCurrentId = onStage?.id ?? null;
+  const trailVisible = mode === 'studio' && trail.items.some((item) => item.explainerId !== trailCurrentId);
+
+  shortcutRef.current = (shortcut) => {
+    if (shortcut === 'search') setSearching((open) => !open);
+    else if (shortcut === 'newChat') newChat();
+    else if (shortcut === 'sidebar') setRailCollapsed((c) => !c);
+    else if (shortcut === 'focus') setFocus((f) => !f);
+    else if (shortcut === 'trailBack' || shortcut === 'trailNext') {
+      const id = trail.step(onStage?.id ?? null, shortcut === 'trailBack' ? -1 : 1);
+      if (id) openFromTrail(id);
+    } else if (!document.querySelector('dialog[open]')) setFocus(false);
+  };
+
   const hasLiveSheetOps = (chat.liveStageOps?.length ?? 0) > 0;
   const adaptedSheet = useMemo(
     () => adaptLiveStageOps(chat.liveStageOps ?? [], { title: onStage?.title ?? 'Living Sheet' }),
@@ -1647,6 +1669,7 @@ function Studio(props: StudioProps) {
               mode={mode}
               activeExplainer={onStage && { id: onStage.id, title: onStage.title, hint: stewardHint(onStage.store) }}
               fallbackExplainerId={mode === 'review' ? (sideScope ? sideSession : reviewSession).queue?.[0]?.explainerId : undefined}
+              trail={trail.entries}
               onOpenExplainer={openExplainer}
               onOpenAttachment={openSource}
               onSetupAi={locked ? undefined : openSetup}
@@ -1694,16 +1717,27 @@ function Studio(props: StudioProps) {
               }}
             />
             <div class="stage-col">
-              <PaneLine
-                arrivals={paneArrivals}
-                openId={target ? (explainer?.id ?? target.idOrSlug) : null}
-                said={paneSaid.text}
-                saidSeq={paneSaid.seq}
-                work={work}
-                hideWork={showDraftPage}
-                onOpen={openArrival}
-                onDismiss={(a) => setPaneArrivals((prev) => prev.filter((item) => item.id !== a.id))}
-              />
+              <div class={trailVisible ? 'stage-bar' : 'stage-bar-absent'}>
+                {trailVisible && (
+                  <TrailBar
+                    items={trail.items}
+                    currentId={trailCurrentId}
+                    rtl={rtl}
+                    onOpen={openFromTrail}
+                  />
+                )}
+                <PaneLine
+                  inline={trailVisible}
+                  arrivals={paneArrivals}
+                  openId={target ? (explainer?.id ?? target.idOrSlug) : null}
+                  said={paneSaid.text}
+                  saidSeq={paneSaid.seq}
+                  work={work}
+                  hideWork={showDraftPage}
+                  onOpen={openArrival}
+                  onDismiss={(a) => setPaneArrivals((prev) => prev.filter((item) => item.id !== a.id))}
+                />
+              </div>
               {mode === 'review' ? (
               <ReviewDeck
                 key={sideScope ? 'side' : 'main'}

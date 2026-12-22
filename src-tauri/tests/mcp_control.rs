@@ -180,7 +180,7 @@ async fn control_sock_peer_auth_tutor_live_scope_kiosk_tutoring_and_unified_dida
     let backend = Arc::new(didactum_mcp::backend::ControlSockBackend::new(client.clone()));
     let mcp_server = didactum_mcp::DidactumMcpServer::new(backend);
 
-    // Exact 6 tools visible: the 5 T5 tools plus `see`.
+    // Exact 7 tools visible: the 5 T5 tools plus `see` and `act`.
     let tool_names: Vec<String> = mcp_server
         .visible_tools()
         .into_iter()
@@ -188,7 +188,24 @@ async fn control_sock_peer_auth_tutor_live_scope_kiosk_tutoring_and_unified_dida
         .collect();
     assert_eq!(
         tool_names,
-        vec!["express", "find", "look", "read", "record", "see"]
+        vec!["express", "find", "look", "read", "record", "see", "act"]
+    );
+
+    // `act` through the MCP tool layer is also refused with Kiosk while Kiosk Mode is active.
+    let kiosk_mcp_act = mcp_server
+        .execute_tool("act", json!({ "on": "m1", "do": "click" }))
+        .await
+        .expect("act call returns structured tool error");
+    assert_eq!(kiosk_mcp_act.is_error, Some(true));
+    assert!(
+        kiosk_mcp_act
+            .structured_content
+            .as_ref()
+            .and_then(|v| v.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("\"code\":\"Kiosk\""),
+        "expected Kiosk refusal from MCP act tool, got: {kiosk_mcp_act:?}"
     );
 
     // `see` over control.sock returns the state line and tutor level inside Kiosk Mode.
@@ -340,7 +357,7 @@ async fn control_sock_peer_auth_tutor_live_scope_kiosk_tutoring_and_unified_dida
                 .collect();
             assert_eq!(
                 names,
-                vec!["express", "find", "look", "read", "record", "see"]
+                vec!["express", "find", "look", "read", "record", "see", "act"]
             );
 
             let call = send_recv(
