@@ -533,6 +533,16 @@ pub trait TutorHost: Send + Sync {
     ) -> BoxFuture<'_, Result<Option<ExplainerWriteResult>, TutorError>> {
         Box::pin(async { Ok(None) })
     }
+
+    /// Load the active conversation's lesson arc, if one has been planned.
+    fn load_arc(&self) -> BoxFuture<'_, Option<crate::arc::Arc>> {
+        Box::pin(async { None })
+    }
+
+    /// Persist the active conversation's lesson arc.
+    fn save_arc(&self, _arc: &crate::arc::Arc) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Request to persist a live `<stage>` turn into a single-file `explainers/<id>/v<n>/index.html`.
@@ -547,6 +557,8 @@ pub struct SaveStageSessionRequest {
     pub summary: String,
 }
 
+pub const TOOL_MAKE: &str = "make";
+pub const TOOL_PLAN: &str = "plan";
 pub const TOOL_CREATE_EXPLAINER: &str = "create_explainer";
 pub const TOOL_CREATE_FLASHCARDS: &str = "create_flashcards";
 pub const TOOL_CREATE_QUIZ: &str = "create_quiz";
@@ -2073,7 +2085,7 @@ pub struct SanitizerTally {
 }
 
 /// Sanitize model-authored HTML, noting the outcome in `tally` whether or not it is refused.
-fn sanitize_model_html(
+pub(crate) fn sanitize_model_html(
     raw_html: &str,
     kind: ExplainerKind,
     tally: &mut Option<SanitizerTally>,
@@ -2979,12 +2991,12 @@ fn required_nonempty_alias<'a>(obj: &'a Value, keys: &[&str]) -> Result<&'a str,
     required_nonempty_str(obj, keys[0])
 }
 
-fn required_str(obj: &Value, key: &str, max_chars: usize) -> Result<String, String> {
+pub(crate) fn required_str(obj: &Value, key: &str, max_chars: usize) -> Result<String, String> {
     let raw = required_nonempty_str(obj, key)?.trim();
     Ok(truncate_chars(raw, max_chars))
 }
 
-fn optional_str<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn optional_str<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
     obj.get(key).and_then(Value::as_str)
 }
 
@@ -2993,14 +3005,14 @@ fn optional_str_alias<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
         .find_map(|&k| obj.get(k).and_then(Value::as_str).filter(|s| !s.trim().is_empty()))
 }
 
-fn optional_trimmed(obj: &Value, key: &str) -> Option<String> {
+pub(crate) fn optional_trimmed(obj: &Value, key: &str) -> Option<String> {
     optional_str(obj, key)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
 }
 
-fn optional_trimmed_alias(obj: &Value, keys: &[&str]) -> Option<String> {
+pub(crate) fn optional_trimmed_alias(obj: &Value, keys: &[&str]) -> Option<String> {
     optional_str_alias(obj, keys).map(|s| s.trim().to_string())
 }
 
@@ -3057,7 +3069,7 @@ fn normalize_mastery_score(score: f64) -> f64 {
 }
 
 
-fn parse_tags(val: Option<&Value>) -> Vec<String> {
+pub(crate) fn parse_tags(val: Option<&Value>) -> Vec<String> {
     let mut tags = Vec::new();
     match val {
         Some(Value::Array(arr)) => {
@@ -3089,7 +3101,7 @@ fn parse_tags(val: Option<&Value>) -> Vec<String> {
     tags
 }
 
-fn normalize_slug(provided: Option<&str>, fallback_title: &str) -> String {
+pub(crate) fn normalize_slug(provided: Option<&str>, fallback_title: &str) -> String {
     if let Some(candidate) = provided.map(str::trim) {
         if is_slug(candidate) {
             return candidate.to_string();

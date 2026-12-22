@@ -1,10 +1,12 @@
 #![recursion_limit = "256"]
 
 pub mod answer_guard;
+pub mod arc;
 pub mod client;
 pub mod docx;
 pub mod engine;
 pub mod error;
+pub mod make;
 pub mod media;
 pub mod pptx;
 pub mod prompt;
@@ -19,6 +21,8 @@ pub use answer_guard::{
     is_explicit_solution_request, AnswerGuardContext, AnswerSource, AnswerTarget,
     ExplainerKeyContext, GuardCheckResult,
 };
+pub use arc::{Arc, ArcStep};
+pub use make::{execute_make, execute_plan, ToolOutcome, TurnMade};
 pub use client::{
     canonicalize_json, canonicalize_schema_preserving_properties, http_status_of,
     to_canonical_json_string, AssistantToolCall, CancelToken, ChatCompletionMessage,
