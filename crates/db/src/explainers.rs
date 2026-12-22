@@ -539,7 +539,7 @@ impl DidactumDb {
                     item_type: DeletedItemKind::Explainer,
                     id: row.get(0)?,
                     title: row.get(1)?,
-                    kind: parse_stored_explainer_kind(&kind_str),
+                    kind: ExplainerKind::parse(&kind_str),
                     summary: row.get(3)?,
                     subject_name: row.get(4)?,
                     subject_color: row.get(5)?,
@@ -949,18 +949,8 @@ fn validate_state_value(val: &Value) -> Result<(), DbError> {
     Ok(())
 }
 
-/// Parses a stored `explainers.kind` column value into `ExplainerKind`.
-/// Interim bridge: maps relabelled `'board'` and `'slideshow'` rows to `Lesson`
-/// until RANGE R1 adds dedicated `ExplainerKind` variants.
-pub(crate) fn parse_stored_explainer_kind(raw: &str) -> Option<ExplainerKind> {
-    match raw {
-        "board" | "slideshow" => Some(ExplainerKind::Lesson),
-        _ => ExplainerKind::parse(raw),
-    }
-}
-
 pub(crate) fn decode_explainer_kind(raw: &str) -> ExplainerKind {
-    parse_stored_explainer_kind(raw).unwrap_or(ExplainerKind::Explainer)
+    ExplainerKind::parse(raw).unwrap_or(ExplainerKind::Explainer)
 }
 
 pub(crate) fn row_to_explainer_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExplainerSummary> {

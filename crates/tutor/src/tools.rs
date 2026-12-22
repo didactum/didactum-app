@@ -1786,6 +1786,7 @@ fn infer_create_explainer_kind(
         Some(ExplainerKind::Quiz) => ExplainerKind::Quiz,
         Some(ExplainerKind::Flashcards) => ExplainerKind::Flashcards,
         Some(ExplainerKind::Cheatsheet) => ExplainerKind::Cheatsheet,
+        Some(other @ (ExplainerKind::Board | ExplainerKind::Slideshow | ExplainerKind::Notebook | ExplainerKind::Test)) => other,
         Some(ExplainerKind::Explainer) => {
             let title_lc = title.to_lowercase();
             let title_says_explainer = contains_whole_phrase(&title_lc, "explainer");

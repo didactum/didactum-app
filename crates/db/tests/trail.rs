@@ -49,6 +49,10 @@ fn a_v13_library_gets_its_trail_and_open_kinds_with_nothing_lost() {
                 VALUES ('e-board', 'board1', 'Board 1', 'lesson', '[\"stage\"]', 1, 'board body', 100, 100);
              INSERT INTO explainers (id, slug, title, kind, tags_json, current_version, body_text, created_at, updated_at)
                 VALUES ('e-deck', 'deck1', 'Deck 1', 'lesson', '[\"slideshow\"]', 1, 'deck body', 100, 100);
+             INSERT INTO explainer_fts (explainer_id, title, summary, tags, subject_name, topic_name, body)
+                VALUES ('e1', 'Waves', '', '', '', '', 'v2 body'),
+                       ('e-board', 'Board 1', '', 'stage', '', '', 'board body'),
+                       ('e-deck', 'Deck 1', '', 'slideshow', '', '', 'deck body');
              INSERT INTO explainer_versions (id, explainer_id, version, note, body_text, created_at)
                 VALUES ('v1', 'e1', 1, 'v1', 'v1 body', 100),
                        ('v2', 'e1', 2, 'v2', 'v2 body', 200);
@@ -88,17 +92,49 @@ fn a_v13_library_gets_its_trail_and_open_kinds_with_nothing_lost() {
     assert_eq!(pre_upgrade_lessons, vec!["e-board", "e-deck", "e1"]);
 
     let db = DidactumDb::open(&path).expect("upgrade v13 -> v15");
-    // Interim bridge: relabelled boards and decks stay in the Lessons view and read back as Lesson until RANGE R1.
+    // Relabelled boards and decks read back under their dedicated kinds and stay visible in every view.
+    let all_items = db
+        .list_explainers(&SearchQuery::default())
+        .expect("all library");
+    let mut all_ids: Vec<String> = all_items.iter().map(|e| e.id.clone()).collect();
+    all_ids.sort();
+    assert_eq!(all_ids, pre_upgrade_lessons, "relabelled boards and decks must remain in All Library");
+
+    let kind_of = |id: &str| all_items.iter().find(|e| e.id == id).map(|e| e.kind);
+    assert_eq!(kind_of("e1"), Some(ExplainerKind::Lesson));
+    assert_eq!(kind_of("e-board"), Some(ExplainerKind::Board));
+    assert_eq!(kind_of("e-deck"), Some(ExplainerKind::Slideshow));
+
     let post_upgrade_lessons = db
         .list_explainers(&SearchQuery {
             kind: Some(ExplainerKind::Lesson),
             ..Default::default()
         })
         .expect("post lessons");
-    let mut post_ids: Vec<String> = post_upgrade_lessons.iter().map(|e| e.id.clone()).collect();
-    post_ids.sort();
-    assert_eq!(post_ids, pre_upgrade_lessons, "relabelled boards and decks must stay in Lessons view");
-    assert!(post_upgrade_lessons.iter().all(|e| e.kind == ExplainerKind::Lesson));
+    assert_eq!(
+        post_upgrade_lessons.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        vec!["e1"]
+    );
+    let post_upgrade_boards = db
+        .list_explainers(&SearchQuery {
+            kind: Some(ExplainerKind::Board),
+            ..Default::default()
+        })
+        .expect("post boards");
+    assert_eq!(
+        post_upgrade_boards.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        vec!["e-board"]
+    );
+    let post_upgrade_slideshows = db
+        .list_explainers(&SearchQuery {
+            kind: Some(ExplainerKind::Slideshow),
+            ..Default::default()
+        })
+        .expect("post slideshows");
+    assert_eq!(
+        post_upgrade_slideshows.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        vec!["e-deck"]
+    );
     assert!(
         db.list_explainers(&SearchQuery {
             kind: Some(ExplainerKind::Explainer),
@@ -108,6 +144,31 @@ fn a_v13_library_gets_its_trail_and_open_kinds_with_nothing_lost() {
         .is_empty(),
         "relabelled boards and decks must not leak into Explainer view"
     );
+
+    // Search and concept graph views expose the relabelled board and deck under their real kinds.
+    let board_hits = db
+        .search(&SearchQuery {
+            q: "Board".into(),
+            ..Default::default()
+        })
+        .expect("search board");
+    assert!(
+        board_hits.iter().any(|h| h.id == "e-board" && h.kind == Some(ExplainerKind::Board)),
+        "search must list relabelled board with kind=Board: {board_hits:?}"
+    );
+    let deck_hits = db
+        .search(&SearchQuery {
+            q: "Deck".into(),
+            ..Default::default()
+        })
+        .expect("search deck");
+    assert!(
+        deck_hits.iter().any(|h| h.id == "e-deck" && h.kind == Some(ExplainerKind::Slideshow)),
+        "search must list relabelled slideshow with kind=Slideshow: {deck_hits:?}"
+    );
+    let graph = db.list_concept_graph(None).expect("concept graph");
+    assert!(graph.nodes.iter().any(|n| n.id == "e-board" && n.kind == ExplainerKind::Board));
+    assert!(graph.nodes.iter().any(|n| n.id == "e-deck" && n.kind == ExplainerKind::Slideshow));
     let t1 = db.list_trail("c1").expect("list c1");
     assert_eq!(t1.len(), 2);
     assert_eq!((t1[0].version, t1[0].origin, t1[0].message_id.as_deref()), (1, TrailOrigin::Made, Some("m1")));
