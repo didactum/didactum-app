@@ -180,18 +180,32 @@ impl Arc {
 
     /// Record that the learner sent a message while a step is made and unfinished.
     /// The tutor reads the message; the server only records that one arrived.
+    /// When that step is the final step of the arc and has no interactive completion gate,
+    /// the arc finishes on this message so the closing turn closes it once and later turns
+    /// do not offer to close it again (Ruling 38f).
     pub fn note_learner_message(&mut self) -> bool {
-        if let Some(step) = self
+        let Some(idx) = self
             .steps
-            .iter_mut()
-            .find(|s| s.artifact_id.is_some() && s.done.is_none())
-        {
-            if !step.learner_replied {
-                step.learner_replied = true;
-                return true;
-            }
+            .iter()
+            .position(|s| s.artifact_id.is_some() && s.done.is_none())
+        else {
+            return false;
+        };
+        let is_last_step = idx + 1 == self.steps.len()
+            && self.steps[..idx].iter().all(|s| s.done.is_some());
+        let step = &mut self.steps[idx];
+        let mut changed = false;
+        if !step.learner_replied {
+            step.learner_replied = true;
+            changed = true;
         }
-        false
+        let is_passive =
+            step.passive || matches!(step.kind.as_str(), "cheatsheet" | "explainer" | "board");
+        if is_last_step && is_passive && step.done.is_none() {
+            step.done = Some("learner moved on".to_string());
+            changed = true;
+        }
+        changed
     }
 
     /// Returns `true` when step `idx` is a made-but-unfinished passive step and the learner has
@@ -499,5 +513,57 @@ mod tests {
 
         let after_close = arc.now_line();
         assert!(after_close.contains("Do not repeat the closing summary"));
+    }
+
+    #[test]
+    fn test_last_passive_step_finishes_on_next_message_and_closes_once() {
+        let mut arc = Arc::from_plan(
+            &json!({
+                "goal": "Remember key derivatives",
+                "steps": [
+                    { "purpose": "practise", "kind": "quiz", "title": "Derivative drill" },
+                    { "purpose": "keep", "kind": "cheatsheet", "title": "Derivative rules" }
+                ]
+            }),
+            None,
+        )
+        .expect("valid arc");
+
+        arc.mark_made(0, "q-1");
+        arc.mark_done("q-1", "scored 4/4");
+        arc.mark_made(1, "cs-2");
+        assert!(!arc.is_finished(), "last passive step is not finished before learner's next message");
+        assert!(!arc.mark_closed_if_finished());
+
+        // On the learner's next message, the passive final step finishes so the closing turn runs once.
+        assert!(arc.note_learner_message());
+        assert!(arc.is_finished(), "arc must finish on learner's next message when last step is passive");
+        assert!(arc.now_line().contains("The arc is finished"));
+        assert!(arc.mark_closed_if_finished(), "closing turn marks the finished arc closed");
+
+        // Follow-up message must NOT offer to close the arc again.
+        assert!(!arc.note_learner_message());
+        let follow_up = arc.now_line();
+        assert!(follow_up.contains("already closed"));
+        assert!(follow_up.contains("Do not repeat the closing summary"));
+        assert!(!follow_up.contains("close the arc"));
+
+        // An interactive final step (quiz) must NOT finish merely on a learner message.
+        let mut interactive_arc = Arc::from_plan(
+            &json!({
+                "goal": "Check calculus",
+                "steps": [
+                    { "purpose": "explain", "kind": "cheatsheet", "title": "Summary" },
+                    { "purpose": "practise", "kind": "quiz", "title": "Final quiz" }
+                ]
+            }),
+            None,
+        )
+        .expect("valid arc");
+        interactive_arc.mark_made(0, "cs-1");
+        interactive_arc.complete_passive_step(0);
+        interactive_arc.mark_made(1, "q-2");
+        assert!(interactive_arc.note_learner_message());
+        assert!(!interactive_arc.is_finished(), "interactive final step must not finish on a chat message alone");
     }
 }

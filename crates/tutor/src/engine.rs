@@ -5548,4 +5548,79 @@ beat wait:lie"#;
             "failed/empty recovery pass must NOT record the board step as taught"
         );
     }
+
+    #[tokio::test]
+    async fn persist_stage_capture_completes_preceding_passive_step_before_marking_board_made() {
+        #[derive(Default)]
+        struct PassiveBoardHost {
+            saved_arc: Mutex<Option<LessonArc>>,
+        }
+        impl TutorHost for PassiveBoardHost {
+            fn list_library_outline(&self) -> BoxFuture<'_, Result<LibraryOutline, TutorError>> { unused() }
+            fn create_explainer(&self, _: CreateExplainerRequest) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> { unused() }
+            fn patch_explainer(&self, _: PatchExplainerRequest) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> { unused() }
+            fn create_quiz(&self, _: CreateQuizRequest) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> { unused() }
+            fn create_flashcards(&self, _: CreateFlashcardsRequest) -> BoxFuture<'_, Result<FlashcardsWriteResult, TutorError>> { unused() }
+            fn organize_library(&self, _: OrganizeLibraryRequest) -> BoxFuture<'_, Result<OrganizeLibraryResult, TutorError>> { unused() }
+            fn link_concepts(&self, _: LinkConceptsRequest) -> BoxFuture<'_, Result<LinkConceptsResult, TutorError>> { unused() }
+            fn search_library(&self, _: SearchQuery) -> BoxFuture<'_, Result<Vec<SearchHit>, TutorError>> { unused() }
+            fn get_explainer(&self, _: &str) -> BoxFuture<'_, Result<ExplainerReadResult, TutorError>> { unused() }
+            fn log_mastery(&self, _: LogMasteryRequest) -> BoxFuture<'_, Result<LogMasteryResult, TutorError>> { unused() }
+            fn save_arc(&self, arc: &LessonArc) -> BoxFuture<'_, ()> {
+                *self.saved_arc.lock().unwrap() = Some(arc.clone());
+                Box::pin(async {})
+            }
+            fn save_stage_session(
+                &self,
+                req: SaveStageSessionRequest,
+            ) -> BoxFuture<'_, Result<Option<ExplainerWriteResult>, TutorError>> {
+                let title = req.title;
+                Box::pin(async move {
+                    Ok(Some(ExplainerWriteResult {
+                        explainer_id: "board-step-2".into(),
+                        slug: "group-patterns".into(),
+                        title,
+                        version: 1,
+                        subject_name: None,
+                        topic_name: None,
+                        rerouted: None,
+                        rendered: None,
+                    }))
+                })
+            }
+        }
+
+        let mut arc = LessonArc::from_plan(
+            &json!({
+                "goal": "Periodic table trends",
+                "steps": [
+                    { "purpose": "keep", "kind": "cheatsheet", "title": "First 20 elements" },
+                    { "purpose": "explore", "kind": "board", "title": "Group patterns" }
+                ]
+            }),
+            None,
+        )
+        .unwrap();
+        arc.mark_made(0, "cs-1");
+        assert!(arc.note_learner_message());
+
+        let mut filter = ExternalActionFilter::with_stage_id("stage-after-passive");
+        filter.push_with_stage("<stage>\nscene \"Group patterns\"\nput li \"Lithium\"\n</stage>", |_| {}, |_, _| {});
+        let (_, _, capture) = filter.finish_with_stage(|_| {}, |_, _| {});
+        let capture = capture.expect("stage capture");
+
+        let host = PassiveBoardHost::default();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut arc_opt = Some(arc);
+        let saved_id = persist_stage_capture(&host, &tx, "conv-passive-board", capture, "en", &mut arc_opt).await;
+        assert_eq!(saved_id.as_deref(), Some("board-step-2"));
+
+        let persisted = host.saved_arc.lock().unwrap().clone().expect("arc saved");
+        assert_eq!(
+            persisted.steps[0].done.as_deref(),
+            Some("learner moved on"),
+            "preceding passive step must be completed when the following board is persisted"
+        );
+        assert_eq!(persisted.steps[1].artifact_id.as_deref(), Some("board-step-2"));
+    }
 }
