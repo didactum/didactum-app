@@ -22,7 +22,6 @@ import type {
 import { takeRestored, useCheckpoint } from '../lib/checkpoint';
 import { Icon } from './Icons';
 import { OrganizePopover } from './OrganizePopover';
-import { StageCraftingOverlay, type StageCraftingState } from './StageCraftingOverlay';
 import { IconButton, MasteryRing, notify } from './ui';
 
 /** Never add allow-same-origin: the explainer is generated code. */
@@ -254,8 +253,6 @@ export interface ExplainerStageProps {
   onShareOpen?: (open: boolean) => void;
   /** The loaded model's family (`Qwen4`), or `Tutor`. */
   tutorName: string;
-  /** Live crafting state while the tutor builds or patches on the board. */
-  crafting?: StageCraftingState | null;
   /** Streaming `StageDelta`s arriving live before the persisted `v<n>/index.html` saves. */
   liveStageOps?: Record<string, unknown>[];
   /** Origin key for `liveStageOps` (`rpc` vs `turn:<id>`). */
@@ -266,6 +263,8 @@ export interface ExplainerStageProps {
   onReturnToLivingSheet?: () => void;
   /** Reports whether the learner has interacted with the currently loaded lesson. */
   onUse?: (used: boolean) => void;
+  /** Reports when the iframe itself loads a specific lesson version. */
+  onFrameVersion?: (explainerId: string, slug: string, version: number) => void;
 }
 
 function isBetCommitContext(stage?: string): boolean {
@@ -703,10 +702,12 @@ export function ExplainerStage(props: ExplainerStageProps) {
         if (stale) return;
         generation.current += 1;
         setFrameReady(false);
+        const loadedVersion = version ?? next.explainer.currentVersion;
         if (version === undefined) setFrameVer(next.explainer.currentVersion);
         setShowing(next);
         setSources(Array.isArray(next.sources) ? next.sources : []);
         adopt(next.explainer);
+        latest.current.onFrameVersion?.(next.explainer.id, next.explainer.slug, loadedVersion);
         if (!Array.isArray(next.sources)) {
           call<ExplainerSourceLink[]>('list_explainer_sources', { explainerId: next.explainer.id }).then(
             (list) => !stale && Array.isArray(list) && setSources(list),
@@ -1630,13 +1631,6 @@ export function ExplainerStage(props: ExplainerStageProps) {
           <div class="board-loading" role="status">
             {t('stage.loading')}
           </div>
-        )}
-        {props.crafting && (
-          <StageCraftingOverlay
-            mode="pill"
-            crafting={props.crafting}
-            tutorName={props.tutorName}
-          />
         )}
       </div>
       {(moreLinks.length > 0 || (sources.length > 0 && Boolean(props.onOpenSource)) || postQuizAction || teachBackOpen) && (

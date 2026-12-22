@@ -119,7 +119,6 @@ export function slashMatches(draft: string): typeof SLASH_COMMANDS {
 
 const TOOLS = new Set([
   'make',
-  'plan',
   'create_subject',
   'inspect_attachment',
   'organize_library',
@@ -141,12 +140,17 @@ const MAKE_KINDS = new Set([
   'cheatsheet',
 ]);
 
-const runningLabel = (tool: ToolActivity): string => {
-  if (tool.name === 'make') {
-    const kind = tool.kind && MAKE_KINDS.has(tool.kind) ? tool.kind : 'lesson';
-    return t(`chat.tool.make.${kind}` as MessageKey);
+export const runningLabel = (
+  toolOrName: string | Pick<ToolActivity, 'name' | 'kind'>,
+  kind?: string,
+): string => {
+  const name = typeof toolOrName === 'string' ? toolOrName : toolOrName.name;
+  const resolvedKind = typeof toolOrName === 'string' ? kind : toolOrName.kind;
+  if (name === 'make') {
+    const k = resolvedKind && MAKE_KINDS.has(resolvedKind) ? resolvedKind : 'lesson';
+    return t(`chat.tool.make.${k}` as MessageKey);
   }
-  return TOOLS.has(tool.name) ? t(`chat.tool.${tool.name}` as MessageKey) : t('chat.toolRunning');
+  return TOOLS.has(name) ? t(`chat.tool.${name}` as MessageKey) : t('chat.toolRunning');
 };
 
 function Thinking({ text, live }: { text: string; live: boolean }) {
@@ -304,6 +308,16 @@ function Message({
   );
 }
 
+function useQuiet(deps: readonly unknown[], delayMs: number): boolean {
+  const [quiet, setQuiet] = useState(false);
+  useEffect(() => {
+    setQuiet(false);
+    const id = setTimeout(() => setQuiet(true), delayMs);
+    return () => clearTimeout(id);
+  }, deps);
+  return quiet;
+}
+
 function Live({
   turn,
   onOpen,
@@ -318,8 +332,28 @@ function Live({
   onRevealBetGate?: () => void;
 }) {
   const active = turnActive(turn);
+  const quiet = useQuiet([turn.text.length, turn.thinking.length, turn.tools, turn.stageOps?.length, turn.draft], 1000);
+  const startedAtRef = useRef(performance.now());
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    if (!active) {
+      setElapsed(0);
+      return;
+    }
+    startedAtRef.current = performance.now();
+    setElapsed(0);
+    const id = setInterval(() => {
+      setElapsed(Math.max(0, Math.floor((performance.now() - startedAtRef.current) / 1000)));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [active]);
+
   const holdActive = Boolean(turn.betGateActive && !turn.betGateRevealed && turn.text);
   const parts = holdActive ? splitBetHold(turn.text) : null;
+  const showWaiting =
+    active &&
+    !turn.tools.some((t) => t.running) &&
+    ((!turn.text && !turn.thinking && !(turn.stageOps?.length)) || quiet);
   return (
     <article class="msg msg-tutor" aria-label={tutorName} aria-busy={active}>
       {turn.thinking && <Thinking text={turn.thinking} live={active && !turn.text} />}
@@ -340,11 +374,16 @@ function Live({
           )}
         </>
       )}
-      {active && !turn.text && !turn.thinking && !turn.tools.some((t) => t.running) && !(turn.stageOps?.length) && (
+      {showWaiting && (
         <p class="chat-waiting">
           <span />
           <span />
           <span />
+          {elapsed >= 10 && (
+            <time class="chat-waiting-elapsed" dir="ltr">
+              {`${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`}
+            </time>
+          )}
         </p>
       )}
       {/* An errored turn already carries its own Try again below. */}
