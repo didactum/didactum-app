@@ -280,6 +280,7 @@ impl TutorEngine {
                 let conv_for_stage = conv_id.clone();
                 let mut emitted_thinking = false;
                 let mut stream_filter = ProtocolArtifactFilter::new();
+                let mut drafts = crate::sketch::DraftTracker::new();
                 let mut stage_filter =
                     ExternalActionFilter::with_stage_id(format!("stage-{conv_id}-t{}", turn + 1))
                         .with_conversation(&conv_id)
@@ -318,6 +319,17 @@ impl TutorEngine {
                                 },
                             );
                             for ev in stage_filter.take_drafts() {
+                                let _ = event_tx.send(ev);
+                            }
+                        }
+                        StreamDelta::ToolCall { index, name, arguments } => {
+                            if let Some(ev) = drafts.push(
+                                &conv_for_cb,
+                                &format!("t{}-c{index}", turn + 1),
+                                &name,
+                                0,
+                                &arguments,
+                            ) {
                                 let _ = event_tx.send(ev);
                             }
                         }
