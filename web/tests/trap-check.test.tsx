@@ -127,15 +127,15 @@ describe('Trap Check', () => {
 
     await act(async () => {
       for (const sub of [...subscribers]) {
-        sub.tutorEvent?.({ type: 'explainer_updated', conversation_id: 'conv-1', explainer_id: 'e-repair', slug: 'repair', version: 1 });
+        sub.libraryChanged?.({ explainerId: 'e-repair', slug: 'repair', version: 1, fresh: true, title: 'Repair' });
       }
     });
     await flush();
 
-    // Must remain inside Trap Check with an inline Open lesson action.
+    // Must remain inside Trap Check with an announced Open action in PaneLine.
     expect(root.querySelector('.trap-concept')?.textContent).toBe('m1');
     expect(root.querySelector('iframe')).toBeNull();
-    const openBtn = root.querySelector<HTMLButtonElement>('.review-open-lesson');
+    const openBtn = root.querySelector<HTMLButtonElement>('.pane-line .button');
     expect(openBtn).not.toBeNull();
     await act(() => openBtn!.click());
     await flush();

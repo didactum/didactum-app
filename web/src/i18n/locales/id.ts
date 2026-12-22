@@ -306,9 +306,15 @@ export const id: Messages = {
   'review.askTutorHook': 'Minta trik ingat ke {tutor}',
   'review.hookPrompt': 'Saya terus salah pada kartu ini ({n} kali di sesi ini).\n\nDepan: {front}\n\nBelakang: {back}\n\nBeri satu pengait ingatan singkat atau model mental agar mudah diingat.',
   'review.hookHintPrompt': 'Saya terus salah pada kartu ini ({n} kali di sesi ini).\n\nDepan: {front}\n\nBeri satu pengait ingatan singkat atau petunjuk tanpa membocorkan jawabannya.',
-  'review.openLesson': 'Buka pelajaran',
   'review.drillMissed.one': 'Latih {n} konsep yang terlewat',
   'review.drillMissed.other': 'Latih {n} konsep yang terlewat',
+
+  'live.ready': 'Siap: {title}',
+  'live.open': 'Buka',
+  'live.opened': '{title} dibuka',
+  'live.newVersion': 'Versi baru {title}',
+  'live.show': 'Tampilkan',
+  'live.more': '+{n} lainnya',
 
   'search.label': 'Cari di perpustakaan Anda',
   'search.placeholder': 'Cari pelajaran, kartu, obrolan, dan berkas',

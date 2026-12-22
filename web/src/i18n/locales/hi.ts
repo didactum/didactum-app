@@ -306,9 +306,15 @@ export const hi: Messages = {
   'review.askTutorHook': '{tutor} से मेमोरी हुक पूछें',
   'review.hookPrompt': 'मैं यह फ़्लैशकार्ड बार-बार भूल रहा हूँ (इस सत्र में {n} बार)।\n\nसामने: {front}\n\nपीछे: {back}\n\nइसे याद रखने के लिए एक छोटा मेमोरी हुक या मानसिक मॉडल दें।',
   'review.hookHintPrompt': 'मैं यह फ़्लैशकार्ड बार-बार भूल रहा हूँ (इस सत्र में {n} बार)।\n\nसामने: {front}\n\nउत्तर बताए बिना एक छोटा मेमोरी हुक या संकेत दें।',
-  'review.openLesson': 'पाठ खोलें',
   'review.drillMissed.one': '{n} छूटी हुई अवधारणा का अभ्यास करें',
   'review.drillMissed.other': '{n} छूटी हुई अवधारणाओं का अभ्यास करें',
+
+  'live.ready': 'तैयार: {title}',
+  'live.open': 'खोलें',
+  'live.opened': '{title} खोला गया',
+  'live.newVersion': '{title} का नया संस्करण',
+  'live.show': 'दिखाएँ',
+  'live.more': '+{n} और',
 
   'search.label': 'अपनी लाइब्रेरी में खोजें',
   'search.placeholder': 'पाठ, कार्ड, चैट और फ़ाइलें खोजें',
