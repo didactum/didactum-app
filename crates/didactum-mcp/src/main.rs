@@ -51,7 +51,7 @@ async fn run() -> Result<(), String> {
         }
     };
 
-    let server = DidactumMcpServer::new(backend);
+    let server = DidactumMcpServer::new(backend).with_in_app_tools(config.in_app);
 
     match config.transport {
         Transport::Stdio => serve_stdio(server).await,

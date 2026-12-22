@@ -14,7 +14,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -40,7 +40,10 @@ const STATE_LINE_TUTOR_KIOSK_OFF_RE =
 function printHelp() {
   console.log(
     [
-      'Usage: node scripts/verify-live-mcp.mjs [options]',
+      'Usage: node scripts/verify-live-mcp.mjs [case] [options]',
+      '',
+      'Cases:',
+      '  lesson-by-mcp             Give an outside agent only didactum-mcp + l-procedure and verify plan + >=3 kinds',
       '',
       'Options:',
       '  --standalone              Run unified `didactum-mcp --standalone` directly (no headless spawn)',
@@ -59,6 +62,7 @@ function printHelp() {
 
 function parseArgs(argv) {
   const opts = {
+    caseName: null,
     standalone: false,
     attach: false,
     see: false,
@@ -95,6 +99,12 @@ function parseArgs(argv) {
     } else if (arg === '--help' || arg === '-h') {
       printHelp();
       process.exit(0);
+    } else if (!arg.startsWith('-') && !opts.caseName) {
+      if (arg === 'lesson-by-mcp') {
+        opts.caseName = arg;
+      } else {
+        throw new Error(`Unknown case: ${arg}`);
+      }
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
@@ -869,7 +879,7 @@ async function spawnHeadless(headlessBin, dataDir) {
     }
   });
 
-  await new Promise((resolveReady, rejectReady) => {
+  const baseUrl = await new Promise((resolveReady, rejectReady) => {
     const timer = setTimeout(() => {
       rejectReady(
         new Error(
@@ -882,7 +892,15 @@ async function spawnHeadless(headlessBin, dataDir) {
     rl.on('line', (line) => {
       if (line.startsWith('DIDACTUM_READY ')) {
         clearTimeout(timer);
-        resolveReady();
+        const raw = line.slice('DIDACTUM_READY '.length).trim();
+        let url = raw;
+        if (raw.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(raw);
+            if (typeof parsed?.url === 'string') url = parsed.url;
+          } catch {}
+        }
+        resolveReady(url);
       }
     });
 
@@ -903,7 +921,435 @@ async function spawnHeadless(headlessBin, dataDir) {
     const mode = statSync(sockPath).mode & 0o777;
     assert.equal(mode, 0o600, `control.sock must have permissions 0600, got 0${mode.toString(8)}`);
   }
-  return { proc, socketPath: sockPath };
+  return { proc, socketPath: sockPath, baseUrl };
+}
+
+async function headlessCmd(baseUrl, name, args = {}) {
+  const res = await fetch(`${baseUrl}/api/cmd/${name}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(args),
+  });
+  const text = await res.text();
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new Error(`Command ${name} returned non-JSON (${res.status}): ${text.slice(0, 300)}`);
+  }
+  if (!res.ok) {
+    throw new Error(`Command ${name} failed (${res.status}): ${json.message || text}`);
+  }
+  return json;
+}
+
+function normalizeArtifactKind(summary) {
+  const tags = Array.isArray(summary?.tags) ? summary.tags : [];
+  if (summary?.kind === 'board' || tags.includes('stage')) return 'board';
+  if (summary?.kind === 'slideshow' || tags.includes('slideshow')) return 'slideshow';
+  return String(summary?.kind || '').trim();
+}
+
+function extractTagJson(html, tagName) {
+  const re = new RegExp(
+    `<${tagName}\\b[^>]*>[\\s\\S]*?<script[^>]*type=["']application/json["'][^>]*>([\\s\\S]*?)</script>[\\s\\S]*?</${tagName}>`,
+    'i',
+  );
+  const m = String(html || '').match(re);
+  if (!m) return null;
+  try {
+    return JSON.parse(m[1].trim());
+  } catch {
+    return null;
+  }
+}
+
+function readMcpConversationState(dataDir) {
+  const dbPath = join(dataDir, 'profiles', 'default', 'didactum.db');
+  if (!existsSync(dbPath)) return null;
+  let convRaw = '';
+  try {
+    convRaw = execFileSync(
+      'sqlite3',
+      [
+        '-json',
+        dbPath,
+        'SELECT id, title, arc_json FROM conversations WHERE arc_json IS NOT NULL ORDER BY updated_at DESC LIMIT 1;',
+      ],
+      { encoding: 'utf8', timeout: 5_000 },
+    ).trim();
+  } catch {
+    return null;
+  }
+  if (!convRaw) return null;
+  const rows = JSON.parse(convRaw);
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  const row = rows[0];
+  let arc = null;
+  try {
+    arc = JSON.parse(row.arc_json);
+  } catch {
+    return null;
+  }
+  let trailRows = [];
+  try {
+    const safeId = String(row.id).replace(/'/g, "''");
+    const trailRaw = execFileSync(
+      'sqlite3',
+      [
+        '-json',
+        dbPath,
+        `SELECT e.id, e.kind, e.tags_json, e.title FROM conversation_trail ct JOIN explainers e ON e.id = ct.explainer_id WHERE ct.conversation_id = '${safeId}' ORDER BY ct.seq ASC;`,
+      ],
+      { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'ignore'] },
+    ).trim();
+    if (trailRaw) trailRows = JSON.parse(trailRaw);
+  } catch {
+    trailRows = [];
+  }
+
+  const kinds = new Set();
+  for (const step of Array.isArray(arc?.steps) ? arc.steps : []) {
+    if (step?.artifact_id && step?.kind) {
+      kinds.add(String(step.kind).trim());
+    }
+  }
+  for (const tr of trailRows) {
+    let tags = [];
+    try {
+      tags = tr.tags_json ? JSON.parse(tr.tags_json) : [];
+    } catch {
+      tags = [];
+    }
+    const norm = normalizeArtifactKind({ kind: tr.kind, tags });
+    if (norm) kinds.add(norm);
+  }
+  return {
+    conversationId: row.id,
+    title: row.title,
+    arc,
+    trailRows,
+    kinds: [...kinds].sort(),
+  };
+}
+
+async function completePendingMcpArtifacts(baseUrl, dataDir, seenExplainerVersions, completedBoardSteps) {
+  const explainers = await headlessCmd(baseUrl, 'list_explainers', {});
+  for (const item of Array.isArray(explainers) ? explainers : []) {
+    const prevVersion = seenExplainerVersions.get(item.id) || 0;
+    if (item.currentVersion <= prevVersion) continue;
+    seenExplainerVersions.set(item.id, item.currentVersion);
+    const kindNorm = normalizeArtifactKind(item);
+    const detail = await headlessCmd(baseUrl, 'get_explainer', { idOrSlug: item.id });
+    const exported = await headlessCmd(baseUrl, 'export_explainer_html', { explainerId: item.id });
+    const html = exported?.html || '';
+
+    if (kindNorm === 'quiz' || kindNorm === 'test') {
+      const tag = kindNorm === 'test' ? 'didactum-test' : 'didactum-quiz';
+      const parsed = extractTagJson(html, tag);
+      const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.questions) ? parsed.questions : [];
+      const total = Math.max(1, arr.length);
+      const correct = total > 1 ? total - 1 : 0;
+      const concept = (arr[1] || arr[0] || {})?.concept || item.title || 'completing-the-square';
+      await headlessCmd(baseUrl, 'explainer_action', {
+        explainerId: item.id,
+        name: 'quiz_submit',
+        payload: {
+          correctCount: correct,
+          totalCount: total,
+          missedConcepts: [concept],
+          ...(kindNorm === 'test' ? { source: 'test' } : {}),
+        },
+      });
+    } else if (kindNorm === 'flashcards') {
+      const cards = Array.isArray(detail?.flashcards) ? detail.flashcards : [];
+      if (cards.length > 0) {
+        for (let i = 0; i < cards.length; i++) {
+          await headlessCmd(baseUrl, 'explainer_action', {
+            explainerId: item.id,
+            name: 'flashcard_rate',
+            payload: { cardId: cards[i].id, rating: i === 0 ? 'again' : 'good' },
+          });
+        }
+      } else {
+        await headlessCmd(baseUrl, 'explainer_action', {
+          explainerId: item.id,
+          name: 'flashcard_rate',
+          payload: { rating: 'good' },
+        });
+      }
+    } else if (kindNorm === 'notebook') {
+      const cells = (html.match(/class=["'][^"']*\bdk-cell\b/gi) || []).length;
+      const steppers = (html.match(/<section\b[^>]*data-title=/gi) || []).length;
+      const total = Math.max(1, cells || steppers);
+      await headlessCmd(baseUrl, 'explainer_action', {
+        explainerId: item.id,
+        name: 'step_complete',
+        payload: { step: total, total },
+      });
+    } else if (kindNorm === 'slideshow') {
+      const slides = Math.max(1, (html.match(/<didactum-slide\b/gi) || []).length);
+      await headlessCmd(baseUrl, 'explainer_action', {
+        explainerId: item.id,
+        name: 'step_complete',
+        payload: { step: slides, total: slides },
+      });
+    } else if (kindNorm !== 'board') {
+      const stepperMatch = html.match(/<didactum-stepper\b[\s\S]*?<\/didactum-stepper>/i);
+      const steps = stepperMatch ? Math.max(1, (stepperMatch[0].match(/<section\b/gi) || []).length) : 1;
+      await headlessCmd(baseUrl, 'explainer_action', {
+        explainerId: item.id,
+        name: 'step_complete',
+        payload: { step: steps, total: steps },
+      });
+    }
+  }
+
+  const state = readMcpConversationState(dataDir);
+  if (state?.arc?.steps) {
+    for (let idx = 0; idx < state.arc.steps.length; idx++) {
+      const step = state.arc.steps[idx];
+      if (step?.kind === 'board' && step.artifact_id && !step.done) {
+        const key = `${state.conversationId}:${idx}:${step.artifact_id}`;
+        if (!completedBoardSteps.has(key)) {
+          completedBoardSteps.add(key);
+          await headlessCmd(baseUrl, 'arc_evidence', {
+            conversationId: state.conversationId,
+            summary: 'gate passed',
+          });
+        }
+      }
+    }
+  }
+}
+
+async function runClaudeMcpTurn({ prompt, mcpConfigPath, agentCwd, sessionId, timeoutMs = 180_000 }) {
+  const args = [
+    '--print',
+    '--tools',
+    '',
+    '--strict-mcp-config',
+    '--mcp-config',
+    mcpConfigPath,
+    '--allowedTools',
+    ...EXPECTED_TOOLS.map((t) => `mcp__didactum__${t}`),
+    '--permission-prompts',
+    'none',
+    '--disable-slash-commands',
+    '--output-format',
+    'stream-json',
+    '--verbose',
+  ];
+  if (sessionId) {
+    args.push('--resume', sessionId);
+  }
+  args.push(prompt);
+
+  const env = { ...process.env };
+  delete env.CLAUDECODE;
+  delete env.DIDACTUM_MCP_BIN;
+
+  return new Promise((resolveTurn, rejectTurn) => {
+    const proc = spawn('claude', args, {
+      cwd: agentCwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env,
+    });
+    let detectedSessionId = sessionId || null;
+    const toolUses = [];
+    let resultText = '';
+    const stderrLines = [];
+
+    const timer = setTimeout(() => {
+      proc.kill('SIGTERM');
+      rejectTurn(new Error(`claude MCP turn timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    proc.stderr.setEncoding('utf8');
+    proc.stderr.on('data', (chunk) => {
+      for (const line of chunk.split(/\r?\n/)) {
+        if (line.trim()) stderrLines.push(line);
+      }
+    });
+
+    const rl = createInterface({ input: proc.stdout, crlfDelay: Infinity });
+    rl.on('line', (line) => {
+      const trimmed = line.trim();
+      if (!trimmed || !trimmed.startsWith('{')) return;
+      let ev;
+      try {
+        ev = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+      if (typeof ev.session_id === 'string' && ev.session_id) {
+        detectedSessionId = ev.session_id;
+      }
+      if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
+        for (const blk of ev.message.content) {
+          if (blk?.type === 'tool_use' && typeof blk.name === 'string') {
+            toolUses.push(blk.name);
+          }
+        }
+      }
+      if (ev.type === 'result' && typeof ev.result === 'string') {
+        resultText = ev.result;
+      }
+    });
+
+    proc.once('error', (err) => {
+      clearTimeout(timer);
+      rejectTurn(err);
+    });
+    proc.once('exit', (code, signal) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        rejectTurn(
+          new Error(
+            `claude MCP turn failed (code=${code}, signal=${signal}).\nstderr:\n${stderrLines.slice(-30).join('\n')}`,
+          ),
+        );
+        return;
+      }
+      resolveTurn({ sessionId: detectedSessionId, toolUses, resultText });
+    });
+  });
+}
+
+async function runLessonByMcpMode(opts) {
+  const mcpBin = findMcpBinary(opts.mcpBin);
+  const headlessBin = findOptionalHeadlessBinary();
+  if (!headlessBin) {
+    throw new Error(
+      'didactum_headless not built. Run `scripts/dev.sh verify-mcp lesson-by-mcp` or build didactum_headless first.',
+    );
+  }
+
+  const promptsPath = join(ROOT, 'scripts', 'eval-range', 'prompts.json');
+  const promptsData = JSON.parse(readFileSync(promptsPath, 'utf8'));
+  const lProcedure = (promptsData.prompts || []).find((p) => p.id === 'l-procedure');
+  assert.ok(lProcedure && typeof lProcedure.say === 'string', 'l-procedure prompt missing in prompts.json');
+
+  let tempDataDir = null;
+  let agentCwd = null;
+  let headless = null;
+  let pollTimer = null;
+
+  try {
+    tempDataDir = makeTempDataDir('da-mcp-lesson-');
+    agentCwd = makeTempDataDir('da-mcp-cwd-');
+    headless = await spawnHeadless(headlessBin, tempDataDir);
+    await headlessCmd(headless.baseUrl, 'update_learner_profile', { configured: true });
+
+    const mcpConfigPath = join(tempDataDir, 'mcp-config.json');
+    writeFileSync(
+      mcpConfigPath,
+      JSON.stringify(
+        {
+          mcpServers: {
+            didactum: {
+              command: mcpBin,
+              args: ['--stdio', '--socket', headless.socketPath],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    console.log(`[verify-mcp] lesson-by-mcp: spawned headless (${headless.socketPath})`);
+
+    const seenExplainerVersions = new Map();
+    const completedBoardSteps = new Set();
+    let polling = false;
+    const pollOnce = async () => {
+      if (polling) return;
+      polling = true;
+      try {
+        await completePendingMcpArtifacts(
+          headless.baseUrl,
+          tempDataDir,
+          seenExplainerVersions,
+          completedBoardSteps,
+        );
+      } catch {
+        // ignore transient poll errors while shutting down
+      } finally {
+        polling = false;
+      }
+    };
+    pollTimer = setInterval(() => {
+      void pollOnce();
+    }, 800);
+
+    let sessionId = null;
+    const maxTurns = 6;
+    let state = null;
+    const allToolUses = [];
+
+    for (let turn = 1; turn <= maxTurns; turn++) {
+      let prompt;
+      if (turn === 1) {
+        prompt = lProcedure.say;
+      } else {
+        const lastDone = [...(state?.arc?.steps || [])].reverse().find((s) => s?.done);
+        if (lastDone?.kind) {
+          prompt = `I finished the ${lastDone.kind} step in Didactum (${lastDone.done}). Ready for the next step.`;
+        } else {
+          prompt = 'I finished that step in Didactum. Ready for the next step.';
+        }
+      }
+      console.log(`[verify-mcp] lesson-by-mcp turn ${turn}/${maxTurns}: "${prompt}"`);
+      const res = await runClaudeMcpTurn({
+        prompt,
+        mcpConfigPath,
+        agentCwd,
+        sessionId,
+      });
+      sessionId = res.sessionId || sessionId;
+      allToolUses.push(...res.toolUses);
+
+      await pollOnce();
+      state = readMcpConversationState(tempDataDir);
+      const stepCount = Array.isArray(state?.arc?.steps) ? state.arc.steps.length : 0;
+      const kinds = state?.kinds || [];
+      const stepSummary = (state?.arc?.steps || [])
+        .map((s, idx) => `${idx + 1}:${s.kind}(${s.done ? 'done' : s.artifact_id ? 'made' : 'todo'})`)
+        .join(' ');
+      console.log(
+        `[verify-mcp] lesson-by-mcp after turn ${turn}: plan_steps=${stepCount} [${stepSummary}] kinds=[${kinds.join(', ')}] tools=[${res.toolUses.join(', ')}] reply=${JSON.stringify(res.resultText.slice(0, 140))}`,
+      );
+      if (stepCount >= 2 && kinds.length >= 3) {
+        break;
+      }
+      assert.ok(sessionId, 'expected Claude session_id to resume MCP tutoring session');
+    }
+
+    assert.ok(state, 'expected an MCP conversation with a saved lesson arc');
+    assert.ok(
+      Array.isArray(state.arc?.steps) && state.arc.steps.length >= 2,
+      `expected a saved plan with >= 2 steps, got: ${JSON.stringify(state.arc)}`,
+    );
+    assert.ok(
+      state.kinds.length >= 3,
+      `expected >= 3 distinct artifact kinds in MCP conversation ${state.conversationId}, got ${state.kinds.length}: [${state.kinds.join(', ')}]`,
+    );
+    console.log(
+      `[verify-mcp] PASS: lesson-by-mcp conversation=${state.conversationId} plan_steps=${state.arc.steps.length} kinds=${state.kinds.length} (${state.kinds.join(', ')})`,
+    );
+    console.log('[verify-mcp] lesson-by-mcp ALL CHECKS PASSED');
+  } finally {
+    if (pollTimer) clearInterval(pollTimer);
+    if (headless) await stopChild(headless.proc, 'didactum_headless');
+    for (const dir of [agentCwd, tempDataDir]) {
+      if (dir) {
+        try {
+          rmSync(dir, { recursive: true, force: true });
+        } catch {}
+      }
+    }
+  }
 }
 
 async function initializeClient(client, clientName) {
@@ -926,6 +1372,10 @@ async function initializeClient(client, clientName) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  if (opts.caseName === 'lesson-by-mcp') {
+    await runLessonByMcpMode(opts);
+    return;
+  }
   if (opts.see) {
     await runSeeMode(opts);
     return;

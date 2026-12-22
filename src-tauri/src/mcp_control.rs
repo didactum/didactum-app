@@ -1412,6 +1412,31 @@ async fn dispatch_control_sock_rpc(
                                 if let Ok(mut arc) = serde_json::from_str::<tutor::Arc>(&raw) {
                                     if let Some(idx) = arc.next_unmade() {
                                         if arc.steps[idx].kind == "board" {
+                                            if idx > 0 {
+                                                arc.note_learner_message();
+                                                let prev_html = if arc.steps[idx - 1].kind == "lesson"
+                                                    && !arc.steps[idx - 1].passive
+                                                {
+                                                    arc.steps[idx - 1].artifact_id.as_deref().and_then(|id| {
+                                                        db.get_explainer(id).ok().and_then(|d| {
+                                                            ctx.state
+                                                                .blobs()
+                                                                .read_explainer_file(
+                                                                    &d.summary.id,
+                                                                    d.summary.current_version,
+                                                                    "index.html",
+                                                                )
+                                                                .ok()
+                                                                .and_then(|f| String::from_utf8(f.bytes).ok())
+                                                        })
+                                                    })
+                                                } else {
+                                                    None
+                                                };
+                                                if arc.can_advance_past_passive(idx - 1, prev_html.as_deref()) {
+                                                    arc.complete_passive_step(idx - 1);
+                                                }
+                                            }
                                             arc.mark_made(idx, &outcome.sheet_id);
                                             if let Ok(updated) = serde_json::to_string(&arc) {
                                                 let _ = db.set_conversation_arc(&cid, Some(&updated));
@@ -1613,6 +1638,11 @@ async fn dispatch_control_sock_rpc(
             let host = crate::tutor_host::AppTutorHost::new(Arc::clone(&ctx.state))
                 .for_conversation(conv_id.clone());
             let mut arc = host.load_arc().await;
+            if let Some(arc_ref) = arc.as_mut() {
+                // Outside MCP agents hold the learner conversation externally, so any passive
+                // prior step may advance when the agent makes the next step (Ruling 37f).
+                arc_ref.note_learner_message();
+            }
             let mut turn = tutor::TurnMade::new();
             let outcome = tutor::execute_make(
                 &host,
@@ -1713,7 +1743,7 @@ async fn dispatch_control_sock_rpc(
                     .ok()
                     .flatten()
                     .and_then(|raw| serde_json::from_str::<tutor::Arc>(&raw).ok())
-                    .map(|arc| arc.render_tail())
+                    .map(|arc| arc.render_tail_for_external())
             });
             let t2 = didactum_mcp::pedagogy::Tier2Context {
                 recent_forms,

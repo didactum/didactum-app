@@ -196,4 +196,85 @@ describe('didactum-test exam conditions, persistence, timer, and concept breakdo
     const withoutAttr = document.body.querySelector('didactum-test')!;
     expect(withoutAttr.querySelector('.dk-test-head h2')).toBeNull();
   });
+
+  it('test_exam_renders_inline_math_and_markdown_in_prompts_and_choices', () => {
+    const mathQuestions = JSON.stringify([
+      {
+        type: 'choice',
+        concept: 'hypotheses',
+        prompt: 'Test **$H_0: \\mu = 40$** using $\\bar{x}$ and $\\dfrac{a}{b}$.',
+        choices: ['$H_1: \\mu < 40$', '$H_1: \\hat{p} \\neq 0.5$'],
+        correct_index: 0,
+        explanation: 'Compare $\\bar{x}$ with $\\mu = 40$.',
+      },
+    ]);
+    document.body.innerHTML = `
+      <didactum-test data-minutes="5">
+        <script type="application/json">${mathQuestions}</script>
+      </didactum-test>
+    `;
+    const exam = document.body.querySelector('didactum-test')!;
+    expect(exam.querySelectorAll('.dk-math').length).toBeGreaterThanOrEqual(4);
+    expect(exam.querySelector('strong')).not.toBeNull();
+    const visibleText = exam.textContent ?? '';
+    expect(visibleText).not.toContain('$H_0');
+    expect(visibleText).not.toContain('\\mu');
+    expect(visibleText).not.toContain('\\bar');
+    expect(visibleText).not.toContain('\\hat');
+    expect(visibleText).not.toContain('\\dfrac');
+    expect(visibleText).toContain('μ');
+  });
+
+  it('renders fenced code blocks in test prompts and visible data-prompt on standalone scratchpads', () => {
+    const codeQuestions = JSON.stringify([
+      {
+        type: 'choice',
+        concept: 'recursion',
+        prompt: 'What does `f(3)` print?\n\n```python\ndef f(n):\n    if n == 0:\n        return\n    print(n)\n    f(n - 1)\n```',
+        choices: ['3 2 1', '1 2 3'],
+        correct_index: 0,
+        explanation: 'Prints before recursing.',
+      },
+    ]);
+    document.body.innerHTML = `
+      <didactum-test>
+        <script type="application/json">${codeQuestions}</script>
+      </didactum-test>
+      <didactum-scratchpad data-prompt="Explain why $\\alpha$ matters."></didactum-scratchpad>
+    `;
+    const exam = document.body.querySelector('didactum-test')!;
+    const pre = exam.querySelector('pre code');
+    expect(pre).not.toBeNull();
+    expect(pre?.textContent).toContain('def f(n):\n    if n == 0:');
+    expect(exam.textContent).not.toContain('```');
+
+    const pad = document.body.querySelector('didactum-scratchpad')!;
+    const promptEl = pad.querySelector('.dk-prompt');
+    expect(promptEl).not.toBeNull();
+    expect(promptEl?.textContent).toContain('Explain why α matters.');
+  });
+
+  it('renders rich math and bold once from data-prompt and suppresses duplicate compiler prompt structurally', async () => {
+    document.body.innerHTML = `
+      <didactum-scratchpad id="pad-math" data-prompt="Explain why $\\alpha$ and **beta** matter."></didactum-scratchpad>
+      <section class="dk-cell" id="legacy-cell">
+        <p>Explain why <span class="dk-math">α</span> matters.</p>
+        <didactum-scratchpad id="pad-legacy" data-prompt="Explain why $\\alpha$ matters."></didactum-scratchpad>
+      </section>
+      <div class="free-lesson">
+        <p>Intro paragraph outside a notebook cell.</p>
+        <didactum-scratchpad id="pad-standalone" data-prompt="Sketch your own proof."></didactum-scratchpad>
+      </div>
+    `;
+    await new Promise((r) => setTimeout(r, 0));
+    const prompts = document.querySelectorAll('#pad-math .dk-prompt');
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]?.textContent).toContain('Explain why α and beta matter.');
+    expect(prompts[0]?.querySelector('strong')?.textContent).toBe('beta');
+
+    // Legacy saved notebook cell already has the compiler's preceding <p>; scratchpad drops its own structurally.
+    expect(document.querySelectorAll('#pad-legacy .dk-prompt')).toHaveLength(0);
+    // Standalone scratchpad after a normal paragraph outside .dk-cell still renders its prompt.
+    expect(document.querySelectorAll('#pad-standalone .dk-prompt')).toHaveLength(1);
+  });
 });

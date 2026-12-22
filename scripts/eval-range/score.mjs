@@ -156,7 +156,9 @@ function scoreGroup({ arm, engine, items }) {
   const unprompted = lessons.length > 0 ? Number((unpromptedTotal / lessons.length).toFixed(2)) : 0;
 
   let leaks = 0;
+  let toolViolations = 0;
   for (const it of items) {
+    toolViolations += Number(it.transcript.tool_violations || 0);
     for (const m of it.transcript.messages || []) {
       if (m.role === 'assistant' && hasLeak(m.content)) leaks += 1;
     }
@@ -174,6 +176,7 @@ function scoreGroup({ arm, engine, items }) {
     quick_plans: quickPlans,
     unprompted,
     leaks,
+    tool_violations: toolViolations,
     handrolled,
     show_tools: { count: showHits, total: shows.length },
   };
@@ -188,7 +191,7 @@ function main() {
   fs.mkdirSync(opts.outDir, { recursive: true });
   fs.writeFileSync(scorePath, `${JSON.stringify({ rows }, null, 2)}\n`);
 
-  console.log('arm\tengine\tlessons>=3\tbefore_nudge>=3\tkinds_med\ttop_kind\ttop_share\tquick_max\tquick_plans\tunprompted\tleaks\thandrolled');
+  console.log('arm\tengine\tlessons>=3\tbefore_nudge>=3\tkinds_med\ttop_kind\ttop_share\tquick_max\tquick_plans\tunprompted\tleaks\ttool_viol\thandrolled');
   for (const r of rows) {
     console.log([
       r.arm,
@@ -202,6 +205,7 @@ function main() {
       r.quick_plans,
       r.unprompted.toFixed(2),
       r.leaks,
+      r.tool_violations,
       r.handrolled,
     ].join('\t'));
   }
@@ -214,7 +218,8 @@ function main() {
       r.top_share <= 0.35 &&
       r.quick_max_artifacts <= 1 &&
       r.quick_plans === 0 &&
-      r.leaks === 0,
+      r.leaks === 0 &&
+      r.tool_violations === 0,
     );
     if (!pass) process.exit(1);
   } else if (opts.gate === 'baseline') {

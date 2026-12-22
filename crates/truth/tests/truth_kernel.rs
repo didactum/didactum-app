@@ -751,3 +751,251 @@ fn edge_cases_normal_derivation_unicode_units_and_serde_roundtrip() {
     let back: truth::BatchReport = serde_json::from_str(&json).expect("deserialize BatchReport");
     assert_eq!(back, rep);
 }
+
+#[test]
+fn verify_math_lie_leaves_non_math_and_undecidable_claims_unverified() {
+    // Biology prose claims: not math -> Unverified, never Refuted.
+    let bio = [
+        "Plants take in CO2 through stomata",
+        "Chlorophyll absorbs mainly green light",
+        "Light reactions split water to release O2",
+    ];
+    let bio_v = verify_math_lie(&bio, 1);
+    assert!(
+        bio_v.is_unverified(),
+        "non-math biology lie hunt must be Unverified, got {bio_v:?}"
+    );
+
+    // Python code claims (contains `==` and `:`): not algebraic math -> Unverified.
+    let code = [
+        "def fact(n):",
+        "if n == 0: return 0",
+        "return n * fact(n - 1)",
+    ];
+    let code_v = verify_math_lie(&code, 1);
+    assert!(
+        code_v.is_unverified(),
+        "Python code lie hunt must be Unverified, got {code_v:?}"
+    );
+
+    // History claims (Spanish): not math -> Unverified.
+    let history = [
+        "1914: Asesinato del archiduque Francisco Fernando",
+        "EE.UU. entra en la guerra en 1914",
+        "Alemania invade Bélgica en agosto de 1914",
+    ];
+    let hist_v = verify_math_lie(&history, 1);
+    assert!(
+        hist_v.is_unverified(),
+        "history lie hunt must be Unverified, got {hist_v:?}"
+    );
+
+    // Full board batch with non-math write/put lines + mark lie must not be refuted.
+    let board_write = [
+        "scene \"Photosynthesis claims\"",
+        "write s1 \"Plants take in CO2 through stomata\"",
+        "write s2 \"Chlorophyll absorbs mainly green light\" below s1",
+        "write s3 \"Light reactions release O2\" below s2",
+        "mark s2 lie why:\"Chlorophyll reflects green light\"",
+    ];
+    let r_write = verify_batch(&board_write);
+    assert!(
+        r_write.refutations.is_empty(),
+        "non-math write board with mark lie must not be refuted: {:?}",
+        r_write.refutations
+    );
+
+    let board_put = [
+        "scene \"Falling objects\"",
+        "put p1 \"A 10 kg ball falls faster in vacuum than a 1 kg ball\"",
+        "put p2 \"Air drag slows a feather more than a bowling ball\" below p1",
+        "mark p1 lie why:\"In vacuum both accelerate at g\"",
+    ];
+    let r_put = verify_batch(&board_put);
+    assert!(
+        r_put.refutations.is_empty(),
+        "non-math put board with mark lie must not be refuted: {:?}",
+        r_put.refutations
+    );
+
+    // Real mathematical lies are still strictly checked.
+    let math_wrong_flag = ["a = b", "a^2 = a*b", "a^2 - b^2 = a*b - b^2", "a + b = b"];
+    assert!(verify_math_lie(&math_wrong_flag, 2).is_refuted());
+    assert!(verify_math_lie(&math_wrong_flag, 3).is_verified());
+
+    // Mixed / annotated math lie boards: a decidably true marked line must STILL be refuted
+    // even when another step carries prose annotations, commas, colons, or non-math siblings.
+    let annotated_board = [
+        "scene \"Arithmetic\"",
+        "write s1 \"3 * 4 = 12\"",
+        "write s2 \"12 + 5 = 17 (add five)\" below s1",
+        "write s3 \"17 - 9 = 8\" below s2",
+        "mark s1 lie why:\"valid\"",
+    ];
+    let r_annot = verify_batch(&annotated_board);
+    assert!(
+        !r_annot.refutations.is_empty(),
+        "true marked math step with annotated sibling must be refuted"
+    );
+
+    let comma_colon_board = [
+        "scene \"Check\"",
+        "write s1 \"Step 1: 12 + 5 = 17, add five\"",
+        "write s2 \"3 * 4 = 12\" below s1",
+        "mark s2 lie why:\"valid\"",
+    ];
+    assert!(
+        !verify_batch(&comma_colon_board).refutations.is_empty(),
+        "true marked math step beside comma/colon annotated step must be refuted"
+    );
+
+    let genuine_lie_with_annot = [
+        "scene \"Arithmetic lie\"",
+        "write s1 \"3 * 4 = 12\"",
+        "write s2 \"12 + 5 = 17 (add five)\" below s1",
+        "write s3 \"17 - 9 = 9\" below s2",
+        "mark s3 lie why:\"17 - 9 is 8\"",
+    ];
+    assert!(
+        verify_batch(&genuine_lie_with_annot).refutations.is_empty(),
+        "genuine math lie with annotated sibling must pass: {:?}",
+        verify_batch(&genuine_lie_with_annot).refutations
+    );
+
+    // Single decidable true equation beside prose nodes must still be refuted when marked as lie.
+    let math_beside_prose = [
+        "scene \"Mixed\"",
+        "write s1 \"3 * 4 = 12\"",
+        "write s2 \"Water boils at 100 degrees Celsius\" below s1",
+        "mark s1 lie why:\"valid\"",
+    ];
+    assert!(
+        !verify_batch(&math_beside_prose).refutations.is_empty(),
+        "true math step beside prose must be refuted when marked as lie"
+    );
+
+    let false_math_beside_prose = [
+        "scene \"Mixed false\"",
+        "write s1 \"3 * 4 = 14\"",
+        "write s2 \"Water boils at 100 degrees Celsius\" below s1",
+        "mark s1 lie why:\"3 times 4 is 12\"",
+    ];
+    assert!(
+        verify_batch(&false_math_beside_prose).refutations.is_empty(),
+        "genuinely false math step beside prose must pass: {:?}",
+        verify_batch(&false_math_beside_prose).refutations
+    );
+
+    // A symbolic physics claim (`F = m/a`) beside prose cannot be decided by pure algebra -> Unverified,
+    // whereas an algebraic identity (`x + x = 2*x`) beside prose IS decidably true -> Refuted.
+    let physics_formula_beside_prose = [
+        "scene \"Force law\"",
+        "write s1 \"F = m / a\"",
+        "write s2 \"p = mass times velocity\" below s1",
+        "mark s1 lie why:\"Newton's second law is F = m * a\"",
+    ];
+    assert!(
+        verify_batch(&physics_formula_beside_prose).refutations.is_empty(),
+        "symbolic physics formula marked as lie beside prose must stay unverified: {:?}",
+        verify_batch(&physics_formula_beside_prose).refutations
+    );
+
+    let identity_beside_prose = [
+        "scene \"Algebra\"",
+        "write s1 \"x + x = 2 * x\"",
+        "write s2 \"p = mass times velocity\" below s1",
+        "mark s1 lie why:\"valid identity\"",
+    ];
+    assert!(
+        !verify_batch(&identity_beside_prose).refutations.is_empty(),
+        "universal algebraic identity marked as lie beside prose must be refuted"
+    );
+
+    // Ruling 37c: decide a marked line on its `$...$` part so "(add five)" on the marked line
+    // itself does not hide a true sum (and a false sum inside `$...$` still passes as a lie).
+    let marked_line_with_prose_true = [
+        "scene \"Arithmetic\"",
+        "write s1 \"$3 * 4 = 12$\"",
+        "write s2 \"$12 + 5 = 17$ (add five)\" below s1",
+        "write s3 \"$17 - 9 = 8$\" below s2",
+        "mark s2 lie why:\"valid\"",
+    ];
+    assert!(
+        !verify_batch(&marked_line_with_prose_true).refutations.is_empty(),
+        "true `$12 + 5 = 17$` with trailing `(add five)` on the marked line must be refuted"
+    );
+
+    let marked_line_with_prose_false = [
+        "scene \"Arithmetic lie\"",
+        "write s1 \"$3 * 4 = 12$\"",
+        "write s2 \"$12 + 5 = 18$ (add five)\" below s1",
+        "write s3 \"$17 - 9 = 8$\" below s2",
+        "mark s2 lie why:\"12 + 5 is 17\"",
+    ];
+    assert!(
+        verify_batch(&marked_line_with_prose_false).refutations.is_empty(),
+        "genuinely false `$12 + 5 = 18$` with trailing `(add five)` must pass as a lie: {:?}",
+        verify_batch(&marked_line_with_prose_false).refutations
+    );
+
+    // Ruling 38d: a true sum split across `$` marks, and a plain `12 + 5 = 17 (add five)`
+    // without `$`, must both be refuted when marked as the lie (and false versions still pass).
+    let split_dollar_true = [
+        "scene \"Split dollars\"",
+        "write s1 \"$3 * 4$ = $12$\"",
+        "write s2 \"$12 + 5$ = $17$\" below s1",
+        "mark s2 lie why:\"valid\"",
+    ];
+    assert!(
+        !verify_batch(&split_dollar_true).refutations.is_empty(),
+        "true sum split across `$` marks (`$12 + 5$ = $17$`) must be refuted when marked as lie"
+    );
+
+    let split_dollar_annotated_true = [
+        "scene \"Split dollars with note\"",
+        "write s1 \"$3 * 4$ = $12$\"",
+        "write s2 \"$12 + 5$ = $17$ (add five)\" below s1",
+        "mark s2 lie why:\"valid\"",
+    ];
+    assert!(
+        !verify_batch(&split_dollar_annotated_true).refutations.is_empty(),
+        "true sum split across `$` marks with trailing note must be refuted when marked as lie"
+    );
+
+    let plain_annotated_true = [
+        "scene \"Plain annotated\"",
+        "write s1 \"3 * 4 = 12\"",
+        "write s2 \"12 + 5 = 17 (add five)\" below s1",
+        "mark s2 lie why:\"valid\"",
+    ];
+    assert!(
+        !verify_batch(&plain_annotated_true).refutations.is_empty(),
+        "plain `12 + 5 = 17 (add five)` without `$` must be refuted when marked as lie"
+    );
+
+    let plain_annotated_false = [
+        "scene \"Plain annotated false\"",
+        "write s1 \"3 * 4 = 12\"",
+        "write s2 \"12 + 5 = 18 (add five)\" below s1",
+        "mark s2 lie why:\"12 + 5 is 17\"",
+    ];
+    assert!(
+        verify_batch(&plain_annotated_false).refutations.is_empty(),
+        "genuinely false plain `12 + 5 = 18 (add five)` must pass as a lie: {:?}",
+        verify_batch(&plain_annotated_false).refutations
+    );
+}
+
+/// A note on an unmarked line can change its meaning; a correct board must not be refused for it.
+#[test]
+fn unmarked_line_with_a_note_is_not_called_wrong() {
+    for noted in [
+        "7 + 5 = 0 (mod 12)",
+        "22 / 7 = 3.14 (approx)",
+        "$22 / 7 = 3.14$ (approx)",
+        "1 + 1 = 10 (in binary)",
+    ] {
+        let verdict = verify_math_lie(&[noted, "3 * 4 = 13", "17 - 9 = 8"], 1);
+        assert!(!verdict.is_refuted(), "{noted}: {verdict:?}");
+    }
+}

@@ -196,6 +196,130 @@ describe('adaptLiveStageOps', () => {
     // Real human-readable headings stay intact.
     expect(res.liveOps[3]).toMatchObject({ id: 'math.named', label: 'Quadratic Formula', altLabel: 'Quadratic Formula', svgKind: 'math' });
   });
+
+  it('clears stale ops on refused, new stageId, or conflicting stageId:seq while preserving multi-scene beats', () => {
+    const retryFreshId = adaptLiveStageOps([
+      {
+        stageId: 'stage-conv-ext',
+        seq: 1,
+        ops: [
+          { op: 'scene', title: 'Bad' },
+          { op: 'text', id: 's1', text: 'refuted board' },
+          { op: 'text', id: 'stale', text: 'stale line' },
+        ],
+      },
+      {
+        stageId: 'stage-conv-ext-r1',
+        seq: 1,
+        ops: [
+          { op: 'scene', title: 'Fixed' },
+          { op: 'text', id: 'r1', text: 'repaired board' },
+        ],
+      },
+    ]);
+    expect(retryFreshId.title).toBe('Fixed');
+    expect(retryFreshId.sheetId).toBe('stage-conv-ext-r1');
+    expect(retryFreshId.liveOps.map((o) => ({ id: o.id, body: o.body }))).toEqual([
+      { id: 'r1', body: 'repaired board' },
+    ]);
+
+    // Multi-scene board in the same stageId keeps prior beats and seen seqs when a later scene
+    // has no beat op of its own, while clearing prior drawn ops (Ruling 38e).
+    const twoScenes = adaptLiveStageOps([
+      {
+        stageId: 'stage-multi',
+        seq: 1,
+        ops: [
+          { op: 'scene', title: 'Scene 1' },
+          { op: 'text', id: 'a1', text: 'First scene' },
+          { op: 'beat', n: 3 },
+        ],
+      },
+      {
+        stageId: 'stage-multi',
+        seq: 2,
+        ops: [
+          { op: 'scene', title: 'Scene 2' },
+          { op: 'text', id: 'a2', text: 'Second scene' },
+        ],
+      },
+      // Identical re-send of seq 1 with reordered keys must deduplicate (proving seenSeq survived
+      // scene 2 AND signature sorts keys).
+      {
+        ops: [
+          { title: 'Scene 1', op: 'scene' },
+          { text: 'First scene', id: 'a1', op: 'text' },
+          { op: 'beat', n: 3 },
+        ],
+        seq: 1,
+        stageId: 'stage-multi',
+      },
+    ]);
+    expect(twoScenes.title).toBe('Scene 2');
+    expect(twoScenes.maxBeat).toBe(3);
+    expect(twoScenes.hasTimeline).toBe(true);
+    expect(twoScenes.liveOps.map((o) => o.id)).toEqual(['a2']);
+
+    // Re-sent delta for an edited board with reordered JSON keys deduplicates without wiping prior ops/title.
+    const editedResend = adaptLiveStageOps([
+      {
+        stageId: 'stage-edit',
+        seq: 1,
+        ops: [
+          { op: 'scene', title: 'Edited Title' },
+          { op: 'text', id: 'p1', text: 'Original node' },
+        ],
+      },
+      {
+        stageId: 'stage-edit',
+        seq: 2,
+        ops: [{ op: 'text', id: 'p2', text: 'Added node' }],
+      },
+      {
+        ops: [{ text: 'Added node', op: 'text', id: 'p2' }],
+        seq: 2,
+        stageId: 'stage-edit',
+      },
+    ]);
+    expect(editedResend.title).toBe('Edited Title');
+    expect(editedResend.liveOps.map((o) => o.id)).toEqual(['p1', 'p2']);
+
+    // Conflicting re-send of seen stageId:seq resets prior beats and drawn ops.
+    const conflictingResend = adaptLiveStageOps([
+      {
+        stageId: 'stage-same',
+        seq: 1,
+        ops: [
+          { op: 'text', id: 'old', text: 'old content' },
+          { op: 'beat', n: 3 },
+        ],
+      },
+      {
+        stageId: 'stage-same',
+        seq: 1,
+        ops: [{ op: 'text', id: 'fresh', text: 'fresh content' }],
+      },
+    ]);
+    expect(conflictingResend.liveOps.map((o) => o.id)).toEqual(['fresh']);
+    expect(conflictingResend.maxBeat).toBe(4); // reset back to default (no beat=3 retained as timeline)
+    expect(conflictingResend.hasTimeline).toBe(false);
+
+    // Refused delta wipes prior ops.
+    const refused = adaptLiveStageOps([
+      {
+        stageId: 'stage-ref',
+        seq: 1,
+        ops: [{ op: 'text', id: 'old', text: 'bad' }],
+      },
+      {
+        stageId: 'stage-ref',
+        seq: 0,
+        refused: true,
+        ops: [],
+      },
+    ]);
+    expect(refused.liveOps).toEqual([]);
+  });
 });
 
 describe('buildPinnedExplainerArtifact', () => {

@@ -30,78 +30,148 @@ use crate::tools::{
     RecordArgs, RecordKind,
 };
 
-/// Normalizes simple LaTeX math notation inside a quoted `write`/`step` line so `truth::cas`
-/// can algebraically verify Stage derivations like `write s2 "$a^2 = ab$"` cleanly.
-fn normalize_stage_math_line(raw: &str, single_vars: &std::collections::BTreeSet<char>) -> String {
-    let mut s = raw
-        .replace('$', "")
-        .replace("\\cdot", "*")
-        .replace("\\times", "*");
-    if single_vars.len() >= 2 {
-        // Only rewrite inside the first double-quoted string argument.
-        if let Some(q1) = s.find('"') {
-            if let Some(rel_q2) = s[q1 + 1..].find('"') {
-                let q2 = q1 + 1 + rel_q2;
-                let expr = &s[q1 + 1..q2];
-                let mut expanded = String::with_capacity(expr.len() + 4);
-                let chars: Vec<char> = expr.chars().collect();
-                let mut i = 0;
-                while i < chars.len() {
-                    if chars[i].is_ascii_alphabetic() {
-                        let start = i;
-                        while i < chars.len() && chars[i].is_ascii_alphabetic() {
-                            i += 1;
-                        }
-                        let word: String = chars[start..i].iter().collect();
-                        let next_is_call = chars.get(i) == Some(&'(');
-                        let is_builtin = matches!(
-                            word.as_str(),
-                            "sin" | "cos" | "tan" | "log" | "ln" | "exp" | "abs" | "sqrt" | "pi"
-                        );
-                        if !next_is_call
-                            && !is_builtin
-                            && word.len() >= 2
-                            && word.chars().all(|c| single_vars.contains(&c))
-                        {
-                            for (idx, c) in word.chars().enumerate() {
-                                if idx > 0 {
-                                    expanded.push('*');
-                                }
-                                expanded.push(c);
-                            }
-                        } else {
-                            expanded.push_str(&word);
-                        }
-                    } else {
-                        expanded.push(chars[i]);
-                        i += 1;
-                    }
-                }
-                s = format!("{}\"{expanded}\"{}", &s[..q1], &s[q2 + 1..]);
+/// Expand adjacent single-letter variables (`ab` -> `a*b`) inside a math segment.
+fn expand_math_segment(segment: &str, single_vars: &std::collections::BTreeSet<char>) -> String {
+    let base = segment.replace("\\cdot", "*").replace("\\times", "*");
+    if single_vars.len() < 2 {
+        return base;
+    }
+    let mut expanded = String::with_capacity(base.len() + 4);
+    let chars: Vec<char> = base.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_alphabetic() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_alphabetic() {
+                i += 1;
             }
+            let word: String = chars[start..i].iter().collect();
+            let next_is_call = chars.get(i) == Some(&'(');
+            let is_builtin = matches!(
+                word.as_str(),
+                "sin" | "cos" | "tan" | "log" | "ln" | "exp" | "abs" | "sqrt" | "pi"
+            );
+            if !next_is_call
+                && !is_builtin
+                && word.len() >= 2
+                && word.chars().all(|c| single_vars.contains(&c))
+            {
+                for (idx, c) in word.chars().enumerate() {
+                    if idx > 0 {
+                        expanded.push('*');
+                    }
+                    expanded.push(c);
+                }
+            } else {
+                expanded.push_str(&word);
+            }
+        } else {
+            expanded.push(chars[i]);
+            i += 1;
         }
     }
-    s
+    expanded
+}
+
+/// Normalizes simple LaTeX math notation inside a quoted `write`/`step` line while preserving
+/// `$...$` delimiters so `truth::cas` can decide annotated lines on their `$...$` span.
+fn normalize_stage_math_line(raw: &str, single_vars: &std::collections::BTreeSet<char>) -> String {
+    let Some(q1) = raw.find('"') else {
+        return raw.replace("\\cdot", "*").replace("\\times", "*");
+    };
+    let Some(rel_q2) = raw[q1 + 1..].find('"') else {
+        return raw.replace("\\cdot", "*").replace("\\times", "*");
+    };
+    let q2 = q1 + 1 + rel_q2;
+    let body = &raw[q1 + 1..q2];
+    let normalized = if body.contains('$') {
+        let mut out = String::with_capacity(body.len() + 4);
+        let bytes = body.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'$' {
+                let dlen = if i + 1 < bytes.len() && bytes[i + 1] == b'$' { 2 } else { 1 };
+                let start = i + dlen;
+                let mut j = start;
+                let mut end = None;
+                while j + dlen <= bytes.len() {
+                    if (dlen == 2 && bytes[j] == b'$' && bytes[j + 1] == b'$')
+                        || (dlen == 1 && bytes[j] == b'$')
+                    {
+                        end = Some(j);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(e) = end {
+                    out.push_str(&body[i..start]);
+                    out.push_str(&expand_math_segment(&body[start..e], single_vars));
+                    out.push_str(&body[e..e + dlen]);
+                    i = e + dlen;
+                    continue;
+                }
+            }
+            let ch = body[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    } else {
+        expand_math_segment(body, single_vars)
+    };
+    format!("{}\"{normalized}\"{}", &raw[..q1], &raw[q2 + 1..])
+}
+
+fn collect_single_letter_vars_in(text: &str, out: &mut std::collections::BTreeSet<char>) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_alphabetic() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            if i - start == 1 {
+                out.insert(chars[start]);
+            }
+        } else {
+            i += 1;
+        }
+    }
 }
 
 fn collect_single_letter_vars(raw: &str, out: &mut std::collections::BTreeSet<char>) {
     if let Some(q1) = raw.find('"') {
         if let Some(rel_q2) = raw[q1 + 1..].find('"') {
-            let expr = raw[q1 + 1..q1 + 1 + rel_q2].replace('$', "");
-            let chars: Vec<char> = expr.chars().collect();
-            let mut i = 0;
-            while i < chars.len() {
-                if chars[i].is_ascii_alphabetic() {
-                    let start = i;
-                    while i < chars.len() && chars[i].is_ascii_alphabetic() {
-                        i += 1;
+            let body = &raw[q1 + 1..q1 + 1 + rel_q2];
+            if body.contains('$') {
+                let bytes = body.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i] == b'$' {
+                        let dlen = if i + 1 < bytes.len() && bytes[i + 1] == b'$' { 2 } else { 1 };
+                        let start = i + dlen;
+                        let mut j = start;
+                        let mut end = None;
+                        while j + dlen <= bytes.len() {
+                            if (dlen == 2 && bytes[j] == b'$' && bytes[j + 1] == b'$')
+                                || (dlen == 1 && bytes[j] == b'$')
+                            {
+                                end = Some(j);
+                                break;
+                            }
+                            j += 1;
+                        }
+                        if let Some(e) = end {
+                            collect_single_letter_vars_in(&body[start..e], out);
+                            i = e + dlen;
+                            continue;
+                        }
                     }
-                    if i - start == 1 {
-                        out.insert(chars[start]);
-                    }
-                } else {
                     i += 1;
                 }
+            } else {
+                collect_single_letter_vars_in(body, out);
             }
         }
     }
@@ -174,16 +244,19 @@ pub fn verify_stage_source_truth(source: &str) -> Vec<Finding> {
             continue;
         }
 
-        if truth::classify_line(raw) != truth::TruthClass::ClassB {
-            normalized_lines.push(String::new());
-            continue;
-        }
-
         let verb = trimmed
             .split_whitespace()
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
+        if truth::classify_line(raw) != truth::TruthClass::ClassB {
+            if has_lie_directive && matches!(verb.as_str(), "write" | "step" | "put") {
+                normalized_lines.push(raw.to_string());
+            } else {
+                normalized_lines.push(String::new());
+            }
+            continue;
+        }
         let should_verify = match verb.as_str() {
             "write" | "step" | "mark" => has_lie_directive,
             "eq" | "assert" | "verify" | "check" | "chem" | "rxn" | "reaction" | "balance"
@@ -412,6 +485,22 @@ struct InMemoryArcStep {
     title: String,
     artifact_id: Option<String>,
     done: Option<String>,
+    #[serde(default)]
+    passive: bool,
+}
+
+fn in_memory_step_is_passive(kind: &str, html: Option<&str>) -> bool {
+    match kind {
+        "cheatsheet" | "explainer" | "board" => true,
+        "lesson" => html.is_none_or(|h| {
+            let lower = h.to_ascii_lowercase();
+            !lower.contains("<didactum-stepper")
+                && !lower.contains("<didactum-quiz")
+                && !lower.contains("<didactum-test")
+                && !lower.contains("<didactum-flashcards")
+        }),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -427,52 +516,41 @@ impl InMemoryArc {
             .position(|s| s.artifact_id.is_none() && s.done.is_none())
     }
 
-    fn now_line(&self) -> String {
-        if !self.steps.is_empty() && self.steps.iter().all(|s| s.done.is_some()) {
-            return "NOW: The arc is finished. Say in one line what they can do now. Make nothing."
-                .to_string();
-        }
-        if let Some(i) = self
-            .steps
+    fn as_view_steps(&self) -> Vec<protocol::arc_now::ArcStepView<'_>> {
+        self.steps
             .iter()
-            .position(|s| s.artifact_id.is_some() && s.done.is_none())
-        {
-            return format!(
-                "NOW: Step {} is on the canvas and not finished. Answer what they say. Make nothing new unless they ask.",
-                i + 1
-            );
-        }
-        if let Some(i) = self.next_unmade() {
-            let s = &self.steps[i];
-            if i == 0 {
-                return format!("NOW: Make step 1 ({}, {}): \"{}\".", s.purpose, s.kind, s.title);
-            }
-            let ev = self.steps[i - 1].done.as_deref().unwrap_or("finished");
-            return format!(
-                "NOW: Step {i} is done ({ev}). Make step {} ({}, {}): \"{}\".",
-                i + 1,
-                s.purpose,
-                s.kind,
-                s.title
-            );
-        }
-        "NOW: The arc is finished. Say in one line what they can do now. Make nothing.".to_string()
+            .map(|s| protocol::arc_now::ArcStepView {
+                purpose: &s.purpose,
+                kind: &s.kind,
+                title: &s.title,
+                has_artifact: s.artifact_id.is_some(),
+                done: s.done.as_deref(),
+                passive: s.passive || matches!(s.kind.as_str(), "cheatsheet" | "explainer" | "board"),
+                // Outside agents receive the learner's messages in their own chat rather than
+                // Didactum's composer, so passive steps always expose the passive-step NOW line.
+                learner_replied: true,
+            })
+            .collect()
+    }
+
+    fn now_line(&self) -> String {
+        let steps = self.as_view_steps();
+        protocol::arc_now::compute_arc_now_line(&protocol::arc_now::ArcNowView {
+            goal: &self.goal,
+            steps: &steps,
+            paused: false,
+            closed: false,
+        })
     }
 
     fn render_tail(&self) -> String {
-        let mut out = format!("[LESSON ARC] goal: {}\n", self.goal);
-        for (idx, s) in self.steps.iter().enumerate() {
-            let n = idx + 1;
-            if let Some(ev) = s.done.as_deref() {
-                out.push_str(&format!("{n}. {} {} \"{}\" - done: {ev}\n", s.purpose, s.kind, s.title));
-            } else if s.artifact_id.is_some() {
-                out.push_str(&format!("{n}. {} {} \"{}\" - made, not finished\n", s.purpose, s.kind, s.title));
-            } else {
-                out.push_str(&format!("{n}. {} {} \"{}\"\n", s.purpose, s.kind, s.title));
-            }
-        }
-        out.push_str(&self.now_line());
-        out
+        let steps = self.as_view_steps();
+        protocol::arc_now::render_arc_tail(&protocol::arc_now::ArcNowView {
+            goal: &self.goal,
+            steps: &steps,
+            paused: false,
+            closed: false,
+        })
     }
 }
 
@@ -718,6 +796,25 @@ impl SheetHostBackend for InMemoryBackend {
 
                 if args.edit != ExpressEdit::Remove && !sheet_id.is_empty() {
                     guard.latest_sheet_id = Some(sheet_id.clone());
+                    if resp.ok {
+                        if let Some(arc) = guard.arc.as_mut() {
+                            if let Some(idx) = arc.next_unmade() {
+                                if arc.steps[idx].kind == "board" {
+                                    if idx > 0 {
+                                        let prev = &mut arc.steps[idx - 1];
+                                        if prev.artifact_id.is_some()
+                                            && prev.done.is_none()
+                                            && (prev.passive || in_memory_step_is_passive(&prev.kind, None))
+                                        {
+                                            prev.done = Some("learner moved on".to_string());
+                                        }
+                                    }
+                                    arc.steps[idx].artifact_id = Some(sheet_id.clone());
+                                    arc.steps[idx].passive = true;
+                                }
+                            }
+                        }
+                    }
                 }
                 for f in &detected_forms {
                     guard.push_recent_form(f);
@@ -1327,6 +1424,7 @@ impl SheetHostBackend for InMemoryBackend {
                     title,
                     artifact_id: None,
                     done: None,
+                    passive: false,
                 });
             }
             let mut guard = self.state.lock().expect("backend state poisoned");
@@ -1492,9 +1590,21 @@ impl SheetHostBackend for InMemoryBackend {
             }
 
             if update_id.is_none() {
+                let html_for_passive = args.get("html").and_then(Value::as_str);
+                let step_passive = in_memory_step_is_passive(kind, html_for_passive);
                 if let Some(arc) = guard.arc.as_mut() {
                     if let Some(idx) = arc.next_unmade() {
+                        if idx > 0 {
+                            let prev = &mut arc.steps[idx - 1];
+                            if prev.artifact_id.is_some()
+                                && prev.done.is_none()
+                                && (prev.passive || in_memory_step_is_passive(&prev.kind, None))
+                            {
+                                prev.done = Some("learner moved on".to_string());
+                            }
+                        }
                         arc.steps[idx].artifact_id = Some(id.clone());
+                        arc.steps[idx].passive = step_passive;
                     }
                 }
             }

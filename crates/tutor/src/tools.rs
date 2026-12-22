@@ -603,6 +603,11 @@ pub trait TutorHost: Send + Sync {
     fn show(&self, _req: ShowRequest) -> BoxFuture<'_, Result<ShowResult, String>> {
         Box::pin(async { Err("not available".to_string()) })
     }
+
+    /// Short names of in-app MCP tools live on this external CLI turn (empty when MCP tools are off).
+    fn external_mcp_tools(&self) -> &'static [&'static str] {
+        &[]
+    }
 }
 
 /// Request to persist a live `<stage>` turn into a single-file `explainers/<id>/v<n>/index.html`.
@@ -1168,6 +1173,174 @@ const CHEATSHEET_PAGE_CSS: &str = r#"
   }
 "#;
 
+/// Renders inline `$math$`, `**bold**`, and `` `code` `` inside already-escaped text so
+/// compiled notebook and cheatsheet pages match `<span class="math">` auto-rendering in `kit.js`.
+/// Currency amounts like `$50` stay literal (opening `$` must not precede whitespace; closing `$`
+/// must not follow whitespace or precede a digit; a lone `$` is never closed).
+fn format_inline_rich_escaped(escaped: &str) -> String {
+    let bytes = escaped.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    while i < len {
+        // Display math: `$$...$$` (must run before single `$...$` so outer `$` signs never leak).
+        if bytes[i] == b'$' && i + 1 < len && bytes[i + 1] == b'$' {
+            if let Some(rel) = escaped[i + 2..].find("$$") {
+                let close = i + 2 + rel;
+                let inner = escaped[i + 2..close].trim();
+                if !inner.is_empty() {
+                    out.push_str("<span class=\"math\">");
+                    out.push_str(inner);
+                    out.push_str("</span>");
+                    i = close + 2;
+                    continue;
+                }
+            }
+        }
+
+        // Inline math: `$...$` (not `$$`, not `$ `, not followed by digit after closing `$`).
+        if bytes[i] == b'$' && i + 1 < len && bytes[i + 1] != b'$' && !bytes[i + 1].is_ascii_whitespace() {
+            let mut j = i + 1;
+            let mut found = None;
+            while j < len {
+                if bytes[j] == b'\n' {
+                    break;
+                }
+                if bytes[j] == b'$' && bytes[j - 1] != b'\\' {
+                    let prev_ws = bytes[j - 1].is_ascii_whitespace();
+                    let next_digit = j + 1 < len && bytes[j + 1].is_ascii_digit();
+                    let inner = &escaped[i + 1..j];
+                    let looks_currency = inner
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || b == b',' || b == b'.');
+                    if !prev_ws && !next_digit && !looks_currency {
+                        found = Some(j);
+                        break;
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(close) = found {
+                out.push_str("<span class=\"math\">");
+                out.push_str(&escaped[i + 1..close]);
+                out.push_str("</span>");
+                i = close + 1;
+                continue;
+            }
+        }
+
+        // Bold: `**...**` (may wrap `$math$`, so recurse inside).
+        if bytes[i] == b'*'
+            && i + 2 < len
+            && bytes[i + 1] == b'*'
+            && !bytes[i + 2].is_ascii_whitespace()
+        {
+            if let Some(rel) = escaped[i + 2..].find("**") {
+                let close = i + 2 + rel;
+                let inner = &escaped[i + 2..close];
+                if !inner.is_empty()
+                    && !inner.contains('\n')
+                    && !inner.as_bytes()[inner.len() - 1].is_ascii_whitespace()
+                {
+                    out.push_str("<strong>");
+                    out.push_str(&format_inline_rich_escaped(inner));
+                    out.push_str("</strong>");
+                    i = close + 2;
+                    continue;
+                }
+            }
+        }
+
+        // Inline code: `` `...` ``.
+        if bytes[i] == b'`' && i + 1 < len {
+            if let Some(rel) = escaped[i + 1..].find('`') {
+                let close = i + 1 + rel;
+                let inner = &escaped[i + 1..close];
+                if !inner.is_empty() && !inner.contains('\n') {
+                    out.push_str("<code>");
+                    out.push_str(inner);
+                    out.push_str("</code>");
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+
+        let ch = escaped[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Applies [`format_inline_rich_escaped`] only to text runs of an already-sanitized HTML fragment,
+/// skipping tags and raw elements (`<code>`, `<pre>`, `<script>`, `<style>`).
+fn format_inline_rich_in_sanitized_html(html: &str) -> String {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    let mut skip_depth: usize = 0;
+
+    while i < len {
+        if bytes[i] == b'<' {
+            let mut end = i + 1;
+            let mut quote: Option<u8> = None;
+            while end < len {
+                let b = bytes[end];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    end += 1;
+                    break;
+                }
+                end += 1;
+            }
+            let tag = &html[i..end];
+            let trimmed = tag.trim_start_matches('<').trim_start();
+            let is_close = trimmed.starts_with('/');
+            let name_start = if is_close { trimmed[1..].trim_start() } else { trimmed };
+            let name_len = name_start
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+                .count();
+            let lower = name_start[..name_len].to_ascii_lowercase();
+            let is_skip_tag = matches!(lower.as_str(), "code" | "pre" | "script" | "style");
+            if is_skip_tag {
+                if is_close {
+                    skip_depth = skip_depth.saturating_sub(1);
+                } else if !tag.trim_end().ends_with("/>") {
+                    skip_depth += 1;
+                }
+            }
+            out.push_str(tag);
+            i = end;
+        } else {
+            let start = i;
+            while i < len && bytes[i] != b'<' {
+                i += 1;
+            }
+            let chunk = &html[start..i];
+            if skip_depth > 0 {
+                out.push_str(chunk);
+            } else {
+                out.push_str(&format_inline_rich_escaped(chunk));
+            }
+        }
+    }
+    out
+}
+
+fn rich_text_html(raw: &str) -> String {
+    format_inline_rich_escaped(&escape_html(raw))
+}
+
 /// Compile a structured notebook (worked examples, faded tries, plots, checks, code, scratchpads)
 /// into a themed offline page built strictly from Study Kit elements.
 pub fn compile_notebook_html(
@@ -1177,13 +1350,13 @@ pub fn compile_notebook_html(
     locale: Locale,
 ) -> String {
     let labels = kit_page_text(locale);
-    let esc_title = escape_html(title);
-    let esc_summary = escape_html(summary);
+    let rich_title = rich_text_html(title);
+    let rich_summary = rich_text_html(summary);
     let mut body = format!(
-        "<style>{NOTEBOOK_PAGE_CSS}</style>\n<header class=\"dk-hero\">\n<h1>{esc_title}</h1>\n"
+        "<style>{NOTEBOOK_PAGE_CSS}</style>\n<header class=\"dk-hero\">\n<h1>{rich_title}</h1>\n"
     );
     if !summary.trim().is_empty() {
-        body.push_str(&format!("<p>{esc_summary}</p>\n"));
+        body.push_str(&format!("<p>{rich_summary}</p>\n"));
     }
     body.push_str("</header>\n");
 
@@ -1204,7 +1377,7 @@ pub fn compile_notebook_html(
                 body.push_str(&format!(
                     "<p class=\"dk-cell-label\">{}</p>\n<h2>{}</h2>\n",
                     escape_html(labels.worked_example),
-                    escape_html(heading)
+                    rich_text_html(heading)
                 ));
                 if !cell.steps.is_empty() {
                     body.push_str("<didactum-stepper>\n");
@@ -1213,7 +1386,7 @@ pub fn compile_notebook_html(
                         body.push_str(&format!(
                             "<section data-title=\"{}\"><p>{}</p></section>\n",
                             escape_html(&step_title),
-                            escape_html(step)
+                            rich_text_html(step)
                         ));
                     }
                     body.push_str("</didactum-stepper>\n");
@@ -1239,12 +1412,12 @@ pub fn compile_notebook_html(
                 }
                 body.push_str(&format!(
                     "<didactum-solve{attrs}><p>{}</p></didactum-solve>\n",
-                    escape_html(&cell.text)
+                    rich_text_html(&cell.text)
                 ));
             }
             "plot" => {
                 if !cell.text.trim().is_empty() {
-                    body.push_str(&format!("<p>{}</p>\n", escape_html(cell.text.trim())));
+                    body.push_str(&format!("<p>{}</p>\n", rich_text_html(cell.text.trim())));
                 }
                 let mut attrs = format!(
                     " data-fn=\"{}\"",
@@ -1283,7 +1456,7 @@ pub fn compile_notebook_html(
             }
             "code" => {
                 if !cell.text.trim().is_empty() {
-                    body.push_str(&format!("<h2>{}</h2>\n", escape_html(cell.text.trim())));
+                    body.push_str(&format!("<h2>{}</h2>\n", rich_text_html(cell.text.trim())));
                 }
                 let lang_attr = cell
                     .lang
@@ -1299,22 +1472,21 @@ pub fn compile_notebook_html(
                 if !cell.steps.is_empty() {
                     body.push_str("<ol class=\"dk-code-notes\">\n");
                     for note in &cell.steps {
-                        body.push_str(&format!("<li>{}</li>\n", escape_html(note)));
+                        body.push_str(&format!("<li>{}</li>\n", rich_text_html(note)));
                     }
                     body.push_str("</ol>\n");
                 }
             }
             "explain" => {
-                if !cell.text.trim().is_empty() {
-                    body.push_str(&format!("<p>{}</p>\n", escape_html(cell.text.trim())));
-                }
+                // Emit the prompt once on the scratchpad itself so it renders with full math/bold
+                // formatting above the ink canvas without duplicating a preceding `<p>`.
                 body.push_str(&format!(
                     "<didactum-scratchpad data-prompt=\"{}\"></didactum-scratchpad>\n",
-                    escape_html(&cell.text)
+                    escape_html(cell.text.trim())
                 ));
             }
             _ => {
-                let text = sanitize_fragment(&cell.text).html;
+                let text = format_inline_rich_in_sanitized_html(&sanitize_fragment(&cell.text).html);
                 for para in text.split("\n\n").map(str::trim).filter(|p| !p.is_empty()) {
                     let lc = para.to_ascii_lowercase();
                     if lc.starts_with("<p")
@@ -1351,8 +1523,8 @@ pub fn compile_test_html(
     locale: Locale,
 ) -> String {
     let labels = kit_page_text(locale);
-    let esc_title = escape_html(title);
-    let esc_summary = escape_html(summary);
+    let rich_title = rich_text_html(title);
+    let rich_summary = rich_text_html(summary);
     let minutes_attr = minutes
         .filter(|m| *m > 0)
         .map(|m| format!(" data-minutes=\"{m}\""))
@@ -1361,9 +1533,9 @@ pub fn compile_test_html(
         .filter(|m| *m > 0)
         .map(|m| escape_html(&labels.minutes.replace("{n}", &m.to_string())));
     let subline = match (minutes_label, summary.trim().is_empty()) {
-        (Some(m), false) => Some(format!("{m} · {esc_summary}")),
+        (Some(m), false) => Some(format!("{m} · {rich_summary}")),
         (Some(m), true) => Some(m),
-        (None, false) => Some(esc_summary),
+        (None, false) => Some(rich_summary),
         (None, true) => None,
     };
     let q_items: Vec<Value> = questions
@@ -1408,7 +1580,7 @@ pub fn compile_test_html(
             Value::Object(obj)
         })
         .collect();
-    let mut body = format!("<header class=\"dk-hero\">\n<h1>{esc_title}</h1>\n");
+    let mut body = format!("<header class=\"dk-hero\">\n<h1>{rich_title}</h1>\n");
     if let Some(line) = subline {
         body.push_str(&format!("<p>{line}</p>\n"));
     }
@@ -1433,24 +1605,24 @@ pub fn compile_cheatsheet_html(
     sections: &[CheatSection],
     locale: Locale,
 ) -> String {
-    let esc_title = escape_html(title);
-    let esc_summary = escape_html(summary);
+    let rich_title = rich_text_html(title);
+    let rich_summary = rich_text_html(summary);
     let mut body = format!(
-        "<style>{CHEATSHEET_PAGE_CSS}</style>\n<header class=\"dk-hero\">\n<h1>{esc_title}</h1>\n"
+        "<style>{CHEATSHEET_PAGE_CSS}</style>\n<header class=\"dk-hero\">\n<h1>{rich_title}</h1>\n"
     );
     if !summary.trim().is_empty() {
-        body.push_str(&format!("<p>{esc_summary}</p>\n"));
+        body.push_str(&format!("<p>{rich_summary}</p>\n"));
     }
     body.push_str("</header>\n<section class=\"dk-sheet\">\n");
     for section in sections {
         body.push_str("<article class=\"dk-sheet-section\">\n");
-        body.push_str(&format!("<h2>{}</h2>\n<dl>\n", escape_html(&section.title)));
+        body.push_str(&format!("<h2>{}</h2>\n<dl>\n", rich_text_html(&section.title)));
         for item in &section.items {
             body.push_str("<div class=\"dk-sheet-item\">\n");
-            body.push_str(&format!("<dt>{}</dt>\n", escape_html(&item.term)));
-            body.push_str(&format!("<dd>{}</dd>\n", escape_html(&item.text)));
+            body.push_str(&format!("<dt>{}</dt>\n", rich_text_html(&item.term)));
+            body.push_str(&format!("<dd>{}</dd>\n", rich_text_html(&item.text)));
             if let Some(trap) = item.trap.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-                body.push_str(&format!("<dd class=\"dk-trap\">{}</dd>\n", escape_html(trap)));
+                body.push_str(&format!("<dd class=\"dk-trap\">{}</dd>\n", rich_text_html(trap)));
             }
             body.push_str("</div>\n");
         }
@@ -1496,7 +1668,8 @@ pub fn compile_quiz_html(
 ) -> String {
     let items: Vec<quiz::QuizQuestion> = questions.iter().map(canon_question).collect();
     let esc_title = escape_html(title);
-    let esc_summary = escape_html(summary);
+    let rich_title = format_inline_rich_escaped(&esc_title);
+    let rich_summary = format_inline_rich_escaped(&escape_html(summary));
     let text = kit_page_text(locale);
     let level = match difficulty {
         Difficulty::Introductory => text.levels[0],
@@ -1508,10 +1681,10 @@ pub fn compile_quiz_html(
     let subline = if summary.trim().is_empty() {
         esc_level
     } else {
-        format!("{esc_level} · {esc_summary}")
+        format!("{esc_level} · {rich_summary}")
     };
     let body = format!(
-        "<header class=\"dk-hero\">\n<h1>{esc_title}</h1>\n<p>{subline}</p>\n</header>\n<didactum-quiz data-title=\"{esc_title}\" data-difficulty=\"{esc_diff}\">\n{}\n</didactum-quiz>",
+        "<header class=\"dk-hero\">\n<h1>{rich_title}</h1>\n<p>{subline}</p>\n</header>\n<didactum-quiz data-title=\"{esc_title}\" data-difficulty=\"{esc_diff}\">\n{}\n</didactum-quiz>",
         quiz::quiz_json_script(&items)
     );
     kit_page(title, &body, locale)
@@ -1528,11 +1701,12 @@ pub fn compile_flashcards_html(title: &str, cards: &[FlashcardInput], locale: Lo
         })
         .collect();
     let esc_title = escape_html(title);
+    let rich_title = format_inline_rich_escaped(&esc_title);
     let text = kit_page_text(locale);
     let count = text.cards.replace("{n}", &cards.len().to_string());
     let (flip, keys) = (text.flip, text.keys);
     let body = format!(
-        "<header class=\"dk-hero\">\n<h1>{esc_title}</h1>\n<p>{count} · {flip}</p>\n</header>\n<didactum-flashcards data-title=\"{esc_title}\">\n{}\n</didactum-flashcards>\n<p class=\"dk-tip\">{keys}</p>",
+        "<header class=\"dk-hero\">\n<h1>{rich_title}</h1>\n<p>{count} · {flip}</p>\n</header>\n<didactum-flashcards data-title=\"{esc_title}\">\n{}\n</didactum-flashcards>\n<p class=\"dk-tip\">{keys}</p>",
         quiz::json_script(&items)
     );
     kit_page(title, &body, locale)
@@ -1575,7 +1749,7 @@ fn notes_html(notes: &str) -> String {
         .split("\n\n")
         .map(str::trim)
         .filter(|p| !p.is_empty())
-        .map(|p| format!("<p>{}</p>", escape_html(p)))
+        .map(|p| format!("<p>{}</p>", format_inline_rich_escaped(&escape_html(p))))
         .collect()
 }
 
@@ -1596,15 +1770,19 @@ pub fn compile_slideshow_html(title: &str, theme: Option<&str>, slides: &[SlideI
             .map(|l| format!(" data-layout=\"{l}\""))
             .unwrap_or_default();
         let esc_title = escape_html(&slide.title);
+        let rich_title = format_inline_rich_escaped(&esc_title);
         deck.push_str(&format!(
             "<didactum-slide data-slide-id=\"{}\" data-title=\"{esc_title}\"{layout}>\n<header>",
             escape_html(&slide.id)
         ));
         if let Some(eyebrow) = slide.eyebrow.as_deref().filter(|e| !e.trim().is_empty()) {
-            deck.push_str(&format!("<p class=\"dk-eyebrow\">{}</p>", escape_html(eyebrow.trim())));
+            deck.push_str(&format!(
+                "<p class=\"dk-eyebrow\">{}</p>",
+                format_inline_rich_escaped(&escape_html(eyebrow.trim()))
+            ));
         }
         let heading = if index == 0 || slide.layout.as_deref() == Some("hero") { "h1" } else { "h2" };
-        deck.push_str(&format!("<{heading}>{esc_title}</{heading}></header>\n"));
+        deck.push_str(&format!("<{heading}>{rich_title}</{heading}></header>\n"));
 
         let body = slide.body_html.as_deref().map(|b| sanitize_fragment(b).html).unwrap_or_default();
         if !body.trim().is_empty() || !slide.builds.is_empty() {
@@ -1617,7 +1795,11 @@ pub fn compile_slideshow_html(title: &str, theme: Option<&str>, slides: &[SlideI
             }
             for (n, cue) in slide.builds.iter().enumerate() {
                 let tag = if side_by_side { "p" } else { "li" };
-                deck.push_str(&format!("<{tag} data-build=\"{}\">{}</{tag}>", n + 1, escape_html(cue)));
+                deck.push_str(&format!(
+                    "<{tag} data-build=\"{}\">{}</{tag}>",
+                    n + 1,
+                    format_inline_rich_escaped(&escape_html(cue))
+                ));
             }
             if !slide.builds.is_empty() && !side_by_side {
                 deck.push_str("</ul>");
@@ -3827,6 +4009,36 @@ mod tests {
         assert!(notebook.contains("<didactum-plot "));
         assert!(notebook.contains("<didactum-quiz>"));
         assert!(notebook.contains("<didactum-scratchpad "));
+        // Ruling 36d: explain cell emits the prompt once (only on data-prompt, never duplicated in <p>).
+        let explain_nb = compile_notebook_html(
+            "Explain Once",
+            "",
+            &[NotebookCell {
+                id: "exp1".into(),
+                cell_type: "explain".into(),
+                text: "Explain why $\\alpha$ matters.".into(),
+                steps: Vec::new(),
+                answer: None,
+                tolerance: None,
+                hint: None,
+                why: None,
+                expr: None,
+                params: None,
+                choices: Vec::new(),
+                lang: None,
+                code: None,
+            }],
+            DEFAULT_LOCALE,
+        );
+        assert_eq!(
+            explain_nb.matches("Explain why").count(),
+            2, // once in <didactum-scratchpad data-prompt="..."> and once in #dk-source JSON
+            "explain cell HTML must emit prompt once on scratchpad and never as a duplicate <p>: {explain_nb}"
+        );
+        assert!(
+            !explain_nb.contains("<p>Explain why"),
+            "explain cell must not emit a duplicate <p> before <didactum-scratchpad>"
+        );
         assert!(test_page.contains("<didactum-test "));
         assert!(test_page.contains("data-minutes=\"15\""));
         assert!(sheet.contains("<section class=\"dk-sheet\">"));
@@ -3898,5 +4110,125 @@ mod tests {
                 i = tag_end;
             }
         }
+    }
+
+    #[test]
+    fn test_compiled_notebook_and_cheatsheet_render_inline_math_and_bold_safely() {
+        let notebook = compile_notebook_html(
+            "Completing the Square",
+            "Rewrite $x^2 + bx$ as a square.",
+            &[
+                NotebookCell {
+                    id: "intro".into(),
+                    cell_type: "text".into(),
+                    text: "Always add **half squared**: $$\\left(\\frac{b}{2}\\right)^2$$ (costs $50 if you skip $H_0: \\mu = 40$).".into(),
+                    ..Default::default()
+                },
+                NotebookCell {
+                    id: "worked-1".into(),
+                    cell_type: "worked".into(),
+                    text: "Solve $x^2 + 6x - 7 = 0$".into(),
+                    steps: vec!["Add $(\\frac{6}{2})^2 = 9$ to **both sides**.".into()],
+                    ..Default::default()
+                },
+                NotebookCell {
+                    id: "try-1".into(),
+                    cell_type: "try".into(),
+                    text: "Complete the square for $x^2 + 8x$.".into(),
+                    answer: Some("16".into()),
+                    ..Default::default()
+                },
+            ],
+            DEFAULT_LOCALE,
+        );
+        let sheet = compile_cheatsheet_html(
+            "Hypothesis Testing",
+            "Use $H_0$ and $\\alpha$.",
+            &[CheatSection {
+                title: "Core rules".into(),
+                items: vec![CheatItem {
+                    term: "Null ($H_0$)".into(),
+                    text: "Always holds equality: **$H_0: \\mu = \\mu_0$**; price $10 stays literal.".into(),
+                    trap: Some("Never write $\\bar{x}$ in $H_0$ <script>bad()</script>.".into()),
+                }],
+            }],
+            DEFAULT_LOCALE,
+        );
+
+        let deck = compile_slideshow_html(
+            "Testing $H_0$",
+            Some("parchment"),
+            &[SlideInput {
+                id: "s1".into(),
+                title: "Why $\\alpha = 0.05$?".into(),
+                layout: Some("hero".into()),
+                eyebrow: Some("Unit **$1$**".into()),
+                body_html: None,
+                visual_svg: None,
+                builds: vec!["Compare **$p \\le \\alpha$** against $\\bar{x}$ <script>x()</script>.".into()],
+                notes: Some("Recall $H_0: \\mu = \\mu_0$ in **every** test.".into()),
+                quiz: None,
+            }],
+            DEFAULT_LOCALE,
+        );
+        let quiz_html = compile_quiz_html(
+            "Check $H_0$",
+            "Practice **$p$-values**",
+            Difficulty::Introductory,
+            &[QuizQuestionInput {
+                prompt: "What is $\\frac{3}{4}$?".into(),
+                choices: vec!["$0.75$".into(), "$0.5$".into()],
+                correct_index: 0,
+                explanation: "Divide $3$ by $4$.".into(),
+                concept: None,
+            }],
+            DEFAULT_LOCALE,
+        );
+        let cards_html = compile_flashcards_html(
+            "Keep $\\mu$ and $\\sigma$",
+            &[FlashcardInput {
+                front: "Formula for $\\bar{x}$".into(),
+                back: "$\\frac{\\sum x}{n}$".into(),
+                hint: None,
+            }],
+            DEFAULT_LOCALE,
+        );
+        let test_html = compile_test_html(
+            "Check $H_0$ vs $H_1$",
+            "Timed check on **$\\alpha = 0.05$**",
+            Some(10),
+            &[TestQuestion {
+                question_type: Some("choice".into()),
+                concept: Some("hypotheses".into()),
+                prompt: "Which is $H_0$?".into(),
+                choices: vec!["$\\mu = 0$".into(), "$\\mu \\neq 0$".into()],
+                correct_index: Some(0),
+                ..Default::default()
+            }],
+            DEFAULT_LOCALE,
+        );
+
+        assert!(notebook.contains("<span class=\"math\">\\left(\\frac{b}{2}\\right)^2</span>"));
+        assert!(!notebook.contains("$<span class=\"math\">"));
+        assert!(!notebook.contains("</span>$"));
+        assert!(notebook.contains("<strong>half squared</strong>"));
+        assert!(notebook.contains("$50"));
+        assert!(notebook.contains("<span class=\"math\">x^2 + 6x - 7 = 0</span>"));
+        assert!(notebook.contains("<strong>both sides</strong>"));
+        assert!(notebook.contains("<span class=\"math\">x^2 + 8x</span>"));
+        assert!(sheet.contains("<span class=\"math\">H_0</span>"));
+        assert!(sheet.contains("<strong><span class=\"math\">H_0: \\mu = \\mu_0</span></strong>"));
+        assert!(sheet.contains("$10"));
+        assert!(sheet.contains("<span class=\"math\">\\bar{x}</span>"));
+        assert!(!sheet.contains("<script>bad()</script>"));
+        assert!(deck.contains("<h1>Why <span class=\"math\">\\alpha = 0.05</span>?</h1>"));
+        assert!(deck.contains("<strong><span class=\"math\">p \\le \\alpha</span></strong>"));
+        assert!(deck.contains("<span class=\"math\">H_0: \\mu = \\mu_0</span>"));
+        assert!(!deck.contains("<script>x()</script>"));
+        assert!(quiz_html.contains("<h1>Check <span class=\"math\">H_0</span></h1>"));
+        assert!(quiz_html.contains("<strong><span class=\"math\">p</span>-values</strong>"));
+        assert!(cards_html.contains("<h1>Keep <span class=\"math\">\\mu</span> and <span class=\"math\">\\sigma</span></h1>"));
+        assert!(test_html.contains("<h1>Check <span class=\"math\">H_0</span> vs <span class=\"math\">H_1</span></h1>"));
+        assert!(test_html.contains("<strong><span class=\"math\">\\alpha = 0.05</span></strong>"));
     }
 }

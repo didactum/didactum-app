@@ -8,6 +8,7 @@ use crate::numeric::{
     self, guard_expr_syntax, normalize_math_expr, NumericError, NumericExpr,
 };
 use crate::types::{CasResult, SymbolicEngine, TruthVerdict, Value};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use symcas::Context;
 use thiserror::Error;
@@ -1219,14 +1220,295 @@ fn extract_simple_premise(step: &str) -> Option<(String, String)> {
     None
 }
 
+/// Returns `true` if `s` contains two adjacent alphabetic words separated only by whitespace
+/// (not a math function like `sin x`), indicating natural-language prose or source code.
+fn has_adjacent_prose_words(s: &str) -> bool {
+    const MATH_FUNCS: &[&str] = &[
+        "sin", "cos", "tan", "sec", "csc", "cot", "asin", "acos", "atan",
+        "sinh", "cosh", "tanh", "log", "ln", "exp", "sqrt", "abs", "lim",
+    ];
+    let bytes = s.as_bytes();
+    let mut prev_word: Option<&str> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &s[start..i];
+            if let Some(prev) = prev_word {
+                if !MATH_FUNCS.contains(&prev.to_ascii_lowercase().as_str()) {
+                    return true;
+                }
+            }
+            prev_word = Some(word);
+        } else {
+            prev_word = None;
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `step` looks like a mathematical equation or algebraic expression
+/// that the CAS can decide, as opposed to prose claims, history facts, or source code.
+fn is_decidable_math_step(step: &str) -> bool {
+    let trimmed = step.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, ':' | ';' | '?' | '!' | ',' | '"' | '\''))
+    {
+        return false;
+    }
+    if trimmed.chars().any(|c| {
+        c.is_alphabetic()
+            && !c.is_ascii_alphabetic()
+            && !matches!(c, 'π' | 'τ' | 'θ' | 'φ' | 'α' | 'β' | 'γ' | 'Δ' | 'Ω')
+    }) {
+        return false;
+    }
+    if has_adjacent_prose_words(trimmed) {
+        return false;
+    }
+    if let Some((lhs, rhs)) = split_equation(trimmed) {
+        guard_expr_syntax(lhs).is_ok() && guard_expr_syntax(rhs).is_ok()
+    } else {
+        guard_expr_syntax(trimmed).is_ok()
+            && trimmed
+                .chars()
+                .any(|c| matches!(c, '+' | '-' | '*' | '/' | '^' | '(' | ')' | '|' | '0'..='9' | '√'))
+    }
+}
+
+const MATH_FUNCS_AND_CONSTS: &[&str] = &[
+    "sin", "cos", "tan", "sec", "csc", "cot", "asin", "acos", "atan",
+    "sinh", "cosh", "tanh", "log", "ln", "exp", "sqrt", "abs", "lim",
+    "pi", "tau",
+];
+
+fn has_non_math_word(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            let word = &s[start..i];
+            if word.len() >= 2
+                && !MATH_FUNCS_AND_CONSTS.contains(&word.to_ascii_lowercase().as_str())
+            {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Strips a trailing parenthetical prose annotation such as `"12 + 5 = 17 (add five)"` while
+/// preserving mathematical parenthetical expressions such as `"(a - b)*(a + b) = b*(a - b)"` or
+/// `"2*x = 2 (x + 1)"`.
+fn strip_trailing_prose_note(s: &str) -> &str {
+    let trimmed = s.trim();
+    if !trimmed.ends_with(')') {
+        return trimmed;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0i32;
+    let mut open_idx = None;
+    for i in (0..bytes.len()).rev() {
+        match bytes[i] {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    open_idx = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(open) = open_idx else {
+        return trimmed;
+    };
+    if open == 0 || !bytes[open - 1].is_ascii_whitespace() {
+        return trimmed;
+    }
+    let prefix = trimmed[..open].trim_end();
+    if prefix.is_empty() || !prefix.contains('=') {
+        return trimmed;
+    }
+    if prefix
+        .chars()
+        .last()
+        .is_some_and(|c| matches!(c, '+' | '-' | '*' | '/' | '^' | '=' | '('))
+    {
+        return trimmed;
+    }
+    let inner = trimmed[open + 1..trimmed.len() - 1].trim();
+    if inner.is_empty() {
+        return trimmed;
+    }
+    let looks_like_prose = has_adjacent_prose_words(inner)
+        || (has_non_math_word(inner)
+            && !inner
+                .chars()
+                .any(|c| matches!(c, '+' | '-' | '*' | '/' | '^' | '=')))
+        || !is_decidable_math_step(inner);
+    if looks_like_prose {
+        prefix
+    } else {
+        trimmed
+    }
+}
+
+fn has_trailing_prose_note(step: &str) -> bool {
+    let bare = step.replace('$', "");
+    strip_trailing_prose_note(&bare).len() < bare.trim().len()
+}
+
+fn normalize_latex_mul(raw: &str) -> Cow<'_, str> {
+    if raw.contains("\\cdot") || raw.contains("\\times") {
+        Cow::Owned(raw.replace("\\cdot", "*").replace("\\times", "*"))
+    } else {
+        Cow::Borrowed(raw)
+    }
+}
+
+/// Extract the decidable math claim from a step line:
+/// - If a single `$...$` (or `$$...$$`) span holds an equation, decide that span (so
+///   `"$12 + 5 = 17$ (add five)"` is decided on `12 + 5 = 17`).
+/// - If `$` marks appear but no single `$...$` span holds an equation (for example
+///   `"$12 + 5$ = $17$"` or `"$12 + 5$ = $17$ (add five)"`), decide the line with `$` removed.
+/// - Strip any trailing parenthetical prose note (for example `"12 + 5 = 17 (add five)"`).
+fn extract_math_claim(step: &str) -> Cow<'_, str> {
+    let trimmed = step.trim();
+    if !trimmed.contains('$') {
+        let stripped = strip_trailing_prose_note(trimmed);
+        return normalize_latex_mul(stripped);
+    }
+    let bytes = trimmed.as_bytes();
+    let mut spans: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let delim_len = if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+                2
+            } else {
+                1
+            };
+            let start = i + delim_len;
+            let mut j = start;
+            let mut found = None;
+            while j + delim_len <= bytes.len() {
+                if delim_len == 2 {
+                    if bytes[j] == b'$' && bytes[j + 1] == b'$' {
+                        found = Some(j);
+                        break;
+                    }
+                } else if bytes[j] == b'$' {
+                    found = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = found {
+                let inner = trimmed[start..end].trim();
+                if !inner.is_empty() {
+                    spans.push(inner);
+                }
+                i = end + delim_len;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let eq_spans: Vec<&str> = spans.iter().copied().filter(|s| s.contains('=')).collect();
+    if eq_spans.len() == 1 {
+        return normalize_latex_mul(eq_spans[0]);
+    }
+    let without_dollars = trimmed.replace('$', "");
+    let stripped = strip_trailing_prose_note(&without_dollars);
+    Cow::Owned(normalize_latex_mul(stripped).into_owned())
+}
+
+/// Verify a single standalone mathematical equation marked as `lie` on a mixed board
+/// (where other nodes on the board are non-mathematical prose).
+///
+/// Refutes the mark whenever the equation is decidably true (constant arithmetic equality or
+/// algebraic identity). Confirms genuinely false constant arithmetic, and leaves non-math or
+/// non-identity symbolic formulas (such as `$F = ma$` beside prose) undecided.
+pub fn verify_standalone_math_lie(step: &str) -> TruthVerdict {
+    let claim = extract_math_claim(step);
+    let claim_str = claim.as_ref();
+    if !is_decidable_math_step(claim_str) {
+        return TruthVerdict::Unverified {
+            reason: format!(
+                "marked lie step (`{step}`) is not a decidable mathematical equation; leaving undecided"
+            ),
+        };
+    }
+    if let Some((lhs, rhs)) = split_equation(claim_str) {
+        match verify_equivalence(lhs, rhs).with_line(1) {
+            TruthVerdict::Verified { .. } => TruthVerdict::Refuted {
+                line: 1,
+                reason: format!(
+                    "step (`{step}`) was marked as the lie, but it is mathematically valid"
+                ),
+                expected: "a mathematically false equation".into(),
+                got: format!("valid equation `{step}` marked as lie"),
+                fix_hint: format!(
+                    "Step (`{step}`) is mathematically VALID; introduce a genuine mathematical error at the marked step or mark a false step instead."
+                ),
+            },
+            TruthVerdict::Refuted { .. }
+                if eval_constant_complex(lhs).is_some()
+                    && eval_constant_complex(rhs).is_some() =>
+            {
+                TruthVerdict::Verified {
+                    computed: Value::Bool(true),
+                    latex: None,
+                    summary: format!("Confirmed standalone mathematical lie: `{step}`"),
+                }
+            }
+            _ => TruthVerdict::Unverified {
+                reason: format!(
+                    "could not mathematically decide standalone marked lie step (`{step}`)"
+                ),
+            },
+        }
+    } else {
+        TruthVerdict::Unverified {
+            reason: format!("marked lie step (`{step}`) is not an equation; leaving undecided"),
+        }
+    }
+}
+
 /// Verify a "spot the lie" math proof (`hunt_sqrt_lie` killer!).
 ///
 /// Asserts BOTH:
 /// 1. The step at `lie_index` (0-based) IS genuinely mathematically invalid, AND
-/// 2. Every other step (`j != lie_index`) IS mathematically valid!
+/// 2. Every other decidable step (`j != lie_index`) IS mathematically valid!
 ///
-/// Returns `TruthVerdict::Refuted` with an exact 1-indexed line number and actionable `fix_hint`
-/// if a valid step was mistakenly flagged as the lie OR if an unflagged step is broken.
+/// Returns `TruthVerdict::Unverified` when the marked step itself is not a decidable mathematical
+/// claim (for example prose claims in biology, history, physics, or source code) or cannot be
+/// decided by the kernel. Annotated or non-math sibling steps are left undecided rather than
+/// suppressing verification of a decidable marked step. Returns `TruthVerdict::Refuted` with an
+/// exact 1-indexed line number and actionable `fix_hint` if a valid mathematical step was
+/// mistakenly flagged as the lie OR if an unflagged decidable mathematical step is broken.
 pub fn verify_math_lie(steps: &[&str], lie_index: usize) -> TruthVerdict {
     if steps.len() < 2 {
         return TruthVerdict::Refuted {
@@ -1250,38 +1532,128 @@ pub fn verify_math_lie(steps: &[&str], lie_index: usize) -> TruthVerdict {
         };
     }
 
+    let claims: Vec<Cow<'_, str>> = steps.iter().map(|s| extract_math_claim(s)).collect();
+    let claim_refs: Vec<&str> = claims.iter().map(|c| c.as_ref()).collect();
+
+    if !is_decidable_math_step(claim_refs[lie_index]) {
+        return TruthVerdict::Unverified {
+            reason: format!(
+                "marked lie step {} (`{}`) is not a decidable mathematical step; leaving undecided",
+                lie_index + 1,
+                steps[lie_index]
+            ),
+        };
+    }
+
+    // A note can change what an unmarked line means (`7 + 5 = 0 (mod 12)`, `22 / 7 = 3.14
+    // (approx)`), so such a line is left undecided instead of being called wrong.
+    let decidable: Vec<bool> = (0..steps.len())
+        .map(|i| {
+            is_decidable_math_step(claim_refs[i])
+                && (i == lie_index || !has_trailing_prose_note(steps[i]))
+        })
+        .collect();
+    let decidable_count = decidable.iter().filter(|&&d| d).count();
+
+    // If the marked line is the sole decidable math line on a mixed board, decide it on its own
+    // so a true equation/identity is refuted, a false constant is accepted, and a symbolic physics
+    // formula (e.g. `F = m/a`) beside prose is not mistaken for an initial derivation premise.
+    if decidable_count == 1 {
+        return match verify_standalone_math_lie(steps[lie_index]) {
+            TruthVerdict::Refuted {
+                reason,
+                expected,
+                got,
+                fix_hint,
+                ..
+            } => TruthVerdict::Refuted {
+                line: lie_index + 1,
+                reason,
+                expected,
+                got,
+                fix_hint,
+            },
+            other => other,
+        };
+    }
+
     // Track simple premises like `a = b` from step 0 so later legitimate substitutions (`a + b = b => 2*b = b`) pass.
     let mut assumptions: Vec<(String, String)> = Vec::new();
     let mut step_verdicts: Vec<TruthVerdict> = Vec::with_capacity(steps.len());
 
-    // Step 0 check: if constant equation, verify truth; if symbolic equation, it is a premise.
-    let s0_verdict = if let Some((l0, r0)) = split_equation(steps[0]) {
-        if eval_constant_complex(l0).is_some() && eval_constant_complex(r0).is_some() {
-            verify_equivalence(l0, r0).with_line(1)
-        } else {
-            if let Some(premise) = extract_simple_premise(steps[0]) {
-                assumptions.push(premise);
-            }
-            TruthVerdict::Verified {
-                computed: Value::Bool(true),
-                latex: None,
-                summary: format!("Initial premise accepted: `{}`", steps[0]),
-            }
+    for i in 0..steps.len() {
+        if !decidable[i] {
+            step_verdicts.push(TruthVerdict::Unverified {
+                reason: format!("step {} is not a decidable mathematical step", i + 1),
+            });
+            continue;
         }
-    } else {
-        TruthVerdict::Verified {
-            computed: Value::Bool(true),
-            latex: None,
-            summary: format!("Initial expression accepted: `{}`", steps[0]),
-        }
-    };
-    step_verdicts.push(s0_verdict);
 
-    // Steps 1..N
-    for i in 1..steps.len() {
-        let v = verify_derivation_step_with_assumptions(steps[i - 1], steps[i], &assumptions)
+        // Any standalone constant equation (e.g. `3 * 4 = 12` or `17 - 9 = 8`) is decided on its
+        // own regardless of what other lines on the board contain.
+        if let Some((l, r)) = split_equation(claim_refs[i]) {
+            if eval_constant_complex(l).is_some() && eval_constant_complex(r).is_some() {
+                step_verdicts.push(verify_equivalence(l, r).with_line(i + 1));
+                continue;
+            }
+        }
+
+        if i == 0 {
+            let v = if split_equation(claim_refs[0]).is_some() {
+                if let Some(premise) = extract_simple_premise(claim_refs[0]) {
+                    assumptions.push(premise);
+                }
+                TruthVerdict::Verified {
+                    computed: Value::Bool(true),
+                    latex: None,
+                    summary: format!("Initial premise accepted: `{}`", steps[0]),
+                }
+            } else {
+                TruthVerdict::Verified {
+                    computed: Value::Bool(true),
+                    latex: None,
+                    summary: format!("Initial expression accepted: `{}`", steps[0]),
+                }
+            };
+            step_verdicts.push(v);
+        } else if decidable[i - 1] {
+            let v = verify_derivation_step_with_assumptions(
+                claim_refs[i - 1],
+                claim_refs[i],
+                &assumptions,
+            )
             .with_line(i + 1);
-        step_verdicts.push(v);
+            step_verdicts.push(v);
+        } else if let Some((l, r)) = split_equation(claim_refs[i]) {
+            match verify_equivalence(l, r).with_line(i + 1) {
+                v @ TruthVerdict::Verified { .. } => step_verdicts.push(v),
+                _ => step_verdicts.push(TruthVerdict::Unverified {
+                    reason: format!(
+                        "preceding step {} is not decidable; leaving step {} undecided",
+                        i,
+                        i + 1
+                    ),
+                }),
+            }
+        } else {
+            step_verdicts.push(TruthVerdict::Unverified {
+                reason: format!(
+                    "preceding step {} is not decidable; leaving step {} undecided",
+                    i,
+                    i + 1
+                ),
+            });
+        }
+    }
+
+    if step_verdicts[lie_index].is_unverified() {
+        return TruthVerdict::Unverified {
+            reason: format!(
+                "could not mathematically decide marked lie step {} (`{}`)",
+                lie_index + 1,
+                steps[lie_index]
+            ),
+        };
     }
 
     let invalid_indices: Vec<usize> = step_verdicts

@@ -7,6 +7,7 @@
  */
 
 import { AudioMasterClock, type AudioContextLike } from './living-sheet/audio_clock.js';
+import { pageLocale, type Locale } from './i18n.js';
 import {
   hasKineticAudio,
   mountKinetic,
@@ -20,6 +21,7 @@ import {
   type StackInteractEvent,
   type StackSpec,
 } from './living-sheet/stack.js';
+import { stageDeltaIdentity } from './stageSignature.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const MSG_PREFIX = 'didactum:';
@@ -60,13 +62,20 @@ function formatInlineMath(raw: string): string {
     .replace(/\$\$([\s\S]*?)\$\$/g, '$1')
     .replace(/(?<!\d)\$([^\s$](?:[^$]*[^\s$])?)\$(?!\d)/g, '$1');
   s = s
-    .replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, '($1)/($2)')
+    .replace(/\\stackrel\{\?\}\{=\}/g, '=?')
+    .replace(/\\stackrel\{([^{}]+)\}\{([^{}]+)\}/g, '$2($1)')
+    .replace(/\\[dt]?frac\{([a-zA-Z0-9]+)\}\{([a-zA-Z0-9]+)\}/g, '$1/$2')
+    .replace(/\\[dt]?frac\{([^{}]+)\}\{([^{}]+)\}/g, '($1)/($2)')
+    .replace(/\\bar\{([^{}])\}/g, '$1\u0304')
+    .replace(/\\hat\{([^{}])\}/g, '$1\u0302')
     .replace(/\\sqrt\{([a-zA-Z0-9])\}/g, '√$1')
     .replace(/\\sqrt\{([^{}]+)\}/g, '√($1)')
     .replace(/\^\{\\circ\}|\^\\circ/g, '°')
     .replace(/\\theta(?![a-zA-Z])/g, 'θ')
     .replace(/\\varphi(?![a-zA-Z])|\\phi(?![a-zA-Z])/g, 'φ')
     .replace(/\\pi(?![a-zA-Z])/g, 'π')
+    .replace(/\\mu(?![a-zA-Z])/g, 'μ')
+    .replace(/\\sigma(?![a-zA-Z])/g, 'σ')
     .replace(/\\omega(?![a-zA-Z])/g, 'ω')
     .replace(/\\lambda(?![a-zA-Z])/g, 'λ')
     .replace(/\\Delta(?![a-zA-Z])/g, 'Δ')
@@ -79,9 +88,12 @@ function formatInlineMath(raw: string): string {
     .replace(/\\leq(?![a-zA-Z])|\\le(?![a-zA-Z])/g, '≤')
     .replace(/\\geq(?![a-zA-Z])|\\ge(?![a-zA-Z])/g, '≥')
     .replace(/\\times(?![a-zA-Z])/g, '×')
+    .replace(/\\div(?![a-zA-Z])/g, '÷')
     .replace(/\\cdot(?![a-zA-Z])/g, '·')
     .replace(/\\pm(?![a-zA-Z])/g, '±')
     .replace(/\\infty(?![a-zA-Z])/g, '∞')
+    .replace(/\\implies(?![a-zA-Z])/g, '⇒')
+    .replace(/\\iff(?![a-zA-Z])/g, '⇔')
     .replace(/\\to(?![a-zA-Z])|\\rightarrow(?![a-zA-Z])/g, '→')
     .replace(/\\int(?![a-zA-Z])/g, '∫')
     .replace(/\\,|\\;|\\:|\\!/g, ' ')
@@ -93,6 +105,236 @@ function formatInlineMath(raw: string): string {
     .replace(/\s{2,}/g, ' ')
     .trim();
   return s;
+}
+
+const STAGE_UI: Record<
+  Locale,
+  { spotLie: string; reveal: string; cont: string; play: string; pause: string; step: string }
+> = {
+  en: { spotLie: 'Spot the lie on the board.', reveal: 'Reveal', cont: 'Continue', play: 'Play', pause: 'Pause', step: 'Step' },
+  es: { spotLie: 'Encuentra la afirmación falsa en el tablero.', reveal: 'Mostrar', cont: 'Continuar', play: 'Reproducir', pause: 'Pausar', step: 'Paso' },
+  'zh-Hans': { spotLie: '在画板上找出错误的那一项。', reveal: '显示答案', cont: '继续', play: '播放', pause: '暂停', step: '第' },
+  hi: { spotLie: 'बोर्ड पर गलत कथन पहचानें।', reveal: 'दिखाएँ', cont: 'आगे बढ़ें', play: 'चलाएँ', pause: 'रोकें', step: 'चरण' },
+  ar: { spotLie: 'حدّد العبارة الخاطئة على اللوح.', reveal: 'إظهار', cont: 'متابعة', play: 'تشغيل', pause: 'إيقاف مؤقت', step: 'الخطوة' },
+  fr: { spotLie: 'Repérez l’affirmation fausse sur le tableau.', reveal: 'Révéler', cont: 'Continuer', play: 'Lire', pause: 'Pause', step: 'Étape' },
+  pt: { spotLie: 'Encontre a afirmação falsa no quadro.', reveal: 'Revelar', cont: 'Continuar', play: 'Reproduzir', pause: 'Pausar', step: 'Passo' },
+  de: { spotLie: 'Finde die falsche Aussage auf der Tafel.', reveal: 'Aufdecken', cont: 'Weiter', play: 'Abspielen', pause: 'Pause', step: 'Schritt' },
+  ja: { spotLie: 'ボード上の誤りをタップしてください。', reveal: '答えを見る', cont: '続ける', play: '再生', pause: '一時停止', step: 'ステップ' },
+  ko: { spotLie: '보드에서 틀린 내용을 찾아보세요.', reveal: '정답 보기', cont: '계속', play: '재생', pause: '일시정지', step: '단계' },
+  ru: { spotLie: 'Найдите ошибку на доске.', reveal: 'Показать', cont: 'Продолжить', play: 'Играть', pause: 'Пауза', step: 'Шаг' },
+  id: { spotLie: 'Temukan pernyataan yang salah di papan.', reveal: 'Tampilkan', cont: 'Lanjut', play: 'Putar', pause: 'Jeda', step: 'Langkah' },
+};
+
+function stageUi() {
+  return STAGE_UI[pageLocale()] ?? STAGE_UI.en;
+}
+
+const ALLOWED_SVG_TAGS = new Set([
+  'svg',
+  'g',
+  'defs',
+  'symbol',
+  'title',
+  'desc',
+  'path',
+  'rect',
+  'circle',
+  'ellipse',
+  'line',
+  'polyline',
+  'polygon',
+  'text',
+  'tspan',
+  'marker',
+  'clippath',
+  'mask',
+  'lineargradient',
+  'radialgradient',
+  'stop',
+  'pattern',
+]);
+
+const ALLOWED_SVG_ATTRS = new Set([
+  'id',
+  'class',
+  'viewbox',
+  'xmlns',
+  'width',
+  'height',
+  'x',
+  'y',
+  'x1',
+  'y1',
+  'x2',
+  'y2',
+  'cx',
+  'cy',
+  'r',
+  'rx',
+  'ry',
+  'd',
+  'points',
+  'transform',
+  'preserveaspectratio',
+  'fill',
+  'fill-opacity',
+  'fill-rule',
+  'stroke',
+  'stroke-width',
+  'stroke-opacity',
+  'stroke-linecap',
+  'stroke-linejoin',
+  'stroke-dasharray',
+  'stroke-dashoffset',
+  'stroke-miterlimit',
+  'opacity',
+  'color',
+  'font-family',
+  'font-size',
+  'font-weight',
+  'font-style',
+  'text-anchor',
+  'dominant-baseline',
+  'alignment-baseline',
+  'letter-spacing',
+  'dx',
+  'dy',
+  'rotate',
+  'textlength',
+  'marker-start',
+  'marker-mid',
+  'marker-end',
+  'markerwidth',
+  'markerheight',
+  'refx',
+  'refy',
+  'orient',
+  'markerunits',
+  'offset',
+  'stop-color',
+  'stop-opacity',
+  'gradientunits',
+  'gradienttransform',
+  'spreadmethod',
+  'fx',
+  'fy',
+  'clip-path',
+  'clip-rule',
+  'mask',
+  'role',
+  'aria-label',
+  'aria-hidden',
+  'data-id',
+  'data-label',
+  'data-kind',
+  'vector-effect',
+  'paint-order',
+  'shape-rendering',
+  'visibility',
+  'display',
+]);
+
+const SAFE_LOCAL_URL_RE = /^url\(\s*#[a-zA-Z0-9_-]+\s*\)$/i;
+
+function hasUnsafeSvgRef(val: string): boolean {
+  if (val.includes('\\') || val.includes('/*')) return true;
+  if (/image-set|src\s*\(|expression\s*\(|javascript\s*:|@import/i.test(val)) return true;
+  if (/url\s*\(/i.test(val) && !SAFE_LOCAL_URL_RE.test(val)) return true;
+  return false;
+}
+
+const ALLOWED_SVG_STYLE_PROPS = new Set([
+  'color',
+  'fill',
+  'fill-opacity',
+  'fill-rule',
+  'opacity',
+  'stop-color',
+  'stop-opacity',
+  'stroke',
+  'stroke-width',
+  'stroke-opacity',
+  'stroke-linecap',
+  'stroke-linejoin',
+  'stroke-dasharray',
+  'stroke-dashoffset',
+  'stroke-miterlimit',
+  'font',
+  'font-family',
+  'font-size',
+  'font-style',
+  'font-weight',
+  'font-variant',
+  'letter-spacing',
+  'text-anchor',
+  'dominant-baseline',
+  'alignment-baseline',
+]);
+
+function sanitizeSvgStyle(raw: string): string {
+  const kept: string[] = [];
+  for (const part of raw.split(';')) {
+    const colon = part.indexOf(':');
+    if (colon <= 0) continue;
+    const prop = part.slice(0, colon).trim().toLowerCase();
+    const val = part.slice(colon + 1).trim();
+    if (!ALLOWED_SVG_STYLE_PROPS.has(prop) || !val) continue;
+    if (hasUnsafeSvgRef(val)) continue;
+    kept.push(`${prop}:${val}`);
+  }
+  return kept.join('; ');
+}
+
+function parseSafeSvgElement(rawSvg: string, label: string, fallbackW: number, fallbackH: number): SVGSVGElement | null {
+  if (typeof DOMParser !== 'function') return null;
+  const doc = new DOMParser().parseFromString(rawSvg, 'image/svg+xml');
+  const root = doc.documentElement;
+  if (!root || root.localName.toLowerCase() !== 'svg' || doc.querySelector('parsererror')) {
+    return null;
+  }
+  const sanitizeNode = (node: Element) => {
+    for (const child of [...node.children]) {
+      if (!ALLOWED_SVG_TAGS.has(child.localName.toLowerCase())) {
+        child.remove();
+      } else {
+        sanitizeNode(child);
+      }
+    }
+    for (const attr of [...node.attributes]) {
+      const name = attr.name.toLowerCase();
+      const val = attr.value.trim();
+      if (name === 'style') {
+        const clean = sanitizeSvgStyle(val);
+        if (clean) node.setAttribute('style', clean);
+        else node.removeAttribute(attr.name);
+        continue;
+      }
+      if (!ALLOWED_SVG_ATTRS.has(name)) {
+        node.removeAttribute(attr.name);
+        continue;
+      }
+      if (name === 'xmlns' && val !== SVG_NS) {
+        node.removeAttribute(attr.name);
+        continue;
+      }
+      if (hasUnsafeSvgRef(val)) {
+        node.removeAttribute(attr.name);
+      }
+    }
+  };
+  sanitizeNode(root);
+  const imported = document.importNode(root, true) as unknown as SVGSVGElement;
+  const vbParts = (imported.getAttribute('viewBox') ?? '')
+    .trim()
+    .split(/[\s,]+/)
+    .map(Number);
+  const vbW = vbParts.length === 4 && fin(vbParts[2]) && vbParts[2] > 0 ? vbParts[2] : fallbackW;
+  const vbH = vbParts.length === 4 && fin(vbParts[3]) && vbParts[3] > 0 ? vbParts[3] : fallbackH;
+  if (!imported.getAttribute('width') && vbW > 0) imported.setAttribute('width', String(Math.round(vbW)));
+  if (!imported.getAttribute('height') && vbH > 0) imported.setAttribute('height', String(Math.round(vbH)));
+  if (!imported.getAttribute('role')) imported.setAttribute('role', 'img');
+  if (!imported.getAttribute('aria-label') && label) imported.setAttribute('aria-label', label);
+  return imported;
 }
 
 const SAFE_PATH_RE = /^[MmLlHhVvCcSsQqTtAaZz0-9.,+\-\sEe]*$/;
@@ -166,6 +408,7 @@ export type WireOp =
   | { op: 'put'; id: string; label: string; glyph?: string; place?: PlaceSpec; feel?: SemanticFeel | 'detent'; at?: string }
   | { op: 'link'; id: string; from: string; to: string; label?: string; at?: string }
   | { op: 'text'; id: string; text: string; place?: PlaceSpec; at?: string }
+  | { op: 'svg'; id: string; label?: string; svg: string; width?: number; height?: number; place?: PlaceSpec; at?: string }
   | { op: 'mark'; target: string; mark: string; why?: string; hidden?: boolean; at?: string; feel?: SemanticFeel | 'detent' }
   | {
       op: 'handle';
@@ -260,6 +503,7 @@ export interface StageHandle {
   id: string;
   frame: string;
   param: string;
+  label?: string;
   min: number;
   max: number;
   value: number;
@@ -293,6 +537,15 @@ export interface StageEmbed {
   frame: string;
   tag: KitTag;
   json: unknown;
+}
+
+export interface StageSvg {
+  id: string;
+  frame: string;
+  label: string;
+  svg: string;
+  width: number;
+  height: number;
 }
 
 export interface StageField {
@@ -334,6 +587,7 @@ export interface StageSceneState {
   nodes: Map<string, StageNode>;
   links: Map<string, StageLink>;
   handles: Map<string, StageHandle>;
+  svgs: Map<string, StageSvg>;
   embeds: Map<string, StageEmbed>;
   fields: Map<string, StageField>;
   notes: Map<string, StageNote>;
@@ -910,6 +1164,7 @@ export function createEmptyState(stageId = ''): StageSceneState {
     nodes: new Map(),
     links: new Map(),
     handles: new Map(),
+    svgs: new Map(),
     embeds: new Map(),
     fields: new Map(),
     notes: new Map(),
@@ -1009,6 +1264,28 @@ export function applyDeltaToState(state: StageSceneState, delta: StageDelta): Ap
   for (const op of delta.ops ?? []) {
     switch (op.op) {
       case 'scene':
+        if (
+          state.nodes.size > 0 ||
+          state.links.size > 0 ||
+          state.handles.size > 0 ||
+          state.svgs.size > 0 ||
+          state.embeds.size > 0 ||
+          state.fields.size > 0 ||
+          state.notes.size > 0 ||
+          state.lies.size > 0
+        ) {
+          state.nodes.clear();
+          state.links.clear();
+          state.handles.clear();
+          state.svgs.clear();
+          state.embeds.clear();
+          state.fields.clear();
+          state.notes.clear();
+          state.binds = [];
+          state.lies.clear();
+          state.misses.clear();
+          state.nextOrder = 0;
+        }
         if (typeof op.title === 'string') state.title = op.title;
         break;
       case 'beat':
@@ -1041,6 +1318,7 @@ export function applyDeltaToState(state: StageSceneState, delta: StageDelta): Ap
         for (const [id, node] of state.nodes) if (node.frame === frame) state.nodes.delete(id);
         for (const [id, link] of state.links) if (link.frame === frame) state.links.delete(id);
         for (const [id, h] of state.handles) if (h.frame === frame) state.handles.delete(id);
+        for (const [id, s] of state.svgs) if (s.frame === frame) state.svgs.delete(id);
         for (const [id, em] of state.embeds) if (em.frame === frame) state.embeds.delete(id);
         for (const [id, f] of state.fields) if (f.frame === frame) state.fields.delete(id);
         for (const [id, note] of state.notes) if (note.frame === frame) state.notes.delete(id);
@@ -1051,6 +1329,7 @@ export function applyDeltaToState(state: StageSceneState, delta: StageDelta): Ap
         state.nodes.delete(id);
         state.links.delete(id);
         state.handles.delete(id);
+        state.svgs.delete(id);
         state.embeds.delete(id);
         state.fields.delete(id);
         state.notes.delete(id);
@@ -1126,6 +1405,16 @@ export function applyDeltaToState(state: StageSceneState, delta: StageDelta): Ap
         }
         break;
       }
+      case 'svg': {
+        const id = String(op.id ?? '');
+        const svg = typeof op.svg === 'string' ? op.svg.trim() : '';
+        if (!id || !svg) break;
+        const width = fin(Number(op.width)) && Number(op.width) > 0 ? Number(op.width) : 320;
+        const height = fin(Number(op.height)) && Number(op.height) > 0 ? Number(op.height) : 200;
+        const label = typeof op.label === 'string' ? op.label : '';
+        state.svgs.set(id, { id, frame, label, svg, width, height });
+        break;
+      }
       case 'link': {
         const id = String(op.id ?? '');
         if (!id) break;
@@ -1159,12 +1448,13 @@ export function applyDeltaToState(state: StageSceneState, delta: StageDelta): Ap
         const max = fin(Number(op.max)) ? Number(op.max) : 1;
         const value = clamp(fin(Number(op.value)) ? Number(op.value) : min, min, max);
         const param = String(op.param ?? id);
+        const label = typeof op.label === 'string' && op.label.trim().length > 0 ? op.label.trim() : undefined;
         const feel =
           op.feel === 'heavy' || op.feel === 'sticky' || op.feel === 'snap' || op.feel === 'detent'
             ? op.feel
             : undefined;
         const detent = typeof op.detent === 'number' && fin(op.detent) ? op.detent : undefined;
-        state.handles.set(id, { id, frame, param, min, max, value, feel, detent });
+        state.handles.set(id, { id, frame, param, label, min, max, value, feel, detent });
         state.params[param] = value;
         break;
       }
@@ -1365,6 +1655,9 @@ export function computeSceneHash(state: StageSceneState): string {
     handles: [...state.handles.values()]
       .sort((a, b) => a.id.localeCompare(b.id))
       .map((h) => [h.id, h.param, h.min, h.max, round2(h.value), h.feel ?? '', h.detent ?? null]),
+    svgs: [...state.svgs.values()]
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((s) => [s.id, s.frame, s.label, fnv1a(s.svg)]),
     waits: [...state.waits.values()]
       .sort((a, b) => a.id.localeCompare(b.id))
       .map((w) => [w.id, w.beat, w.prompt, w.options]),
@@ -1478,7 +1771,7 @@ export class DidactumStage extends BASE_ELEMENT {
   private _state: StageSceneState = createEmptyState();
   private _log: StageDelta[] = [];
   private _applied: StageDelta[] = [];
-  private _seenSeq = new Set<string>();
+  private _seenSeq = new Map<string, string>();
   private _viewBeat: number | null = null;
   private _beatHashes = new Map<number, string>();
   private _port: MessagePort | null = null;
@@ -1501,6 +1794,7 @@ export class DidactumStage extends BASE_ELEMENT {
   private _statusEl!: HTMLElement;
   private _canvasWrapEl!: HTMLElement;
   private _svg!: SVGSVGElement;
+  private _svgsEl!: HTMLElement;
   private _defsEl!: SVGDefsElement;
   private _linkLayer!: SVGGElement;
   private _nodeLayer!: SVGGElement;
@@ -1520,6 +1814,7 @@ export class DidactumStage extends BASE_ELEMENT {
   private _linkEls = new Map<string, SVGGElement>();
   private _glyphEls = new Map<string, SVGSymbolElement>();
   private _handleEls = new Map<string, HTMLElement>();
+  private _svgEls = new Map<string, { el: HTMLElement; raw: string }>();
   private _embedEls = new Map<string, HTMLElement>();
   private _fieldEls = new Map<string, HTMLElement>();
   private _kineticMounts = new Map<string, KineticController>();
@@ -1621,7 +1916,8 @@ export class DidactumStage extends BASE_ELEMENT {
 
   private _syncPlayButton(playing: boolean): void {
     if (!this._playBtn) return;
-    this._playBtn.textContent = playing ? 'Pause' : 'Play';
+    const ui = stageUi();
+    this._playBtn.textContent = playing ? ui.pause : ui.play;
     this._playBtn.setAttribute('aria-pressed', String(playing));
   }
 
@@ -1808,13 +2104,59 @@ export class DidactumStage extends BASE_ELEMENT {
     return undefined;
   }
 
+  private _resetScene(stageId = ''): void {
+    this._stopBeatPlayback();
+    this._cancelSpeech();
+    for (const unsub of this._cueUnsubs.splice(0)) unsub();
+    this._state = createEmptyState(stageId);
+    this._log = [];
+    this._applied = [];
+    this._seenSeq.clear();
+    this._beatHashes.clear();
+    this._gatedOps = [];
+    this._viewBeat = null;
+    this.removeAttribute('data-waiting');
+    if (this._sayEl) {
+      this._sayEl.replaceChildren();
+      this._sayEl.setAttribute('hidden', '');
+    }
+    if (this._waitEl) {
+      this._waitEl.replaceChildren();
+      this._waitEl.setAttribute('hidden', '');
+    }
+    if (this._huntEl) {
+      this._huntEl.replaceChildren();
+      this._huntEl.setAttribute('hidden', '');
+    }
+  }
+
   /** Applies one streaming `StageDelta` immediately, buffering post-gate ops until the gate resolves. */
   applyDelta(delta: StageDelta): void {
     if (!this._mounted) this._mountDom();
+    if ((delta as { refused?: boolean }).refused === true) {
+      this._resetScene('');
+      this._syncDomFromState(this._state);
+      this._syncScrubber();
+      return;
+    }
     const sid = delta.stageId ?? delta.stage_id ?? '';
-    const dedupKey = `${sid}:${delta.seq}:${delta.frame}`;
-    if (delta.seq > 0 && this._seenSeq.has(dedupKey)) return;
-    if (delta.seq > 0) this._seenSeq.add(dedupKey);
+    const ops = delta.ops ?? [];
+    const frame = delta.frame ?? '';
+    const ident = stageDeltaIdentity(sid, delta.seq, frame, ops);
+
+    if (ident) {
+      const prevSig = this._seenSeq.get(ident.seqKey);
+      if (prevSig !== undefined) {
+        if (prevSig === ident.opsSig) return;
+        this._resetScene(sid);
+      } else if (sid && this._state.stageId && sid !== this._state.stageId && this._log.length > 0) {
+        this._resetScene(sid);
+      }
+    } else if (sid && this._state.stageId && sid !== this._state.stageId && this._log.length > 0) {
+      this._resetScene(sid);
+    }
+
+    if (ident) this._seenSeq.set(ident.seqKey, ident.opsSig);
 
     this._log.push(delta);
     this._applyOrBuffer(delta);
@@ -2110,7 +2452,8 @@ export class DidactumStage extends BASE_ELEMENT {
     this._linkLayer = svgEl('g', { class: 'ds-links' });
     this._nodeLayer = svgEl('g', { class: 'ds-nodes' });
     this._svg.append(this._defsEl, this._linkLayer, this._nodeLayer);
-    canvasWrap.append(this._svg);
+    this._svgsEl = htmlEl('div', { class: 'ds-svgs', hidden: '' });
+    canvasWrap.append(this._svg, this._svgsEl);
 
     this._handlesEl = htmlEl('div', { class: 'ds-handles', hidden: '' });
     this._fieldsEl = htmlEl('div', { class: 'ds-fields', hidden: '' });
@@ -2120,7 +2463,7 @@ export class DidactumStage extends BASE_ELEMENT {
     this._waitEl = htmlEl('div', { class: 'ds-wait', role: 'region', 'aria-label': 'Check point', hidden: '' });
 
     this._barEl = htmlEl('div', { class: 'ds-bar', hidden: '' });
-    this._playBtn = htmlEl('button', { type: 'button', class: 'ds-btn', 'aria-label': 'Play or pause', 'aria-pressed': 'false' }, 'Play');
+    this._playBtn = htmlEl('button', { type: 'button', class: 'ds-btn', 'aria-label': 'Play or pause', 'aria-pressed': 'false' }, stageUi().play);
     this._playBtn.addEventListener('click', () => {
       if (this._beatTimer !== null || this.clock.playing) {
         this._stopBeatPlayback();
@@ -2257,7 +2600,7 @@ export class DidactumStage extends BASE_ELEMENT {
     this._titleEl.textContent = state.title;
     this._svg.setAttribute('aria-label', state.title || 'Didactum Stage');
     if (isReplay && state.maxBeat > 0) {
-      this._statusEl.textContent = `Step ${state.beat}/${state.maxBeat}`;
+      this._statusEl.textContent = `${stageUi().step} ${state.beat}/${state.maxBeat}`;
       this._statusEl.removeAttribute('hidden');
     } else {
       this._statusEl.textContent = '';
@@ -2424,9 +2767,9 @@ export class DidactumStage extends BASE_ELEMENT {
         if (n.y - halfH < minY) minY = n.y - halfH;
         if (n.y + halfH > maxY) maxY = n.y + halfH;
       }
-      const pad = 44;
+      const pad = state.svgs.size > 0 ? 24 : 44;
       let vbW = Math.max(640, maxX - minX + pad * 2);
-      let vbH = Math.max(320, maxY - minY + pad * 2);
+      let vbH = Math.max(state.svgs.size > 0 ? 96 : 320, maxY - minY + pad * 2);
       const cx = (minX + maxX) / 2;
       const cy = (minY + maxY) / 2;
       this._svg.setAttribute(
@@ -2437,6 +2780,7 @@ export class DidactumStage extends BASE_ELEMENT {
       this._svg.setAttribute('viewBox', '0 0 1000 560');
     }
 
+    this._renderSvgs(state);
     this._renderHandles(state);
     this._renderFields(state);
     this._renderEmbeds(state);
@@ -2463,7 +2807,7 @@ export class DidactumStage extends BASE_ELEMENT {
       let row = this._handleEls.get(id);
       if (!row) {
         row = htmlEl('label', { class: 'ds-handle', 'data-id': id });
-        const name = htmlEl('span', { class: 'ds-handle-name' }, h.param);
+        const name = htmlEl('span', { class: 'ds-handle-name' }, h.label || h.param);
         const input = htmlEl('input', {
           type: 'range',
           min: String(h.min),
@@ -2484,9 +2828,16 @@ export class DidactumStage extends BASE_ELEMENT {
         this._handlesEl.append(row);
         this._handleEls.set(id, row);
       } else {
+        const name = row.querySelector('.ds-handle-name');
         const inp = row.querySelector('input');
         const out = row.querySelector('.ds-handle-val');
-        if (inp) inp.value = String(h.value);
+        if (name) name.textContent = h.label || h.param;
+        if (inp) {
+          inp.min = String(h.min);
+          inp.max = String(h.max);
+          inp.step = String((h.max - h.min) / 100 || 0.01);
+          inp.value = String(h.value);
+        }
         if (out) out.textContent = String(h.value);
       }
     }
@@ -2590,7 +2941,7 @@ export class DidactumStage extends BASE_ELEMENT {
 
     // Full-bleed viewport when a sheet is a pure kinetic or 2.5D stack visual (ignoring text-only callouts).
     const hasBoardDiagrams =
-      [...state.nodes.values()].some((n) => n.kind !== 'text') || state.links.size > 0;
+      [...state.nodes.values()].some((n) => n.kind !== 'text') || state.links.size > 0 || state.svgs.size > 0;
     const fullBleed = hasCanvasEmbed && !hasBoardDiagrams;
     this._canvasWrapEl.toggleAttribute('hidden', fullBleed);
     this._embedsEl.classList.toggle('is-full-bleed', fullBleed);
@@ -2719,6 +3070,29 @@ export class DidactumStage extends BASE_ELEMENT {
     }
   }
 
+  private _renderSvgs(state: StageSceneState): void {
+    for (const [id, rec] of this._svgEls) {
+      if (!state.svgs.has(id)) {
+        rec.el.remove();
+        this._svgEls.delete(id);
+      }
+    }
+    for (const [id, item] of state.svgs) {
+      const prev = this._svgEls.get(id);
+      if (prev && prev.raw === item.svg) continue;
+      const parsed = parseSafeSvgElement(item.svg, item.label, item.width, item.height);
+      if (!parsed) continue;
+      const card = prev?.el ?? htmlEl('div', { class: 'ds-svg-card', 'data-id': id });
+      card.replaceChildren(parsed);
+      if (!prev) this._svgsEl.append(card);
+      this._svgEls.set(id, { el: card, raw: item.svg });
+    }
+    const hasSvgs = this._svgEls.size > 0;
+    this._canvasWrapEl.classList.toggle('has-svgs', hasSvgs);
+    this._svgsEl.toggleAttribute('hidden', !hasSvgs);
+    this._svg.toggleAttribute('hidden', hasSvgs && state.nodes.size === 0 && state.links.size === 0);
+  }
+
   private _renderHuntBar(state: StageSceneState): void {
     this._huntEl.textContent = '';
     const lies = [...state.lies.values()];
@@ -2730,8 +3104,9 @@ export class DidactumStage extends BASE_ELEMENT {
     const unrevealed = lies.filter((l) => !l.revealed);
     if (unrevealed.length > 0) {
       // Zero leakage: NEVER mention target id or `why` text here!
-      const prompt = htmlEl('span', { class: 'ds-hunt-prompt' }, 'Spot the lie on the board.');
-      const revealBtn = htmlEl('button', { type: 'button', class: 'ds-btn ds-btn-quiet' }, 'Reveal');
+      const ui = stageUi();
+      const prompt = htmlEl('span', { class: 'ds-hunt-prompt' }, ui.spotLie);
+      const revealBtn = htmlEl('button', { type: 'button', class: 'ds-btn ds-btn-quiet' }, ui.reveal);
       revealBtn.addEventListener('click', () => this.revealLies());
       this._huntEl.append(prompt, revealBtn);
       return;
@@ -2762,7 +3137,7 @@ export class DidactumStage extends BASE_ELEMENT {
         actions.append(btn);
       }
     } else {
-      const btn = htmlEl('button', { type: 'button', class: 'ds-btn' }, 'Continue');
+      const btn = htmlEl('button', { type: 'button', class: 'ds-btn' }, stageUi().cont);
       btn.addEventListener('click', () => this.resolveWait(pending.id, 'continue'));
       actions.append(btn);
     }

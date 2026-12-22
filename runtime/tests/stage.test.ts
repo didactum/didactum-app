@@ -1158,4 +1158,306 @@ describe('<didactum-stage>', () => {
     expect(single.querySelector('.ds-btn-quiet')?.hasAttribute('hidden')).toBe(true);
     single.destroy();
   });
+
+  it('renders inline LaTeX including \\stackrel on board nodes and syncs handle label and bounds', () => {
+    const stage = new DidactumStage({ muted: true });
+    document.body.append(stage);
+    stage.applyDelta({
+      stageId: 'math-and-handle',
+      seq: 1,
+      ir: 1,
+      frame: 'main',
+      ops: [
+        { op: 'scene', title: 'Checking fractions' },
+        { op: 'text', id: 'eq', text: '$\\dfrac{3}{4} + \\frac{2}{3} \\stackrel{?}{=} \\frac{5}{7}$' },
+        { op: 'text', id: 'stat', text: '$\\bar{x} \\neq \\mu, \\hat{p} \\implies z$' },
+        { op: 'handle', id: 'bet', param: 'bet', min: 0, max: 1, value: 0.5, label: 'Soil lost (kg)' },
+      ],
+    });
+    stage.applyDelta({
+      stageId: 'math-and-handle',
+      seq: 2,
+      ir: 1,
+      frame: 'main',
+      ops: [
+        { op: 'handle', id: 'bet', param: 'bet', min: 0, max: 74, value: 37, label: 'Soil lost (kg)' },
+      ],
+    });
+
+    const svgText = stage.querySelector('svg')?.textContent ?? '';
+    expect(svgText).toContain('3/4 + 2/3 =? 5/7');
+    expect(svgText).not.toContain('\\stackrel');
+    expect(svgText).not.toContain('\\dfrac');
+    expect(svgText).toContain('x\u0304 ≠ μ');
+    expect(svgText).toContain('p\u0302 ⇒ z');
+
+    const handleName = stage.querySelector('.ds-handle-name')?.textContent;
+    const handleInput = stage.querySelector('.ds-handle input') as HTMLInputElement | null;
+    expect(handleName).toBe('Soil lost (kg)');
+    expect(handleInput?.min).toBe('0');
+    expect(handleInput?.max).toBe('74');
+    expect(handleInput?.value).toBe('37');
+    stage.destroy();
+  });
+
+  it('renders Op::Svg graphics from @svg/@mermaid/@plot/@math safely and localizes hunt controls', () => {
+    document.documentElement.setAttribute('lang', 'es');
+    const stage = new DidactumStage({ muted: true });
+    document.body.append(stage);
+    stage.applyDelta({
+      stageId: 'svg-and-es',
+      seq: 1,
+      ir: 1,
+      frame: 'svg',
+      ops: [
+        { op: 'scene', title: 'Completa el cuadrado' },
+        {
+          op: 'svg',
+          id: 'svg.graphic',
+          label: 'SVG (320x260)',
+          width: 320,
+          height: 260,
+          svg: '<svg viewBox="0 0 320 260" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="g1"><stop offset="0%" stop-color="#fff"/></linearGradient></defs><rect x="10" y="10" width="100" height="100" fill="url(#g1)" onclick="evil()" style="fill:url(https://evil.example/x)"/><circle cx="160" cy="80" r="24" style="fill:#3b82f6; stroke:#1d4ed8; stroke-width:2px; font-weight:600; background-image:url(https://evil.example/a); position:fixed"/><path d="M0 0 L10 10" fill="url(https://evil.example/y)"/><text x="60" y="60" style="font-size:14px; color:#f5f1e8">x²</text><script>alert(1)</script><foreignObject><div>nope</div></foreignObject><animate attributeName="x" from="0" to="10"/><style>rect{fill:red}</style><a href="https://evil.example"><circle cx="5" cy="5" r="5"/></a><image href="https://evil.example/i.png"/></svg>',
+        },
+        { op: 'text', id: 's1', text: 'Paso 1' },
+        { op: 'mark', target: 's1', mark: 'lie', why: 'Falso' },
+      ],
+    });
+
+    const renderedSvg = stage.querySelector('.ds-svgs svg');
+    expect(renderedSvg).not.toBeNull();
+    expect(renderedSvg?.getAttribute('width')).toBe('320');
+    expect(renderedSvg?.getAttribute('height')).toBe('260');
+    expect(stage.querySelector('.ds-canvas')?.classList.contains('has-svgs')).toBe(true);
+    expect(renderedSvg?.querySelector('rect')).not.toBeNull();
+    expect(renderedSvg?.querySelector('rect')?.getAttribute('fill')).toBe('url(#g1)');
+    expect(renderedSvg?.querySelector('rect')?.hasAttribute('onclick')).toBe(false);
+    expect(renderedSvg?.querySelector('rect')?.hasAttribute('style')).toBe(false);
+    const circleStyle = renderedSvg?.querySelector('circle')?.getAttribute('style') ?? '';
+    expect(circleStyle).toContain('fill:#3b82f6');
+    expect(circleStyle).toContain('stroke:#1d4ed8');
+    expect(circleStyle).toContain('stroke-width:2px');
+    expect(circleStyle).toContain('font-weight:600');
+    expect(circleStyle).not.toContain('url(');
+    expect(circleStyle).not.toContain('position');
+    const textStyle = renderedSvg?.querySelector('text')?.getAttribute('style') ?? '';
+    expect(textStyle).toContain('font-size:14px');
+    expect(textStyle).toContain('color:#f5f1e8');
+    expect(renderedSvg?.querySelector('path')?.hasAttribute('fill')).toBe(false);
+    expect(renderedSvg?.querySelector('script')).toBeNull();
+    expect(renderedSvg?.querySelector('foreignObject')).toBeNull();
+    expect(renderedSvg?.querySelector('animate')).toBeNull();
+    expect(renderedSvg?.querySelector('style')).toBeNull();
+    expect(renderedSvg?.querySelector('a')).toBeNull();
+    expect(renderedSvg?.querySelector('image')).toBeNull();
+    expect(renderedSvg?.textContent).toContain('x²');
+
+    const huntText = stage.querySelector('.ds-hunt')?.textContent ?? '';
+    expect(huntText).not.toContain('Spot the lie');
+    expect(huntText).not.toContain('Reveal');
+    stage.destroy();
+    document.documentElement.removeAttribute('lang');
+  });
+
+  it('replays first beats of a two-scene board without dropping log or applied deltas', () => {
+    const stage = new DidactumStage({ muted: true });
+    document.body.append(stage);
+    stage.applyDelta({
+      stageId: 'two-scene',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'scene', title: 'Rows 1 and 2' },
+        { op: 'put', id: 'h', label: 'Hydrogen' },
+        { op: 'beat', n: 1 },
+      ],
+    });
+    stage.applyDelta({
+      stageId: 'two-scene',
+      seq: 2,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'scene', title: 'Rows 3 and 4' },
+        { op: 'put', id: 'na', label: 'Sodium' },
+        { op: 'beat', n: 2 },
+      ],
+    });
+
+    // Both deltas remain in the log; live canvas shows scene 2.
+    expect(stage.deltas).toHaveLength(2);
+    expect(stage.state.maxBeat).toBe(2);
+    expect(stage.state.title).toBe('Rows 3 and 4');
+    expect(stage.querySelector('svg')?.textContent ?? '').toContain('Sodium');
+    expect(stage.querySelector('svg')?.textContent ?? '').not.toContain('Hydrogen');
+    expect(stage.liveSceneHash()).toBe(stage.sceneHash(2));
+
+    // Scrubbing back to beat 1 replays scene 1 faithfully.
+    stage.scrubToBeat(1);
+    expect(stage.querySelector('.ds-title')?.textContent).toBe('Rows 1 and 2');
+    expect(stage.querySelector('svg')?.textContent ?? '').toContain('Hydrogen');
+    expect(stage.querySelector('svg')?.textContent ?? '').not.toContain('Sodium');
+
+    // Scrubbing forward to beat 2 restores scene 2.
+    stage.scrubToBeat(2);
+    expect(stage.querySelector('.ds-title')?.textContent).toBe('Rows 3 and 4');
+    expect(stage.querySelector('svg')?.textContent ?? '').toContain('Sodium');
+    stage.destroy();
+  });
+
+  it('replaces a refuted scene when a retried board arrives under the same or a fresh stageId', () => {
+    const stage = new DidactumStage({ muted: true });
+    document.body.append(stage);
+    const base = { stageId: 'stage-conv-ext', seq: 1, ir: 1, frame: '' };
+    const first = {
+      ...base,
+      ops: [
+        { op: 'scene', title: 'Bad' },
+        { op: 'text', id: 's1', text: 'refuted board' },
+        { op: 'text', id: 'stale', text: 'stale line' },
+      ],
+    };
+    stage.applyDelta(first as any);
+    // Exact duplicate replay must still be deduplicated.
+    stage.applyDelta(first as any);
+    expect(stage.deltas).toHaveLength(1);
+
+    // Retried board with same stageId/seq=1 replaces the refuted scene and clears stale nodes.
+    stage.applyDelta({
+      ...base,
+      ops: [
+        { op: 'scene', title: 'Fixed' },
+        { op: 'text', id: 's1', text: 'repaired board' },
+      ],
+    } as any);
+    let svgText = stage.querySelector('svg')?.textContent ?? '';
+    expect(svgText).toContain('repaired board');
+    expect(svgText).not.toContain('refuted board');
+    expect(svgText).not.toContain('stale line');
+
+    // Retried board arriving under a fresh stageId also replaces the prior scene cleanly.
+    stage.applyDelta({
+      stageId: 'stage-conv-ext-r1',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'scene', title: 'Retry Fresh ID' },
+        { op: 'text', id: 'r1', text: 'fresh stage id board' },
+      ],
+    } as any);
+    svgText = stage.querySelector('svg')?.textContent ?? '';
+    expect(svgText).toContain('fresh stage id board');
+    expect(svgText).not.toContain('repaired board');
+
+    // A refused clear delta immediately wipes the board from the live stage.
+    stage.applyDelta({
+      stageId: 'stage-conv-ext-r1',
+      seq: 0,
+      ir: 1,
+      frame: '',
+      ops: [{ op: 'clear' }],
+      refused: true,
+    } as any);
+    expect(stage.querySelector('svg')?.textContent ?? '').not.toContain('fresh stage id board');
+    stage.destroy();
+  });
+
+  it('keeps every op and title when an edited saved stage_html page receives its own live deltas with reordered JSON keys', () => {
+    // Embedded log written by `stage_html` (`serde_json::to_string(&session.log())` — Rust struct field order).
+    const savedLog = [
+      {
+        stageId: 'board-edited',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'scene', title: 'Cell Respiration' },
+          { op: 'put', id: 'glyc', label: 'Glycolysis', kind: 'box', style: { fill: '#38bdf8', stroke: '#0284c7' } },
+          { op: 'beat', n: 1 },
+        ],
+      },
+      {
+        stageId: 'board-edited',
+        seq: 2,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'put', id: 'krebs', label: 'Krebs Cycle', kind: 'box', style: { fill: '#a855f7', stroke: '#7e22ce' } },
+          { op: 'link', id: 'l1', from: 'glyc', to: 'krebs', label: 'pyruvate' },
+          { op: 'beat', n: 2 },
+        ],
+      },
+    ];
+    const host = document.createElement('div');
+    host.innerHTML = `<didactum-stage data-ir="1"><script type="application/json">${JSON.stringify(savedLog)}</script></didactum-stage>`;
+    document.body.append(host);
+    const stage = host.querySelector('didactum-stage') as DidactumStage;
+
+    // Live delta re-sent via `emit_stage_delta` (`serde_json::to_value` — BTreeMap alphabetical key order).
+    stage.applyDelta({
+      frame: '',
+      ir: 1,
+      ops: [
+        { id: 'krebs', kind: 'box', label: 'Krebs Cycle', op: 'put', style: { stroke: '#7e22ce', fill: '#a855f7' } },
+        { from: 'glyc', id: 'l1', label: 'pyruvate', op: 'link', to: 'krebs' },
+        { n: 2, op: 'beat' },
+      ],
+      seq: 2,
+      stageId: 'board-edited',
+    } as any);
+
+    expect(stage.state.title).toBe('Cell Respiration');
+    expect(stage.querySelector('.ds-title')?.textContent).toBe('Cell Respiration');
+    expect(stage.deltas).toHaveLength(2);
+    const svgText = stage.querySelector('svg')?.textContent ?? '';
+    expect(svgText).toContain('Glycolysis');
+    expect(svgText).toContain('Krebs Cycle');
+    expect(stage.state.links.has('l1')).toBe(true);
+    stage.destroy();
+    host.remove();
+  });
+
+  it('refuses SVG attributes and styles holding backslashes, image-set, src(), or non-local url() while keeping local #id refs', () => {
+    const stage = new DidactumStage({ muted: true });
+    document.body.append(stage);
+    stage.applyDelta({
+      stageId: 'svg-remote-ref-guard',
+      seq: 1,
+      ir: 1,
+      frame: 'svg',
+      ops: [
+        {
+          op: 'svg',
+          id: 'svg.guard',
+          label: 'Guard',
+          width: 200,
+          height: 120,
+          svg: [
+            '<svg viewBox="0 0 200 120" xmlns="http://www.w3.org/2000/svg">',
+            '<defs><linearGradient id="g1"><stop offset="0%" stop-color="#38bdf8"/></linearGradient></defs>',
+            '<rect id="r1" x="0" y="0" width="20" height="20" fill="url(#g1)" style="stroke:url(#g1); stroke-width:2px"/>',
+            '<rect id="r2" x="20" y="0" width="20" height="20" fill="u\\rl(http://127.0.0.1:9999/a)" style="fill:u\\rl(http://127.0.0.1:9999/b)"/>',
+            '<rect id="r3" x="40" y="0" width="20" height="20" fill="image-set(\'http://127.0.0.1:9999/c\' 1x)" style="fill:-webkit-image-set(\'http://127.0.0.1:9999/d\' 1x)"/>',
+            '<rect id="r4" x="60" y="0" width="20" height="20" fill="src(\'http://127.0.0.1:9999/e\')" style="fill:src(\'http://127.0.0.1:9999/f\')"/>',
+            '<rect id="r5" x="80" y="0" width="20" height="20" clip-path="url(http://127.0.0.1:9999/g#c)" mask="url(#g1) url(http://127.0.0.1:9999/h)" style="fill:u/**/rl(http://127.0.0.1:9999/i); stroke:\\75 rl(http://127.0.0.1:9999/j)"/>',
+            '</svg>',
+          ].join(''),
+        },
+      ],
+    });
+
+    const svg = stage.querySelector('.ds-svgs svg')!;
+    expect(svg.querySelector('#r1')?.getAttribute('fill')).toBe('url(#g1)');
+    expect(svg.querySelector('#r1')?.getAttribute('style')).toBe('stroke:url(#g1); stroke-width:2px');
+    for (const id of ['#r2', '#r3', '#r4', '#r5']) {
+      const el = svg.querySelector(id)!;
+      expect(el.hasAttribute('fill')).toBe(false);
+      expect(el.hasAttribute('style')).toBe(false);
+      expect(el.hasAttribute('clip-path')).toBe(false);
+      expect(el.hasAttribute('mask')).toBe(false);
+    }
+    stage.destroy();
+  });
 });

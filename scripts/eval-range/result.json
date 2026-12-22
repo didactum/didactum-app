@@ -1,0 +1,392 @@
+{
+  "generated_at": "2026-12-22T15:00:00Z",
+  "commit": "4233b26",
+  "note": "Every conversation of both engines was made on this one build. Later commits touch failure paths, re-sent ops and a label only.",
+  "models": {
+    "agy": "gemini-helium-high",
+    "claude": "the app's default",
+    "judges": [
+      "claude",
+      "gemini-4-neon-high"
+    ]
+  },
+  "baseline_v120": {
+    "score": {
+      "rows": [
+        {
+          "arm": "v120",
+          "engine": "agy",
+          "lessons_with_3_kinds": {
+            "count": 12,
+            "total": 18
+          },
+          "lessons_with_3_kinds_before_nudge": {
+            "count": 2,
+            "total": 18
+          },
+          "kinds_median": 3,
+          "top_kind": "lesson",
+          "top_share": 0.339,
+          "quick_max_artifacts": 1,
+          "quick_plans": 0,
+          "unprompted": 1.22,
+          "leaks": 0,
+          "handrolled": 20
+        },
+        {
+          "arm": "v120",
+          "engine": "claude",
+          "lessons_with_3_kinds": {
+            "count": 0,
+            "total": 18
+          },
+          "lessons_with_3_kinds_before_nudge": {
+            "count": 0,
+            "total": 18
+          },
+          "kinds_median": 1,
+          "top_kind": "board",
+          "top_share": 0.556,
+          "quick_max_artifacts": 0,
+          "quick_plans": 0,
+          "unprompted": 0.89,
+          "leaks": 0,
+          "handrolled": 8
+        }
+      ]
+    },
+    "calibration": {
+      "aa": {
+        "mode": "aa",
+        "judges": [
+          "claude",
+          "agy"
+        ],
+        "agy_model": "gemini-4-neon-high",
+        "total_pairs": 28,
+        "a_wins": 12,
+        "b_wins": 13,
+        "undecided": 3,
+        "b_preference": 0.4643,
+        "wilson_95": {
+          "low": 0.2953,
+          "high": 0.6419
+        },
+        "order_consistency": 0.8545
+      },
+      "gut": {
+        "mode": "gut",
+        "judges": [
+          "claude",
+          "agy"
+        ],
+        "agy_model": "gemini-4-neon-high",
+        "total_pairs": 56,
+        "a_wins": 1,
+        "b_wins": 53,
+        "undecided": 2,
+        "b_preference": 0.9464,
+        "wilson_95": {
+          "low": 0.8539,
+          "high": 0.9816
+        },
+        "order_consistency": 0.9911
+      }
+    }
+  },
+  "score": {
+    "rows": [
+      {
+        "arm": "new",
+        "engine": "claude",
+        "lessons_with_3_kinds": {
+          "count": 18,
+          "total": 18
+        },
+        "lessons_with_3_kinds_before_nudge": {
+          "count": 17,
+          "total": 18
+        },
+        "kinds_median": 4,
+        "top_kind": "quiz",
+        "top_share": 0.2,
+        "quick_max_artifacts": 0,
+        "quick_plans": 0,
+        "unprompted": 4.06,
+        "leaks": 0,
+        "tool_violations": 0,
+        "handrolled": 0,
+        "show_tools": {
+          "count": 0,
+          "total": 0
+        }
+      },
+      {
+        "arm": "new",
+        "engine": "agy",
+        "lessons_with_3_kinds": {
+          "count": 18,
+          "total": 18
+        },
+        "lessons_with_3_kinds_before_nudge": {
+          "count": 17,
+          "total": 18
+        },
+        "kinds_median": 4,
+        "top_kind": "quiz",
+        "top_share": 0.213,
+        "quick_max_artifacts": 0,
+        "quick_plans": 0,
+        "unprompted": 3.89,
+        "leaks": 0,
+        "tool_violations": 0,
+        "handrolled": 0,
+        "show_tools": {
+          "count": 0,
+          "total": 0
+        }
+      }
+    ]
+  },
+  "judge": {
+    "all": {
+      "total_pairs": 56,
+      "b_wins": 41,
+      "a_wins": 10,
+      "undecided": 5,
+      "b_preference": 0.7321
+    },
+    "lessons": {
+      "total_pairs": 36,
+      "b_wins": 33,
+      "a_wins": 1,
+      "undecided": 2,
+      "b_preference": 0.9167
+    },
+    "quick": {
+      "total_pairs": 20,
+      "b_wins": 8,
+      "a_wins": 9,
+      "undecided": 3,
+      "b_preference": 0.4
+    },
+    "by_engine": {
+      "claude": {
+        "mode": "ab",
+        "agy_model": "gemini-4-neon-high",
+        "total_pairs": 28,
+        "a_wins": 4,
+        "b_wins": 21,
+        "undecided": 3,
+        "no_votes": {
+          "claude": 0,
+          "agy": 0
+        },
+        "no_votes_total": 0,
+        "b_preference": 0.75,
+        "wilson_95": {
+          "low": 0.5664,
+          "high": 0.8732
+        },
+        "order_consistency": 0.9464,
+        "by_engine": {
+          "claude": {
+            "total_pairs": 28,
+            "a_wins": 4,
+            "b_wins": 21,
+            "undecided": 3,
+            "b_preference": 0.75,
+            "wilson_95": {
+              "low": 0.5664,
+              "high": 0.8732
+            }
+          }
+        },
+        "by_type": {
+          "lesson": {
+            "total_pairs": 18,
+            "a_wins": 0,
+            "b_wins": 18,
+            "undecided": 0,
+            "b_preference": 1,
+            "wilson_95": {
+              "low": 0.8241,
+              "high": 1
+            }
+          },
+          "quick": {
+            "total_pairs": 10,
+            "a_wins": 4,
+            "b_wins": 3,
+            "undecided": 3,
+            "b_preference": 0.3,
+            "wilson_95": {
+              "low": 0.1078,
+              "high": 0.6032
+            }
+          }
+        },
+        "by_engine_type": {
+          "claude": {
+            "lesson": {
+              "total_pairs": 18,
+              "a_wins": 0,
+              "b_wins": 18,
+              "undecided": 0,
+              "b_preference": 1,
+              "wilson_95": {
+                "low": 0.8241,
+                "high": 1
+              }
+            },
+            "quick": {
+              "total_pairs": 10,
+              "a_wins": 4,
+              "b_wins": 3,
+              "undecided": 3,
+              "b_preference": 0.3,
+              "wilson_95": {
+                "low": 0.1078,
+                "high": 0.6032
+              }
+            }
+          }
+        },
+        "judges": [
+          "claude",
+          "agy"
+        ]
+      },
+      "agy": {
+        "mode": "ab",
+        "agy_model": "gemini-4-neon-high",
+        "total_pairs": 28,
+        "a_wins": 6,
+        "b_wins": 20,
+        "undecided": 2,
+        "no_votes": {
+          "claude": 0,
+          "agy": 0
+        },
+        "no_votes_total": 0,
+        "b_preference": 0.7143,
+        "wilson_95": {
+          "low": 0.5294,
+          "high": 0.8475
+        },
+        "order_consistency": 0.9107,
+        "by_engine": {
+          "agy": {
+            "total_pairs": 28,
+            "a_wins": 6,
+            "b_wins": 20,
+            "undecided": 2,
+            "b_preference": 0.7143,
+            "wilson_95": {
+              "low": 0.5294,
+              "high": 0.8475
+            }
+          }
+        },
+        "by_type": {
+          "lesson": {
+            "total_pairs": 18,
+            "a_wins": 1,
+            "b_wins": 15,
+            "undecided": 2,
+            "b_preference": 0.8333,
+            "wilson_95": {
+              "low": 0.6078,
+              "high": 0.9416
+            }
+          },
+          "quick": {
+            "total_pairs": 10,
+            "a_wins": 5,
+            "b_wins": 5,
+            "undecided": 0,
+            "b_preference": 0.5,
+            "wilson_95": {
+              "low": 0.2366,
+              "high": 0.7634
+            }
+          }
+        },
+        "by_engine_type": {
+          "agy": {
+            "lesson": {
+              "total_pairs": 18,
+              "a_wins": 1,
+              "b_wins": 15,
+              "undecided": 2,
+              "b_preference": 0.8333,
+              "wilson_95": {
+                "low": 0.6078,
+                "high": 0.9416
+              }
+            },
+            "quick": {
+              "total_pairs": 10,
+              "a_wins": 5,
+              "b_wins": 5,
+              "undecided": 0,
+              "b_preference": 0.5,
+              "wilson_95": {
+                "low": 0.2366,
+                "high": 0.7634
+              }
+            }
+          }
+        },
+        "judges": [
+          "claude",
+          "agy"
+        ]
+      }
+    }
+  },
+  "median_seconds_per_turn": {
+    "claude_lesson": 10.252,
+    "claude_quick": 2.171,
+    "agy_lesson": 17.668,
+    "agy_quick": 5.378
+  },
+  "artifact_kinds": {
+    "claude": {
+      "board": 14,
+      "lesson": 6,
+      "quiz": 15,
+      "flashcards": 14,
+      "test": 10,
+      "notebook": 10,
+      "cheatsheet": 3,
+      "slideshow": 3
+    },
+    "agy": {
+      "board": 14,
+      "lesson": 10,
+      "quiz": 16,
+      "flashcards": 15,
+      "cheatsheet": 3,
+      "notebook": 8,
+      "test": 5,
+      "slideshow": 4
+    }
+  },
+  "lesson_by_mcp": {
+    "command": "scripts/dev.sh verify-mcp lesson-by-mcp",
+    "rc": 0,
+    "conversation_id": "e5fda768-2f6c-4cac-ac0c-813a53ec8f0b",
+    "plan_steps": 4,
+    "kinds": [
+      "board",
+      "notebook",
+      "test"
+    ]
+  },
+  "budgets": {
+    "teach_md_bytes": 2409,
+    "teach_md_delta_bytes": 70,
+    "study_kit_core_gzip_limit": 26624
+  }
+}

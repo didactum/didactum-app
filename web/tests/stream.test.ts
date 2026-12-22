@@ -29,9 +29,29 @@ describe('tutor stream', () => {
       delta: { stageId: 's1', seq: 1, ir: 1, frame: '', ops: [{ op: 'gate', n: 1, wait: 'bet' }] },
       bet_gate: true,
     })!;
-    const turn = reduceTurn(newTurn(), ev);
-    expect(turn.stageOps).toHaveLength(1);
-    expect(turn.betGateActive).toBe(true);
+    const turnWithText = reduceTurn(
+      reduceTurn(newTurn(), ev),
+      normalizeTutorEvent({
+        type: 'text_delta',
+        conversation_id: 'c2',
+        delta: 'Tap the lie on the board.',
+      })!,
+    );
+    expect(turnWithText.stageOps).toHaveLength(1);
+    expect(turnWithText.betGateActive).toBe(true);
+    expect(turnWithText.text).toBe('Tap the lie on the board.');
+    const cleared = reduceTurn(
+      turnWithText,
+      normalizeTutorEvent({
+        type: 'stage_ops',
+        conversation_id: 'c2',
+        delta: { stageId: 's1', seq: 0, ir: 1, frame: '', ops: [{ op: 'clear' }], refused: true },
+        bet_gate: false,
+      })!,
+    );
+    expect(cleared.stageOps).toEqual([]);
+    expect(cleared.betGateActive).toBe(false);
+    expect(cleared.text).toBe('');
     expect(splitBetHold('Make your guess first. The answer is 50.7%.')).toEqual({
       first: 'Make your guess first.',
       rest: 'The answer is 50.7%.',

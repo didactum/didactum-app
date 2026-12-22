@@ -566,6 +566,15 @@ async fn record_flat_validation_repair_hints_and_read_unconditional_spoiler_stri
         .await
         .unwrap();
     assert_ne!(exp_res.is_error, Some(true));
+    let exp_text = match &exp_res.content[0] {
+        ContentBlock::Text(t) => t.text.as_str(),
+        _ => panic!("expected text from make"),
+    };
+    assert!(
+        exp_text.contains("has no completion gate")
+            && exp_text.contains("make step 2 (practise, quiz): \"Bayes Quiz\""),
+        "outside agents must get the passive-step NOW line after making a passive step, got: {exp_text}"
+    );
 
     assert_ne!(
         server

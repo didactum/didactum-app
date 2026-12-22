@@ -5124,8 +5124,24 @@ impl PartialReply {
             TutorStreamEvent::ExplainerUpdated { explainer_id, .. } => {
                 self.last_explainer = Some(explainer_id.clone());
             }
+            TutorStreamEvent::StageOps { delta, .. }
+                if delta.get("refused").and_then(Value::as_bool) == Some(true) =>
+            {
+                self.content.clear();
+                self.tool_since_text = false;
+            }
             _ => {}
         }
+    }
+}
+
+fn external_mcp_tools_for_provider(
+    provider: CliProvider,
+    mcp_binary_resolved: bool,
+) -> &'static [&'static str] {
+    match provider {
+        CliProvider::Claude if mcp_binary_resolved => didactum_mcp::tools::IN_APP_TOOL_NAMES,
+        _ => &[],
     }
 }
 
@@ -5215,8 +5231,15 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         } else {
             if let Ok(Some(raw)) = db_turn.get_conversation_arc(&conv_id_turn) {
                 if let Ok(mut arc) = serde_json::from_str::<tutor::Arc>(&raw) {
+                    let mut changed = false;
                     if arc.paused {
                         arc.paused = false;
+                        changed = true;
+                    }
+                    if !content_turn.trim().is_empty() && arc.note_learner_message() {
+                        changed = true;
+                    }
+                    if changed {
                         if let Ok(updated) = serde_json::to_string(&arc) {
                             let _ = db_turn.set_conversation_arc(&conv_id_turn, Some(&updated));
                         }
@@ -5507,27 +5530,35 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                     CliProvider::Agy => model.clone(),
                     CliProvider::Claude => format!("claude:{model}"),
                 };
+                let mcp_resolved = crate::claude_cli::resolve_didactum_mcp_binary().is_some();
+                let external_mcp_tools = external_mcp_tools_for_provider(provider, mcp_resolved);
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
                     .for_conversation(bg_conv_id.clone())
                     .for_model(host_model, effort != "low")
-                    .with_sources(source_refs);
+                    .with_sources(source_refs)
+                    .with_external_mcp_tools(external_mcp_tools);
                 let cancel_for_cli = cancel.clone();
                 let telemetry_state = Arc::clone(&bg_state);
                 tutor::run_external_turn_multimodal(
                     req,
                     &host,
                     &turn_tx,
-                    move |system_prompt, user_prompt, images, on_event| async move {
-                        run_cli_provider_turn(
-                            &telemetry_state,
-                            cli,
-                            system_prompt,
-                            user_prompt,
-                            images,
-                            cancel_for_cli,
-                            on_event,
-                        )
-                        .await
+                    move |system_prompt, user_prompt, images, on_event| {
+                        let telemetry_state = Arc::clone(&telemetry_state);
+                        let cli = cli.clone();
+                        let cancel_for_cli = cancel_for_cli.clone();
+                        async move {
+                            run_cli_provider_turn(
+                                &telemetry_state,
+                                cli,
+                                system_prompt,
+                                user_prompt,
+                                images,
+                                cancel_for_cli,
+                                on_event,
+                            )
+                            .await
+                        }
                     },
                 )
                 .await
@@ -8035,5 +8066,19 @@ mod tests {
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_external_mcp_tools_require_resolved_mcp_binary() {
+        assert_eq!(
+            external_mcp_tools_for_provider(CliProvider::Claude, true),
+            didactum_mcp::tools::IN_APP_TOOL_NAMES
+        );
+        assert!(
+            external_mcp_tools_for_provider(CliProvider::Claude, false).is_empty(),
+            "Claude prompt must not claim MCP tools when didactum-mcp binary did not resolve"
+        );
+        assert!(external_mcp_tools_for_provider(CliProvider::Agy, true).is_empty());
+        assert!(external_mcp_tools_for_provider(CliProvider::Agy, false).is_empty());
     }
 }

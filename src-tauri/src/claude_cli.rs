@@ -42,15 +42,15 @@ pub const ENV_CLAUDE_BIN: &str = "DIDACTUM_CLAUDE_BIN";
 pub const ENV_CLAUDE_NO_SEATBELT: &str = "DIDACTUM_CLAUDE_NO_SEATBELT";
 pub const ENV_MCP_BIN: &str = "DIDACTUM_MCP_BIN";
 
-/// Exact Tutor-reach MCP tools allowlisted for contained Claude Code turns.
-/// Any other tool (host `Bash`/`Read`/`Write`, `mcp__didactum__act`, or third-party MCP)
+/// Exact in-app MCP tools allowlisted for contained Claude Code turns: only what `<didactum_tool>`
+/// action tags and `<stage>` blocks do not give (`find`, `look`, `read`, `see`, `show`, `wait`).
+/// Any other tool (host `Bash`/`Read`/`Write`, `mcp__didactum__make`, `mcp__didactum__plan`,
+/// `mcp__didactum__express`, `mcp__didactum__record`, `mcp__didactum__act`, or third-party MCP)
 /// triggers an immediate Layer 2 kill.
 pub const CLAUDE_ALLOWED_MCP_TOOLS: &[&str] = &[
-    "mcp__didactum__express",
     "mcp__didactum__find",
     "mcp__didactum__look",
     "mcp__didactum__read",
-    "mcp__didactum__record",
     "mcp__didactum__see",
     "mcp__didactum__show",
     "mcp__didactum__wait",
@@ -94,7 +94,8 @@ pub fn resolve_didactum_mcp_binary() -> Option<PathBuf> {
 }
 
 /// Writes an ephemeral per-turn MCP config JSON inside `work_dir` (`TempWorkDir`) pointing
-/// strictly to `didactum-mcp --stdio --reach tutor` (and `--socket <control.sock>` when present).
+/// strictly to `didactum-mcp --stdio --reach tutor --in-app` (and `--socket <control.sock>` when
+/// present).
 pub fn write_ephemeral_mcp_config(
     work_dir: &Path,
     mcp_bin: &Path,
@@ -104,6 +105,7 @@ pub fn write_ephemeral_mcp_config(
         "--stdio".to_string(),
         "--reach".to_string(),
         "tutor".to_string(),
+        "--in-app".to_string(),
     ];
     if let Some(sock) = control_sock {
         mcp_args.push("--socket".to_string());
@@ -1319,7 +1321,14 @@ echo escaped > {}
             .collect();
         assert_eq!(
             mcp_args,
-            vec!["--stdio", "--reach", "tutor", "--socket", sock.to_str().unwrap()]
+            vec![
+                "--stdio",
+                "--reach",
+                "tutor",
+                "--in-app",
+                "--socket",
+                sock.to_str().unwrap()
+            ]
         );
 
         // CLI args carry --mcp-config + --strict-mcp-config + --tools "" + --allowedTools + --permission-prompts none + --include-partial-messages.
@@ -1330,7 +1339,7 @@ echo escaped > {}
         assert!(args.windows(2).any(|w| {
             w == [
                 "--allowedTools",
-                "mcp__didactum__express,mcp__didactum__find,mcp__didactum__look,mcp__didactum__read,mcp__didactum__record,mcp__didactum__see,mcp__didactum__show,mcp__didactum__wait",
+                "mcp__didactum__find,mcp__didactum__look,mcp__didactum__read,mcp__didactum__see,mcp__didactum__show,mcp__didactum__wait",
             ]
         }));
         assert!(args.windows(2).any(|w| w == ["--permission-prompts", "none"]));
@@ -1349,7 +1358,7 @@ echo escaped > {}
         assert!(sb.contains("(deny network*)"));
         assert!(sb.contains("/.claude/projects"));
 
-        // Layer 2 parser allows ONLY the 5 T5 mcp__didactum__* tools and kills on everything else.
+        // Layer 2 parser allows ONLY the 6 in-app mcp__didactum__* tools and kills on everything else.
         for allowed in CLAUDE_ALLOWED_MCP_TOOLS {
             let line = format!(
                 r#"{{"type":"stream_event","event":{{"type":"content_block_start","index":1,"content_block":{{"type":"mcp_tool_use","id":"t1","name":"{allowed}","input":{{}}}}}}}}"#
@@ -1370,6 +1379,10 @@ echo escaped > {}
         for forbidden in [
             "Bash",
             "Read",
+            "mcp__didactum__express",
+            "mcp__didactum__record",
+            "mcp__didactum__make",
+            "mcp__didactum__plan",
             "mcp__didactum__act",
             "mcp__didactum__app_kiosk",
             "mcp__didactum__didactum_command",
@@ -1411,11 +1424,11 @@ echo escaped > {}
             r#"#!/bin/sh
 cat >/dev/null
 echo '{"type":"system","subtype":"init"}'
-echo '{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"mcp_tool_use","id":"t1","name":"mcp__didactum__express","input":{}}}}'
-echo '{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"title\":\"Kepler\"}"}}}'
-echo '{"type":"stream_event","event":{"type":"content_block_start","index":2,"content_block":{"type":"mcp_tool_use","id":"t2","name":"mcp__didactum__record","input":{}}}}'
-echo '{"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"kind\":\"quiz\"}"}}}'
-echo '{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":",\"html\":\"<h1>Law</h1>\""}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"mcp_tool_use","id":"t1","name":"mcp__didactum__find","input":{}}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"need\":\"Kepler\"}"}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_start","index":2,"content_block":{"type":"mcp_tool_use","id":"t2","name":"mcp__didactum__read","input":{}}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"view\":\"stats\"}"}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":",\"extra\":1"}}}'
 echo '{"type":"result","subtype":"success","is_error":false,"result":"Done","usage":{"input_tokens":10,"output_tokens":5}}'
 "#,
         );
@@ -1446,23 +1459,105 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Done","usa
         assert_eq!(
             drafts,
             vec![
-                ("1".to_string(), Some("express".to_string()), String::new()),
+                ("1".to_string(), Some("find".to_string()), String::new()),
                 (
                     "1".to_string(),
-                    Some("express".to_string()),
-                    r#"{"title":"Kepler"}"#.to_string(),
+                    Some("find".to_string()),
+                    r#"{"need":"Kepler"}"#.to_string(),
                 ),
-                ("2".to_string(), Some("record".to_string()), String::new()),
+                ("2".to_string(), Some("read".to_string()), String::new()),
                 (
                     "2".to_string(),
-                    Some("record".to_string()),
-                    r#"{"kind":"quiz"}"#.to_string(),
+                    Some("read".to_string()),
+                    r#"{"view":"stats"}"#.to_string(),
                 ),
                 (
                     "1".to_string(),
-                    Some("express".to_string()),
-                    r#","html":"<h1>Law</h1>""#.to_string(),
+                    Some("find".to_string()),
+                    r#","extra":1"#.to_string(),
                 ),
+            ]
+        );
+    }
+
+    #[test]
+    fn in_app_mcp_tools_match_claude_allowlist_and_flags() {
+        let tmp = TempWorkDir::create("claude-in-app-parity").expect("tmp");
+        let cfg_path = write_ephemeral_mcp_config(
+            tmp.path(),
+            Path::new("/usr/local/bin/didactum-mcp"),
+            None,
+        )
+        .expect("write config");
+        let parsed: Value =
+            serde_json::from_slice(&std::fs::read(&cfg_path).expect("read cfg")).expect("json");
+        let cfg_args: Vec<String> = parsed["mcpServers"]["didactum"]["args"]
+            .as_array()
+            .expect("args array")
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let cli_cfg = didactum_mcp::cli::CliConfig::parse(&cfg_args).expect("parse mcp args");
+        assert!(
+            cli_cfg.in_app,
+            "ephemeral MCP config must pass --in-app so didactum-mcp narrows tools/list"
+        );
+        // Outside agents using `--reach tutor` alone keep the full tool surface.
+        let external_cfg =
+            didactum_mcp::cli::CliConfig::parse(["--stdio", "--reach", "tutor"]).expect("parse");
+        assert!(!external_cfg.in_app);
+        assert!(
+            didactum_mcp::DidactumMcpServer::standalone_tutor()
+                .with_in_app_tools(external_cfg.in_app)
+                .visible_tools()
+                .iter()
+                .any(|t| t.name == "make" || t.name == "express"),
+            "--reach tutor without --in-app must keep full tools for outside agents"
+        );
+
+        let mut server_tools: Vec<String> = didactum_mcp::DidactumMcpServer::standalone_tutor()
+            .with_in_app_tools(cli_cfg.in_app)
+            .visible_tools()
+            .into_iter()
+            .map(|t| format!("mcp__didactum__{}", t.name))
+            .collect();
+        server_tools.sort();
+
+        let mut allowlist: Vec<String> = CLAUDE_ALLOWED_MCP_TOOLS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        allowlist.sort();
+
+        let cli_args = build_claude_cli_args_with_mcp("sonnet", "medium", "sys", false, Some(&cfg_path));
+        let flag_idx = cli_args
+            .iter()
+            .position(|a| a == "--allowedTools")
+            .expect("--allowedTools flag present");
+        let mut flag_tools: Vec<String> = cli_args[flag_idx + 1]
+            .split(',')
+            .map(str::to_string)
+            .collect();
+        flag_tools.sort();
+
+        assert_eq!(
+            server_tools, allowlist,
+            "didactum-mcp --in-app tools/list must equal CLAUDE_ALLOWED_MCP_TOOLS"
+        );
+        assert_eq!(
+            flag_tools, server_tools,
+            "claude --allowedTools flag must equal didactum-mcp --in-app tools/list"
+        );
+        assert_eq!(
+            server_tools,
+            vec![
+                "mcp__didactum__find",
+                "mcp__didactum__look",
+                "mcp__didactum__read",
+                "mcp__didactum__see",
+                "mcp__didactum__show",
+                "mcp__didactum__wait",
             ]
         );
     }

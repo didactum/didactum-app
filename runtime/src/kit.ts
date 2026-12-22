@@ -642,6 +642,10 @@ function svg(tag: string, attrs: Record<string, string | number>, text?: string)
 
 function buildPlot(host: HTMLElement, defer: (fn: Cleanup) => void): void {
   const formula = attrOf(host, 'data-fn', 'fn') ?? '';
+  const shown = formula
+    .replace(/\^(\d+)(?![\d.])/g, (_, n: string) => [...n].map((c) => '⁰¹²³⁴⁵⁶⁷⁸⁹'[+c]).join(''))
+    .replace(/\*/g, '·')
+    .replace(/-/g, '−');
   const parameters = readParameters(readRaw(host, 'data-params', 'params'));
   const fn: Compiled = compileExpression(
     formula,
@@ -664,7 +668,7 @@ function buildPlot(host: HTMLElement, defer: (fn: Cleanup) => void): void {
   const chart = svg('svg', {
     viewBox: `0 0 ${WIDTH} ${HEIGHT}`,
     role: 'img',
-    'aria-label': kitText('graphOf', { formula }),
+    'aria-label': kitText('graphOf', { formula: shown }),
   });
 
   const sample = (): number[] => {
@@ -804,7 +808,7 @@ function buildPlot(host: HTMLElement, defer: (fn: Cleanup) => void): void {
   draw();
   observeAppearance(draw, defer);
   if (parameters.length) reportParams();
-  host.replaceChildren(h('p', { class: 'dk-count dk-formula' }, `y = ${formula}`), chart, ...sliders);
+  host.replaceChildren(h('p', { class: 'dk-count dk-formula' }, `y = ${shown}`), chart, ...sliders);
 };
 
 /* ---- slideshow ---- */

@@ -1,5 +1,6 @@
 include!(concat!(env!("OUT_DIR"), "/brand_generated.rs"));
 
+pub mod arc_now;
 pub mod clock;
 pub mod constants;
 pub mod control;

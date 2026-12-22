@@ -713,6 +713,8 @@ pub struct AppTutorHost {
     thinking: bool,
     /// Source `(attachment_id, page)` references in view when this turn began.
     source_refs: Vec<(String, i64)>,
+    /// Short names of in-app MCP tools live on this external CLI turn (empty when off).
+    external_mcp_tools: &'static [&'static str],
 }
 
 impl AppTutorHost {
@@ -729,6 +731,7 @@ impl AppTutorHost {
             model: String::new(),
             thinking: false,
             source_refs: Vec::new(),
+            external_mcp_tools: &[],
         }
     }
 
@@ -745,6 +748,11 @@ impl AppTutorHost {
 
     pub fn with_sources(mut self, source_refs: Vec<(String, i64)>) -> Self {
         self.source_refs = source_refs;
+        self
+    }
+
+    pub fn with_external_mcp_tools(mut self, tools: &'static [&'static str]) -> Self {
+        self.external_mcp_tools = tools;
         self
     }
 
@@ -1828,6 +1836,10 @@ impl TutorHost for AppTutorHost {
                 rendered: None,
             }))
         })
+    }
+
+    fn external_mcp_tools(&self) -> &'static [&'static str] {
+        self.external_mcp_tools
     }
 
     fn load_arc(&self) -> BoxFuture<'_, Option<tutor::Arc>> {

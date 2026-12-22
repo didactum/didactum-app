@@ -849,21 +849,25 @@ async fn external_turn_executes_multiple_didactum_tool_organize_library_calls_wi
         },
         &host,
         &tx,
-        move |system_prompt, user_prompt, mut emit| async move {
-            *sys_sink.lock().unwrap() = system_prompt;
-            *user_sink.lock().unwrap() = user_prompt;
-            for chunk in [
-                "Cleaned up your library! ",
-                "<didactum_",
-                r#"tool>{"name":"organize_library","arguments":{"action":"delete_item","explainer_id":"exp_dup_1"}}</didactum_"#,
-                "tool>",
-                r#"<didactum_tool>{"name":"organize_library","arguments":{"action":"update_item","explainer_id":"exp_keep","title":"Standing Waves Masterclass"}}</didactum_tool>"#,
-                r#"<didactum_tool>{"name":"make","arguments":{"kind":"lesson","update":"exp_keep","title":"Standing Waves Masterclass","html":"<!doctype html><html><body><h1>Masterclass</h1></body></html>"}}</didactum_tool>"#,
-                "Everything is tidy now.",
-            ] {
-                emit(tutor::ExternalDelta::Text(chunk.to_string()));
+        move |system_prompt, user_prompt, mut emit| {
+            let sys_sink = Arc::clone(&sys_sink);
+            let user_sink = Arc::clone(&user_sink);
+            async move {
+                *sys_sink.lock().unwrap() = system_prompt;
+                *user_sink.lock().unwrap() = user_prompt;
+                for chunk in [
+                    "Cleaned up your library! ",
+                    "<didactum_",
+                    r#"tool>{"name":"organize_library","arguments":{"action":"delete_item","explainer_id":"exp_dup_1"}}</didactum_"#,
+                    "tool>",
+                    r#"<didactum_tool>{"name":"organize_library","arguments":{"action":"update_item","explainer_id":"exp_keep","title":"Standing Waves Masterclass"}}</didactum_tool>"#,
+                    r#"<didactum_tool>{"name":"make","arguments":{"kind":"lesson","update":"exp_keep","title":"Standing Waves Masterclass","html":"<!doctype html><html><body><h1>Masterclass</h1></body></html>"}}</didactum_tool>"#,
+                    "Everything is tidy now.",
+                ] {
+                    emit(tutor::ExternalDelta::Text(chunk.to_string()));
+                }
+                Ok(tutor::ExternalTurnResult::default())
             }
-            Ok(tutor::ExternalTurnResult::default())
         },
     )
     .await

@@ -25,6 +25,7 @@ pub struct CliConfig {
     pub transport: Transport,
     pub backend: BackendMode,
     pub reach: Option<String>,
+    pub in_app: bool,
     pub show_help: bool,
     pub show_version: bool,
 }
@@ -35,6 +36,7 @@ impl Default for CliConfig {
             transport: Transport::Stdio,
             backend: BackendMode::Auto,
             reach: None,
+            in_app: false,
             show_help: false,
             show_version: false,
         }
@@ -86,6 +88,7 @@ impl CliConfig {
                     }
                     cfg.reach = Some("tutor".to_string());
                 }
+                "--in-app" => cfg.in_app = true,
                 "--scope" | "--scopes" => {
                     let _ignored = iter
                         .next()
@@ -116,10 +119,11 @@ impl CliConfig {
 pub fn usage() -> &'static str {
     "didactum-mcp — Unified Didactum Living Sheet v1 MCP server\n\n\
      USAGE:\n\
-       didactum-mcp [--stdio | --http 127.0.0.1:8788] [--reach tutor]\n\
+       didactum-mcp [--stdio | --http 127.0.0.1:8788] [--reach tutor] [--in-app]\n\
                     [--standalone | --state-file <path> | --socket <control.sock>]\n\n\
      DEFAULTS:\n\
        Transport : stdio\n\
-       Tools     : express, find, look, read, record, see, show, wait, act\n\
+       Tools     : express, find, look, read, record, plan, make, see, show, wait, act\n\
+       In-app    : find, look, read, see, show, wait (--in-app)\n\
        Socket    : ~/Library/Application Support/didactum/control.sock (auto-detect)\n"
 }

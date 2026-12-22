@@ -12,7 +12,7 @@ const ROOT = path.resolve(__dirname, '..');
 const PROMPTS_PATH = path.join(__dirname, 'eval-range', 'prompts.json');
 const AGY_BIN = '/opt/homebrew/bin/agy';
 const USAGE = [
-  'Usage: node scripts/eval-range.mjs --bin <didactum_headless> --arm <name> --engine agy|claude|custom [--model <id>] [--custom-url <url>] [--reps <n>] [--only <id,id>] --out <dir>',
+  'Usage: node scripts/eval-range.mjs --bin <didactum_headless> --arm <name> --engine agy|claude|custom [--model <id>] [--custom-url <url>] [--reps <n>] [--only <id,id>] [--concurrency <1..4>] --out <dir>',
   '  --out should be a durable folder outside /tmp so transcripts and baseline artifacts outlive temp cleanup.',
 ].join('\n');
 
@@ -24,6 +24,7 @@ function parseArgs(argv) {
     model: '',
     customUrl: '',
     reps: 1,
+    concurrency: 1,
     only: null,
     out: '',
   };
@@ -35,6 +36,7 @@ function parseArgs(argv) {
     else if (a === '--model' && argv[i + 1]) opts.model = argv[++i];
     else if (a === '--custom-url' && argv[i + 1]) opts.customUrl = argv[++i];
     else if (a === '--reps' && argv[i + 1]) opts.reps = Math.max(1, Number.parseInt(argv[++i], 10) || 1);
+    else if (a === '--concurrency' && argv[i + 1]) opts.concurrency = Math.min(4, Math.max(1, Number.parseInt(argv[++i], 10) || 1));
     else if (a === '--only' && argv[i + 1]) {
       opts.only = new Set(argv[++i].split(',').map((s) => s.trim()).filter(Boolean));
     } else if (a === '--out' && argv[i + 1]) opts.out = path.resolve(argv[++i]);
@@ -94,19 +96,27 @@ function classifyFatalEngineError(msg) {
   return null;
 }
 
+function isToolViolationError(msg) {
+  const text = String(msg || '');
+  return /Kiosk safety blocked an unexpected host tool call|SecurityViolation|tool violation/i.test(text);
+}
+
 async function spawnHeadless(binPath, dataDir) {
   fs.mkdirSync(dataDir, { recursive: true });
   const webDist = path.join(path.dirname(path.dirname(path.dirname(binPath))), 'web', 'dist');
   const resolvedWebDist = fs.existsSync(webDist) ? webDist : path.join(ROOT, 'web', 'dist');
 
+  const childEnv = {
+    ...process.env,
+    DIDACTUM_DATA_DIR: dataDir,
+    DIDACTUM_WEB_DIST: resolvedWebDist,
+    DIDACTUM_BIND: '127.0.0.1:0',
+    DIDACTUM_AGY_BIN: process.env.DIDACTUM_AGY_BIN || AGY_BIN,
+  };
+  delete childEnv.DIDACTUM_MCP_BIN;
+
   const proc = spawn(binPath, [], {
-    env: {
-      ...process.env,
-      DIDACTUM_DATA_DIR: dataDir,
-      DIDACTUM_WEB_DIST: resolvedWebDist,
-      DIDACTUM_BIND: '127.0.0.1:0',
-      DIDACTUM_AGY_BIN: process.env.DIDACTUM_AGY_BIN || AGY_BIN,
-    },
+    env: childEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
@@ -680,6 +690,8 @@ async function runPromptRep(opts, prompt, rep, promptsData) {
     const seenVersion = new Map();
     const artifacts = [];
     const secondsPerTurn = [];
+    let toolViolations = 0;
+    const toolViolationEvents = [];
     let nudgesUsed = 0;
     let nextPayload = {
       conversationId: conv.id,
@@ -699,6 +711,12 @@ async function runPromptRep(opts, prompt, rep, promptsData) {
         if (fatal === 'exhausted') {
           console.error(`ENGINE EXHAUSTED ${opts.engine}`);
           return { fatalCode: 4 };
+        }
+        if (isToolViolationError(turn.message)) {
+          toolViolations += 1;
+          toolViolationEvents.push({ round, message: turn.message });
+          console.error(`[eval-range] TOOL VIOLATION on ${opts.arm} ${opts.engine} ${prompt.id}#${rep} round ${round}: ${turn.message}`);
+          break;
         }
         throw new Error(`Turn failed on ${prompt.id} rep ${rep} round ${round}: ${turn.message}`);
       }
@@ -757,20 +775,30 @@ async function runPromptRep(opts, prompt, rep, promptsData) {
 
     const messages = await cmdCall(server.baseUrl, 'list_messages', { conversationId: conv.id });
     const toolCalls = messages.flatMap((m) => Array.isArray(m.toolCalls) ? m.toolCalls : []);
+    const buildSha = (() => {
+      try {
+        return execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim();
+      } catch {
+        return null;
+      }
+    })();
     const transcript = {
       arm: opts.arm,
       engine: opts.engine,
       model: opts.model || null,
+      build: buildSha,
       prompt,
       rep,
       conversation_id: conv.id,
       messages,
       tool_calls: toolCalls,
       seconds_per_turn: secondsPerTurn,
+      tool_violations: toolViolations,
+      ...(toolViolationEvents.length ? { tool_violation_events: toolViolationEvents } : {}),
       artifacts,
     };
     fs.writeFileSync(path.join(repDir, 'transcript.json'), `${JSON.stringify(transcript, null, 2)}\n`);
-    console.log(`[eval-range] ${opts.arm} ${opts.engine} ${prompt.id}#${rep}: ${secondsPerTurn.length} turns, ${artifacts.length} artifacts (${artifacts.map((a) => a.kind_norm).join(', ') || 'none'})`);
+    console.log(`[eval-range] ${opts.arm} ${opts.engine} ${prompt.id}#${rep}: ${secondsPerTurn.length} turns, ${artifacts.length} artifacts (${artifacts.map((a) => a.kind_norm).join(', ') || 'none'})${toolViolations ? ` [TOOL_VIOLATIONS=${toolViolations}]` : ''}`);
     return { fatalCode: 0 };
   } finally {
     unsubControl();
@@ -783,6 +811,20 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (!fs.existsSync(opts.bin)) {
     console.error(`Binary not found: ${opts.bin}`);
+    process.exit(2);
+  }
+  const siblingMcpBin = path.join(path.dirname(opts.bin), 'didactum-mcp');
+  let mcpOk = false;
+  try {
+    fs.accessSync(siblingMcpBin, fs.constants.X_OK);
+    mcpOk = true;
+  } catch {
+    mcpOk = false;
+  }
+  if (!mcpOk) {
+    console.error(
+      `Missing executable didactum-mcp beside ${opts.bin} (expected ${siblingMcpBin}). Build both binaries together: cargo build -p didactum-desktop --bin didactum_headless -p didactum-mcp --bin didactum-mcp`,
+    );
     process.exit(2);
   }
   if (opts.engine === 'agy') {
@@ -805,14 +847,29 @@ async function main() {
   const probeOk = await runProbe(opts, 'pre');
   if (!probeOk) return;
 
+  const jobs = [];
   for (const prompt of selected) {
     for (let rep = 1; rep <= opts.reps; rep++) {
+      jobs.push({ prompt, rep });
+    }
+  }
+
+  let fatalCode = 0;
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < jobs.length && !fatalCode) {
+      const { prompt, rep } = jobs[cursor++];
       const res = await runPromptRep(opts, prompt, rep, promptsData);
       if (res.fatalCode) {
         fs.rmSync(path.join(opts.out, opts.arm, opts.engine, prompt.id, String(rep)), { recursive: true, force: true });
-        process.exit(res.fatalCode);
+        fatalCode = res.fatalCode;
+        return;
       }
     }
+  };
+  await Promise.all(Array.from({ length: Math.min(opts.concurrency, jobs.length) }, worker));
+  if (fatalCode) {
+    process.exit(fatalCode);
   }
 
   const postProbeOk = await runProbe(opts, 'post');
