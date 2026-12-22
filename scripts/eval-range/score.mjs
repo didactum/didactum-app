@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const USAGE = [
-  'Usage: node scripts/eval-range/score.mjs <out_dir> [--arm <name>] [--gate new|baseline]',
+  'Usage: node scripts/eval-range/score.mjs <out_dir> [--arm <name>] [--gate new|baseline|show]',
   '  <out_dir> should be a durable folder outside /tmp so baseline transcripts and scores outlive temp cleanup.',
 ].join('\n');
 
@@ -28,8 +28,8 @@ function parseArgs(argv) {
     console.error(USAGE);
     process.exit(2);
   }
-  if (opts.gate && !['new', 'baseline'].includes(opts.gate)) {
-    console.error(`Invalid --gate '${opts.gate}': expected new|baseline`);
+  if (opts.gate && !['new', 'baseline', 'show'].includes(opts.gate)) {
+    console.error(`Invalid --gate '${opts.gate}': expected new|baseline|show`);
     process.exit(2);
   }
   return opts;
@@ -92,6 +92,11 @@ function isHandrolledPage(html) {
 function scoreGroup({ arm, engine, items }) {
   const lessons = items.filter((it) => it.transcript?.prompt?.type === 'lesson');
   const quicks = items.filter((it) => it.transcript?.prompt?.type === 'quick');
+  const shows = items.filter((it) => it.transcript?.prompt?.type === 'show');
+  const showHits = shows.filter((it) => {
+    const expected = it.transcript?.prompt?.expect_tool || 'show';
+    return (it.transcript?.tool_calls || []).some((tc) => tc.name === expected);
+  }).length;
 
   const lessonKindCounts = lessons.map((it) => {
     const distinct = new Set((it.transcript.artifacts || []).map((a) => a.kind_norm));
@@ -170,6 +175,7 @@ function scoreGroup({ arm, engine, items }) {
     unprompted,
     leaks,
     handrolled,
+    show_tools: { count: showHits, total: shows.length },
   };
 }
 
@@ -221,6 +227,16 @@ function main() {
       .map((r) => `${r.arm}/${r.engine}=${r.lessons_with_3_kinds.count}/${r.lessons_with_3_kinds.total} (before_nudge=${r.lessons_with_3_kinds_before_nudge.count}/${r.lessons_with_3_kinds_before_nudge.total})`)
       .join(', ');
     console.log(`baseline_gate=${pass ? 'PASS' : 'FAIL'} ${summary}`);
+    if (!pass) process.exit(1);
+  } else if (opts.gate === 'show') {
+    if (rows.length === 0) process.exit(1);
+    const pass = rows.every((r) =>
+      r.show_tools.total > 0 && r.show_tools.count === r.show_tools.total,
+    );
+    const summary = rows
+      .map((r) => `${r.arm}/${r.engine}=${r.show_tools.count}/${r.show_tools.total}`)
+      .join(', ');
+    console.log(`show_gate=${pass ? 'PASS' : 'FAIL'} ${summary}`);
     if (!pass) process.exit(1);
   }
 }
