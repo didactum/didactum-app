@@ -579,6 +579,10 @@ async fn dispatch_command_enforces_control_held_and_kiosk_clears_grant() {
         .expect_err("update_settings(offlineMode) must be held while a click-grant is live");
     assert_eq!(settings_err.message, "control_held");
 
+    // `control_decide` and `control_stop` live in `didactum_invoke` only, never `dispatch_command`.
+    assert!(dispatch_command(&state, "control_decide", json!({ "id": "x", "allow": true })).await.is_err());
+    assert!(dispatch_command(&state, "control_stop", json!({})).await.is_err());
+
     // `kiosk_enable` through `dispatch_command` is never held and MUST clear the click-grant.
     dispatch_command(&state, "kiosk_enable", json!({}))
         .await

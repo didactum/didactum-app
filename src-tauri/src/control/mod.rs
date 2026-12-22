@@ -440,13 +440,16 @@ impl ControlHub {
     }
 
     pub fn on_command(&self, cmd: &str, args: &Value) -> Result<(), ApiError> {
+        let now = Instant::now();
         let any_click_grant = {
             let grants = self
                 .inner
                 .grants
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            grants.values().any(|g| g.by_click)
+            grants
+                .values()
+                .any(|g| g.by_click && now.saturating_duration_since(g.last_call) < self.inner.idle_timeout)
         };
         if refuses(any_click_grant, cmd, args) {
             return Err(ApiError::bad_request("control_held"));
