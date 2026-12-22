@@ -8,7 +8,7 @@ use db::{AppendMessageInput, DbError, OrganizeExplainerInput, SaveAttachmentInpu
 use omlx::{OmlxInstaller, ProgressSink};
 use protocol::{
     ApiError, Difficulty, ErrorCode, ExplainerKind, FlashcardRating, ModelCatalogItem, SearchQuery,
-    SearchScope, ToolCallRecord, TutorStreamEvent,
+    SearchScope, ToolCallRecord, TrailOrigin, TutorStreamEvent,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -4866,6 +4866,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         let history = db_turn.list_messages(&conv_id_turn)?;
         if let Some(ref eid) = active_explainer_lookup {
             let _ = db_turn.update_conversation(&conv_id_turn, None, None, Some(Some(eid.as_str())));
+            let _ = db_turn.record_trail(&conv_id_turn, eid, None, TrailOrigin::Opened);
         }
         let user_message = db_turn.append_message(AppendMessageInput {
             conversation_id: conv_id_turn,
@@ -5032,10 +5033,27 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     tokio::spawn(async move {
         let (turn_tx, mut turn_rx) = tokio::sync::mpsc::unbounded_channel::<TutorStreamEvent>();
         let fwd_state = Arc::clone(&bg_state);
+        let db_fwd = db.clone();
         let fwd_handle = tokio::spawn(async move {
             let mut partial = PartialReply::default();
             while let Some(ev) = turn_rx.recv().await {
                 partial.record(&ev);
+                if let TutorStreamEvent::ExplainerUpdated {
+                    conversation_id,
+                    explainer_id,
+                    version,
+                    ..
+                } = &ev
+                {
+                    let db_rec = db_fwd.clone();
+                    let conv_id = conversation_id.clone();
+                    let eid = explainer_id.clone();
+                    let ver = *version;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = db_rec.record_trail(&conv_id, &eid, Some(ver), TrailOrigin::Made);
+                    })
+                    .await;
+                }
                 // Hold the ending until the assistant reply is durably written to SQLite.
                 match ev {
                     TutorStreamEvent::Done { .. } => {}
@@ -5136,7 +5154,9 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         // The title and open lesson follow a saved reply, whole or partial.
         let follow_reply = move |db: &db::DidactumDb,
                                  conv_id: &str,
-                                 last_explainer: Option<String>| {
+                                 last_explainer: Option<String>,
+                                 message_id: &str| {
+            let _ = db.attach_trail_to_message(conv_id, message_id);
             let new_title = if is_first_turn
                 && (original_title == DEFAULT_CONVERSATION_TITLE
                     || original_title == "New Conversation")
@@ -5169,7 +5189,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                         tool_calls: output.tool_calls,
                         attachment_ids: Vec::new(),
                     })?;
-                    follow_reply(&db_save, &conv_id_save, last_explainer);
+                    follow_reply(&db_save, &conv_id_save, last_explainer, &saved.id);
                     Ok::<_, db::DbError>(saved)
                 })
                 .await;
@@ -5219,7 +5239,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                         if !still_latest {
                             return Ok(());
                         }
-                        db_save.append_message(AppendMessageInput {
+                        let saved = db_save.append_message(AppendMessageInput {
                             conversation_id: conv_id_save.clone(),
                             role: "assistant".to_string(),
                             content,
@@ -5227,7 +5247,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                             tool_calls,
                             attachment_ids: Vec::new(),
                         })?;
-                        follow_reply(&db_save, &conv_id_save, last_explainer);
+                        follow_reply(&db_save, &conv_id_save, last_explainer, &saved.id);
                         Ok::<_, db::DbError>(())
                     })
                     .await;
