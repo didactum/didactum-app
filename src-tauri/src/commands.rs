@@ -374,7 +374,7 @@ pub async fn dispatch_command(
             let view: crate::control::ControlView = serde_json::from_value(args)
                 .map_err(|e| ApiError::bad_request(format!("invalid control_view: {e}")))?;
             state.control.update_view(view, by_agent);
-            Ok(json!({ "ok": true }))
+            Ok(json!({ "ok": true, "live": state.control.live() }))
         }
 
         unknown => Err(ApiError::not_found(format!("unknown command '{unknown}'"))),

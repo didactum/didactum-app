@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import type { ControlState } from '../hooks/useControl';
+import { controlNames, type ControlState } from '../hooks/useControl';
 import { t } from '../i18n';
 
 const ALLOW_ARM_DELAY_MS = 500;
@@ -7,7 +7,8 @@ const ALLOW_ARM_DELAY_MS = 500;
 export function ControlPresence(props: { control: ControlState }) {
   const { control } = props;
   const { status, announcement, pointer } = control;
-  const requestId = status.kind === 'request' ? status.id : null;
+  const { active, request } = status;
+  const requestId = request?.id ?? null;
   const [armed, setArmed] = useState(false);
 
   // Arm `Allow` 500 ms after the request strip mounts; never move focus programmatically (S3).
@@ -21,7 +22,7 @@ export function ControlPresence(props: { control: ControlState }) {
     return () => clearTimeout(timer);
   }, [requestId]);
 
-  if (status.kind === 'idle' && !announcement && !pointer) {
+  if (!active.length && !request && !announcement && !pointer) {
     return null;
   }
 
@@ -31,9 +32,9 @@ export function ControlPresence(props: { control: ControlState }) {
         {announcement}
       </span>
 
-      {status.kind === 'request' && (
+      {request && (
         <div class="control-strip" data-control-chrome role="status">
-          <span class="control-strip-text">{t('control.request', { name: status.label })}</span>
+          <span class="control-strip-text">{t('control.request', { name: request.label })}</span>
           <div class="control-strip-actions">
             <button
               type="button"
@@ -50,9 +51,9 @@ export function ControlPresence(props: { control: ControlState }) {
         </div>
       )}
 
-      {status.kind === 'active' && (
+      {active.length > 0 && (
         <div class="control-strip control-strip-active" data-control-chrome role="status">
-          <span class="control-strip-text">{t('control.active', { name: status.label })}</span>
+          <span class="control-strip-text">{t('control.active', { name: controlNames(active) })}</span>
           <button
             type="button"
             class="control-strip-btn control-strip-stop"

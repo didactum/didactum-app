@@ -1878,8 +1878,13 @@ button.tool-pill:hover {
   border: 0;
 }
 
+/* A request can sit beside the running strip: the pair stays together and shrinks to fit. */
+.control-strip + .control-strip {
+  margin-inline-start: 0;
+}
+
 .control-strip {
-  flex: none;
+  flex: 0 1 auto;
   display: inline-flex;
   align-items: center;
   gap: 8px;

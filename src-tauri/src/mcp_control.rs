@@ -1958,7 +1958,10 @@ async fn dispatch_control_sock_rpc(
                 }
                 Err(refusal) => return refusal_response(refusal),
             };
-            if crate::control::native::real_input_age() < 1.5 {
+            if crate::control::learner_is_active(
+                crate::control::native::real_input_age(),
+                ctx.state.control.since_allow(&peer.audit_token),
+            ) {
                 return refusal_response(Refusal::LearnerActive);
             }
             let args: didactum_mcp::control_surface::ActArgs =

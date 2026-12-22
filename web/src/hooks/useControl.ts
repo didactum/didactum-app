@@ -9,10 +9,25 @@ import type { ExplainerDetail } from '../types';
 
 export type ControlMode = 'studio' | 'review' | 'graph';
 
-export type ControlStripStatus =
-  | { kind: 'idle' }
-  | { kind: 'request'; id: string; label: string }
-  | { kind: 'active'; label: string };
+/** Who holds control, and the oldest request still waiting for the learner. */
+export interface ControlStripStatus {
+  active: string[];
+  request: { id: string; label: string } | null;
+}
+
+/** The hub's own account, stamped on its consent events and on `control_view`; `api.ts` does not type it. */
+type Live = ControlStripStatus & { rev: number };
+
+const IDLE: ControlStripStatus = { active: [], request: null };
+
+export const controlNames = (active: string[]): string => [...new Set(active)].join(', ');
+
+/** A shell older than this hot bundle sends no `live`, and must still get Allow and Stop. */
+function withoutLive(ev: ControlEventPayload, prev: ControlStripStatus): ControlStripStatus {
+  if (ev.kind === 'request') return { ...prev, request: { id: ev.id, label: ev.label } };
+  if (ev.kind === 'granted') return { active: [...prev.active, ev.label], request: null };
+  return IDLE;
+}
 
 export interface ControlPointerMark {
   key: number;
@@ -49,20 +64,37 @@ export interface ControlState {
 }
 
 export function useControl(options: UseControlOptions): ControlState {
-  const [status, setStatus] = useState<ControlStripStatus>({ kind: 'idle' });
+  const [status, setStatus] = useState<ControlStripStatus>(IDLE);
   const [announcement, setAnnouncement] = useState('');
   const [pointer, setPointer] = useState<ControlPointerMark | null>(null);
 
   const optsRef = useRef(options);
   optsRef.current = options;
   const statusRef = useRef(status);
-  statusRef.current = status;
+  const revRef = useRef(0);
 
   const pointerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pointerKeyRef = useRef(0);
   const lastAgentShowAtRef = useRef(0);
   const lastSentViewRef = useRef('');
   const stageFocus = useStageFocus();
+
+  // Kiosk Mode always wins: nothing shows while locked.
+  const show = useCallback((next: ControlStripStatus) => {
+    const seen = optsRef.current.locked ? IDLE : next;
+    statusRef.current = seen;
+    setActiveControlAgent(controlNames(seen.active) || null);
+    setStatus(seen);
+  }, []);
+
+  const applyLive = useCallback(
+    (live: Live) => {
+      if (live.rev < revRef.current) return;
+      revRef.current = live.rev;
+      show({ active: live.active, request: live.request });
+    },
+    [show],
+  );
 
   const clearPointer = useCallback(() => {
     if (pointerTimerRef.current) {
@@ -72,12 +104,9 @@ export function useControl(options: UseControlOptions): ControlState {
     setPointer(null);
   }, []);
 
-  // Kiosk Mode always wins: clear any visible request or active strip as soon as locked.
   useEffect(() => {
-    if (!options.locked) return;
-    setActiveControlAgent(null);
-    setStatus((prev) => (prev.kind === 'idle' ? prev : { kind: 'idle' }));
-  }, [options.locked]);
+    if (options.locked) show(IDLE);
+  }, [options.locked, show]);
 
   // Push view state to the control hub on change, debounced 150 ms.
   useEffect(() => {
@@ -110,7 +139,13 @@ export function useControl(options: UseControlOptions): ControlState {
         Date.now() - lastAgentShowAtRef.current < 800
           ? { ...payload, by: 'agent' }
           : payload;
-      void Promise.resolve(call('control_view', body)).catch(() => {});
+      // The reply also restores the strip after a reload, such as a hot update.
+      void Promise.resolve(call('control_view', body))
+        .then((reply) => {
+          const live = (reply as { live?: Live } | null)?.live;
+          if (live) applyLive(live);
+        })
+        .catch(() => {});
     }, 150);
     return () => clearTimeout(timer);
   }, [
@@ -145,19 +180,14 @@ export function useControl(options: UseControlOptions): ControlState {
   useEffect(() => {
     const handleEvent = (ev: ControlEventPayload) => {
       if (!ev || typeof ev !== 'object') return;
-      if (ev.kind === 'request') {
-        if (optsRef.current.locked) return;
-        setStatus({ kind: 'request', id: ev.id, label: ev.label });
-        setAnnouncement(t('control.request', { name: ev.label }));
-      } else if (ev.kind === 'granted') {
-        if (optsRef.current.locked) return;
-        setActiveControlAgent(ev.label);
-        setStatus({ kind: 'active', label: ev.label });
-        setAnnouncement(t('control.active', { name: ev.label }));
-      } else if (ev.kind === 'ended') {
-        setActiveControlAgent(null);
-        setStatus({ kind: 'idle' });
-        setAnnouncement(t('control.ended', { name: ev.label }));
+      if (ev.kind === 'request' || ev.kind === 'granted' || ev.kind === 'ended') {
+        const live = (ev as { live?: Live }).live;
+        if (live) applyLive(live);
+        else show(withoutLive(ev, statusRef.current));
+        if (ev.kind !== 'ended' && optsRef.current.locked) return;
+        const key =
+          ev.kind === 'request' ? 'control.request' : ev.kind === 'granted' ? 'control.active' : 'control.ended';
+        setAnnouncement(t(key, { name: ev.label }));
       } else if (ev.kind === 'pointer') {
         if (pointerTimerRef.current) clearTimeout(pointerTimerRef.current);
         const key = ++pointerKeyRef.current;
@@ -288,22 +318,15 @@ export function useControl(options: UseControlOptions): ControlState {
     };
   }, []);
 
-  const allow = useCallback(() => {
-    const cur = statusRef.current;
-    if (cur.kind !== 'request') return;
-    void call('control_decide', { id: cur.id, allow: true }).catch(() => {});
+  // None of these touch the strip: the hub's event does, so a failed call keeps Stop on screen.
+  const decide = useCallback((allowed: boolean) => {
+    const { request } = statusRef.current;
+    if (request) void call('control_decide', { id: request.id, allow: allowed }).catch(() => {});
   }, []);
-
-  const decline = useCallback(() => {
-    const cur = statusRef.current;
-    if (cur.kind !== 'request') return;
-    setStatus({ kind: 'idle' });
-    void call('control_decide', { id: cur.id, allow: false }).catch(() => {});
-  }, []);
+  const allow = useCallback(() => decide(true), [decide]);
+  const decline = useCallback(() => decide(false), [decide]);
 
   const stop = useCallback(() => {
-    setActiveControlAgent(null);
-    setStatus({ kind: 'idle' });
     void call('control_stop', {}).catch(() => {});
   }, []);
 
