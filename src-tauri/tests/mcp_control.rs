@@ -5,17 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use didactum_desktop_lib::headless::HeadlessServer;
-use didactum_desktop_lib::mcp_control::{
-    ControlFileRecord, ControlMode, ControlSockConfig, ControlSockServer, McpControlConfig,
-    McpControlServer, CONTROL_FILENAME, CONTROL_SOCK_NAME, ENV_CONTROL_PORT, ENV_MCP_ENABLE,
-};
+use didactum_desktop_lib::mcp_control::{ControlSockConfig, ControlSockServer, CONTROL_SOCK_NAME};
 use didactum_desktop_lib::state::{AppState, AppStateConfig};
-use http::{Method, Request, StatusCode};
-use http_body_util::{BodyExt, Full};
-use hyper::body::Bytes;
-use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
-use tokio::net::TcpStream;
 
 struct TestDir(PathBuf);
 
@@ -50,351 +42,44 @@ fn test_state_config(dir: &Path) -> AppStateConfig {
     }
 }
 
-async fn http_call(
-    port: u16,
-    method: Method,
-    path: &str,
-    bearer: Option<&str>,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
-    let stream = TcpStream::connect(("127.0.0.1", port))
-        .await
-        .expect("connect to mcp control server");
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .expect("http1 handshake");
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    let bytes = body
-        .map(|v| serde_json::to_vec(&v).expect("serialize body"))
-        .unwrap_or_default();
-    let mut builder = Request::builder()
-        .method(method)
-        .uri(path)
-        .header("Host", format!("127.0.0.1:{port}"))
-        .header("Connection", "close");
-    if let Some(tok) = bearer {
-        builder = builder.header("Authorization", format!("Bearer {tok}"));
-    }
-    if !bytes.is_empty() {
-        builder = builder.header("Content-Type", "application/json");
-    }
-    let req = builder
-        .body(Full::new(Bytes::from(bytes)))
-        .expect("build request");
-
-    let resp = sender.send_request(req).await.expect("send request");
-    let status = resp.status();
-    let collected = resp
-        .into_body()
-        .collect()
-        .await
-        .expect("read body")
-        .to_bytes();
-    let json = serde_json::from_slice(&collected).unwrap_or_else(|_| {
-        Value::String(String::from_utf8_lossy(&collected).into_owned())
-    });
-    (status, json)
-}
-
 #[tokio::test]
-async fn mcp_control_is_off_by_default_when_env_is_unset() {
-    // Only assert when caller environment does not explicitly enable MCP.
-    if std::env::var_os(ENV_MCP_ENABLE).is_some() || std::env::var_os(ENV_CONTROL_PORT).is_some() {
-        return;
-    }
+async fn headless_spawns_control_sock_and_removes_stale_control_file() {
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let dir = PathBuf::from(format!("/tmp/didactum-hl-{short_id}"));
+    std::fs::create_dir_all(&dir).expect("create short headless dir");
+    let _cleanup = TestDir(dir.clone());
 
-    assert_eq!(McpControlConfig::from_env(ControlMode::Desktop), None);
-    assert_eq!(McpControlConfig::from_env(ControlMode::Headless), None);
+    let stale_file = dir.join("mcp-control.json");
+    std::fs::write(&stale_file, r#"{"url":"http://127.0.0.1:9","token":"stale"}"#)
+        .expect("write stale mcp-control.json");
+    assert!(stale_file.is_file());
 
-    let dir = TestDir::new("off-by-default");
     let server = HeadlessServer::spawn(
         "127.0.0.1:0",
-        dir.path().to_path_buf(),
-        test_state_config(dir.path()),
+        dir.clone(),
+        test_state_config(&dir),
     )
     .await
     .expect("spawn headless server");
 
     assert!(
-        server.mcp_control().is_none(),
-        "MCP control server must remain OFF unless DIDACTUM_MCP=1 or DIDACTUM_CONTROL_PORT is set"
+        server.control_sock().is_some(),
+        "headless server must serve control.sock"
     );
     assert!(
-        !dir.path().join(CONTROL_FILENAME).exists(),
-        "mcp-control.json must not be created when disabled"
+        dir.join(CONTROL_SOCK_NAME).exists(),
+        "control.sock must exist while headless server runs"
+    );
+    assert!(
+        !stale_file.exists(),
+        "stale mcp-control.json must be removed on launch"
     );
 
     server.shutdown().await;
-}
-
-#[tokio::test]
-async fn mcp_control_enforces_bearer_auth_0600_file_and_cleanup() {
-    let dir = TestDir::new("auth");
-    let state = Arc::new(
-        AppState::init(test_state_config(dir.path()))
-            .await
-            .expect("init state"),
-    );
-
-    let mcp = McpControlServer::spawn(
-        Arc::clone(&state),
-        McpControlConfig {
-            port: 0,
-            mode: ControlMode::Headless,
-            allow_kiosk: false,
-        },
-        None,
-    )
-    .await
-    .expect("spawn mcp control");
-
-    assert!(mcp.addr().ip().is_loopback());
-    let port = mcp.addr().port();
-    let control_path = dir.path().join(CONTROL_FILENAME);
-    assert!(control_path.is_file(), "mcp-control.json must be written");
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&control_path)
-            .expect("stat control file")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600, "mcp-control.json must have mode 0600");
-    }
-
-    let record: ControlFileRecord =
-        serde_json::from_slice(&std::fs::read(&control_path).expect("read control file"))
-            .expect("parse control file");
-    assert_eq!(record.url, mcp.url());
-    assert_eq!(record.token, mcp.token());
-    assert_eq!(record.token.len(), 64, "32-byte random token must be 64 hex chars");
-    assert_eq!(record.pid, std::process::id());
-    assert_eq!(record.version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(record.mode, "headless");
-
-    // Missing Bearer token -> 401 Unauthorized.
-    let (status, _) = http_call(port, Method::GET, "/mcp/state", None, None).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-
-    // Wrong Bearer token -> 401 Unauthorized.
-    let (status, _) = http_call(port, Method::GET, "/mcp/state", Some("wrong-token"), None).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-
-    let (status, _) = http_call(
-        port,
-        Method::POST,
-        "/mcp/cmd/get_settings",
-        Some("wrong-token"),
-        Some(json!({})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-
-    // Valid Bearer token -> 200 OK on /mcp/state.
-    let (status, body) = http_call(port, Method::GET, "/mcp/state", Some(mcp.token()), None).await;
-    assert_eq!(status, StatusCode::OK, "unexpected state response: {body}");
-    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(body["mode"], "headless");
-    assert_eq!(body["offlineMode"], true);
-    assert_eq!(body["kiosk"]["active"], false);
-    assert!(body["window"].is_null());
-
-    // Valid Bearer token on /mcp/cmd/get_settings -> 200 OK.
-    let (status, settings) = http_call(
-        port,
-        Method::POST,
-        "/mcp/cmd/get_settings",
-        Some(mcp.token()),
-        Some(json!({})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(settings["offlineMode"], true);
-
-    // Headless /mcp/ui_eval -> 501 Not Implemented.
-    let (status, _) = http_call(
-        port,
-        Method::POST,
-        "/mcp/ui_eval",
-        Some(mcp.token()),
-        Some(json!({ "expression": "1 + 1" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-
-    // Non-destructive /mcp/telemetry peek.
-    state
-        .telemetry
-        .record_error("db_error", serde_json::Map::new());
-    let (status1, tel1) =
-        http_call(port, Method::GET, "/mcp/telemetry?limit=50", Some(mcp.token()), None).await;
-    let (status2, tel2) =
-        http_call(port, Method::GET, "/mcp/telemetry?limit=50", Some(mcp.token()), None).await;
-    assert_eq!(status1, StatusCode::OK);
-    assert_eq!(status2, StatusCode::OK);
-    assert!(tel1["eventsCount"].as_i64().unwrap_or(0) >= 1);
-    assert_eq!(
-        tel1["eventsCount"], tel2["eventsCount"],
-        "telemetry peek must not clear queued events"
-    );
-
-    // Shutdown must delete mcp-control.json cleanly.
-    mcp.shutdown().await;
     assert!(
-        !control_path.exists(),
-        "mcp-control.json must be removed on graceful shutdown"
+        !dir.join(CONTROL_SOCK_NAME).exists(),
+        "control.sock must be removed on headless shutdown"
     );
-    state.shutdown().await;
-}
-
-#[tokio::test]
-async fn mcp_control_refuses_mutations_when_kiosk_is_locked_unless_allowed() {
-    let dir = TestDir::new("kiosk-guard");
-    let state = Arc::new(
-        AppState::init(test_state_config(dir.path()))
-            .await
-            .expect("init state"),
-    );
-
-    // Server WITHOUT allow_kiosk.
-    let guarded = McpControlServer::spawn(
-        Arc::clone(&state),
-        McpControlConfig {
-            port: 0,
-            mode: ControlMode::Headless,
-            allow_kiosk: false,
-        },
-        None,
-    )
-    .await
-    .expect("spawn guarded mcp");
-    let guarded_port = guarded.addr().port();
-
-    // Kiosk mutation commands are refused even before Kiosk is active when allow_kiosk=false.
-    let (status, _) = http_call(
-        guarded_port,
-        Method::POST,
-        "/mcp/cmd/kiosk_enable",
-        Some(guarded.token()),
-        Some(json!({ "password": "secret-pass" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    // Lock Kiosk Mode via AppState directly.
-    state
-        .kiosk
-        .set_password(&state.machine_db, None, "test-kiosk-pass")
-        .expect("set kiosk password");
-    state
-        .kiosk
-        .enable(&state.machine_db, None, None)
-        .expect("enable kiosk");
-    assert!(state.kiosk.is_active());
-
-    // Read-only state and read-only commands still succeed while locked.
-    let (status, st) =
-        http_call(guarded_port, Method::GET, "/mcp/state", Some(guarded.token()), None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(st["kiosk"]["active"], true);
-
-    let (status, _) = http_call(
-        guarded_port,
-        Method::POST,
-        "/mcp/cmd/get_settings",
-        Some(guarded.token()),
-        Some(json!({})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-
-    // Live tutoring commands (`tutor:live`) MUST succeed while Kiosk Mode is locked!
-    for (path, body) in [
-        ("/mcp/cmd/engines_status", json!({})),
-        ("/mcp/cmd/stage_rpc", json!({ "tool": "stage_find", "need": "wave" })),
-        ("/mcp/cmd/stage_pulse", json!({ "kind": "tick" })),
-        ("/mcp/cmd/sheet_find", json!({ "need": "molecule" })),
-        (
-            "/mcp/cmd/sheet_express",
-            json!({ "id": "kiosk-live", "source": "scene \"Kiosk Live\"\nput a \"Force\"", "wait_for_learner": false }),
-        ),
-        (
-            "/mcp/cmd/sheet_look",
-            json!({ "sheet_id": "kiosk-live", "mode": "summary" }),
-        ),
-        ("/mcp/cmd/sheet_read", json!({ "view": "stats" })),
-    ] {
-        let (status, resp) =
-            http_call(guarded_port, Method::POST, path, Some(guarded.token()), Some(body)).await;
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "live tutoring command {path} must succeed while Kiosk Mode is locked, got {status}: {resp}"
-        );
-    }
-
-    // Control mutations MUST be refused with 403 Forbidden while Kiosk is locked.
-    for (path, body) in [
-        ("/mcp/cmd/update_settings", json!({ "offlineMode": false })),
-        ("/mcp/cmd/profiles_create", json!({ "name": "Blocked" })),
-        ("/mcp/cmd/kiosk_disable", json!({ "password": "test-kiosk-pass" })),
-        ("/mcp/ui_eval", json!({ "expression": "1 + 1" })),
-        ("/mcp/chat_turn", json!({ "message": "hello" })),
-    ] {
-        let (status, resp) =
-            http_call(guarded_port, Method::POST, path, Some(guarded.token()), Some(body)).await;
-        assert_eq!(
-            status,
-            StatusCode::FORBIDDEN,
-            "expected 403 Forbidden on {path} while kiosk is locked, got {status}: {resp}"
-        );
-    }
-
-    guarded.shutdown().await;
-
-    // Now spawn with allow_kiosk: true (DIDACTUM_MCP_ALLOW_KIOSK=1) and verify mutations succeed.
-    let allowed = McpControlServer::spawn(
-        Arc::clone(&state),
-        McpControlConfig {
-            port: 0,
-            mode: ControlMode::Headless,
-            allow_kiosk: true,
-        },
-        None,
-    )
-    .await
-    .expect("spawn allow_kiosk mcp");
-    let allowed_port = allowed.addr().port();
-
-    let (status, updated) = http_call(
-        allowed_port,
-        Method::POST,
-        "/mcp/cmd/update_settings",
-        Some(allowed.token()),
-        Some(json!({ "theme": "dark" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(updated["theme"], "dark");
-
-    let (status, unlocked) = http_call(
-        allowed_port,
-        Method::POST,
-        "/mcp/cmd/kiosk_disable",
-        Some(allowed.token()),
-        Some(json!({ "password": "test-kiosk-pass" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(unlocked["active"], false);
-
-    allowed.shutdown().await;
-    state.shutdown().await;
 }
 
 #[tokio::test]
@@ -438,7 +123,28 @@ async fn control_sock_peer_auth_tutor_live_scope_kiosk_tutoring_and_unified_dida
         assert_eq!(dir_mode, 0o700, "control.sock parent dir must be mode 0700");
     }
 
-    // 2. Lock Kiosk Mode and prove live tutoring via control.sock works smoothly while admin ops are blocked!
+    // Before Kiosk: ungranted peer calling control_act is refused with NeedsAllow; control_see returns tutor reach.
+    let pre_kiosk_client = didactum_mcp::ipc::ControlSockClient::new(sock_path.clone());
+    let pre_see = pre_kiosk_client
+        .call("control_see", json!({}))
+        .await
+        .expect("control_see must succeed for ungranted peer");
+    assert_eq!(pre_see["level"], "tutor");
+    let pre_state = pre_see["state"].as_str().expect("state line");
+    assert!(
+        pre_state.contains("kiosk off") && pre_state.contains("you: tutor reach"),
+        "unexpected pre-kiosk state line: {pre_state}"
+    );
+    let act_err = pre_kiosk_client
+        .call("control_act", json!({}))
+        .await
+        .expect_err("ungranted peer calling control_act must be refused");
+    assert!(
+        act_err.to_string().contains("\"code\":\"NeedsAllow\""),
+        "expected NeedsAllow JSON refusal, got: {act_err}"
+    );
+
+    // 2. Lock Kiosk Mode and prove live tutoring via control.sock works smoothly while anything beyond tutor reach is refused!
     state
         .kiosk
         .set_password(&state.machine_db, None, "kiosk-pass-123")
@@ -449,20 +155,57 @@ async fn control_sock_peer_auth_tutor_live_scope_kiosk_tutoring_and_unified_dida
         .expect("enable kiosk");
     assert!(state.kiosk.is_active());
 
-    let client = didactum_mcp::ipc::ControlSockClient::new(sock_path.clone());
-    let backend = Arc::new(didactum_mcp::backend::ControlSockBackend::new(client.clone()));
-    let mcp_server = didactum_mcp::DidactumMcpServer::new(
-        backend,
-        didactum_mcp::scopes::ScopeSet::tutor_only(),
+    let kiosk_see = pre_kiosk_client
+        .call("control_see", json!({}))
+        .await
+        .expect("control_see must succeed in kiosk");
+    assert_eq!(kiosk_see["level"], "tutor");
+    assert!(
+        kiosk_see["state"]
+            .as_str()
+            .unwrap_or("")
+            .contains("kiosk on"),
+        "expected kiosk on in state line: {kiosk_see}"
+    );
+    let kiosk_act_err = pre_kiosk_client
+        .call("control_act", json!({}))
+        .await
+        .expect_err("control_act must be refused in kiosk");
+    assert!(
+        kiosk_act_err.to_string().contains("\"code\":\"Kiosk\""),
+        "expected Kiosk JSON refusal, got: {kiosk_act_err}"
     );
 
-    // Exact 5 T5 tools visible in tutor scope.
+    let client = didactum_mcp::ipc::ControlSockClient::new(sock_path.clone());
+    let backend = Arc::new(didactum_mcp::backend::ControlSockBackend::new(client.clone()));
+    let mcp_server = didactum_mcp::DidactumMcpServer::new(backend);
+
+    // Exact 6 tools visible: the 5 T5 tools plus `see`.
     let tool_names: Vec<String> = mcp_server
         .visible_tools()
         .into_iter()
         .map(|t| t.name.to_string())
         .collect();
-    assert_eq!(tool_names, vec!["express", "find", "look", "read", "record"]);
+    assert_eq!(
+        tool_names,
+        vec!["express", "find", "look", "read", "record", "see"]
+    );
+
+    // `see` over control.sock returns the state line and tutor level inside Kiosk Mode.
+    let see = mcp_server
+        .execute_tool("see", json!({}))
+        .await
+        .expect("see over control.sock");
+    assert_ne!(see.is_error, Some(true), "see failed: {see:?}");
+    let see_sc = see.structured_content.expect("see structured_content");
+    assert_eq!(see_sc["level"], "tutor");
+    assert!(
+        see_sc["state"]
+            .as_str()
+            .unwrap_or("")
+            .contains("kiosk on"),
+        "expected kiosk on in see state line: {see_sc}"
+    );
 
     // Live `express` over peer-authenticated control.sock works inside Kiosk Mode!
     let expr = mcp_server
@@ -501,15 +244,24 @@ async fn control_sock_peer_auth_tutor_live_scope_kiosk_tutoring_and_unified_dida
     assert_ne!(look.is_error, Some(true));
     assert_eq!(look.content.len(), 2, "expected text + PNG image block from look");
 
-    // Admin / settings / kiosk / command ops MUST be rejected on default tutor:live control.sock!
-    for blocked in ["app_settings", "app_profiles", "app_kiosk", "didactum_command"] {
+    // Removed admin / passthrough ops MUST be rejected on control.sock!
+    for blocked in [
+        "app_state",
+        "app_settings",
+        "app_profiles",
+        "app_kiosk",
+        "didactum_command",
+        "stage_rpc",
+        "stage_pulse",
+        "engines_status",
+    ] {
         let err = client
             .call(blocked, json!({}))
             .await
-            .expect_err("admin op must be rejected on tutor:live control.sock");
+            .expect_err("removed op must be rejected on control.sock");
         assert!(
-            err.to_string().contains("scope"),
-            "expected scope rejection for {blocked}, got: {err}"
+            err.to_string().contains("unknown control.sock method"),
+            "expected unknown method rejection for {blocked}, got: {err}"
         );
     }
 
@@ -525,7 +277,7 @@ async fn control_sock_peer_auth_tutor_live_scope_kiosk_tutoring_and_unified_dida
             let mut child = Command::new(&bin)
                 .args([
                     "--stdio",
-                    "--scope",
+                    "--reach",
                     "tutor",
                     "--socket",
                     sock_for_bin.to_str().expect("utf8 sock"),
@@ -586,7 +338,10 @@ async fn control_sock_peer_auth_tutor_live_scope_kiosk_tutoring_and_unified_dida
                 .iter()
                 .filter_map(|t| t["name"].as_str())
                 .collect();
-            assert_eq!(names, vec!["express", "find", "look", "read", "record"]);
+            assert_eq!(
+                names,
+                vec!["express", "find", "look", "read", "record", "see"]
+            );
 
             let call = send_recv(
                 &mut stdin,
