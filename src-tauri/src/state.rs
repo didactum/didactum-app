@@ -565,6 +565,7 @@ pub struct AppState {
     pub agy: AgyManager,
     pub claude: ClaudeCliManager,
     pub kiosk: KioskManager,
+    pub control: Arc<crate::control::ControlHub>,
     pub hot_updates: Arc<HotBundleManager>,
     pub updater: Updater,
     pub telemetry: Telemetry,
@@ -835,6 +836,7 @@ impl AppState {
         cast.set_hot_updates(Arc::clone(&hot_updates));
         let cast_sender = Arc::new(CastSender::new(event_tx.clone()));
         let cast_sight = Arc::new(CastSightEngine::new(Arc::clone(&cast), event_tx.clone()));
+        let control = Arc::new(crate::control::ControlHub::new(&config.data_dir));
 
         Ok(Self {
             data_dir: config.data_dir,
@@ -853,6 +855,7 @@ impl AppState {
             agy: AgyManager::new(),
             claude: ClaudeCliManager::new(),
             kiosk,
+            control,
             hot_updates,
             updater,
             telemetry,

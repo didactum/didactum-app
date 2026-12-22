@@ -12,6 +12,7 @@ pub mod cast_webrtc;
 pub mod claude_cli;
 pub mod cli_sandbox;
 pub mod commands;
+pub mod control;
 pub mod dock;
 pub mod headless;
 pub mod hot_update;
