@@ -463,7 +463,7 @@ impl TutorEngine {
             // math lies, molecular formulas, unbalanced equations, or mismatched SI units with
             // line-numbered repair guidance instead of persisting them to the learner's sheet.
             let mut stage_truth_repair: Option<String> = None;
-            let mut saved_stage_id: Option<String> = None;
+            let mut saved_stage: Option<(String, bool)> = None;
             if let Some(capture) = stage_capture {
                 if !capture.truth_errors.is_empty() {
                     emit_stage_refused_clear(event_tx, &conv_id, capture.session.stage_id());
@@ -481,7 +481,7 @@ impl TutorEngine {
                     stage_truth_repair = Some(details);
                 } else {
                     emitted_stage_ops = true;
-                    if let Some(saved_id) = persist_stage_capture(
+                    saved_stage = persist_stage_capture(
                         host,
                         event_tx,
                         &conv_id,
@@ -489,11 +489,8 @@ impl TutorEngine {
                         locale.code,
                         &mut arc,
                     )
-                    .await
-                    {
-                        saved_stage_id = Some(saved_id.clone());
-                        updated_explainer_ids.push(saved_id);
-                    }
+                    .await;
+                    updated_explainer_ids.extend(saved_stage.iter().map(|(id, _)| id.clone()));
                 }
             }
 
@@ -611,7 +608,7 @@ impl TutorEngine {
                     // Board refused twice (or out of retry turns): drop prior refused text and run
                     // the shared text-only recovery pass with no tools in the learner's language.
                     accumulated_text.clear();
-                    if saved_stage_id.is_none()
+                    if saved_stage.is_none()
                         && turn_made.new_artifacts == 0
                         && !req.cancel.is_cancelled()
                     {
@@ -789,10 +786,10 @@ impl TutorEngine {
                 };
 
                 if tool_name == TOOL_PLAN && outcome.record.ok {
-                    if let (Some(board_id), Some(arc_ref)) = (saved_stage_id.as_deref(), arc.as_mut()) {
+                    if let (Some((board_id, gated)), Some(arc_ref)) = (saved_stage.as_ref(), arc.as_mut()) {
                         if let Some(step_idx) = arc_ref.next_unmade() {
                             if arc_ref.steps[step_idx].kind == "board" {
-                                arc_ref.mark_made(step_idx, board_id);
+                                arc_ref.mark_made_with_passive(step_idx, board_id, !gated);
                                 host.save_arc(arc_ref).await;
                             }
                         }
@@ -2540,7 +2537,7 @@ async fn persist_stage_capture(
     mut capture: StageCapture,
     lang: &str,
     arc: &mut Option<LessonArc>,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     if capture.session.log().is_empty() {
         return None;
     }
@@ -2564,6 +2561,8 @@ async fn persist_stage_capture(
             }
         }
     }
+    // A board that waits on a gate or a hidden lie is finished by the learner, not by chat.
+    let gated = session_has_bet_gate(&capture.session);
     let title = stage_session_title(&capture.session);
     let dir = resolve_locale(lang).dir();
     let html = stage::page::stage_html(&capture.session, &title, lang, dir);
@@ -2597,7 +2596,7 @@ async fn persist_stage_capture(
                                 arc_ref.complete_passive_step(idx - 1);
                             }
                         }
-                        arc_ref.mark_made(idx, &res.explainer_id);
+                        arc_ref.mark_made_with_passive(idx, &res.explainer_id, !gated);
                         host.save_arc(arc_ref).await;
                     }
                 }
@@ -2611,7 +2610,7 @@ async fn persist_stage_capture(
             let _ = event_tx.send(TutorStreamEvent::LibraryChanged {
                 conversation_id: conv_id.to_string(),
             });
-            Some(res.explainer_id)
+            Some((res.explainer_id, gated))
         }
         Ok(None) => None,
         Err(err) => {
@@ -3680,7 +3679,7 @@ where
 
     let mut emitted_stage_ops = false;
 
-    let mut saved_stage_id: Option<String> = None;
+    let mut saved_stage: Option<(String, bool)> = None;
     if let Some(capture) = stage_capture {
         if !capture.truth_errors.is_empty() {
             warn!(
@@ -3690,12 +3689,9 @@ where
             );
         } else {
             emitted_stage_ops = true;
-            if let Some(saved_id) =
-                persist_stage_capture(host, event_tx, &conv_id, capture, locale.code, &mut arc).await
-            {
-                saved_stage_id = Some(saved_id.clone());
-                updated_explainer_ids.push(saved_id);
-            }
+            saved_stage =
+                persist_stage_capture(host, event_tx, &conv_id, capture, locale.code, &mut arc).await;
+            updated_explainer_ids.extend(saved_stage.iter().map(|(id, _)| id.clone()));
         }
     }
 
@@ -3762,10 +3758,10 @@ where
         };
 
         if tool_name == TOOL_PLAN && outcome.record.ok {
-            if let (Some(board_id), Some(arc_ref)) = (saved_stage_id.as_deref(), arc.as_mut()) {
+            if let (Some((board_id, gated)), Some(arc_ref)) = (saved_stage.as_ref(), arc.as_mut()) {
                 if let Some(step_idx) = arc_ref.next_unmade() {
                     if arc_ref.steps[step_idx].kind == "board" {
-                        arc_ref.mark_made(step_idx, board_id);
+                        arc_ref.mark_made_with_passive(step_idx, board_id, !gated);
                         host.save_arc(arc_ref).await;
                     }
                 }
@@ -3784,7 +3780,7 @@ where
 
     let mut content = visible_text.trim().to_string();
     if board_failed_twice
-        && saved_stage_id.is_none()
+        && saved_stage.is_none()
         && turn_made.new_artifacts == 0
         && !req.cancel.is_cancelled()
     {
@@ -5215,7 +5211,7 @@ beat wait:lie"#;
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut arc = None;
         let saved = persist_stage_capture(&host, &tx, "conv-two", capture, "en", &mut arc).await;
-        assert_eq!(saved.as_deref(), Some("board-two-scene"));
+        assert_eq!(saved, Some(("board-two-scene".to_string(), false)));
         let html = host.saved_html.lock().unwrap().clone().expect("html saved");
         assert!(html.contains("\"title\":\"Part 1\""), "saved page must retain scene 1");
         assert!(html.contains("\"title\":\"Part 2\""), "saved page must retain scene 2");
@@ -5616,7 +5612,7 @@ beat wait:lie"#;
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut arc_opt = Some(arc);
         let saved_id = persist_stage_capture(&host, &tx, "conv-passive-board", capture, "en", &mut arc_opt).await;
-        assert_eq!(saved_id.as_deref(), Some("board-step-2"));
+        assert_eq!(saved_id, Some(("board-step-2".to_string(), false)));
 
         let persisted = host.saved_arc.lock().unwrap().clone().expect("arc saved");
         assert_eq!(
@@ -5625,5 +5621,29 @@ beat wait:lie"#;
             "preceding passive step must be completed when the following board is persisted"
         );
         assert_eq!(persisted.steps[1].artifact_id.as_deref(), Some("board-step-2"));
+
+        // A plain last board is finished by the next message; a gated one waits for the learner.
+        for (stage, waits) in [
+            ("<stage>\nput li \"Lithium\"\n</stage>", false),
+            ("<stage>\nput li \"Lithium\"\nbeat wait:bet\n</stage>", true),
+        ] {
+            let plan = json!({ "goal": "Trends", "steps": [
+                { "purpose": "explore", "kind": "cheatsheet", "title": "Elements" },
+                { "purpose": "check", "kind": "board", "title": "Guess the next one" }
+            ] });
+            let mut arc = LessonArc::from_plan(&plan, None).unwrap();
+            arc.mark_made(0, "cs-1");
+            arc.complete_passive_step(0);
+            let mut filter = ExternalActionFilter::with_stage_id("stage-last");
+            filter.push_with_stage(stage, |_| {}, |_, _| {});
+            let (_, _, capture) = filter.finish_with_stage(|_| {}, |_, _| {});
+            let mut arc_opt = Some(arc);
+            persist_stage_capture(&host, &tx, "conv-last", capture.unwrap(), "en", &mut arc_opt).await;
+            let mut arc = arc_opt.unwrap();
+            arc.note_learner_message();
+            assert_eq!(arc.is_finished(), !waits, "{stage}");
+            assert_eq!(arc.mark_board_done("gate passed"), waits, "{stage}");
+            assert!(arc.is_finished(), "{stage}");
+        }
     }
 }

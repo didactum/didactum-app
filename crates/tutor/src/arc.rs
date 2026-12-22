@@ -30,7 +30,7 @@ pub struct ArcStep {
     #[serde(default)]
     pub auto: bool,
     /// True when the made artifact has no interactive completion gate (`cheatsheet`, `explainer`,
-    /// `board`, or a `lesson` with no interactive Study Kit elements).
+    /// an ungated `board`, or a `lesson` with no interactive Study Kit elements).
     #[serde(default)]
     pub passive: bool,
     /// True once the learner has sent a message after this step was made.
@@ -199,8 +199,7 @@ impl Arc {
             step.learner_replied = true;
             changed = true;
         }
-        let is_passive =
-            step.passive || matches!(step.kind.as_str(), "cheatsheet" | "explainer" | "board");
+        let is_passive = step.passive || matches!(step.kind.as_str(), "cheatsheet" | "explainer");
         if is_last_step && is_passive && step.done.is_none() {
             step.done = Some("learner moved on".to_string());
             changed = true;
@@ -217,7 +216,10 @@ impl Arc {
         if step.artifact_id.is_none() || step.done.is_some() || !step.learner_replied {
             return false;
         }
-        if html.is_some() {
+        // A board's gate lives in its stage session, not in HTML, so only `passive` knows.
+        if step.kind == "board" {
+            step.passive
+        } else if html.is_some() {
             step_has_nothing_to_complete(&step.kind, html)
         } else {
             step.passive || step_has_nothing_to_complete(&step.kind, None)
@@ -315,7 +317,7 @@ impl Arc {
                 title: &s.title,
                 has_artifact: s.artifact_id.is_some(),
                 done: s.done.as_deref(),
-                passive: s.passive || matches!(s.kind.as_str(), "cheatsheet" | "explainer" | "board"),
+                passive: s.passive || matches!(s.kind.as_str(), "cheatsheet" | "explainer"),
                 learner_replied: external_agent || s.learner_replied,
             })
             .collect()
