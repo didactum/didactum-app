@@ -710,6 +710,8 @@ export function ExplainerStage(props: ExplainerStageProps) {
     if (!showing) return;
     const explainer = { ...showing.explainer };
     const kind = showing.explainer.kind;
+    const renderedVersion = versionRef.current ?? showing.explainer.currentVersion;
+    const pageMeta = { explainerId: explainer.id, version: renderedVersion };
     const openedAt = performance.now();
     let rendered = false;
     const created = createExplainerHost({
@@ -748,7 +750,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
       },
       onFault: (message) => {
         setFault(message);
-        reportExplainer(kind, { fault: message });
+        reportExplainer(kind, { fault: message }, pageMeta);
       },
       onOpen: setLink,
       onShortcut: (shortcut) => latest.current.onShortcut(shortcut),
@@ -804,7 +806,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
       onReady: () => {
         if (!rendered) {
           rendered = true;
-          reportExplainer(kind, { renderMs: performance.now() - openedAt });
+          reportExplainer(kind, { renderMs: performance.now() - openedAt }, pageMeta);
         }
         const pending = latest.current.liveStageSource === 'rpc' ? [] : (latest.current.liveStageOps ?? []);
         sentStageOpsOriginRef.current = { source: latest.current.liveStageSource, head: pending[0] };

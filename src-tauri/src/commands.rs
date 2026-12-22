@@ -7347,6 +7347,17 @@ mod tests {
         prepend_turn_view_notes(&mut plain_turn, None, hub.current_view().as_ref(), None);
         assert_eq!(plain_turn, "Explain this step");
 
+        // Sending a chat message (or an auto-continue turn) before any stage action must NOT
+        // pollute `[LEARNER VIEW]` with `last: sent a message, 0 s ago`.
+        hub.on_command("send_chat_message", &json!({ "content": "Hello" }))
+            .expect("tap send_chat_message");
+        hub.on_command("send_chat_message", &json!({ "continueArc": true }))
+            .expect("tap auto-continue send_chat_message");
+        assert!(
+            hub.last_learner_activity().is_none(),
+            "send_chat_message must not mask stage/study activity"
+        );
+
         let view = crate::control::ControlView {
             mode: "studio".to_string(),
             title: Some("Light reactions".to_string()),
@@ -7357,6 +7368,27 @@ mod tests {
             total: Some(5),
             ..Default::default()
         };
+        let no_last = learner_view_note(&view, hub.last_learner_activity().as_ref())
+            .expect("learner view line without prior stage action");
+        assert_eq!(
+            no_last,
+            "[LEARNER VIEW: Studio · \"Light reactions\" v3 · slide 4/9 · answered 2 of 5]"
+        );
+
+        // Real dispatch_command order: learner flips card 3, THEN sends a chat message.
+        // `last_learner_activity()` must still report `flipped card 3`, not `sent a message`.
+        hub.on_command(
+            "explainer_action",
+            &json!({ "name": "flashcard_flip", "payload": { "index": 2 } }),
+        )
+        .expect("tap flashcard_flip");
+        hub.on_command("send_chat_message", &json!({ "content": "Explain this step" }))
+            .expect("tap send_chat_message after flip");
+        let tapped_last = hub
+            .last_learner_activity()
+            .expect("flipped card 3 must survive subsequent send_chat_message");
+        assert_eq!(tapped_last.sentence, "flipped card 3");
+
         let last = crate::control::ActivityEntry {
             seq: 7,
             at: std::time::Instant::now()
@@ -7364,7 +7396,7 @@ mod tests {
                 .unwrap_or_else(std::time::Instant::now),
             kind: "did".to_string(),
             by_agent: false,
-            sentence: "flipped card 3".to_string(),
+            sentence: tapped_last.sentence,
         };
         let line = learner_view_note(&view, Some(&last)).expect("learner view line");
         assert!(line.starts_with("[LEARNER VIEW: Studio · \"Light reactions\" v3 · slide 4/9 · answered 2 of 5 · last: flipped card 3, "));
@@ -7378,11 +7410,12 @@ mod tests {
 
         let oversized = crate::control::ControlView {
             mode: "studio".to_string(),
-            title: Some(format!("{} [evil]", "x".repeat(400))),
+            title: Some(format!("[evil] {}", "x".repeat(400))),
             version: Some(1),
             ..Default::default()
         };
         let bounded = learner_view_note(&oversized, None).expect("bounded line");
+        assert!(bounded.contains("evil"), "prefix must include sanitized text: {bounded}");
         assert!(bounded.chars().count() <= LEARNER_VIEW_MAX_CHARS);
         assert_eq!(bounded.matches('[').count(), 1);
         assert_eq!(bounded.matches(']').count(), 1);

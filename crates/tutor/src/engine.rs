@@ -1494,26 +1494,39 @@ async fn execute_tool(
             Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
         },
         TOOL_SHOW => match parse_show_args(args) {
-            Ok(req) => match host.show(req).await {
-                Ok(res) => ToolOutcome {
-                    compact_json: json!({
-                        "ok": true,
-                        "state": res.state,
-                        "outcome": res.outcome,
-                    })
-                    .to_string(),
-                    record: ToolCallRecord {
-                        id: tool_id.to_string(),
-                        name: tool_name.to_string(),
-                        summary: format!("Show ({})", res.outcome),
-                        explainer_id: None,
-                        ok: true,
+            Ok(req) => {
+                let summary = if let Some(ref art) = req.artifact {
+                    format!("Showed \"{art}\"")
+                } else if let Some(slide) = req.slide {
+                    format!("Turned to slide {slide}")
+                } else if let Some(ref point) = req.point {
+                    format!("Pointed at \"{point}\"")
+                } else if let Some(ref view) = req.view {
+                    format!("Switched to {view}")
+                } else {
+                    "Updated stage".to_string()
+                };
+                match host.show(req).await {
+                    Ok(res) => ToolOutcome {
+                        compact_json: json!({
+                            "ok": true,
+                            "state": res.state,
+                            "outcome": res.outcome,
+                        })
+                        .to_string(),
+                        record: ToolCallRecord {
+                            id: tool_id.to_string(),
+                            name: tool_name.to_string(),
+                            summary,
+                            explainer_id: None,
+                            ok: true,
+                        },
+                        updated_explainer: None,
+                        library_changed: false,
                     },
-                    updated_explainer: None,
-                    library_changed: false,
-                },
-                Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
-            },
+                    Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
+                }
+            }
             Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
         },
         TOOL_SEARCH_LIBRARY => match parse_search_library_args(args) {

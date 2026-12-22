@@ -31,6 +31,7 @@ const MAX_LABEL_CHARS: usize = 40;
 const ACTIVITY_RING_CAP: usize = 256;
 const RENDER_TELEMETRY_CAP: usize = 32;
 const RENDER_TELEMETRY_MAX_AGE: Duration = Duration::from_secs(5);
+const RENDER_FAULT_GRACE: Duration = Duration::from_millis(120);
 const RENDER_OUTLINE_TIMEOUT: Duration = Duration::from_millis(500);
 const RENDER_FIRST_TEXT_MAX_CHARS: usize = 400;
 const AGENT_SHOW_GRACE: Duration = Duration::from_millis(800);
@@ -38,8 +39,8 @@ const AGENT_SHOW_GRACE: Duration = Duration::from_millis(800);
 #[derive(Debug, Clone)]
 struct RenderTelemetryEntry {
     at: Instant,
-    explainer_id: Option<String>,
-    version: Option<i64>,
+    explainer_id: String,
+    version: i64,
     fault: Option<String>,
 }
 
@@ -103,7 +104,8 @@ struct ActivityState {
     ring: VecDeque<ActivityEntry>,
     last_learner_at: Instant,
     last_deck_slide: Option<usize>,
-    last_quiz_picks: HashMap<String, Vec<Vec<usize>>>,
+    quiz_touch_seq: u64,
+    last_quiz_picks: HashMap<String, (u64, Vec<Vec<usize>>)>,
 }
 
 impl ActivityState {
@@ -113,6 +115,7 @@ impl ActivityState {
             ring: VecDeque::with_capacity(ACTIVITY_RING_CAP),
             last_learner_at: Instant::now(),
             last_deck_slide: None,
+            quiz_touch_seq: 0,
             last_quiz_picks: HashMap::new(),
         }
     }
@@ -233,6 +236,7 @@ struct HubInner {
     render_telemetry: Mutex<VecDeque<RenderTelemetryEntry>>,
     render_notify: Arc<Notify>,
     turn_running: AtomicBool,
+    has_internal_tap: AtomicBool,
     agent_show_until: Mutex<Option<Instant>>,
     app_handle: Mutex<Option<tauri::AppHandle>>,
     event_tx: broadcast::Sender<AppEvent>,
@@ -266,6 +270,7 @@ impl ControlHub {
                 render_telemetry: Mutex::new(VecDeque::with_capacity(RENDER_TELEMETRY_CAP)),
                 render_notify: Arc::new(Notify::new()),
                 turn_running: AtomicBool::new(false),
+                has_internal_tap: AtomicBool::new(false),
                 agent_show_until: Mutex::new(None),
                 app_handle: Mutex::new(None),
                 event_tx,
@@ -299,6 +304,7 @@ impl ControlHub {
                 render_telemetry: Mutex::new(VecDeque::with_capacity(RENDER_TELEMETRY_CAP)),
                 render_notify: Arc::new(Notify::new()),
                 turn_running: AtomicBool::new(false),
+                has_internal_tap: AtomicBool::new(false),
                 agent_show_until: Mutex::new(None),
                 app_handle: Mutex::new(None),
                 event_tx,
@@ -317,6 +323,7 @@ impl ControlHub {
         };
         let inner = Arc::clone(&self.inner);
         let mut rx = self.inner.event_tx.subscribe();
+        self.inner.has_internal_tap.store(true, Ordering::SeqCst);
         handle.spawn(async move {
             loop {
                 match rx.recv().await {
@@ -431,7 +438,10 @@ impl ControlHub {
             .ring
             .iter()
             .rev()
-            .find(|e| !e.by_agent && !matches!(e.kind.as_str(), "turn_started" | "turn_done"))
+            .find(|e| {
+                !e.by_agent
+                    && !matches!(e.kind.as_str(), "turn_started" | "turn_done" | "said")
+            })
             .cloned()
     }
 
@@ -445,13 +455,37 @@ impl ControlHub {
         let rows = guard
             .last_quiz_picks
             .iter()
-            .find(|(k, _)| k.starts_with(&prefix))
-            .map(|(_, v)| v)?;
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .max_by_key(|(_, (seq, _))| *seq)
+            .map(|(_, (_, rows))| rows)?;
         if rows.is_empty() {
             return None;
         }
         let answered = rows.iter().filter(|r| !r.is_empty()).count();
         Some((answered, rows.len()))
+    }
+
+    /// Returns `true` when a live UI (desktop window or connected headless SSE frontend) is
+    /// present and not switched away from Studio, so an announced artifact can actually render.
+    pub fn can_render(&self) -> bool {
+        let in_non_studio_view = self
+            .inner
+            .view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|v| {
+                let m = v.mode.trim();
+                !m.is_empty() && !m.eq_ignore_ascii_case("studio")
+            });
+        if in_non_studio_view {
+            return false;
+        }
+        if self.app_handle().is_some() {
+            return true;
+        }
+        let internal = usize::from(self.inner.has_internal_tap.load(Ordering::SeqCst));
+        self.inner.event_tx.receiver_count() > internal
     }
 
     pub fn current_seq(&self) -> u64 {
@@ -462,15 +496,15 @@ impl ControlHub {
             .next_seq
     }
 
-    /// Drops stale anonymous render telemetry right before announcing a freshly created or updated
-    /// artifact so `await_render` only consumes telemetry from the new render.
-    pub fn begin_render_watch(&self) {
+    /// Drops stale render telemetry for this exact `(explainer_id, version)` right before
+    /// announcing it so `await_render` only consumes telemetry from the newly announced render.
+    pub fn begin_render_watch(&self, explainer_id: &str, version: i64) {
         let mut queue = self
             .inner
             .render_telemetry
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        queue.retain(|e| e.explainer_id.is_some());
+        queue.retain(|e| !(e.explainer_id == explainer_id && e.version == version));
     }
 
     fn take_matching_render_telemetry(
@@ -484,16 +518,20 @@ impl ControlHub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         queue.retain(|e| e.at.elapsed() <= RENDER_TELEMETRY_MAX_AGE);
-        let pos = queue.iter().position(|e| {
-            e.explainer_id.as_deref().is_none_or(|id| id == explainer_id)
-                && e.version.is_none_or(|v| v == version)
-        })?;
+        let pos = queue
+            .iter()
+            .position(|e| e.explainer_id == explainer_id && e.version == version)?;
         queue.remove(pos)
     }
 
     /// Waits up to `within` for `telemetry_record_explainer` (`renderMs` or `kitFaultKind`) for
     /// the newly announced artifact, and when a desktop window exists reads the lesson-frame
     /// outline for `clipped` count and the first 400 chars of visible text.
+    ///
+    /// Because the web stage emits `renderMs` at the `onReady` handshake and flushes buffered
+    /// load-time faults over the newly opened MessagePort right afterwards, seeing `renderMs`
+    /// alone opens a short grace window (`RENDER_FAULT_GRACE`, bounded by `within`) so any
+    /// immediately following `kitFaultKind` is caught instead of returning a false `ok: true`.
     pub async fn await_render(
         &self,
         explainer_id: &str,
@@ -501,19 +539,37 @@ impl ControlHub {
         within: Duration,
     ) -> Option<tutor::RenderReceipt> {
         let deadline = tokio::time::Instant::now() + within;
-        let entry = loop {
+        let mut saw_render = false;
+        let mut fault_deadline: Option<tokio::time::Instant> = None;
+        let mut fault: Option<String> = None;
+
+        loop {
             let notified = self.inner.render_notify.notified();
-            if let Some(found) = self.take_matching_render_telemetry(explainer_id, version) {
-                break found;
+            while let Some(found) = self.take_matching_render_telemetry(explainer_id, version) {
+                saw_render = true;
+                if let Some(kind) = found.fault {
+                    fault = Some(kind);
+                    break;
+                }
+                if fault_deadline.is_none() {
+                    let grace_end = tokio::time::Instant::now() + RENDER_FAULT_GRACE;
+                    fault_deadline = Some(grace_end.min(deadline));
+                }
             }
-            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if fault.is_some() {
+                break;
+            }
+            let wait_until = fault_deadline.unwrap_or(deadline);
+            let rem = wait_until.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
-                return None;
+                if !saw_render {
+                    return None;
+                }
+                break;
             }
             let _ = tokio::time::timeout(rem, notified).await;
-        };
+        }
 
-        let ok = entry.fault.is_none();
         let (clipped, first_text) = if let Some(app) = self.app_handle() {
             match tokio::time::timeout(
                 RENDER_OUTLINE_TIMEOUT,
@@ -528,9 +584,18 @@ impl ControlHub {
             (0, String::new())
         };
 
+        if fault.is_none() {
+            while let Some(late) = self.take_matching_render_telemetry(explainer_id, version) {
+                if let Some(kind) = late.fault {
+                    fault = Some(kind);
+                    break;
+                }
+            }
+        }
+
         Some(tutor::RenderReceipt {
-            ok,
-            fault: entry.fault,
+            ok: fault.is_none(),
+            fault,
             clipped,
             first_text,
         })
@@ -1412,8 +1477,14 @@ impl ControlHub {
                 }
             }
             "send_chat_message" => {
-                self.inner
-                    .record_activity("said", explicit_agent, "sent a message");
+                let auto_continue = args
+                    .get("continueArc")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !auto_continue {
+                    self.inner
+                        .record_activity("said", explicit_agent, "sent a message");
+                }
             }
             "submit_subject_exam" => {
                 self.inner
@@ -1430,31 +1501,33 @@ impl ControlHub {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
+                let explainer_id = args
+                    .get("explainerId")
+                    .or_else(|| args.get("explainer_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let version = args.get("version").and_then(Value::as_i64).filter(|v| *v >= 1);
                 if has_render_ms || fault.is_some() {
-                    let explainer_id = args
-                        .get("explainerId")
-                        .or_else(|| args.get("explainer_id"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    let version = args.get("version").and_then(Value::as_i64);
-                    let mut queue = self
-                        .inner
-                        .render_telemetry
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if queue.len() >= RENDER_TELEMETRY_CAP {
-                        queue.pop_front();
+                    if let (Some(explainer_id), Some(version)) = (explainer_id, version) {
+                        let mut queue = self
+                            .inner
+                            .render_telemetry
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if queue.len() >= RENDER_TELEMETRY_CAP {
+                            queue.pop_front();
+                        }
+                        queue.push_back(RenderTelemetryEntry {
+                            at: Instant::now(),
+                            explainer_id,
+                            version,
+                            fault,
+                        });
+                        drop(queue);
+                        self.inner.render_notify.notify_waiters();
                     }
-                    queue.push_back(RenderTelemetryEntry {
-                        at: Instant::now(),
-                        explainer_id,
-                        version,
-                        fault,
-                    });
-                    drop(queue);
-                    self.inner.render_notify.notify_waiters();
                 }
             }
             _ => {}
@@ -1500,7 +1573,11 @@ impl ControlHub {
                 .activity
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let prev = act.last_quiz_picks.get(&cache_key).cloned().unwrap_or_default();
+            let prev = act
+                .last_quiz_picks
+                .get(&cache_key)
+                .map(|(_, rows)| rows.clone())
+                .unwrap_or_default();
             let mut chosen: Option<(usize, usize)> = None;
             for (q_idx, row) in parsed.iter().enumerate() {
                 let prev_len = prev.get(q_idx).map_or(0, Vec::len);
@@ -1510,7 +1587,9 @@ impl ControlHub {
                     }
                 }
             }
-            act.last_quiz_picks.insert(cache_key, parsed);
+            act.quiz_touch_seq += 1;
+            let touch = act.quiz_touch_seq;
+            act.last_quiz_picks.insert(cache_key, (touch, parsed));
             if let Some((q_idx, choice_idx)) = chosen {
                 let letter = choice_label(choice_idx);
                 return Some(format!("answered question {} with {letter}", q_idx + 1));
@@ -2047,49 +2126,137 @@ mod tests {
     async fn test_render_receipt() {
         let hub = Arc::new(ControlHub::with_env_full(false));
 
-        // 1. A recorded kit fault yields ok=false with its fault kind.
+        // 0. Without a desktop window or external event subscriber, `can_render()` is false;
+        //    once a UI/SSE subscriber attaches, `can_render()` is true unless outside Studio.
+        assert!(!hub.can_render());
+        let _ui_sub = hub.subscribe_events();
+        assert!(hub.can_render());
+        hub.update_view(
+            ControlView {
+                mode: "review".to_string(),
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(!hub.can_render());
+        hub.update_view(
+            ControlView {
+                mode: "studio".to_string(),
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(hub.can_render());
+
+        // 1. Telemetry from another page/version or without id/version is ignored;
+        //    real web handshake order (`renderMs` then buffered `kitFaultKind`) for the matching
+        //    `(explainerId, version)` resolves `ok: false`.
+        let hub_web = Arc::clone(&hub);
+        tokio::spawn(async move {
+            let _ = hub_web.on_command(
+                "telemetry_record_explainer",
+                &json!({
+                    "explainerKind": "lesson",
+                    "renderMs": 12,
+                }),
+            );
+            let _ = hub_web.on_command(
+                "telemetry_record_explainer",
+                &json!({
+                    "explainerKind": "lesson",
+                    "explainerId": "other-exp",
+                    "version": 1,
+                    "renderMs": 15,
+                }),
+            );
+            let _ = hub_web.on_command(
+                "telemetry_record_explainer",
+                &json!({
+                    "explainerKind": "lesson",
+                    "explainerId": "exp-1",
+                    "version": 2,
+                    "renderMs": 18,
+                }),
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = hub_web.on_command(
+                "telemetry_record_explainer",
+                &json!({
+                    "explainerKind": "lesson",
+                    "explainerId": "exp-1",
+                    "version": 1,
+                    "renderMs": 28,
+                }),
+            );
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            let _ = hub_web.on_command(
+                "telemetry_record_explainer",
+                &json!({
+                    "explainerKind": "lesson",
+                    "explainerId": "exp-1",
+                    "version": 1,
+                    "kitFaultKind": "type_error",
+                }),
+            );
+        });
+        let web_order_receipt = hub
+            .await_render("exp-1", 1, Duration::from_millis(450))
+            .await
+            .expect("web-order fault receipt must resolve");
+        assert!(
+            !web_order_receipt.ok,
+            "load-time fault arriving after renderMs must not report ok=true"
+        );
+        assert_eq!(web_order_receipt.fault.as_deref(), Some("type_error"));
+        assert_eq!(web_order_receipt.clipped, 0);
+
+        // 2. A fault arriving alone also yields ok=false immediately.
         hub.on_command(
             "telemetry_record_explainer",
             &json!({
                 "explainerKind": "lesson",
-                "kitFaultKind": "type_error",
+                "explainerId": "exp-1",
+                "version": 3,
+                "kitFaultKind": "reference_error",
             }),
         )
         .expect("record fault telemetry");
         let fault_receipt = hub
-            .await_render("exp-1", 1, Duration::from_millis(100))
+            .await_render("exp-1", 3, Duration::from_millis(100))
             .await
             .expect("fault receipt must resolve");
         assert!(!fault_receipt.ok);
-        assert_eq!(fault_receipt.fault.as_deref(), Some("type_error"));
-        assert_eq!(fault_receipt.clipped, 0);
+        assert_eq!(fault_receipt.fault.as_deref(), Some("reference_error"));
 
-        // 2. A clean render telemetry arriving concurrently resolves ok=true.
+        // 3. A clean render telemetry with no following fault resolves ok=true.
         let hub_bg = Arc::clone(&hub);
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
             let _ = hub_bg.on_command(
                 "telemetry_record_explainer",
                 &json!({
                     "explainerKind": "lesson",
+                    "explainerId": "exp-1",
+                    "version": 4,
                     "renderMs": 42,
                 }),
             );
         });
         let ok_receipt = hub
-            .await_render("exp-1", 2, Duration::from_millis(200))
+            .await_render("exp-1", 4, Duration::from_millis(450))
             .await
             .expect("ok receipt must resolve");
         assert!(ok_receipt.ok);
         assert_eq!(ok_receipt.fault, None);
 
-        // 3. Nothing recorded within the window yields None.
+        // 4. Nothing recorded for this page within the window yields None (even though `other-exp`
+        //    and `exp-1` v2 are still queued).
         let none_receipt = hub
             .await_render("exp-2", 1, Duration::from_millis(40))
             .await;
         assert_eq!(none_receipt, None);
 
-        // 4. Outline helper counts clipped lines and caps first_text at 400 chars.
+        // 5. Outline helper counts clipped lines and caps first_text at 400 chars.
         let (clipped, first_text) = summarize_outline_for_receipt(&json!({
             "lines": [
                 "s1 heading \"Photosynthesis\"",
@@ -2099,5 +2266,56 @@ mod tests {
         }));
         assert_eq!(clipped, 2);
         assert_eq!(first_text, "Photosynthesis Submit Chloroplasts absorb light");
+    }
+
+    #[test]
+    fn test_quiz_progress_picks_newest_quiz_on_page() {
+        let hub = ControlHub::with_env_full(false);
+        hub.update_view(
+            ControlView {
+                mode: "studio".to_string(),
+                explainer_id: Some("exp-two-quizzes".to_string()),
+                title: Some("Two Quizzes".to_string()),
+                version: Some(1),
+                ..Default::default()
+            },
+            false,
+        );
+
+        // First quiz touched: 1 of 3 answered.
+        hub.on_command(
+            "explainer_store_patch",
+            &json!({
+                "explainerId": "exp-two-quizzes",
+                "changes": [["quiz-a", [[0], [], []]]],
+            }),
+        )
+        .expect("quiz-a update");
+        let v1 = hub.current_view().expect("view 1");
+        assert_eq!((v1.answered, v1.total), (Some(1), Some(3)));
+
+        // Second quiz touched later: 2 of 5 answered -> must take the newest quiz.
+        hub.on_command(
+            "explainer_store_patch",
+            &json!({
+                "explainerId": "exp-two-quizzes",
+                "changes": [["quiz-b", [[1], [0], [], [], []]]],
+            }),
+        )
+        .expect("quiz-b update");
+        let v2 = hub.current_view().expect("view 2");
+        assert_eq!((v2.answered, v2.total), (Some(2), Some(5)));
+
+        // Returning to quiz-a makes quiz-a the newest again: 2 of 3 answered.
+        hub.on_command(
+            "explainer_store_patch",
+            &json!({
+                "explainerId": "exp-two-quizzes",
+                "changes": [["quiz-a", [[0], [2], []]]],
+            }),
+        )
+        .expect("quiz-a second update");
+        let v3 = hub.current_view().expect("view 3");
+        assert_eq!((v3.answered, v3.total), (Some(2), Some(3)));
     }
 }

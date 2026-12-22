@@ -51,7 +51,7 @@ function artifactFamily(tool: { name: string; kind?: string; summary?: string })
   }
   return 'lesson';
 }
-const READ_ONLY = new Set(['search_library', 'get_explainer', 'load_skill', 'plan']);
+const READ_ONLY = new Set(['search_library', 'get_explainer', 'load_skill', 'plan', 'show']);
 
 /** What the learner still has to be told about: a failure no later call made good. */
 export function unsavedWork(tools: { name: string; kind?: string; summary?: string; ok: boolean }[]): 'lesson' | 'step' | null {
