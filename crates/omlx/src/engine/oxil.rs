@@ -10,9 +10,20 @@ use crate::installer::executable;
 
 pub const OXIL_RELEASES_URL: &str = "https://api.github.com/repos/masterfasa/oxil/releases/latest";
 pub(crate) const OXIL_SERVER: &str = "oxil-server";
+/// Beside a managed `oxil-server`: the release tag it was installed from.
+pub(crate) const OXIL_VERSION_FILE: &str = ".oxil-version";
+
+/// The release a Didactum-installed `binary` came from. Nothing is run to find out.
+pub(crate) fn detect_oxil_version(binary: &Path) -> Option<String> {
+    let version = std::fs::read_to_string(binary.with_file_name(OXIL_VERSION_FILE)).ok()?;
+    Some(version.trim().to_string()).filter(|v| !v.is_empty())
+}
 
 /// `config.json` `model_type`s OXIL has kernels for.
-const MODEL_TYPES: [&str; 14] = [
+const MODEL_TYPES: [&str; 17] = [
+    "qwen3_5",
+    "qwen3_5_text",
+    "qwen3_vl",
     "qwen4",
     "qwen4_moe",
     "qwen4_moe_text",
@@ -113,16 +124,19 @@ fn supports_name(model_id: &str) -> bool {
     let leaf = model_id.rsplit('/').next().unwrap_or(model_id);
     let lower = leaf.to_ascii_lowercase().replace(' ', "-");
     let name: String = lower.chars().filter(|c| !matches!(c, '-' | ' ')).collect();
-    // A point or underscore release (`qwen3.5`, `qwen3_8`) is a different architecture.
+    if ["gemma4", "inkling"].iter().any(|n| name.contains(n)) {
+        return false;
+    }
+    // `Qwen3-5` and `Qwen35` are 3.5 too, which only the hyphenated name can tell from a size.
+    if is_qwen_3_5(&lower) {
+        return true;
+    }
+    // Any other point or underscore release (`qwen3_8`) is a different architecture.
     let point_release = name.match_indices("qwen3").any(|(at, m)| {
         let mut rest = name[at + m.len()..].chars();
         matches!(rest.next(), Some('.' | '_')) && rest.next().is_some_and(|c| c.is_ascii_digit())
     });
-    // `Qwen3-5` and `Qwen35` are 3.5 too, which only the hyphenated name can tell from a size.
-    if point_release
-        || is_qwen_3_5(&lower)
-        || ["gemma4", "inkling"].iter().any(|n| name.contains(n))
-    {
+    if point_release {
         return false;
     }
     [

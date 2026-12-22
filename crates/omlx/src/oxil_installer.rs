@@ -1,21 +1,27 @@
-//! Install `oxil-server` from the `masterfasa/oxil` macOS arm64 release tarball.
+//! Install `oxil-server` from the `masterfasa/oxil` macOS arm64 release tarball: the binary
+//! and, in a self-contained build, the `lib/` it loads MLX from (`@executable_path/lib`).
 
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use protocol::OmlxUpdateInfo;
+
 use crate::bundle::{clear_quarantine, run_bounded, swap_bundle_fast, DEFAULT_XATTR_CMD};
-use crate::engine::{DetectedBinary, OXIL_RELEASES_URL};
+use crate::engine::{DetectedBinary, OXIL_RELEASES_URL, OXIL_VERSION_FILE};
 use crate::error::{OmlxError, Result};
 use crate::http::{self, Request};
-use crate::installer::{byte_progress, emit, emit_error, executable, ProgressSink};
+use crate::installer::{
+    byte_progress, compare_versions, emit, emit_error, executable, ProgressSink,
+};
 use crate::remote::{download_verified, fetch_json};
 
 use crate::engine::OXIL_SERVER as SERVER;
 const SUFFIX: &str = "-macos-arm64.tar.gz";
+const LIB: &str = "lib";
 
 #[derive(Debug, Clone)]
 pub struct OxilInstaller {
-    /// Receives `bin/oxil-server`.
+    /// Receives `bin/oxil-server` and `bin/lib/`.
     pub base_dir: PathBuf,
     /// A GitHub "release" API URL.
     pub release_url: String,
@@ -28,6 +34,29 @@ struct Tarball {
     url: String,
     size: u64,
     sha256: String,
+    version: String,
+}
+
+/// A download that is verified, unpacked and known to load MLX here, but not yet active.
+/// Its staging folder is removed when this is dropped.
+#[derive(Debug)]
+pub struct StagedOxil {
+    staging: Staging,
+    folder: PathBuf,
+    version: String,
+}
+
+#[derive(Debug)]
+struct Staging(PathBuf);
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%error, "could not remove the OXIL staging folder");
+            }
+        }
+    }
 }
 
 impl OxilInstaller {
@@ -40,18 +69,13 @@ impl OxilInstaller {
         }
     }
 
-    /// Download, verify, unpack and atomically activate the latest `oxil-server`. A build
-    /// that cannot load its MLX library here is not activated.
+    /// Download, verify, unpack and activate the latest `oxil-server`. A build that cannot
+    /// load its MLX library here is not activated.
     pub async fn install(&self, progress: ProgressSink) -> Result<DetectedBinary> {
-        let staging = self
-            .base_dir
-            .join(format!(".oxil.new-{:08x}", rand::random::<u32>()));
-        let result = self.install_into(&staging, &progress).await;
-        if let Err(error) = std::fs::remove_dir_all(&staging) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(%error, "could not remove the OXIL staging folder");
-            }
-        }
+        let result = match self.stage(&progress).await {
+            Ok(staged) => self.activate(&staged),
+            Err(error) => Err(error),
+        };
         match &result {
             Ok(_) => emit(&progress, "done", "OXIL is installed", None),
             Err(error) => emit_error(&progress, error),
@@ -59,11 +83,12 @@ impl OxilInstaller {
         result
     }
 
-    async fn install_into(
-        &self,
-        staging: &Path,
-        progress: &ProgressSink,
-    ) -> Result<DetectedBinary> {
+    /// Everything short of touching the installed server, so it can keep running meanwhile.
+    pub async fn stage(&self, progress: &ProgressSink) -> Result<StagedOxil> {
+        let staging = Staging(
+            self.base_dir
+                .join(format!(".oxil.new-{:08x}", rand::random::<u32>())),
+        );
         emit(
             progress,
             "resolving",
@@ -71,10 +96,10 @@ impl OxilInstaller {
             None,
         );
         let tarball = self.tarball().await?;
-        let unpacked = staging.join("unpacked");
+        let unpacked = staging.0.join("unpacked");
         std::fs::create_dir_all(&unpacked).map_err(OmlxError::io("create staging folder"))?;
 
-        let archive = staging.join(&tarball.name);
+        let archive = staging.0.join(&tarball.name);
         let message = format!("Downloading {}", tarball.name);
         let on_bytes = byte_progress(progress.clone(), "downloading", message, tarball.size);
         download_verified(
@@ -101,30 +126,118 @@ impl OxilInstaller {
         )
         .await?;
         let folder = tarball.name.trim_end_matches(".tar.gz");
-        let staged = unpacked.join(folder).join(SERVER);
-        if !contained(&unpacked, folder) || executable(staged.clone()).is_none() {
-            return Err(OmlxError::Unavailable(format!(
-                "the release has no {folder}/{SERVER}"
-            )));
+        let refused = |what: &str| OmlxError::Unavailable(format!("the release has {what}"));
+        let missing = || refused(&format!("no {folder}/{SERVER}"));
+        let folder_path = unpacked.join(folder);
+        let server = folder_path.join(SERVER);
+        if !contained(&unpacked, &server) || executable(server.clone()).is_none() {
+            return Err(missing());
         }
-        if let Err(error) = clear_quarantine(&self.xattr_cmd, &staged).await {
-            tracing::warn!(%error, "could not clear the quarantine attribute");
+        let libs = library_files(&unpacked, &folder_path.join(LIB)).ok_or_else(|| {
+            refused(&format!(
+                "something other than plain files in {folder}/{LIB}"
+            ))
+        })?;
+        for file in std::iter::once(&server).chain(&libs) {
+            if let Err(error) = clear_quarantine(&self.xattr_cmd, file).await {
+                tracing::warn!(%error, "could not clear the quarantine attribute");
+            }
         }
-        run_bounded(&staged, &["--check-mlx".as_ref()], Duration::from_secs(30)).await?;
+        run_bounded(&server, &["--check-mlx".as_ref()], Duration::from_secs(30)).await?;
+        Ok(StagedOxil {
+            folder: folder_path,
+            version: tarball.version,
+            staging,
+        })
+    }
 
+    /// Swap the staged binary and libraries in together: if either cannot move, both stay
+    /// as they were. The replaced pair is kept as `.oxil-server.prev` and `.lib.prev`.
+    pub fn activate(&self, staged: &StagedOxil) -> Result<DetectedBinary> {
+        let io = || OmlxError::io("install oxil-server");
         let bin = self.base_dir.join("bin");
         std::fs::create_dir_all(&bin).map_err(OmlxError::io("create install folder"))?;
         let path = bin.join(SERVER);
-        let stale = swap_bundle_fast(&staged, &path, &bin.join(".oxil-server.prev"))
-            .map_err(OmlxError::io("install oxil-server"))?;
+        let (lib, lib_backup) = (bin.join(LIB), bin.join(".lib.prev"));
+        // Older libraries never belong beside the binary backup made below.
+        let retired = staged.staging.0.join("retired-lib");
+        ignore_missing(std::fs::rename(&lib_backup, &retired)).map_err(io())?;
+
+        let new_lib = staged.folder.join(LIB);
+        let had_lib = lib.symlink_metadata().is_ok();
+        if had_lib {
+            std::fs::rename(&lib, &lib_backup).map_err(io())?;
+        }
+        let restore_lib = || {
+            let _ = std::fs::rename(&lib, &new_lib);
+            if had_lib {
+                if let Err(error) = std::fs::rename(&lib_backup, &lib) {
+                    tracing::error!(%error, "could not restore the previous OXIL libraries");
+                }
+            }
+            // The older backup pair stays a pair too.
+            let _ = std::fs::rename(&retired, &lib_backup);
+        };
+        if new_lib.is_dir() {
+            if let Err(error) = std::fs::rename(&new_lib, &lib) {
+                restore_lib();
+                return Err(io()(error));
+            }
+        }
+        let stale = swap_bundle_fast(
+            &staged.folder.join(SERVER),
+            &path,
+            &bin.join(".oxil-server.prev"),
+        )
+        .map_err(|error| {
+            restore_lib();
+            io()(error)
+        })?;
         if let Some(stale) = stale {
             if let Err(error) = std::fs::remove_file(&stale) {
                 tracing::warn!(%error, "could not remove the previous OXIL backup");
             }
         }
+        // `--version` does not tell two builds of one version apart; the release tag does.
+        let version_file = bin.join(OXIL_VERSION_FILE);
+        if let Err(error) = std::fs::write(&version_file, &staged.version) {
+            tracing::warn!(%error, "could not record the OXIL version");
+            let _ = std::fs::remove_file(&version_file);
+        }
         Ok(DetectedBinary {
             path,
             source: "oxil-managed",
+        })
+    }
+
+    /// Manual-only check for a newer OXIL release.
+    pub async fn check_update(
+        &self,
+        current_version: Option<&str>,
+        managed_by_didactum: bool,
+    ) -> Result<OmlxUpdateInfo> {
+        let release = fetch_json(&self.release_url, false).await?;
+        let text = |key: &str| {
+            release[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let installed_version = current_version.map(bare_version).filter(|s| !s.is_empty());
+        let latest_version = text("tag_name").map(|tag| bare_version(&tag));
+        let update_available = matches!(
+            (&installed_version, &latest_version),
+            (Some(current), Some(latest))
+                if compare_versions(latest, current) == std::cmp::Ordering::Greater
+        );
+        Ok(OmlxUpdateInfo {
+            installed_version,
+            latest_version,
+            update_available,
+            release_url: text("html_url"),
+            release_notes: text("body"),
+            managed_by_didactum,
         })
     }
 
@@ -180,7 +293,11 @@ impl OxilInstaller {
             Some(digest) => digest.to_string(),
             None => sidecar_digest(&assets, &name).await?,
         };
+        let version = release["tag_name"]
+            .as_str()
+            .unwrap_or_else(|| name.trim_start_matches("oxil-").trim_end_matches(SUFFIX));
         Ok(Tarball {
+            version: bare_version(version),
             url: text("browser_download_url"),
             name,
             size,
@@ -189,22 +306,48 @@ impl OxilInstaller {
     }
 }
 
-/// Whether `unpacked/folder/oxil-server` is a real file inside a real folder, with no link
-/// on the way.
-fn contained(unpacked: &Path, folder: &str) -> bool {
-    let dir = unpacked.join(folder);
-    let staged = dir.join(SERVER);
+/// A version without its `v`, keeping any build suffix (`0.2.3-build.1`).
+fn bare_version(tag: &str) -> String {
+    tag.trim().trim_start_matches(['v', 'V']).to_string()
+}
+
+fn ignore_missing(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// Whether `file` is a real file in a real folder inside `unpacked`, with no link on the way.
+fn contained(unpacked: &Path, file: &Path) -> bool {
     let inside = || {
         Some(
-            staged
-                .canonicalize()
+            file.canonicalize()
                 .ok()?
                 .starts_with(unpacked.canonicalize().ok()?),
         )
     };
-    std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
-        && std::fs::symlink_metadata(&staged).is_ok_and(|m| m.is_file())
+    file.parent()
+        .is_some_and(|dir| std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()))
+        && std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file())
         && inside() == Some(true)
+}
+
+/// The files of the release's `lib/`, empty when it has none. `None` when `lib` is not a
+/// real folder or holds anything but contained plain files.
+fn library_files(unpacked: &Path, lib: &Path) -> Option<Vec<PathBuf>> {
+    match std::fs::symlink_metadata(lib) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Ok(m) if m.is_dir() => {}
+        _ => return None,
+    }
+    std::fs::read_dir(lib)
+        .ok()?
+        .map(|entry| {
+            let file = entry.ok()?.path();
+            contained(unpacked, &file).then_some(file)
+        })
+        .collect()
 }
 
 /// The digest in the `<name>.sha256` asset (`shasum` format).

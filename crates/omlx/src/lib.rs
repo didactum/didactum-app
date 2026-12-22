@@ -33,7 +33,7 @@ pub use installer::{
     compare_versions, detect_omlx_binary, detect_omlx_version, DetectedBinary, OmlxInstaller,
     ProgressSink,
 };
-pub use oxil_installer::OxilInstaller;
+pub use oxil_installer::{OxilInstaller, StagedOxil};
 pub use supervisor::{
     FaultObserver, LogRing, OmlxConfig, OmlxFault, OmlxSupervisor, EXTERNAL_KEY_REJECTED,
     LOG_RING_LINES,

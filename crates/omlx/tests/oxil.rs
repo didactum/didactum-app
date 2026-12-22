@@ -25,6 +25,16 @@ argv = sys.argv[1:]
 omlx = argv[:1] == ["serve"]
 if argv == ["serve", "--help"]:
     sys.exit(0)
+if argv == ["--check-mlx"]:
+    # Records whether a server was still up while the new build was being checked.
+    try:
+        os.kill(int(open(os.path.join(base, "oxil.pid")).read()), 0)
+        serving = "serving"
+    except (OSError, ValueError):
+        serving = "idle"
+    with open(os.path.join(base, "calls.log"), "a") as f:
+        f.write("check-mlx " + serving + "\n")
+    sys.exit(0)
 flags = {a: b for a, b in zip(argv, argv[1:]) if a.startswith("--")}
 key = os.environ["OMLX_API_KEY" if omlx else "OXIL_API_KEY"]
 loaded = set()
@@ -468,4 +478,305 @@ async fn installs_only_a_verified_tarball_whose_server_runs() {
         .flatten()
         .collect();
     assert_eq!(left.len(), 1, "staging is removed: {left:?}");
+}
+
+/// A server that only passes `--check-mlx` when both libraries sit in `lib/` beside it.
+const NEEDS_LIBS: &str = "#!/bin/sh\nd=$(dirname \"$0\")\n[ \"$1\" = --check-mlx ] && [ -f \"$d/lib/libmlx.dylib\" ] && [ -f \"$d/lib/mlx.metallib\" ]\n";
+
+/// A self-contained release folder whose libraries read `tag`.
+fn bundle(dir: &Path, tag: &str) {
+    let lib = dir.join(FOLDER).join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    script(&dir.join(FOLDER).join("oxil-server"), NEEDS_LIBS);
+    for name in ["libmlx.dylib", "mlx.metallib"] {
+        std::fs::write(lib.join(name), tag).unwrap();
+    }
+}
+
+fn read(path: std::path::PathBuf) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+fn chflags(flag: &str, path: &Path) {
+    let status = std::process::Command::new("/usr/bin/chflags")
+        .arg(flag)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[tokio::test]
+async fn a_self_contained_release_installs_and_swaps_binary_and_libraries_together() {
+    let server = Server::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("base/bin");
+    let (progress, _) = recorder();
+
+    bundle(dir.path(), "one");
+    let installer = publish(&server, dir.path(), &[FOLDER]);
+    installer.install(progress.clone()).await.unwrap();
+    assert_eq!(read(bin.join("lib/libmlx.dylib")), "one");
+    assert_eq!(read(bin.join("lib/mlx.metallib")), "one");
+    assert_eq!(read(bin.join(".oxil-version")), "9.9.9");
+
+    bundle(dir.path(), "two");
+    let installer = publish(&server, dir.path(), &[FOLDER]);
+    installer.install(progress.clone()).await.unwrap();
+    assert_eq!(read(bin.join("lib/libmlx.dylib")), "two");
+    assert_eq!(read(bin.join(".lib.prev/libmlx.dylib")), "one");
+
+    // An immutable binary cannot be moved aside, after the libraries already have been.
+    bundle(dir.path(), "three");
+    let installer = publish(&server, dir.path(), &[FOLDER]);
+    let installed = bin.join("oxil-server");
+    chflags("uchg", &installed);
+    let result = installer.install(progress.clone()).await;
+    chflags("nouchg", &installed);
+    assert!(result.is_err());
+    assert_eq!(read(bin.join("lib/libmlx.dylib")), "two");
+    assert_eq!(read(bin.join(".lib.prev/libmlx.dylib")), "one");
+    assert_eq!(read(installed.clone()), NEEDS_LIBS);
+
+    // A single-binary release leaves no libraries of another build behind.
+    std::fs::remove_dir_all(dir.path().join(FOLDER).join("lib")).unwrap();
+    script(&dir.path().join(FOLDER).join("oxil-server"), "#!/bin/sh\n");
+    let installer = publish(&server, dir.path(), &[FOLDER]);
+    installer.install(progress).await.unwrap();
+    assert!(!bin.join("lib").exists());
+    assert_eq!(read(bin.join(".lib.prev/libmlx.dylib")), "two");
+    let base: Vec<_> = std::fs::read_dir(dir.path().join("base"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(base, ["bin"], "staging is removed");
+}
+
+#[tokio::test]
+async fn refuses_links_folders_and_escaping_paths_inside_lib() {
+    use std::os::unix::fs::symlink;
+
+    let server = Server::start().await;
+    let outside = tempfile::tempdir().unwrap();
+    let external = outside.path().join("libmlx.dylib");
+    std::fs::write(&external, "evil").unwrap();
+
+    for case in ["link", "folder-link", "parent"] {
+        let dir = tempfile::tempdir().unwrap();
+        bundle(dir.path(), "one");
+        let lib = dir.path().join(FOLDER).join("lib");
+        let mut members = vec![FOLDER.to_string()];
+        match case {
+            "link" => symlink(&external, lib.join("libjaccl.dylib")).unwrap(),
+            "folder-link" => symlink(outside.path(), lib.join("more")).unwrap(),
+            _ => members.push(format!("{FOLDER}/lib/../lib/libmlx.dylib")),
+        }
+        let members: Vec<&str> = members.iter().map(String::as_str).collect();
+        let error = refused(&publish(&server, dir.path(), &members)).await;
+        assert!(error.contains("link or a path outside"), "{case}: {error}");
+    }
+
+    // Plain folders pass the listing; a `tar` that lies gets links past it.
+    for case in ["subfolder", "file-link", "lib-link"] {
+        let dir = tempfile::tempdir().unwrap();
+        bundle(dir.path(), "one");
+        let lib = dir.path().join(FOLDER).join("lib");
+        if case == "subfolder" {
+            std::fs::create_dir(lib.join("more")).unwrap();
+        }
+        let mut installer = publish(&server, dir.path(), &[FOLDER]);
+        let staged = format!("\"$4/{FOLDER}/lib\"");
+        let tamper = match case {
+            "file-link" => format!(
+                "ln -sf '{}' \"$4/{FOLDER}/lib/libmlx.dylib\"",
+                external.display()
+            ),
+            "lib-link" => format!(
+                "rm -r {staged} && ln -s '{}' {staged}",
+                outside.path().display()
+            ),
+            _ => ":".into(),
+        };
+        installer.tar_cmd = dir.path().join("tar");
+        script(
+            &installer.tar_cmd,
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\n-t*) exec /usr/bin/tar \"$@\" ;;\n*) /usr/bin/tar \"$@\" && {tamper} ;;\nesac\n"
+            ),
+        );
+        let error = refused(&installer).await;
+        assert!(error.contains("other than plain files"), "{case}: {error}");
+        assert!(!installer.base_dir.join("bin/lib").exists());
+    }
+}
+
+#[tokio::test]
+async fn check_update_tells_builds_of_one_version_apart() {
+    let server = Server::start().await;
+    server.json(
+        "/release",
+        json!({ "tag_name": "v0.2.3-build.2", "html_url": "https://example.invalid/r", "body": " notes " }),
+    );
+    let mut installer = OxilInstaller::new("/nonexistent");
+    installer.release_url = format!("{}/release", server.url);
+
+    let info = installer
+        .check_update(Some("0.2.3-build.1"), true)
+        .await
+        .unwrap();
+    assert!(
+        info.update_available && info.managed_by_didactum,
+        "{info:?}"
+    );
+    assert_eq!(info.latest_version.as_deref(), Some("0.2.3-build.2"));
+    assert_eq!(info.release_notes.as_deref(), Some("notes"));
+    for current in [Some("v0.2.3-build.2"), Some("0.2.3"), Some("0.3.0"), None] {
+        let info = installer.check_update(current, false).await.unwrap();
+        assert!(!info.update_available, "{current:?}: {info:?}");
+    }
+}
+
+/// A Mac with `base/` and no oMLX at all.
+fn oxil_only(root: &Path, mode: &str) -> OmlxSupervisor {
+    model(root, "Qwen3-4B", "qwen3");
+    model(root, "gemma-4-12b", "gemma4");
+    std::fs::create_dir_all(root.join("base/bin")).unwrap();
+    let body = STUB
+        .replace("@MODE@", mode)
+        .replace("@BASE@", &root.join("base").display().to_string());
+    script(&root.join("base/bin/oxil-server"), &body);
+    let mut config = OmlxConfig::new(root.join("base"), root.join("models"));
+    config.port = 0;
+    config.auto_discover = false;
+    config.binary_override = Some(root.join("no-omlx"));
+    OmlxSupervisor::new(config)
+        .with_oxil_binary(root.join("base/bin/oxil-server"))
+        .with_engine_preference(None)
+        .with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
+}
+
+#[tokio::test]
+async fn a_new_mac_with_only_oxil_is_installed_starts_and_switches_models() {
+    let server = Server::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("base")).unwrap();
+    std::fs::write(root.join("base/ready"), "").unwrap();
+    model(root, "Qwen3-4B", "qwen3");
+    let stub = STUB
+        .replace("@MODE@", "managed")
+        .replace("@BASE@", &root.join("base").display().to_string());
+    std::fs::create_dir(root.join(FOLDER)).unwrap();
+    script(&root.join(FOLDER).join("oxil-server"), &stub);
+    let (progress, _) = recorder();
+    publish(&server, root, &[FOLDER])
+        .install(progress)
+        .await
+        .unwrap();
+
+    // Nothing is overridden: the managed binary is found where the installer put it.
+    let mut config = OmlxConfig::new(root.join("base"), root.join("models"));
+    config.port = 0;
+    config.auto_discover = false;
+    let supervisor = OmlxSupervisor::new(config).with_engine_preference(None);
+    supervisor.restore_active_model(Some("Qwen3-4B".into()));
+
+    let binary = root.join("base/bin/oxil-server").display().to_string();
+    let status = supervisor.status();
+    assert!(status.installed && !status.running, "{status:?}");
+    assert_eq!(status.binary_path.as_ref(), Some(&binary));
+    assert_eq!(status.install_source.as_deref(), Some("oxil-managed"));
+    assert_eq!(status.omlx_version.as_deref(), Some("9.9.9"));
+
+    let status = supervisor.start().await.unwrap();
+    assert!(status.running && status.last_error.is_none(), "{status:?}");
+    let status = supervisor.set_active_model("Qwen3-4B").await.unwrap();
+    assert_eq!(status.loaded_models, ["Qwen3-4B"]);
+    assert_eq!(supervisor.running_engine(), Some(EngineKind::Oxil));
+    supervisor.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn without_omlx_a_model_oxil_cannot_run_is_refused_and_oxil_stays_installed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let supervisor = oxil_only(root, "managed");
+    std::fs::write(root.join("base/ready"), "").unwrap();
+
+    supervisor.restore_active_model(Some("gemma-4-12b".into()));
+    assert!(supervisor.status().installed);
+    let error = supervisor.start().await.unwrap_err().to_string();
+    assert!(error.contains("install oMLX"), "{error}");
+
+    supervisor.set_active_model("Qwen3-4B").await.unwrap();
+    let before = supervisor.process_ids();
+    let error = supervisor
+        .set_active_model("gemma-4-12b")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("install oMLX"), "{error}");
+    assert_eq!(supervisor.process_ids(), before);
+    assert_eq!(supervisor.status().loaded_models, ["Qwen3-4B"]);
+    supervisor.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn without_omlx_a_failed_start_is_tried_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let supervisor = oxil_only(root, "open");
+
+    for _ in 0..2 {
+        assert!(supervisor.start().await.is_err());
+        let status = supervisor.status();
+        assert!(status.installed && !status.running, "{status:?}");
+        assert!(!alive(oxil_pid(root)));
+    }
+    assert_eq!(calls(root), ["start oxil", "start oxil"]);
+}
+
+#[tokio::test]
+async fn update_oxil_stages_before_stopping_and_restores_the_model() {
+    let server = Server::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let supervisor = oxil_only(root, "managed");
+    std::fs::write(root.join("base/ready"), "").unwrap();
+    supervisor.set_active_model("Qwen3-4B").await.unwrap();
+    let before = supervisor.process_ids().unwrap();
+    let (progress, _) = recorder();
+
+    // A build that cannot load MLX never stops the one serving.
+    std::fs::create_dir(root.join(FOLDER)).unwrap();
+    script(
+        &root.join(FOLDER).join("oxil-server"),
+        "#!/bin/sh\nexit 1\n",
+    );
+    let installer = publish(&server, root, &[FOLDER]);
+    assert!(supervisor
+        .update_oxil(&installer, progress.clone())
+        .await
+        .is_err());
+    assert_eq!(supervisor.process_ids(), Some(before));
+
+    let new_build = read(root.join("base/bin/oxil-server")) + "# new build\n";
+    script(&root.join(FOLDER).join("oxil-server"), &new_build);
+    let installer = publish(&server, root, &[FOLDER]);
+    std::fs::remove_file(root.join("base/calls.log")).unwrap();
+    let status = supervisor.update_oxil(&installer, progress).await.unwrap();
+
+    assert!(status.running, "{status:?}");
+    assert_eq!(status.active_model.as_deref(), Some("Qwen3-4B"));
+    assert_eq!(status.loaded_models, ["Qwen3-4B"]);
+    assert_eq!(status.omlx_version.as_deref(), Some("9.9.9"));
+    assert_eq!(read(root.join("base/bin/oxil-server")), new_build);
+    assert_ne!(supervisor.process_ids(), Some(before));
+    let log = calls(root);
+    assert_eq!(log[..2], ["check-mlx serving", "start oxil"], "{log:?}");
+    assert!(
+        log.contains(&"oxil /v1/models/Qwen3-4B/load".into()),
+        "{log:?}"
+    );
+    supervisor.stop().await.unwrap();
 }
