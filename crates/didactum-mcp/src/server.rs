@@ -32,7 +32,9 @@ use crate::primitives::{
     get_prompt, list_prompts, read_form_resource, render_sheet_preview_html, resource_templates,
     static_resources, study_uri_to_view, SHEET_PREVIEW_URI,
 };
-use crate::tools::{tools, ExpressArgs, FindArgs, LookArgs, ReadArgs, RecordArgs};
+use crate::tools::{
+    tools, ExpressArgs, FindArgs, LookArgs, ReadArgs, RecordArgs, IN_APP_TOOL_NAMES,
+};
 
 /// Unified Living Sheet v1 MCP server.
 #[derive(Clone)]
@@ -40,6 +42,7 @@ pub struct DidactumMcpServer {
     backend: Arc<dyn SheetHostBackend>,
     subscriptions: Arc<Mutex<BTreeSet<String>>>,
     attach_tier2_tail: bool,
+    in_app_tools: bool,
 }
 
 impl Default for DidactumMcpServer {
@@ -54,6 +57,7 @@ impl DidactumMcpServer {
             backend,
             subscriptions: Arc::new(Mutex::new(BTreeSet::new())),
             attach_tier2_tail: true,
+            in_app_tools: false,
         }
     }
 
@@ -66,13 +70,27 @@ impl DidactumMcpServer {
         self
     }
 
+    /// Restricts `tools/list` and tool execution to the in-app subset (`find`, `look`, `read`,
+    /// `see`, `show`, `wait`) used by contained in-app Claude turns (`--in-app`).
+    pub fn with_in_app_tools(mut self, enabled: bool) -> Self {
+        self.in_app_tools = enabled;
+        self
+    }
+
     pub fn backend(&self) -> &Arc<dyn SheetHostBackend> {
         &self.backend
     }
 
     /// Returns the exact tool list visible on this server.
     pub fn visible_tools(&self) -> Vec<Tool> {
-        tools()
+        let all = tools();
+        if self.in_app_tools {
+            all.into_iter()
+                .filter(|t| IN_APP_TOOL_NAMES.contains(&t.name.as_ref()))
+                .collect()
+        } else {
+            all
+        }
     }
 
     /// Returns currently subscribed resource URIs.
@@ -106,6 +124,12 @@ impl DidactumMcpServer {
         arguments: Value,
         ctx: Option<&RequestContext<RoleServer>>,
     ) -> Result<CallToolResult, McpError> {
+        if self.in_app_tools && !IN_APP_TOOL_NAMES.contains(&name) {
+            return Err(McpError::invalid_params(
+                format!("tool '{name}' is not available in --in-app mode"),
+                None,
+            ));
+        }
         let result = match name {
             "express" => self.handle_express(arguments, ctx).await?,
             "find" => self.handle_find(arguments).await?,

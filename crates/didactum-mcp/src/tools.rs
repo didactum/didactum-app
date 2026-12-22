@@ -15,8 +15,12 @@ use serde_json::{json, Value};
 use stage::LookMode;
 
 /// Core tutoring tool names (`express`, `find`, `look`, `read`, `record`, plus `plan` and `make`
-/// per Ruling 13). `tools()` also appends the typed control tools (`see`).
+/// per Ruling 13). `tools()` also appends the typed control tools (`see`, `show`, `wait`, `act`).
 pub const T5_TOOL_NAMES: &[&str] = &["express", "find", "look", "read", "record", "plan", "make"];
+
+/// Exact tool subset exposed by `didactum-mcp --in-app` for contained in-app Claude turns:
+/// only what `<didactum_tool>` action tags and `<stage>` blocks do not provide.
+pub const IN_APP_TOOL_NAMES: &[&str] = &["find", "look", "read", "see", "show", "wait"];
 
 // ---------------------------------------------------------------------------
 // Core T5 descriptions — tightened negative-constraint rubric from M0 eval
