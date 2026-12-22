@@ -282,6 +282,7 @@ impl TutorEngine {
                 let mut stream_filter = ProtocolArtifactFilter::new();
                 let mut stage_filter =
                     ExternalActionFilter::with_stage_id(format!("stage-{conv_id}-t{}", turn + 1))
+                        .with_conversation(&conv_id)
                         .with_prior_stage(active_prior_stage.clone());
                 let mut visible_buf = String::new();
                 let emitted_stage_this_attempt = std::sync::atomic::AtomicBool::new(false);
@@ -316,6 +317,9 @@ impl TutorEngine {
                                     emit_stage_delta(&tx_for_stage, &conv_for_stage, stage_delta, bet_gate);
                                 },
                             );
+                            for ev in stage_filter.take_drafts() {
+                                let _ = event_tx.send(ev);
+                            }
                         }
                     })
                     .await;
@@ -2762,6 +2766,11 @@ pub struct ExternalActionFilter {
     stage_started: bool,
     actions: Vec<ExternalAction>,
     visible: String,
+    drafts: crate::sketch::DraftTracker,
+    draft_n: u32,
+    draft_fed: usize,
+    draft_out: Vec<TutorStreamEvent>,
+    conversation_id: String,
 }
 
 impl std::fmt::Debug for ExternalActionFilter {
@@ -2799,7 +2808,21 @@ impl ExternalActionFilter {
             stage_started: false,
             actions: Vec::new(),
             visible: String::new(),
+            drafts: crate::sketch::DraftTracker::new(),
+            draft_n: 0,
+            draft_fed: 0,
+            draft_out: Vec::new(),
+            conversation_id: String::new(),
         }
+    }
+
+    pub fn with_conversation(mut self, id: &str) -> Self {
+        self.conversation_id = id.to_string();
+        self
+    }
+
+    pub fn take_drafts(&mut self) -> Vec<TutorStreamEvent> {
+        std::mem::take(&mut self.draft_out)
     }
 
     pub fn with_prior_stage(mut self, prior: Option<(String, String, String)>) -> Self {
@@ -2827,6 +2850,24 @@ impl ExternalActionFilter {
         let mut pieces = Vec::new();
         self.router.push(chunk, &mut pieces);
         self.dispatch_pieces(pieces, &mut emit_text, &mut emit_stage);
+        if let Some((key, body)) = self.router.open_body() {
+            let spec = match key {
+                ExternalRouteKey::ExplainerJson => Some(("create_explainer", 0)),
+                ExternalRouteKey::DidactumTool => Some(("", 1)),
+                ExternalRouteKey::Stage => None,
+            };
+            if let Some((tool, base)) = spec {
+                if let Some(delta) = body.get(self.draft_fed..) {
+                    let draft_id = format!("{}-d{}", self.stage_default_id, self.draft_n);
+                    if let Some(ev) =
+                        self.drafts.push(&self.conversation_id, &draft_id, tool, base, delta)
+                    {
+                        self.draft_out.push(ev);
+                    }
+                    self.draft_fed = body.len();
+                }
+            }
+        }
     }
 
     fn dispatch_pieces(
@@ -2867,7 +2908,13 @@ impl ExternalActionFilter {
                     }
                     self.deduper.open();
                 }
-                stage::Piece::Open(..) => {}
+                stage::Piece::Open(
+                    ExternalRouteKey::ExplainerJson | ExternalRouteKey::DidactumTool,
+                    _,
+                ) => {
+                    self.draft_n = self.draft_n.saturating_add(1);
+                    self.draft_fed = 0;
+                }
                 stage::Piece::Inner(ExternalRouteKey::Stage, body) => {
                     let session = &mut self.stage_session;
                     self.deduper.push(&body, |raw| {
@@ -3417,6 +3464,7 @@ where
 
     let filter = std::sync::Arc::new(std::sync::Mutex::new(
         ExternalActionFilter::with_stage_id(format!("stage-{conv_id}-ext"))
+            .with_conversation(&conv_id)
             .with_prior_stage(active_prior_stage),
     ));
     let filter_cb = std::sync::Arc::clone(&filter);
@@ -3445,6 +3493,9 @@ where
                         emit_stage_delta(&tx_stage_cb, &conv_stage_cb, stage_delta, bet_gate);
                     },
                 );
+                for ev in guard.take_drafts() {
+                    let _ = tx_cb.send(ev);
+                }
             }
         }
         ExternalDelta::Thinking(chunk) => {
@@ -4343,4 +4394,63 @@ mark s2 lie why:\"bad\"";
         );
     }
 
+    #[test]
+    fn a_held_lesson_block_reports_its_title_before_it_closes() {
+        let mut filter = ExternalActionFilter::with_stage_id("stage-conv-ext")
+            .with_conversation("conv-42");
+        let mut visible = String::new();
+        filter.push(
+            r#"Starting now. <explainer_json>{"title":"Standing Waves","html":"<h1>Standing Waves</h1><h2>Nodes &amp; Antinodes</h2>"#,
+            |s| visible.push_str(&s),
+        );
+        assert_eq!(visible, "Starting now. ");
+        let drafts = filter.take_drafts();
+        assert_eq!(drafts.len(), 1);
+        match &drafts[0] {
+            TutorStreamEvent::Drafting {
+                conversation_id,
+                draft_id,
+                tool,
+                title,
+                outline,
+                items,
+                ..
+            } => {
+                assert_eq!(conversation_id, "conv-42");
+                assert_eq!(draft_id, "stage-conv-ext-d1");
+                assert_eq!(tool, "create_explainer");
+                assert_eq!(title.as_deref(), Some("Standing Waves"));
+                assert_eq!(outline, &vec!["Nodes & Antinodes".to_string()]);
+                assert_eq!(*items, 0);
+            }
+            other => panic!("expected Drafting event, got {other:?}"),
+        }
+
+        // Also verify <didactum_tool> (base = 1) reports tool + kind + title before closing.
+        let mut tool_filter = ExternalActionFilter::with_stage_id("stage-conv-ext")
+            .with_conversation("conv-42");
+        tool_filter.push(
+            r#"<didactum_tool>{"name":"make","arguments":{"kind":"quiz","title":"Wave Quiz","questions":[{"q":"Q1"}]}"#,
+            |_| {},
+        );
+        let tool_drafts = tool_filter.take_drafts();
+        assert_eq!(tool_drafts.len(), 1);
+        match &tool_drafts[0] {
+            TutorStreamEvent::Drafting {
+                tool,
+                kind,
+                title,
+                items,
+                outline,
+                ..
+            } => {
+                assert_eq!(tool, "make");
+                assert_eq!(kind.as_deref(), Some("quiz"));
+                assert_eq!(title.as_deref(), Some("Wave Quiz"));
+                assert_eq!(*items, 1);
+                assert!(outline.is_empty());
+            }
+            other => panic!("expected Drafting event, got {other:?}"),
+        }
+    }
 }
