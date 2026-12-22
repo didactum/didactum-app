@@ -1015,13 +1015,6 @@ function Studio(props: StudioProps) {
 
   /** Shortcuts typed inside a lesson's frame arrive here; the window's own keys are handled below. */
   const shortcutRef = useRef<(shortcut: Shortcut) => void>(() => {});
-  shortcutRef.current = (shortcut) => {
-    if (shortcut === 'search') setSearching((open) => !open);
-    else if (shortcut === 'newChat') newChat();
-    else if (shortcut === 'sidebar') setRailCollapsed((c) => !c);
-    else if (shortcut === 'focus') setFocus((f) => !f);
-    else if (!document.querySelector('dialog[open]')) setFocus(false);
-  };
 
   // While locked there is no inspector and no context menu to escape through.
   useEffect(() => {
@@ -1058,6 +1051,9 @@ function Studio(props: StudioProps) {
       } else if (command && key === '\\') {
         event.preventDefault();
         setRailCollapsed((c) => !c);
+      } else if (command && !event.altKey && (key === '[' || key === ']' || key === 'tab')) {
+        event.preventDefault();
+        shortcutRef.current(key === '[' || (key === 'tab' && event.shiftKey) ? 'trailBack' : 'trailNext');
       } else if (event.key === '/' && !command && !typing(event.target) && !document.querySelector('dialog[open]')) {
         event.preventDefault();
         setSearching(true);
@@ -1376,6 +1372,17 @@ function Studio(props: StudioProps) {
   const openFromTrail = (id: string) => {
     openExplainer(id);
     if (chat.activeId) void Promise.resolve(call('trail_visit', { conversationId: chat.activeId, explainerId: id })).catch(() => {});
+  };
+
+  shortcutRef.current = (shortcut) => {
+    if (shortcut === 'search') setSearching((open) => !open);
+    else if (shortcut === 'newChat') newChat();
+    else if (shortcut === 'sidebar') setRailCollapsed((c) => !c);
+    else if (shortcut === 'focus') setFocus((f) => !f);
+    else if (shortcut === 'trailBack' || shortcut === 'trailNext') {
+      const id = trail.step(onStage?.id ?? null, shortcut === 'trailBack' ? -1 : 1);
+      if (id) openFromTrail(id);
+    } else if (!document.querySelector('dialog[open]')) setFocus(false);
   };
 
   const hasLiveSheetOps = (chat.liveStageOps?.length ?? 0) > 0;

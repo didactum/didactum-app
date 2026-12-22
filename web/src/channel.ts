@@ -31,14 +31,24 @@ export interface DeckState {
  * The app shortcuts a sandboxed page may hand back: the frame swallows every key typed inside it,
  * so these would otherwise be dead while a lesson has focus. An allowlist, never the raw key.
  */
-export type Shortcut = 'escape' | 'search' | 'newChat' | 'sidebar' | 'focus';
+export type Shortcut = 'escape' | 'search' | 'newChat' | 'sidebar' | 'focus' | 'trailBack' | 'trailNext';
 
 export function shortcutOf(key: unknown, mod: unknown, shift: unknown): Shortcut | null {
   if (typeof key !== 'string') return null;
   const k = key.toLowerCase();
   if (!mod) return k === 'escape' && !shift ? 'escape' : null;
-  if (shift) return k === 'f' ? 'focus' : null;
-  return k === 'k' ? 'search' : k === 'n' ? 'newChat' : k === '\\' ? 'sidebar' : null;
+  if (shift) return k === 'f' ? 'focus' : k === 'tab' ? 'trailBack' : null;
+  return k === 'k'
+    ? 'search'
+    : k === 'n'
+      ? 'newChat'
+      : k === '\\'
+        ? 'sidebar'
+        : k === '['
+          ? 'trailBack'
+          : k === ']' || k === 'tab'
+            ? 'trailNext'
+            : null;
 }
 
 /** A bounded snapshot of the lesson page's own widgets; the app re-checks every field. */
