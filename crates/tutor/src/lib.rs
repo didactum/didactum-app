@@ -76,6 +76,6 @@ pub use tools::{
     LinkConceptsRequest, LinkConceptsResult, LogMasteryRequest, LogMasteryResult,
     OrganizeLibraryRequest, OrganizeLibraryResult, PatchExplainerRequest, QuizQuestionInput,
     SanitizerTally, SaveLearnerProfileRequest, SaveStageSessionRequest, SlideInput, SlideshowBuild,
-    SyllabusOutline, SyllabusOutlineSubject, TurnFault, TutorHost, SLIDESHOW_TAG,
+    SyllabusOutline, SyllabusOutlineSubject, TurnFault, TutorHost, WriteCheckVerdict, SLIDESHOW_TAG,
     TOOL_LOAD_SKILL, TOOL_MAKE, TOOL_PLAN,
 };

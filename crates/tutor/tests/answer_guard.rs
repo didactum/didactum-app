@@ -518,6 +518,7 @@ fn build_request_for_fixture(
         user_text: f.user_text.to_string(),
         attachments,
         active_explainer,
+        trail: Vec::new(),
         cancel: CancelToken::new(),
     };
     (req, host, None)
@@ -676,6 +677,7 @@ async fn explicit_show_me_the_solution_after_two_hinted_attempts_follows_hint_la
                 user_text: "Show me the solution".into(),
                 attachments: Vec::new(),
                 active_explainer: None,
+                trail: Vec::new(),
                 cancel: CancelToken::new(),
             },
             &host,
@@ -723,6 +725,7 @@ async fn safe_socratic_hints_pass_through_unrewritten_with_zero_guard_blocks() {
                 user_text: "I am stuck on: Triangle base 14 height 6. My answer was \"84\".".into(),
                 attachments: Vec::new(),
                 active_explainer: Some(active),
+                trail: Vec::new(),
                 cancel: CancelToken::new(),
             },
             &host,

@@ -38,7 +38,7 @@ const EXPLAINER_COLS: &[&str] = &[
     "mastery_score", "current_version", "state_json", "state_revision", "store_json", "body_text", "created_at",
     "updated_at", "last_studied_at", "deleted_at",
 ];
-const VERSION_COLS: &[&str] = &["id", "explainer_id", "version", "note", "body_text", "created_at"];
+const VERSION_COLS: &[&str] = &["id", "explainer_id", "version", "note", "title", "body_text", "created_at"];
 const LINK_COLS: &[&str] = &["source_id", "target_id", "relation", "created_at"];
 const CARD_COLS: &[&str] = &[
     "id", "explainer_id", "front", "back", "hint", "ease_factor", "interval_days", "repetitions", "lapses", "due_at",

@@ -1,11 +1,54 @@
 use std::collections::{HashMap, HashSet};
 
-use protocol::types::{TrailEntry, TrailOrigin};
+use protocol::text::{collapse_whitespace, containment, content_tokens};
+use protocol::types::{ExplainerKind, TrailEntry, TrailOrigin};
 use rusqlite::{params, types::ValueRef, Connection, OptionalExtension, Row};
 use serde_json::Value;
 
 use crate::db::{new_id, now_secs, DidactumDb};
 use crate::error::DbError;
+use crate::html_text::extract_plain_text;
+
+const FOREIGN_BELOW: f64 = 0.15;
+const SAME_FROM: f64 = 0.85;
+const MIN_WORDS: usize = 12;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteIntent<'a> {
+    New,
+    Update { explainer_id: &'a str },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Draft<'a> {
+    pub kind: ExplainerKind,
+    pub title: Option<&'a str>,
+    pub html: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteVerdict {
+    AsAsked,
+    SaveAsNew { instead_of_title: String },
+    SaveAsUpdate { explainer_id: String, title: String },
+}
+
+fn same_family(a: ExplainerKind, b: ExplainerKind) -> bool {
+    a == b
+        || matches!(
+            (a, b),
+            (ExplainerKind::Lesson, ExplainerKind::Explainer)
+                | (ExplainerKind::Explainer, ExplainerKind::Lesson)
+        )
+}
+
+fn has_min_words(plain: &str, tokens: &HashSet<String>) -> bool {
+    plain.split_whitespace().count().max(tokens.len()) >= MIN_WORDS
+}
+
+fn normalize_title(title: &str) -> String {
+    collapse_whitespace(title).to_lowercase()
+}
 
 const KIND_CHECK: &str =
     " CHECK (kind IN ('lesson', 'quiz', 'flashcards', 'explainer', 'cheatsheet'))";
@@ -669,5 +712,138 @@ impl DidactumDb {
                 .optional()?;
             Ok(from_active)
         })
+    }
+
+    /// Server check on whether an artifact write should proceed as asked, be saved as a new
+    /// artifact (when an update targets an unrelated topic or kind family), or update an existing
+    /// artifact already on this conversation's trail.
+    pub fn judge_write(
+        &self,
+        conversation_id: Option<&str>,
+        intent: WriteIntent<'_>,
+        draft: &Draft<'_>,
+    ) -> Result<WriteVerdict, DbError> {
+        let draft_text = extract_plain_text(draft.html);
+        let draft_tokens = content_tokens(&draft_text);
+        let draft_has_min = has_min_words(&draft_text, &draft_tokens);
+
+        match intent {
+            WriteIntent::Update { explainer_id } => self.read(|conn| {
+                let target = conn
+                    .query_row(
+                        "SELECT title, kind, body_text
+                         FROM explainers
+                         WHERE id = ?1 OR slug = ?1
+                         ORDER BY id = ?1 DESC
+                         LIMIT 1",
+                        params![explainer_id],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                let Some((target_title, target_kind_str, target_body)) = target else {
+                    return Ok(WriteVerdict::AsAsked);
+                };
+                let target_kind = crate::explainers::decode_explainer_kind(&target_kind_str);
+                if !same_family(draft.kind, target_kind) {
+                    return Ok(WriteVerdict::SaveAsNew {
+                        instead_of_title: target_title,
+                    });
+                }
+                let target_tokens = content_tokens(&target_body);
+                if draft_has_min
+                    && has_min_words(&target_body, &target_tokens)
+                    && containment(&draft_tokens, &target_tokens) < FOREIGN_BELOW
+                {
+                    if let Some(raw_title) = draft.title.map(str::trim).filter(|s| !s.is_empty()) {
+                        let draft_title_tokens = content_tokens(raw_title);
+                        let target_title_tokens = content_tokens(&target_title);
+                        let shares_title_token =
+                            if !draft_title_tokens.is_empty() && !target_title_tokens.is_empty() {
+                                !draft_title_tokens.is_disjoint(&target_title_tokens)
+                            } else {
+                                normalize_title(raw_title) == normalize_title(&target_title)
+                            };
+                        if !shares_title_token {
+                            return Ok(WriteVerdict::SaveAsNew {
+                                instead_of_title: target_title,
+                            });
+                        }
+                    }
+                }
+                Ok(WriteVerdict::AsAsked)
+            }),
+            WriteIntent::New => {
+                let Some(conv_id) = conversation_id else {
+                    return Ok(WriteVerdict::AsAsked);
+                };
+                let draft_title_norm = draft
+                    .title
+                    .map(normalize_title)
+                    .filter(|s| !s.is_empty());
+                self.read(|conn| {
+                    let mut stmt = match conn.prepare(
+                        "SELECT t.explainer_id, e.title, e.kind, e.body_text
+                         FROM conversation_trail t
+                         JOIN explainers e ON e.id = t.explainer_id
+                         WHERE t.conversation_id = ?1 AND e.deleted_at IS NULL
+                         ORDER BY t.seq DESC",
+                    ) {
+                        Ok(stmt) => stmt,
+                        Err(e) if is_missing_schema_object(&e, "no such table") => {
+                            return Ok(WriteVerdict::AsAsked);
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    let rows = stmt
+                        .query_map(params![conv_id], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                            ))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+
+                    let mut seen = HashSet::new();
+                    for (eid, title, kind_str, body_text) in rows {
+                        if !seen.insert(eid.clone()) {
+                            continue;
+                        }
+                        let existing_kind = crate::explainers::decode_explainer_kind(&kind_str);
+                        if !same_family(draft.kind, existing_kind) {
+                            continue;
+                        }
+                        let existing_tokens = content_tokens(&body_text);
+                        let score = containment(&draft_tokens, &existing_tokens);
+                        let same_title = draft_title_norm
+                            .as_deref()
+                            .is_some_and(|dt| dt == normalize_title(&title));
+                        if same_title && score >= FOREIGN_BELOW {
+                            return Ok(WriteVerdict::SaveAsUpdate {
+                                explainer_id: eid,
+                                title,
+                            });
+                        }
+                        if draft_has_min
+                            && has_min_words(&body_text, &existing_tokens)
+                            && score >= SAME_FROM
+                        {
+                            return Ok(WriteVerdict::SaveAsUpdate {
+                                explainer_id: eid,
+                                title,
+                            });
+                        }
+                    }
+                    Ok(WriteVerdict::AsAsked)
+                })
+            }
+        }
     }
 }

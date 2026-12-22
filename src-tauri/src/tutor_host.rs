@@ -923,6 +923,7 @@ impl TutorHost for AppTutorHost {
                 version: detail.summary.current_version,
                 subject_name: detail.summary.subject_name,
                 topic_name: detail.summary.topic_name,
+                rerouted: None,
             })
         })
     }
@@ -972,6 +973,7 @@ impl TutorHost for AppTutorHost {
                 version: detail.summary.current_version,
                 subject_name: detail.summary.subject_name,
                 topic_name: detail.summary.topic_name,
+                rerouted: None,
             })
         })
     }
@@ -1050,6 +1052,7 @@ impl TutorHost for AppTutorHost {
                 version: detail.summary.current_version,
                 subject_name: detail.summary.subject_name,
                 topic_name: detail.summary.topic_name,
+                rerouted: None,
             })
         })
     }
@@ -1786,6 +1789,7 @@ impl TutorHost for AppTutorHost {
                 version: detail.summary.current_version,
                 subject_name: detail.summary.subject_name,
                 topic_name: detail.summary.topic_name,
+                rerouted: None,
             }))
         })
     }
@@ -1817,6 +1821,44 @@ impl TutorHost for AppTutorHost {
                         error = %err,
                         "could not persist conversation arc"
                     );
+                }
+            }
+        })
+    }
+
+    fn judge_write(
+        &self,
+        update_target: Option<&str>,
+        kind: ExplainerKind,
+        title: Option<&str>,
+        html: &str,
+    ) -> BoxFuture<'_, tutor::WriteCheckVerdict> {
+        let target_owned = update_target.map(str::to_string);
+        let title_owned = title.map(str::to_string);
+        let html_owned = html.to_string();
+        let db = self.profile.db.clone();
+        let conv_id = self.conversation_id.clone();
+        Box::pin(async move {
+            let intent = match target_owned.as_deref() {
+                Some(explainer_id) => db::WriteIntent::Update { explainer_id },
+                None => db::WriteIntent::New,
+            };
+            let draft = db::Draft {
+                kind,
+                title: title_owned.as_deref(),
+                html: &html_owned,
+            };
+            match db.judge_write(conv_id.as_deref(), intent, &draft) {
+                Ok(db::WriteVerdict::AsAsked) => tutor::WriteCheckVerdict::AsAsked,
+                Ok(db::WriteVerdict::SaveAsNew { instead_of_title }) => {
+                    tutor::WriteCheckVerdict::SaveAsNew { instead_of_title }
+                }
+                Ok(db::WriteVerdict::SaveAsUpdate { explainer_id, title }) => {
+                    tutor::WriteCheckVerdict::SaveAsUpdate { explainer_id, title }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "judge_write failed; proceeding as asked");
+                    tutor::WriteCheckVerdict::AsAsked
                 }
             }
         })
@@ -2197,6 +2239,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bring_back_restores_state_title_and_keeps_renamed_states_title() {
+        use crate::state::LessonVersionMeta;
+
+        let (dir, state) = init_trail_test_state("didactum-bring-back-titles").await;
+        let profile = state.profiles.active();
+        // HTML <title> differs from the lesson title on purpose: bring-back must use the stored
+        // version title column, never the page's <title> tag.
+        let v1_html = "<!doctype html><html><head><title>Boilerplate HTML Tag</title></head><body><h1>v1</h1></body></html>";
+        let v1 = state
+            .persist_new_lesson(
+                &profile.db,
+                &profile.blobs,
+                CreateExplainerInput {
+                    title: "Original Waves Lesson".into(),
+                    slug: Some("waves-title-history".into()),
+                    kind: ExplainerKind::Lesson,
+                    html_body: v1_html.into(),
+                    version_note: Some("v1".into()),
+                    ..Default::default()
+                },
+                "v1 HTML",
+            )
+            .expect("create v1");
+        assert_eq!(v1.versions[0].title.as_deref(), Some("Original Waves Lesson"));
+
+        let v2_html = "<!doctype html><html><head><title>Other HTML Tag</title></head><body><h1>v2</h1></body></html>";
+        let v2 = state
+            .persist_lesson_version(
+                &profile.db,
+                &profile.blobs,
+                &v1.summary.id,
+                v2_html,
+                LessonVersionMeta {
+                    note: "renamed",
+                    title: Some("Renamed Standing Waves"),
+                    summary: None,
+                    what: "v2 HTML",
+                },
+            )
+            .expect("create v2");
+        assert_eq!(v2.summary.title, "Renamed Standing Waves");
+
+        // Bring back v1: lesson title returns to v1's title, while v2 keeps its own renamed title.
+        let v3 = state
+            .bring_back_version(&profile.db, &profile.blobs, &v1.summary.id, 1, "back to v1")
+            .expect("bring back v1");
+        assert_eq!(v3.summary.current_version, 3);
+        assert_eq!(v3.summary.title, "Original Waves Lesson");
+        let title_of = |d: &protocol::ExplainerDetail, ver: i64| {
+            d.versions
+                .iter()
+                .find(|v| v.version == ver)
+                .and_then(|v| v.title.clone())
+        };
+        assert_eq!(title_of(&v3, 1).as_deref(), Some("Original Waves Lesson"));
+        assert_eq!(title_of(&v3, 2).as_deref(), Some("Renamed Standing Waves"));
+        assert_eq!(title_of(&v3, 3).as_deref(), Some("Original Waves Lesson"));
+
+        // Bringing back v2 restores v2's renamed title.
+        let v4 = state
+            .bring_back_version(&profile.db, &profile.blobs, &v1.summary.id, 2, "back to v2")
+            .expect("bring back v2");
+        assert_eq!(v4.summary.current_version, 4);
+        assert_eq!(v4.summary.title, "Renamed Standing Waves");
+
+        // A state without a stored title (pre-upgrade older row, e.g. from an older archive)
+        // keeps the lesson's current title when brought back.
+        let mut arc = profile
+            .db
+            .export_archive("Learner", Some(profile.blobs.root()))
+            .expect("export archive");
+        let v1_row = arc
+            .explainer_versions
+            .iter_mut()
+            .find(|v| v["explainer_id"] == v1.summary.id && v["version"] == 1)
+            .expect("v1 in archive");
+        assert_eq!(v1_row["title"], serde_json::json!("Original Waves Lesson"));
+        v1_row.remove("title");
+
+        let (dir2, state2) = init_trail_test_state("didactum-bring-back-legacy").await;
+        let profile2 = state2.profiles.active();
+        profile2
+            .db
+            .merge_archive(&arc, Some(profile2.blobs.root()), None)
+            .expect("merge archive");
+        let v5 = state2
+            .bring_back_version(&profile2.db, &profile2.blobs, &v1.summary.id, 1, "back to untitled")
+            .expect("bring back untitled v1");
+        assert_eq!(v5.summary.current_version, 5);
+        assert_eq!(
+            v5.summary.title, "Renamed Standing Waves",
+            "bringing back a state with no stored title must keep the lesson's current title"
+        );
+
+        state2.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir2);
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn a_turn_leaves_its_artifacts_in_the_conversation() {
         use crate::state::LessonVersionMeta;
         use serde_json::json;
@@ -2258,6 +2401,117 @@ mod tests {
         assert_eq!(profile.db.get_conversation(&conv.id).expect("conv").active_explainer_id.as_deref(), Some(lesson.summary.id.as_str()));
         let miss = crate::commands::dispatch_command(&state, "trail_visit", json!({ "conversationId": conv.id, "explainerId": "not-on-trail" })).await.expect("miss");
         assert_eq!(miss["ok"], json!(false));
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_patch_about_something_else_leaves_the_lesson_alone() {
+        use protocol::locale::DEFAULT_LOCALE;
+        use serde_json::json;
+
+        let (dir, state) = init_trail_test_state("didactum-judge-write-host").await;
+        let profile = state.profiles.active();
+        let conv = profile.db.create_conversation("Science", None, None).expect("conv");
+        let photo_html = "<!doctype html><html><head><title>Photosynthesis in Plants</title></head><body><article><h1>Photosynthesis in Plants</h1><p>Green plants absorb sunlight using chlorophyll molecules inside chloroplasts, converting carbon dioxide and water into glucose sugar and releasing oxygen gas into Earth's atmosphere during every bright daytime growth cycle.</p></article></body></html>";
+        let lesson = state
+            .persist_new_lesson(
+                &profile.db,
+                &profile.blobs,
+                CreateExplainerInput {
+                    title: "Photosynthesis in Plants".into(),
+                    slug: Some("photosynthesis-in-plants".into()),
+                    kind: ExplainerKind::Lesson,
+                    html_body: photo_html.into(),
+                    version_note: Some("v1".into()),
+                    ..Default::default()
+                },
+                "photo HTML",
+            )
+            .expect("create photo lesson");
+        let orig_bytes = profile
+            .blobs
+            .read_explainer_file(&lesson.summary.id, 1, "index.html")
+            .expect("photo v1 bytes")
+            .bytes;
+        profile
+            .db
+            .record_trail(&conv.id, &lesson.summary.id, Some(1), protocol::TrailOrigin::Made)
+            .expect("trail");
+
+        let host = AppTutorHost::for_profile(Arc::clone(&state), profile.clone())
+            .for_conversation(conv.id.clone());
+
+        // 1. Updating the photosynthesis lesson with an unrelated 30-word Roman aqueducts page
+        //    leaves the photosynthesis lesson untouched at v1 and creates a second artifact.
+        let rome_html = "<!doctype html><html><head><title>Roman Aqueduct Engineering</title></head><body><article><h1>Roman Aqueduct Engineering</h1><p>Ancient Roman engineers built arched masonry bridges and gentle gravity channels across deep mountain valleys to deliver clean spring water into bustling urban bathhouses, fountains, and public cisterns across imperial provinces.</p></article></body></html>";
+        let mut turn = tutor::TurnMade::new();
+        let rerouted_new = tutor::execute_make(
+            &host,
+            &json!({
+                "kind": "lesson",
+                "update": lesson.summary.id,
+                "title": "Roman Aqueduct Engineering",
+                "html": rome_html,
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn,
+        )
+        .await;
+        assert!(rerouted_new.record.ok, "{}", rerouted_new.compact_json);
+        let new_id = rerouted_new.record.explainer_id.clone().expect("new id");
+        assert_ne!(new_id, lesson.summary.id, "must save as a separate artifact");
+        let new_json: serde_json::Value = serde_json::from_str(&rerouted_new.compact_json).unwrap();
+        assert!(
+            new_json["rerouted"]
+                .as_str()
+                .is_some_and(|s| s.contains("Photosynthesis in Plants")),
+            "expected rerouted note, got: {new_json}"
+        );
+        assert!(rerouted_new.record.summary.starts_with("Created"));
+
+        let photo_after = profile.db.get_explainer(&lesson.summary.id).expect("photo still exists");
+        assert_eq!(photo_after.summary.current_version, 1);
+        assert_eq!(photo_after.summary.title, "Photosynthesis in Plants");
+        let photo_bytes_after = profile
+            .blobs
+            .read_explainer_file(&lesson.summary.id, 1, "index.html")
+            .expect("photo v1 bytes after")
+            .bytes;
+        assert_eq!(photo_bytes_after, orig_bytes, "original lesson bytes must stay intact");
+
+        let rome_saved = profile.db.get_explainer(&new_id).expect("new rome lesson");
+        assert_eq!(rome_saved.summary.title, "Roman Aqueduct Engineering");
+        assert_eq!(rome_saved.summary.current_version, 1);
+
+        // 2. Creating a twin of the photosynthesis lesson in the same conversation (without `update`)
+        //    reroutes to updating the existing lesson to version 2.
+        let mut turn2 = tutor::TurnMade::new();
+        let rerouted_upd = tutor::execute_make(
+            &host,
+            &json!({
+                "kind": "lesson",
+                "title": "How Plants Make Glucose",
+                "html": photo_html,
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn2,
+        )
+        .await;
+        assert!(rerouted_upd.record.ok, "{}", rerouted_upd.compact_json);
+        assert_eq!(rerouted_upd.record.explainer_id.as_deref(), Some(lesson.summary.id.as_str()));
+        let upd_json: serde_json::Value = serde_json::from_str(&rerouted_upd.compact_json).unwrap();
+        assert!(
+            upd_json["rerouted"]
+                .as_str()
+                .is_some_and(|s| s.contains("Photosynthesis in Plants")),
+            "expected rerouted note on twin update, got: {upd_json}"
+        );
+        assert_eq!(upd_json["version"], json!(2));
+        assert!(rerouted_upd.record.summary.starts_with("Updated"));
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

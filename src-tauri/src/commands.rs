@@ -5172,6 +5172,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let active_explainer_lookup = active_explainer_id.clone();
     let effective_explainer_id = active_explainer_id.or_else(|| conv.active_explainer_id.clone());
     let effective_explainer_lookup = effective_explainer_id.clone();
+    let conv_id_turn_trail = conv_id_turn.clone();
     let turn_setup = off_worker(move || {
         let history = db_turn.list_messages(&conv_id_turn)?;
         let user_message = if continue_arc {
@@ -5219,14 +5220,15 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 attachment_ids,
             })?)
         };
+        let trail = db_turn.list_trail(&conv_id_turn_trail).unwrap_or_default();
         let active_explainer = effective_explainer_lookup
             .as_deref()
             .and_then(|id| db_turn.get_explainer(id).ok())
             .map(|d| d.summary);
-        Ok(Some((history, user_message, active_explainer)))
+        Ok(Some((history, user_message, active_explainer, trail)))
     })
     .await?;
-    let Some((history, user_message, active_explainer)) = turn_setup else {
+    let Some((history, user_message, active_explainer, trail)) = turn_setup else {
         return Ok(json!({ "continued": false }));
     };
 
@@ -5427,6 +5429,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             user_text: turn_user_text,
             attachments: processed_attachments,
             active_explainer,
+            trail,
             cancel: cancel.clone(),
         };
 

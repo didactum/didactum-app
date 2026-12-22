@@ -1638,7 +1638,13 @@ impl AppState {
             .map_err(|e| e.to_string())?;
         let html = String::from_utf8(blob.bytes)
             .map_err(|e| format!("failed to read earlier page: {e}"))?;
-        let title = extract_html_title(&html);
+        let title = current
+            .versions
+            .iter()
+            .find(|v| v.version == version)
+            .and_then(|v| v.title.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         self.persist_lesson_version(
             db,
             blobs,
@@ -1646,7 +1652,7 @@ impl AppState {
             &html,
             LessonVersionMeta {
                 note,
-                title: title.as_deref(),
+                title,
                 summary: None,
                 what: "earlier page",
             },
@@ -1810,40 +1816,6 @@ fn write_lesson_page(
         )
         .map(|_| ())
         .map_err(|e| e.to_string())
-}
-
-fn extract_html_title(html: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
-    let mut search_from = 0usize;
-    let content_start = loop {
-        let rel = lower[search_from..].find("<title")?;
-        let tag_start = search_from + rel;
-        let after_name = tag_start + "<title".len();
-        let next = lower.as_bytes().get(after_name).copied()?;
-        if next == b'>' {
-            break after_name + 1;
-        }
-        if next.is_ascii_whitespace() {
-            let close_gt = lower[after_name..].find('>')?;
-            break after_name + close_gt + 1;
-        }
-        search_from = after_name;
-    };
-    let close_rel = lower[content_start..].find("</title>")?;
-    let raw = &html[content_start..content_start + close_rel];
-    let unescaped = raw
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&amp;", "&");
-    let trimmed = unescaped.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let clipped: String = trimmed.chars().take(200).collect();
-    let final_title = clipped.trim_end();
-    (!final_title.is_empty()).then(|| final_title.to_string())
 }
 
 #[cfg(test)]

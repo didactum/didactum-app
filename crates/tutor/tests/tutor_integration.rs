@@ -130,6 +130,7 @@ impl TutorHost for MockHost {
                 version: 1,
                 subject_name: req.subject_name.clone(),
                 topic_name: req.topic_name.clone(),
+                rerouted: None,
             };
             guard.created_explainers.push(req);
             Ok(res)
@@ -152,6 +153,7 @@ impl TutorHost for MockHost {
                 version: 2,
                 subject_name: None,
                 topic_name: None,
+                rerouted: None,
             })
         })
     }
@@ -171,6 +173,7 @@ impl TutorHost for MockHost {
                 version: 1,
                 subject_name: req.subject_name.clone(),
                 topic_name: req.topic_name.clone(),
+                rerouted: None,
             };
             guard.created_quizzes.push(req);
             Ok(res)
@@ -353,6 +356,7 @@ impl TutorHost for MockHost {
                 version,
                 subject_name: None,
                 topic_name: None,
+                rerouted: None,
             };
             guard.saved_stages.push(req);
             Ok(Some(res))
@@ -598,6 +602,7 @@ async fn mock_omlx_sse_end_to_end_multimodal_tool_burst_compact_results_and_self
                 user_text: "Explain standing wave harmonics from this photo.".to_string(),
                 attachments: vec![image_attachment],
                 active_explainer: None,
+            trail: Vec::new(),
                 cancel: CancelToken::new(),
             },
             &host,
@@ -793,6 +798,7 @@ async fn cancellation_aborts_stalled_sse_stream_immediately() {
                 user_text: "Teach me Fourier series".to_string(),
                 attachments: Vec::new(),
                 active_explainer: None,
+            trail: Vec::new(),
                 cancel,
             },
             &host,
@@ -834,6 +840,7 @@ async fn external_turn_executes_multiple_didactum_tool_organize_library_calls_wi
                 .to_string(),
             attachments: Vec::new(),
             active_explainer: None,
+            trail: Vec::new(),
             cancel: CancelToken::new(),
         },
         &host,
@@ -994,6 +1001,7 @@ async fn inkling_run_turn_recovers_from_http_400_image_rejection_by_retrying_tex
                     user_text: "Summarize the whiteboard photo.".to_string(),
                     attachments: vec![attachment],
                     active_explainer: None,
+            trail: Vec::new(),
                     cancel: CancelToken::new(),
                 },
                 &host,
@@ -1113,6 +1121,7 @@ async fn run_against(
         user_text: "Explain resonance".to_string(),
         attachments: Vec::new(),
         active_explainer: None,
+            trail: Vec::new(),
         cancel: CancelToken::new(),
     };
     let host = MockHost::default();
@@ -1221,6 +1230,7 @@ async fn a_think_only_reply_is_retried_without_thinking_and_never_ends_blank() {
         user_text: "hi".to_string(),
         attachments: Vec::new(),
         active_explainer: None,
+            trail: Vec::new(),
         cancel: CancelToken::new(),
     };
     let host = MockHost::default();
@@ -1335,6 +1345,7 @@ async fn keyless_client_sends_no_authorization_header() {
                 user_text: "Hi".to_string(),
                 attachments: Vec::new(),
                 active_explainer: None,
+            trail: Vec::new(),
                 cancel: CancelToken::new(),
             },
             &host,
@@ -1498,6 +1509,7 @@ async fn live_stage_streams_ops_before_close_and_persists_self_contained_html() 
                     user_text: "Show me a pendulum".to_string(),
                     attachments: Vec::new(),
                     active_explainer: None,
+            trail: Vec::new(),
                     cancel: CancelToken::new(),
                 },
                 &host_for_task,
@@ -1601,6 +1613,7 @@ async fn mid_stage_cancel_preserves_already_emitted_ops_without_leaking_tags() {
                     user_text: "Draw a wave".to_string(),
                     attachments: Vec::new(),
                     active_explainer: None,
+            trail: Vec::new(),
                     cancel,
                 },
                 &host_for_task,
@@ -1656,6 +1669,7 @@ async fn duplicate_consecutive_stage_blocks_deduplicate_and_unclosed_stage_does_
             user_text: "Show harmonics".to_string(),
             attachments: Vec::new(),
             active_explainer: None,
+            trail: Vec::new(),
             cancel: CancelToken::new(),
         },
         &host,
@@ -1757,6 +1771,7 @@ async fn stage_only_reply_counts_as_non_empty_saves_once_and_skips_retry() {
                 user_text: "Show alpha".to_string(),
                 attachments: Vec::new(),
                 active_explainer: None,
+            trail: Vec::new(),
                 cancel: CancelToken::new(),
             },
             &host,
@@ -1806,6 +1821,7 @@ async fn stage_only_reply_counts_as_non_empty_saves_once_and_skips_retry() {
             user_text: "Show beta".to_string(),
             attachments: Vec::new(),
             active_explainer: None,
+            trail: Vec::new(),
             cancel: CancelToken::new(),
         },
         &ext_host,
@@ -1837,6 +1853,7 @@ async fn stage_edit_loads_prior_source_and_patches_existing_lesson() {
             user_text: "Draw sun and earth".to_string(),
             attachments: Vec::new(),
             active_explainer: None,
+            trail: Vec::new(),
             cancel: CancelToken::new(),
         },
         &host,
@@ -1863,6 +1880,7 @@ async fn stage_edit_loads_prior_source_and_patches_existing_lesson() {
             user_text: "Rename earth".to_string(),
             attachments: Vec::new(),
             active_explainer: None,
+            trail: Vec::new(),
             cancel: CancelToken::new(),
         },
         &host,
@@ -1908,6 +1926,7 @@ async fn stage_edit_loads_prior_source_and_patches_existing_lesson() {
             user_text: "Add moon".to_string(),
             attachments: Vec::new(),
             active_explainer: Some(active),
+            trail: Vec::new(),
             cancel: CancelToken::new(),
         },
         &host,
@@ -1987,6 +2006,7 @@ async fn stage_edit_targeting_non_stage_kit_lesson_creates_new_lesson_without_ov
             user_text: "Add a diagram".to_string(),
             attachments: Vec::new(),
             active_explainer: None,
+            trail: Vec::new(),
             cancel: CancelToken::new(),
         },
         &host,
@@ -2058,6 +2078,7 @@ async fn native_stage_only_reply_with_trailing_whitespace_saves_empty_content() 
                 user_text: "Show alpha".to_string(),
                 attachments: Vec::new(),
                 active_explainer: None,
+            trail: Vec::new(),
                 cancel: CancelToken::new(),
             },
             &host,

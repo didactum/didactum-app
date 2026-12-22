@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use db::{CreateExplainerInput, DidactumDb};
+use db::{CreateExplainerInput, DidactumDb, Draft, WriteIntent, WriteVerdict};
 use protocol::types::{ExplainerKind, SearchQuery, TrailOrigin};
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
@@ -189,6 +189,13 @@ fn a_v13_library_gets_its_trail_and_open_kinds_with_nothing_lost() {
     let versions: i64 = conn.query_row("SELECT COUNT(*) FROM explainer_versions WHERE explainer_id = 'e1'", [], |r| r.get(0)).expect("versions");
     let cards: i64 = conn.query_row("SELECT COUNT(*) FROM flashcards WHERE explainer_id = 'e1'", [], |r| r.get(0)).expect("cards");
     assert_eq!((versions, cards), (2, 1));
+    let v1_title: Option<String> = conn
+        .query_row("SELECT title FROM explainer_versions WHERE id = 'v1'", [], |r| r.get(0))
+        .expect("v1 title");
+    let v2_title: Option<String> = conn
+        .query_row("SELECT title FROM explainer_versions WHERE id = 'v2'", [], |r| r.get(0))
+        .expect("v2 title");
+    assert_eq!((v1_title, v2_title.as_deref()), (None, Some("Waves")));
 
     // T10 relabel: legacy stage-tagged lesson -> board, slideshow-tagged lesson -> slideshow;
     // unreadable tags_json keeps its kind and does not stop the upgrade.
@@ -388,12 +395,15 @@ fn a_merge_keeps_each_trail_entry_on_its_page() {
     db.record_trail(&conv.id, &eid, Some(1), TrailOrigin::Made).expect("record").expect("some");
     let mut incoming = db.export_archive("Maya", None).expect("export");
     assert_eq!(incoming.version, 1, "legacy-only export must be archive version 1");
+    assert_eq!(incoming.explainer_versions[0]["title"], json!("Waves"));
     incoming.explainer_versions[0]["id"] = json!("aa-incoming");
 
     db.merge_archive(&incoming, None, None).expect("merge");
     let entries = db.list_trail(&conv.id).expect("list after merge");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].version, 1);
+    let merged_detail = db.get_explainer(&eid).expect("merged detail");
+    assert_eq!(merged_detail.versions[0].title.as_deref(), Some("Waves"));
 
     // Exporting a non-legacy kind bumps archive version to 2.
     drop(db);
@@ -487,4 +497,109 @@ fn a_copy_of_a_real_library_migrates_with_every_row_kept() {
     assert_eq!(before_counts, after_counts, "row counts must be unchanged");
     let ic: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
     assert_eq!(ic, "ok");
+}
+
+#[test]
+fn a_new_topic_written_over_an_old_lesson_is_saved_beside_it_and_a_twin_becomes_its_next_state() {
+    let db = DidactumDb::open_in_memory().expect("mem");
+    let conv = db.create_conversation("Science", None, None).expect("conv");
+    let photo_html = "<article><h1>Photosynthesis in Plants</h1><p>Green plants absorb sunlight using chlorophyll molecules inside chloroplasts, converting carbon dioxide and water into glucose sugar and releasing oxygen gas into Earth's atmosphere every daytime cycle.</p></article>";
+    let lesson = db
+        .create_explainer(CreateExplainerInput {
+            title: "Photosynthesis in Plants".into(),
+            kind: ExplainerKind::Lesson,
+            html_body: photo_html.into(),
+            ..Default::default()
+        })
+        .expect("lesson");
+    let lid = lesson.summary.id;
+    db.record_trail(&conv.id, &lid, Some(1), TrailOrigin::Made)
+        .expect("trail");
+
+    // 1. Unrelated text and title as Update (same kind family) -> SaveAsNew.
+    let rome_html = "<article><h1>Roman Aqueduct Engineering</h1><p>Ancient Roman engineers designed arched stone bridges and gentle gravity gradients across rugged valleys to carry clean mountain spring water into bustling urban bathhouses and fountains.</p></article>";
+    let unrelated = db
+        .judge_write(
+            Some(&conv.id),
+            WriteIntent::Update { explainer_id: &lid },
+            &Draft {
+                kind: ExplainerKind::Lesson,
+                title: Some("Roman Aqueduct Engineering"),
+                html: rome_html,
+            },
+        )
+        .expect("judge unrelated");
+    assert_eq!(
+        unrelated,
+        WriteVerdict::SaveAsNew {
+            instead_of_title: "Photosynthesis in Plants".into()
+        }
+    );
+
+    // Other kind family as Update -> SaveAsNew.
+    let other_kind = db
+        .judge_write(
+            Some(&conv.id),
+            WriteIntent::Update { explainer_id: &lid },
+            &Draft {
+                kind: ExplainerKind::Quiz,
+                title: Some("Photosynthesis Quiz"),
+                html: photo_html,
+            },
+        )
+        .expect("judge other kind");
+    assert_eq!(
+        other_kind,
+        WriteVerdict::SaveAsNew {
+            instead_of_title: "Photosynthesis in Plants".into()
+        }
+    );
+
+    // 2. A reworded take on the same topic as Update (Lesson/Explainer share a family) -> AsAsked.
+    let reworded_html = "<article><h1>Photosynthesis Basics</h1><p>Chloroplasts in green plants capture sunlight with chlorophyll, turning water and carbon dioxide into glucose sugar while releasing oxygen gas during daylight hours.</p></article>";
+    let reworded = db
+        .judge_write(
+            Some(&conv.id),
+            WriteIntent::Update { explainer_id: &lid },
+            &Draft {
+                kind: ExplainerKind::Explainer,
+                title: Some("Photosynthesis Basics"),
+                html: reworded_html,
+            },
+        )
+        .expect("judge reworded");
+    assert_eq!(reworded, WriteVerdict::AsAsked);
+
+    // 3. The same text as New in the same conversation -> SaveAsUpdate; with no conversation -> AsAsked.
+    let twin_in_conv = db
+        .judge_write(
+            Some(&conv.id),
+            WriteIntent::New,
+            &Draft {
+                kind: ExplainerKind::Lesson,
+                title: Some("How Plants Make Glucose"),
+                html: photo_html,
+            },
+        )
+        .expect("judge twin");
+    assert_eq!(
+        twin_in_conv,
+        WriteVerdict::SaveAsUpdate {
+            explainer_id: lid.clone(),
+            title: "Photosynthesis in Plants".into()
+        }
+    );
+
+    let twin_no_conv = db
+        .judge_write(
+            None,
+            WriteIntent::New,
+            &Draft {
+                kind: ExplainerKind::Lesson,
+                title: Some("How Plants Make Glucose"),
+                html: photo_html,
+            },
+        )
+        .expect("judge twin without conv");
+    assert_eq!(twin_no_conv, WriteVerdict::AsAsked);
 }
