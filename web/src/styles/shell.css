@@ -462,10 +462,13 @@ body,
   pointer-events: auto;
 }
 
-.pane-line-wrap.inline.empty {
+.pane-line-wrap.inline.is-empty {
   position: absolute;
   width: 0;
   height: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
   overflow: hidden;
   pointer-events: none;
 }

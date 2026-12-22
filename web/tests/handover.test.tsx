@@ -574,7 +574,7 @@ describe('App handover', () => {
     const stageBar = root.querySelector('.stage-bar');
     expect(stageBar).not.toBeNull();
     expect(stageBar!.querySelector('.trail-bar')).not.toBeNull();
-    expect(stageBar!.querySelector('.pane-line-wrap.inline:not(.empty) .pane-line-work')).not.toBeNull();
+    expect(stageBar!.querySelector('.pane-line-wrap.inline:not(.is-empty) .pane-line-work')).not.toBeNull();
 
     // A held arrival also stays inline in the same .stage-bar row.
     await emitLibraryChanged({
@@ -584,7 +584,7 @@ describe('App handover', () => {
       fresh: true,
       title: 'Gravity & Orbits',
     });
-    expect(stageBar!.querySelector('.pane-line-wrap.inline:not(.empty) .pane-line')).not.toBeNull();
+    expect(stageBar!.querySelector('.pane-line-wrap.inline:not(.is-empty) .pane-line')).not.toBeNull();
   });
 
   it('clears a held arrival when the frame reaches that version and re-announces identical arrival text', async () => {

@@ -247,7 +247,7 @@ export function PaneLine(props: {
   const wrapClass = props.inline
     ? hasVisible
       ? 'pane-line-wrap inline'
-      : 'pane-line-wrap inline empty'
+      : 'pane-line-wrap inline is-empty'
     : 'pane-line-wrap';
 
   return (
