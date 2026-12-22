@@ -3,7 +3,6 @@
 use std::path::PathBuf;
 
 use crate::ipc::canonical_control_sock_path;
-use crate::scopes::ScopeSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transport {
@@ -25,7 +24,7 @@ pub enum BackendMode {
 pub struct CliConfig {
     pub transport: Transport,
     pub backend: BackendMode,
-    pub scopes: ScopeSet,
+    pub reach: Option<String>,
     pub show_help: bool,
     pub show_version: bool,
 }
@@ -35,7 +34,7 @@ impl Default for CliConfig {
         Self {
             transport: Transport::Stdio,
             backend: BackendMode::Auto,
-            scopes: ScopeSet::tutor_only(),
+            reach: None,
             show_help: false,
             show_version: false,
         }
@@ -49,11 +48,7 @@ impl CliConfig {
         S: AsRef<str>,
     {
         let mut cfg = Self::default();
-        if let Ok(env_scopes) = std::env::var("DIDACTUM_MCP_SCOPES") {
-            if !env_scopes.trim().is_empty() {
-                cfg.scopes = ScopeSet::parse_list(&env_scopes)?;
-            }
-        }
+        let mut warned_scope = false;
 
         let mut iter = args.into_iter().map(|s| s.as_ref().to_string());
         while let Some(arg) = iter.next() {
@@ -80,11 +75,27 @@ impl CliConfig {
                         .ok_or_else(|| "missing value for --socket <path>".to_string())?;
                     cfg.backend = BackendMode::ControlSock(PathBuf::from(path));
                 }
-                "--scope" | "--scopes" => {
+                "--reach" => {
                     let raw = iter
                         .next()
-                        .ok_or_else(|| "missing value for --scope <tutor|app:control|kiosk:admin>".to_string())?;
-                    cfg.scopes = ScopeSet::parse_list(&raw)?;
+                        .ok_or_else(|| "missing value for --reach <tutor>".to_string())?;
+                    if raw.trim() != "tutor" {
+                        return Err(format!(
+                            "unknown reach '{raw}' (only '--reach tutor' is accepted)"
+                        ));
+                    }
+                    cfg.reach = Some("tutor".to_string());
+                }
+                "--scope" | "--scopes" => {
+                    let _ignored = iter
+                        .next()
+                        .ok_or_else(|| "missing value for --scope".to_string())?;
+                    if !warned_scope {
+                        eprintln!(
+                            "didactum-mcp: ignoring deprecated --scope flag; Didactum decides control level per peer"
+                        );
+                        warned_scope = true;
+                    }
                 }
                 other => {
                     return Err(format!("unknown argument '{other}' (try --help)"));
@@ -103,12 +114,12 @@ impl CliConfig {
 }
 
 pub fn usage() -> &'static str {
-    "didactum-mcp — Unified Didactum Living Sheet v1 MCP server (T5 O(1) surface)\n\n\
+    "didactum-mcp — Unified Didactum Living Sheet v1 MCP server\n\n\
      USAGE:\n\
-       didactum-mcp [--stdio | --http 127.0.0.1:8788] [--scope tutor|app:control|kiosk:admin]\n\
+       didactum-mcp [--stdio | --http 127.0.0.1:8788] [--reach tutor]\n\
                     [--standalone | --state-file <path> | --socket <control.sock>]\n\n\
      DEFAULTS:\n\
        Transport : stdio\n\
-       Scopes    : tutor (exact 5 T5 tools: express, find, look, read, record)\n\
+       Tools     : express, find, look, read, record, see\n\
        Socket    : ~/Library/Application Support/didactum/control.sock (auto-detect)\n"
 }
