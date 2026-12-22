@@ -3073,12 +3073,17 @@ fn standalone_html(state: &Arc<AppState>, detail: &protocol::ExplainerDetail, ra
     let kit_js = std::str::from_utf8(&kit_js_bytes).unwrap_or("");
 
     let settings = state.get_settings().unwrap_or_default();
+    // The same copies the content server serves, so an export never mixes two builds.
     let siblings = [
-        ("solve", std::str::from_utf8(content::SOLVE_JS).unwrap_or("")),
-        ("labs", std::str::from_utf8(content::LABS_JS).unwrap_or("")),
-        ("stage", std::str::from_utf8(content::STAGE_JS).unwrap_or("")),
-        ("stage.css", std::str::from_utf8(content::STAGE_CSS).unwrap_or("")),
-    ];
+        ("solve", "solve.js"),
+        ("labs", "labs.js"),
+        ("stage", "stage.js"),
+        ("stage.css", "stage.css"),
+    ]
+    .map(|(name, file)| {
+        let bytes = content::active_sibling(runtime_override.as_ref(), file);
+        (name, std::str::from_utf8(bytes).unwrap_or(""))
+    });
     db::export_standalone_html(
         detail,
         raw_html,

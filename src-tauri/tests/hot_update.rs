@@ -215,6 +215,9 @@ fn build_hot_bundle_tar_gz(
     std::fs::write(stage.join("runtime/runtime.js"), runtime_js).unwrap();
     std::fs::write(stage.join("runtime/kit.js"), kit_js).unwrap();
     std::fs::write(stage.join("runtime/kit.css"), kit_css).unwrap();
+    // One lazy sibling; the others are left out, as an older bundle leaves them all.
+    let solve_js = b"/* HOT-SOLVE */";
+    std::fs::write(stage.join("runtime/solve.js"), solve_js).unwrap();
 
     let mut files = serde_json::Map::new();
     files.insert(format!("web/{entry_js}"), json!(sha256_hex(entry_js_body)));
@@ -222,6 +225,7 @@ fn build_hot_bundle_tar_gz(
     files.insert("runtime/runtime.js".into(), json!(sha256_hex(runtime_js)));
     files.insert("runtime/kit.js".into(), json!(sha256_hex(kit_js)));
     files.insert("runtime/kit.css".into(), json!(sha256_hex(kit_css)));
+    files.insert("runtime/solve.js".into(), json!(sha256_hex(solve_js)));
 
     let manifest = json!({
         "version": version,
@@ -501,6 +505,45 @@ async fn stages_over_loopback_and_activates_live_with_zero_network_calls() {
     .await;
     assert_eq!(st_kcss, 200);
     assert!(body_kcss.contains("HOT-KIT-CSS-V99"), "{body_kcss}");
+
+    // A sibling the bundle carries is served from it, and one it lacks from the app.
+    let sibling = |name: &str| format!("/__didactum/{name}.{runtime_ver}.js");
+    let (_, solve) = http_get(&state.content_origin, &sibling("solve")).await;
+    assert!(solve.contains("HOT-SOLVE"), "{solve}");
+    let (st_labs, labs) = http_get(&state.content_origin, &sibling("labs")).await;
+    assert_eq!(st_labs, 200);
+    assert_eq!(labs.as_bytes(), content::active_sibling(None, "labs.js"));
+    // An export takes the same copies.
+    let lesson = state
+        .persist_new_lesson(
+            &state.db(),
+            &state.blobs(),
+            db::CreateExplainerInput {
+                title: "Solve".to_string(),
+                slug: None,
+                kind: protocol::ExplainerKind::Lesson,
+                difficulty: protocol::Difficulty::Intermediate,
+                summary: String::new(),
+                subject: None,
+                topic: None,
+                tags: vec![],
+                pinned: false,
+                html_body: "<!doctype html><didactum-solve></didactum-solve>".to_string(),
+                version_note: None,
+                state: None,
+                store: None,
+            },
+            "test HTML",
+        )
+        .expect("create lesson");
+    let exported = dispatch_command(
+        &state,
+        "export_explainer_html",
+        json!({ "explainerId": lesson.summary.id }),
+    )
+    .await
+    .unwrap();
+    assert!(exported["html"].as_str().unwrap().contains("HOT-SOLVE"));
 
     // Verify didactum-hot:// protocol serves manifest.json and /web/* strictly with traversal blocked!
     let manifest_resp = state.serve_hot_protocol("/manifest.json");
@@ -1532,9 +1575,9 @@ async fn a_native_build_signed_by_anyone_but_the_release_team_is_refused() {
         .is_some());
 }
 
-/// The release script signs what the app verifies, and its Stable gate fails closed.
+/// The release script signs what the app verifies, and publishes only what it built.
 #[test]
-fn the_release_script_signs_what_the_app_accepts_and_gates_stable() {
+fn the_release_script_signs_what_the_app_accepts() {
     let tmp = TempDir::new("release-script");
     // PKCS#8 for an Ed25519 seed is a fixed 16-byte header and the seed.
     let der = [&hex::decode("302e020100300506032b657004220420").unwrap()[..], &TEST_SEED].concat();
@@ -1547,13 +1590,7 @@ fn the_release_script_signs_what_the_app_accepts_and_gates_stable() {
         const manifest = { schemaVersion: 2, channel: 'stable', seq: 1790000000, version: '1.0.0',
           sha256: 'a'.repeat(64), url: 'Didactum.app.tar.gz', size: 12,
           notes: 'Quizzes — "faster"\n\tnow \u0001   😀', buildSha: null };
-        const gate = (emergencyHotfix, daysSinceStable, userFacingChanges, betaSoakHours) =>
-          m.stablePromotionGate({ emergencyHotfix, daysSinceStable, userFacingChanges, betaSoakHours }).ok;
-        console.log(JSON.stringify({
-          signed: m.signManifest(manifest, process.env.PEM, process.env.KEY_ID),
-          gates: [gate(true, 0, 0, 0), gate(false, 7, 0, 24), gate(false, 0, 3, 24), gate(false, 6, 2, 48),
-                  gate(false, 30, 9, 23), gate(false, NaN, NaN, 48), gate(false, 30, 9, NaN)],
-        }));
+        console.log(JSON.stringify(m.signManifest(manifest, process.env.PEM, process.env.KEY_ID)));
     "#;
     let output = std::process::Command::new("node")
         .args(["--input-type=module", "-e", js])
@@ -1566,6 +1603,66 @@ fn the_release_script_signs_what_the_app_accepts_and_gates_stable() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let out: Value = serde_json::from_slice(&output.stdout).unwrap();
     let source = updater::resolve_source(None, None, Some("o/r")).unwrap().unwrap();
-    updater::verify_manifest(out["signed"].clone(), &source, &test_trust(), Channel::Stable).unwrap();
-    assert_eq!(out["gates"], json!([true, true, true, false, false, false, false]));
+    updater::verify_manifest(out, &source, &test_trust(), Channel::Stable).unwrap();
+
+    // `publish` signs only what `build` made. DRY_RUN stops it before GitHub, and a `gh` that
+    // fails stands in front of the real one in case that ever changes.
+    std::fs::write(tmp.path().join("key.pem"), &pem).unwrap();
+    std::fs::write(tmp.path().join("gh"), "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(tmp.path().join("gh"), PermissionsExt::from_mode(0o755)).unwrap();
+    let js = r#"
+        const m = await import(process.env.SCRIPT);
+        const baseUrl = m.parseArgs([]).baseUrl;
+        console.log(JSON.stringify([m.publicKeyBase64(process.env.PEM),
+          m.buildInstallScript({ baseUrl, archiveSha256: process.env.SUM })]));
+    "#;
+    let sum = sha256_hex(b"x");
+    let output = std::process::Command::new("node")
+        .args(["--input-type=module", "-e", js])
+        .envs([("PEM", pem.as_str()), ("SUM", &sum)])
+        .env("SCRIPT", &script)
+        .env_remove("DIDACTUM_DIST_URL")
+        .output()
+        .expect("node");
+    let (public, install): (String, String) = serde_json::from_slice(&output.stdout).unwrap();
+    let publish = |field: &str, value: &str, extra: &str| {
+        let dist = tmp.path().join(format!("dist-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dist).unwrap();
+        let mut manifest = json!({ "version": "1.0.0", "buildSha": "a".repeat(12), "notes": "n",
+            "url": "Didactum.app.tar.gz", "sha256": sum, "dmgUrl": "Didactum-Installer.dmg",
+            "dmgSha256": sum, "hotUrl": "hot-bundle.tar.gz", "hotSha256": sum });
+        manifest[field] = json!(value);
+        for name in ["url", "dmgUrl", "hotUrl"] {
+            std::fs::write(dist.join(manifest[name].as_str().unwrap()), b"x").unwrap();
+        }
+        std::fs::write(dist.join("install.sh"), format!("{install}{extra}")).unwrap();
+        std::fs::write(dist.join("commit"), "a".repeat(40)).unwrap();
+        let channel = if field == "channel" { value } else { "beta" };
+        std::fs::write(dist.join(format!("{channel}.json")), manifest.to_string()).unwrap();
+        let output = std::process::Command::new("bash")
+            .arg(script.with_file_name("release-local.sh"))
+            .arg("publish")
+            .args([&dist, &tmp.path().join("key.pem")])
+            .env("DRY_RUN", "1")
+            .env("DIDACTUM_RELEASE_PUBKEY", format!("{TEST_KEY_ID}={public}"))
+            .env("DIDACTUM_RELEASE_KEY_ID", TEST_KEY_ID)
+            .env("PATH", format!("{}:{}", tmp.path().display(), std::env::var("PATH").unwrap()))
+            .env_remove("DIDACTUM_DIST_URL")
+            .env_remove("OWNER_SHIPS_NOW")
+            .output()
+            .expect("bash");
+        let said = [output.stdout, output.stderr].concat();
+        (output.status.success(), String::from_utf8_lossy(&said).into_owned())
+    };
+    let (ok, said) = publish("notes", "n", "");
+    assert!(ok && said.contains("WOULD PUBLISH beta 1.0.0"), "{said}");
+    for (field, value, extra, refusal) in [
+        ("notes", "n", "# edited\n", "install.sh is not"),
+        ("buildSha", "", "", "manifest is for \"\""),
+        ("hotUrl", "other.tar.gz", "", "hotUrl is other.tar.gz"),
+        ("channel", "stable", "", "owner's word"),
+    ] {
+        let (ok, said) = publish(field, value, extra);
+        assert!(!ok && said.contains(refusal), "{refusal}: {said}");
+    }
 }

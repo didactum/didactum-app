@@ -1,6 +1,7 @@
 include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use sha2::{Digest, Sha256};
@@ -27,6 +28,12 @@ pub use store::{
     content_type_for_path, BlobStore, ListedFile, PruneReport, StoreSlot, StoredBlob, StoredFile,
 };
 
+/// The study-kit files a page loads only when it needs them.
+pub const LAZY_SIBLINGS: [&str; 5] = ["solve.js", "labs.js", "ask.js", "stage.js", "stage.css"];
+
+/// Lazy siblings by file name.
+pub type Siblings = BTreeMap<&'static str, Arc<Vec<u8>>>;
+
 /// In-memory hot-swapped Study Kit & Sandbox runtime assets.
 ///
 /// When installed via [`ContentServerHandle::set_runtime_override`], [`ContentServerHandle`]
@@ -36,6 +43,8 @@ pub struct RuntimeAssetsOverride {
     pub runtime_js: Arc<Vec<u8>>,
     pub kit_js: Arc<Vec<u8>>,
     pub kit_css: Arc<Vec<u8>>,
+    /// Only what the bundle carries: an older one has none, and the embedded copies serve.
+    pub siblings: Siblings,
     pub version: String,
 }
 
@@ -51,16 +60,31 @@ impl RuntimeAssetsOverride {
             runtime_js: Arc::new(runtime_js),
             kit_js: Arc::new(kit_js),
             kit_css: Arc::new(kit_css),
+            siblings: Siblings::new(),
             version: version.into(),
         }
     }
 
-    /// Computes a deterministic 12-hex-character version tag over the three runtime files.
-    pub fn content_version(runtime_js: &[u8], kit_js: &[u8], kit_css: &[u8]) -> String {
+    pub fn with_siblings(mut self, siblings: Siblings) -> Self {
+        self.siblings = siblings;
+        self
+    }
+
+    /// Computes a deterministic 12-hex-character version tag over the runtime files.
+    pub fn content_version(
+        runtime_js: &[u8],
+        kit_js: &[u8],
+        kit_css: &[u8],
+        siblings: &Siblings,
+    ) -> String {
         let mut hasher = Sha256::new();
         hasher.update(runtime_js);
         hasher.update(kit_js);
         hasher.update(kit_css);
+        for (name, bytes) in siblings {
+            hasher.update(name.as_bytes());
+            hasher.update(bytes.as_slice());
+        }
         hex::encode(hasher.finalize())[..12].to_string()
     }
 }
@@ -110,6 +134,22 @@ pub fn active_runtime_version(
     match override_assets {
         Some(ov) => Cow::Owned(sanitize_runtime_version(&ov.version)),
         None => Cow::Borrowed(RUNTIME_VERSION),
+    }
+}
+
+/// Effective bytes of a lazy sibling: the hot copy if the bundle carries one, otherwise the
+/// embedded one. Empty when neither has it.
+pub fn active_sibling<'a>(override_assets: Option<&'a RuntimeAssetsOverride>, name: &str) -> &'a [u8] {
+    if let Some(hot) = override_assets.and_then(|ov| ov.siblings.get(name)) {
+        return hot;
+    }
+    match name {
+        "solve.js" => SOLVE_JS,
+        "labs.js" => LABS_JS,
+        "ask.js" => ASK_JS,
+        "stage.js" => STAGE_JS,
+        "stage.css" => STAGE_CSS,
+        _ => &[],
     }
 }
 

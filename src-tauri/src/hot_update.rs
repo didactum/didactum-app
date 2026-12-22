@@ -803,10 +803,21 @@ fn load_runtime_override(bundle_dir: &Path, bundle_version: &str) -> Result<Runt
     if runtime_js.is_empty() || kit_js.is_empty() || kit_css.is_empty() {
         return Err(integrity("hot bundle contains an empty runtime asset".into()));
     }
-    let hash = RuntimeAssetsOverride::content_version(&runtime_js, &kit_js, &kit_css);
+    // Older bundles carry no lazy siblings, and the embedded copies keep serving.
+    let mut siblings = content::Siblings::new();
+    for name in content::LAZY_SIBLINGS {
+        match std::fs::read(runtime_dir.join(name)) {
+            Ok(bytes) if !bytes.is_empty() => {
+                siblings.insert(name, std::sync::Arc::new(bytes));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(integrity(format!("hot bundle has an empty or unreadable runtime/{name}"))),
+        }
+    }
+    let hash = RuntimeAssetsOverride::content_version(&runtime_js, &kit_js, &kit_css, &siblings);
     let safe_ver = sanitize_dir_token(bundle_version);
     let version = format!("hot-{safe_ver}-{hash}");
-    Ok(RuntimeAssetsOverride::new(runtime_js, kit_js, kit_css, version))
+    Ok(RuntimeAssetsOverride::new(runtime_js, kit_js, kit_css, version).with_siblings(siblings))
 }
 
 fn sha256_file_sync(path: &Path) -> Result<(String, u64), ApiError> {

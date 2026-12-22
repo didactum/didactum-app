@@ -788,24 +788,16 @@ function readSigningKey(spec) {
   return pem;
 }
 
-export function countUserFacing(subjects) {
-  return subjects.filter((s) => /^(feat|fix|perf)(\([^)]*\))?!?:/.test(s)).length;
-}
-
-/**
- * May a Beta become Stable? An emergency hotfix always may. Otherwise the release must be due
- * (7 days, or 3 user-facing changes, since the last Stable) AND have soaked 24 h in Beta.
- * Anything unknown (NaN, undefined) counts as not met.
- */
-export function stablePromotionGate({ emergencyHotfix, daysSinceStable, userFacingChanges, betaSoakHours }) {
-  if (emergencyHotfix === true) return { ok: true, reason: 'emergency hotfix' };
-  const due = daysSinceStable >= 7 || userFacingChanges >= 3;
-  const soaked = betaSoakHours >= 24;
-  if (due && soaked) return { ok: true, reason: 'due and soaked' };
-  const reason = !due
-    ? `not due: ${daysSinceStable} days and ${userFacingChanges} user-facing changes since the last Stable`
-    : `Beta has soaked ${betaSoakHours} h of 24`;
-  return { ok: false, reason };
+/** Release notes from commit subjects: what a learner gets, in at most six lines. */
+export function releaseNotes(subjects) {
+  const notes = new Set();
+  for (const subject of subjects) {
+    const [, scope = '', text] = /^(?:feat|fix|perf)(?:\(([^)]*)\))?!?:\s*(.+)$/.exec(subject.trim()) ?? [];
+    if (!text || scope.split(/[,/]/).some((part) => /^(release|ci|build|test|dev)$/i.test(part.trim()))) continue;
+    const line = text.replace(/\s*\(#\d+\)/g, '').trim();
+    if (line) notes.add(line.charAt(0).toUpperCase() + line.slice(1));
+  }
+  return [...notes].slice(0, 6).join('\n') || 'Fixes and improvements.';
 }
 
 /** Default compatible native floor for live hot bundles: `major.minor.0` (e.g. `0.2.3` -> `0.2.0`). */
@@ -865,7 +857,7 @@ export function packageHotBundle(
   if (!existsSync(indexPath)) {
     throw new Error(`Missing ${indexPath}. Run \`node scripts/build-assets.mjs\` first.`);
   }
-  const runtimeFiles = ['runtime.js', 'kit.js', 'kit.css'];
+  const runtimeFiles = ['runtime.js', 'kit.js', 'kit.css', 'solve.js', 'labs.js', 'ask.js', 'stage.js', 'stage.css'];
   for (const name of runtimeFiles) {
     const p = join(assetsDir, name);
     if (!existsSync(p)) {
