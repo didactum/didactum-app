@@ -115,6 +115,11 @@ app() {
   else
     unset DIDACTUM_OMLX_URL
   fi
+  if [[ -n "${DIDACTUM_OMLX_API_KEY:-}" ]]; then
+    export DIDACTUM_OMLX_API_KEY
+  else
+    unset DIDACTUM_OMLX_API_KEY
+  fi
 
   exec "$PWD/target/debug/didactum-desktop"
 }
