@@ -120,6 +120,6 @@ pub fn usage() -> &'static str {
                     [--standalone | --state-file <path> | --socket <control.sock>]\n\n\
      DEFAULTS:\n\
        Transport : stdio\n\
-       Tools     : express, find, look, read, record, see\n\
+       Tools     : express, find, look, read, record, see, act\n\
        Socket    : ~/Library/Application Support/didactum/control.sock (auto-detect)\n"
 }

@@ -41,6 +41,75 @@ use crate::state::{AppEvent, AppState, AppStateConfig, AppStateGate};
 
 type ControlSockSlot = Arc<tokio::sync::Mutex<Option<mcp_control::ControlSockServer>>>;
 
+const SETTING_OCR_WARMED_VERSION: &str = "ocr_warmed_version";
+
+/// Runs `warm_up` once per app version and records completion in `machine_db` so later launches
+/// of the same version skip it. Returns `true` when the warm-up ran and succeeded.
+pub fn warm_up_ocr_once(
+    machine_db: &db::DidactumDb,
+    app_version: &str,
+    warm_up: impl FnOnce() -> Result<(), tutor::TutorError>,
+) -> bool {
+    let already = machine_db
+        .get_setting(SETTING_OCR_WARMED_VERSION)
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_str().map(str::to_string));
+    if already.as_deref() == Some(app_version) {
+        return false;
+    }
+    match warm_up() {
+        Ok(()) => {
+            let _ = machine_db.set_setting(
+                SETTING_OCR_WARMED_VERSION,
+                &serde_json::Value::String(app_version.to_string()),
+            );
+            true
+        }
+        Err(error) => {
+            tracing::debug!(%error, "background OCR warm-up did not complete");
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn spawn_ocr_warmup(state: Arc<AppState>, shut_down: Arc<AtomicBool>) {
+    let version = env!("CARGO_PKG_VERSION");
+    let already = state
+        .machine_db
+        .get_setting(SETTING_OCR_WARMED_VERSION)
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_str().map(str::to_string));
+    if already.as_deref() == Some(version) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        // Let the window paint and settle before compiling Vision's text model in the background.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if shut_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let machine_db = state.machine_db.clone();
+        let _ = std::thread::Builder::new()
+            .name("ocr-warmup".to_string())
+            .spawn(move || {
+                // SAFETY: `pthread_set_qos_class_self_np` only adjusts the calling thread's QoS.
+                unsafe {
+                    libc::pthread_set_qos_class_self_np(
+                        libc::qos_class_t::QOS_CLASS_BACKGROUND,
+                        0,
+                    );
+                }
+                if warm_up_ocr_once(&machine_db, version, tutor::warm_up_ocr) {
+                    tracing::info!(version, "warmed up Vision text recognition for app version");
+                }
+            });
+    });
+}
+
 /// Returns the enclosing `.app` bundle directory for `exe_path`, or `None` for non-bundle
 /// and Cargo dev/build paths (`target/debug/...`, `target/release/...`).
 pub fn enclosing_app_bundle(exe_path: &Path) -> Option<PathBuf> {
@@ -467,6 +536,10 @@ async fn finish_desktop_setup(
     tauri::async_runtime::spawn(async move {
         let _ = tokio::join!(prewarm_state.agy.status(), prewarm_state.claude.status());
     });
+
+    // Compile macOS Vision's text model once per app version on a background-QoS thread.
+    #[cfg(target_os = "macos")]
+    spawn_ocr_warmup(Arc::clone(&state), Arc::clone(&shut_down));
     // From here on a Rust panic is written to machine.db before the process dies.
     telemetry::install_panic_hook(state.telemetry.clone(), Some(state.omlx.log_ring()));
 
@@ -735,6 +808,11 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             install_macos_dock(app.handle());
 
+            #[cfg(target_os = "macos")]
+            if let Err(err) = control::native::install(app.handle()) {
+                tracing::warn!(%err, "could not install native control probe");
+            }
+
             let app_handle = app.handle().clone();
             let shut_down = Arc::clone(&shut_down_for_setup);
             tauri::async_runtime::spawn(async move {
@@ -840,5 +918,39 @@ mod tests {
             enclosing_app_bundle(Path::new("/Applications/Didactum.app")),
             None
         );
+    }
+
+    #[test]
+    fn ocr_warmup_runs_once_per_app_version() {
+        let db = db::DidactumDb::open_in_memory().expect("open in-memory db");
+        let mut runs = 0u32;
+
+        // Failed warm-up does not record the version, so the next launch retries.
+        assert!(!super::warm_up_ocr_once(&db, "1.2.0", || {
+            runs += 1;
+            Err(tutor::TutorError::Media("transient".into()))
+        }));
+        assert_eq!(runs, 1);
+
+        // First successful warm-up runs and records the version.
+        assert!(super::warm_up_ocr_once(&db, "1.2.0", || {
+            runs += 1;
+            Ok(())
+        }));
+        assert_eq!(runs, 2);
+
+        // Same version skips on subsequent launches.
+        assert!(!super::warm_up_ocr_once(&db, "1.2.0", || {
+            runs += 1;
+            Ok(())
+        }));
+        assert_eq!(runs, 2);
+
+        // A new app version warms up again.
+        assert!(super::warm_up_ocr_once(&db, "1.2.1", || {
+            runs += 1;
+            Ok(())
+        }));
+        assert_eq!(runs, 3);
     }
 }

@@ -573,12 +573,11 @@ describe('explainer stage', () => {
     await act(() => void footLinks[1]!.click());
     expect(props.onOpenLink).toHaveBeenCalledWith('e4');
 
-    // Lesson actions menu holds VersionStepper, ZoomControl, Pin, Export, Restart, and Organize/Delete.
+    // Lesson actions menu holds ZoomControl, Pin, Export, Restart, and Organize/Delete.
     await act(() => void root.querySelector<HTMLButtonElement>('.organize-toggle')!.click());
     const menu = root.querySelector('.organize')!;
     expect(menu.querySelector('.mastery-ring')).toBeNull();
     expect(menu.querySelector('.lesson-links')).toBeNull();
-    expect(menu.querySelector('.version-stepper')).not.toBeNull();
     expect(menu.querySelector('.stage-zoom')).not.toBeNull();
     expect(menu.querySelector('[aria-label="Export offline lesson"]')).not.toBeNull();
     expect(menu.querySelector('[aria-label="Restart lesson"]')).not.toBeNull();
@@ -587,7 +586,7 @@ describe('explainer stage', () => {
     expect(props.onReview).toHaveBeenCalledWith('e1');
   });
 
-  it('steps through versions inside the lesson menu and keeps primary jump in the header', async () => {
+  it('keeps primary jump in the header and secondary links in the footer', async () => {
     const detail = makeDetail({
       masteryScore: 0,
       dueCards: 0,
@@ -603,16 +602,6 @@ describe('explainer stage', () => {
     expect(root.querySelectorAll('.stage-head button').length).toBeLessThanOrEqual(6);
     expect([...root.querySelectorAll<HTMLButtonElement>('.stage-head .link-chip')].map((c) => c.textContent)).toEqual(['← Prereq: Sine']);
     expect([...root.querySelectorAll<HTMLButtonElement>('.stage-foot .link-chip')].map((c) => c.textContent)).toEqual(['Next: Fourier →']);
-
-    await act(() => void root.querySelector<HTMLButtonElement>('.organize-toggle')!.click());
-    const stepper = root.querySelector<HTMLElement>('.organize .version-stepper')!;
-    expect(stepper.title).toBe('added plot');
-    const [back, forward] = [...stepper.querySelectorAll<HTMLButtonElement>('button')];
-    expect(forward!.disabled).toBe(true);
-    await act(() => void back!.click());
-    await flush();
-    expect(stepper.querySelector('.version-now')!.textContent).toBe('v1');
-    expect(stepper.title).toBe('first draft');
     expect(props.onOpenLink).not.toHaveBeenCalled();
   });
 

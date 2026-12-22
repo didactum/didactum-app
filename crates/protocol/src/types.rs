@@ -649,6 +649,20 @@ pub enum TutorStreamEvent {
         conversation_id: String,
         record: ToolCallRecord,
     },
+    /// What is known so far of a tool call being written; every event carries the whole state.
+    Drafting {
+        conversation_id: String,
+        draft_id: String,
+        tool: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        outline: Vec<String>,
+        #[serde(default)]
+        items: u32,
+    },
     StageOps {
         conversation_id: String,
         /// Serialized `stage::StageDelta` JSON payload (`{ stageId, seq, ir, frame, ops }`).

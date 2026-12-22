@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText, recordCastTranscript, startPhoneDrop, stopPhoneDrop } from '../api';
 import type { Chat } from '../hooks/useChat';
+import { findTrailEntry, firstTrailEntry } from '../hooks/useTrail';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { ReadAloud } from './ReadAloud';
 import { speakText, spokenText, stopSpeech } from '../lib/speech';
@@ -17,8 +18,8 @@ import { learnerError } from '../lib/format';
 import { DECK_STARTER_SLUG, GAME_STARTER_SLUG, LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from '../lib/starters';
 import { type LiveTurn, splitBetHold, type ToolActivity, turnActive, unsavedWork } from '../lib/stream';
 import { type MessageKey, t, tn, useLocale } from '../i18n';
-import type { AttachmentRecord, ChatMessage, ExplainerDetail, InstallProgress, PhoneDropSession } from '../types';
-import { Icon } from './Icons';
+import type { AttachmentRecord, ChatMessage, ExplainerDetail, InstallProgress, PhoneDropSession, TrailEntry } from '../types';
+import { hasIcon, Icon } from './Icons';
 import { setPendingSourceInk, takePendingSourceInk, useSourceFocus, useStageFocus } from '../lib/stageFocus';
 import { notify, Progress } from './ui';
 
@@ -119,7 +120,6 @@ export function slashMatches(draft: string): typeof SLASH_COMMANDS {
 
 const TOOLS = new Set([
   'make',
-  'plan',
   'create_subject',
   'inspect_attachment',
   'organize_library',
@@ -141,12 +141,17 @@ const MAKE_KINDS = new Set([
   'cheatsheet',
 ]);
 
-const runningLabel = (tool: ToolActivity): string => {
-  if (tool.name === 'make') {
-    const kind = tool.kind && MAKE_KINDS.has(tool.kind) ? tool.kind : 'lesson';
-    return t(`chat.tool.make.${kind}` as MessageKey);
+export const runningLabel = (
+  toolOrName: string | Pick<ToolActivity, 'name' | 'kind'>,
+  kind?: string,
+): string => {
+  const name = typeof toolOrName === 'string' ? toolOrName : toolOrName.name;
+  const resolvedKind = typeof toolOrName === 'string' ? kind : toolOrName.kind;
+  if (name === 'make') {
+    const k = resolvedKind && MAKE_KINDS.has(resolvedKind) ? resolvedKind : 'lesson';
+    return t(`chat.tool.make.${k}` as MessageKey);
   }
-  return TOOLS.has(tool.name) ? t(`chat.tool.${tool.name}` as MessageKey) : t('chat.toolRunning');
+  return TOOLS.has(name) ? t(`chat.tool.${name}` as MessageKey) : t('chat.toolRunning');
 };
 
 function Thinking({ text, live }: { text: string; live: boolean }) {
@@ -161,7 +166,34 @@ function Thinking({ text, live }: { text: string; live: boolean }) {
   );
 }
 
-function ToolPill({ tool, onOpen }: { tool: ToolActivity; onOpen: (id: string) => void }) {
+function ToolPill({
+  tool,
+  entry,
+  isFirst,
+  onOpen,
+}: {
+  tool: ToolActivity;
+  entry?: TrailEntry;
+  isFirst?: boolean;
+  onOpen: (id: string, version?: number) => void;
+}) {
+  if (tool.explainerId && !tool.running && entry) {
+    const iconName = hasIcon(entry.kind) ? entry.kind : 'explainer';
+    const label = t(isFirst ? 'trail.made' : 'trail.updated', { title: entry.title });
+    const version = entry.version === entry.currentVersion ? undefined : entry.version;
+    return (
+      <button
+        type="button"
+        class="tool-pill ok"
+        onClick={() => onOpen(tool.explainerId!, version)}
+        title={t('chat.openCanvas')}
+      >
+        <Icon name={iconName} size={13} />
+        <span>{label}</span>
+        <Icon name="chevron" size={13} />
+      </button>
+    );
+  }
   const label = tool.running ? runningLabel(tool) : tool.summary || t('chat.toolRunning');
   const className = `tool-pill ${tool.running ? 'running' : 'ok'}`;
   const icon = <Icon name={tool.running ? 'tool' : 'check'} size={13} />;
@@ -246,6 +278,7 @@ function Chip({
 
 function Message({
   message,
+  trail,
   onOpen,
   tutorName,
   onRetry,
@@ -254,8 +287,9 @@ function Message({
   onRevealBetGate,
 }: {
   message: ChatMessage;
+  trail?: TrailEntry[];
   onOpenAttachment?: (attachmentId: string) => void;
-  onOpen: (id: string) => void;
+  onOpen: (id: string, version?: number) => void;
   tutorName: string;
   /** Only the newest reply can be asked for again. */
   onRetry?: () => void;
@@ -278,15 +312,25 @@ function Message({
   }
   if (message.role !== 'assistant') return null;
   const tools = message.toolCalls.map((t) => ({ ...t, running: false }));
+  const orderedTrail = trail && trail.length > 1 ? [...trail].sort((a, b) => a.seq - b.seq) : trail;
+  const seenCounts = new Map<string, number>();
   const holdActive = Boolean(betHoldActive && message.content);
   const parts = holdActive ? splitBetHold(message.content) : null;
   const visibleText = parts ? parts.first : message.content;
   return (
     <article class="msg msg-tutor" aria-label={tutorName}>
       {message.reasoning && <Thinking text={message.reasoning} live={false} />}
-      {tools.filter(shown).map((t) => (
-        <ToolPill key={t.id} tool={t} onOpen={onOpen} />
-      ))}
+      {tools.filter(shown).map((tool) => {
+        let entry: TrailEntry | undefined;
+        let isFirst = false;
+        if (tool.explainerId && orderedTrail && orderedTrail.length > 0) {
+          const nth = seenCounts.get(tool.explainerId) ?? 0;
+          seenCounts.set(tool.explainerId, nth + 1);
+          entry = findTrailEntry(orderedTrail, message.id, tool.explainerId, nth);
+          if (entry) isFirst = firstTrailEntry(orderedTrail, entry.explainerId) === entry;
+        }
+        return <ToolPill key={tool.id} tool={tool} entry={entry} isFirst={isFirst} onOpen={onOpen} />;
+      })}
       <Markdown text={visibleText} copyable onOpen={onOpen} />
       {parts && parts.rest && (
         <button
@@ -304,6 +348,16 @@ function Message({
   );
 }
 
+function useQuiet(deps: readonly unknown[], delayMs: number): boolean {
+  const [quiet, setQuiet] = useState(false);
+  useEffect(() => {
+    setQuiet(false);
+    const id = setTimeout(() => setQuiet(true), delayMs);
+    return () => clearTimeout(id);
+  }, deps);
+  return quiet;
+}
+
 function Live({
   turn,
   onOpen,
@@ -312,14 +366,34 @@ function Live({
   onRevealBetGate,
 }: {
   turn: LiveTurn;
-  onOpen: (id: string) => void;
+  onOpen: (id: string, version?: number) => void;
   tutorName: string;
   onRetry: () => void;
   onRevealBetGate?: () => void;
 }) {
   const active = turnActive(turn);
+  const quiet = useQuiet([turn.text.length, turn.thinking.length, turn.tools, turn.stageOps?.length, turn.draft], 1000);
+  const startedAtRef = useRef(performance.now());
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    if (!active) {
+      setElapsed(0);
+      return;
+    }
+    startedAtRef.current = performance.now();
+    setElapsed(0);
+    const id = setInterval(() => {
+      setElapsed(Math.max(0, Math.floor((performance.now() - startedAtRef.current) / 1000)));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [active]);
+
   const holdActive = Boolean(turn.betGateActive && !turn.betGateRevealed && turn.text);
   const parts = holdActive ? splitBetHold(turn.text) : null;
+  const showWaiting =
+    active &&
+    !turn.tools.some((t) => t.running) &&
+    ((!turn.text && !turn.thinking && !(turn.stageOps?.length)) || quiet);
   return (
     <article class="msg msg-tutor" aria-label={tutorName} aria-busy={active}>
       {turn.thinking && <Thinking text={turn.thinking} live={active && !turn.text} />}
@@ -340,11 +414,16 @@ function Live({
           )}
         </>
       )}
-      {active && !turn.text && !turn.thinking && !turn.tools.some((t) => t.running) && !(turn.stageOps?.length) && (
+      {showWaiting && (
         <p class="chat-waiting">
           <span />
           <span />
           <span />
+          {elapsed >= 10 && (
+            <time class="chat-waiting-elapsed" dir="ltr">
+              {`${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`}
+            </time>
+          )}
         </p>
       )}
       {/* An errored turn already carries its own Try again below. */}
@@ -354,7 +433,7 @@ function Live({
   );
 }
 
-export function ChatPane(props: {
+export interface ChatPaneProps {
   chat: Chat;
   aiReady: boolean;
   /** What to call the tutor in copy: the loaded model's family, or `Tutor`. */
@@ -363,7 +442,8 @@ export function ChatPane(props: {
   activeExplainer: { id: string; title: string; hint?: string } | null;
   /** Used when no lesson is on the Stage (e.g. reviewing flashcards in ReviewDeck). */
   fallbackExplainerId?: string;
-  onOpenExplainer: (id: string) => void;
+  trail?: TrailEntry[];
+  onOpenExplainer: (id: string, version?: number) => void;
   /** Opens one of the learner's files on the Stage. */
   onOpenAttachment?: (attachmentId: string) => void;
   /** Absent while Kiosk Mode is locked: the engine is not the learner's to configure. */
@@ -399,7 +479,9 @@ export function ChatPane(props: {
   onVoiceListeningChange?: (listening: boolean) => void;
   /** Jumps straight into ReviewDeck or Library after importing a dropped `.apkg` / `.tsv` / `.csv` deck. */
   onImportedDeck?: (deck: ExplainerDetail) => void;
-}) {
+}
+
+export function ChatPane(props: ChatPaneProps) {
   const { chat } = props;
   const locale = useLocale();
   // "Ask without this lesson" lasts for one question; opening another lesson links it again.
@@ -842,6 +924,7 @@ export function ChatPane(props: {
               <Message
                 key={m.id}
                 message={m}
+                trail={props.trail}
                 onOpen={props.onOpenExplainer}
                 onOpenAttachment={props.onOpenAttachment}
                 tutorName={props.tutorName}

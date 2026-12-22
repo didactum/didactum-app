@@ -5816,7 +5816,7 @@ pub fn cast_build_deck_prompt(
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "Turn these lecture slides and cast snapshots from \"{device_name}\" ({} maximally distinct keyframes selected from {total_snapshots} session captures) into a complete interactive slideshow slide deck (`<didactum-deck>` via `create_slideshow`), a targeted mastery quiz (`create_quiz`), and an SM-2 flashcard study deck (`create_flashcards`), linked via `link_concepts`.\n",
+        "Turn these lecture slides and cast snapshots from \"{device_name}\" ({} maximally distinct keyframes selected from {total_snapshots} session captures) into a complete interactive slideshow slide deck (`make` with `kind: \"slideshow\"`), a targeted mastery quiz (`make` with `kind: \"quiz\"`), and an SM-2 flashcard study deck (`make` with `kind: \"flashcards\"`), linked via `link_concepts`.\n",
         keyframes.len()
     ));
     if let Some(extra) = user_instruction.map(str::trim).filter(|s| !s.is_empty()) {
@@ -5847,9 +5847,9 @@ pub fn cast_build_deck_prompt(
     }
     out.push_str(
         "\nDeliverables:\n\
-         1. Build a rich `<didactum-deck>` slideshow (`create_slideshow`) covering every distinct slide/beat in logical teaching order, citing source keyframe numbers in each slide's speaker notes.\n\
-         2. Build a targeted `create_quiz` testing the core concepts and misconceptions from these slides.\n\
-         3. Build `create_flashcards` (SM-2) for key definitions, formulas, and takeaways.\n\
+         1. Build a rich `<didactum-deck>` slideshow (`make`, `kind: \"slideshow\"`) covering every distinct slide/beat in logical teaching order, citing source keyframe numbers in each slide's speaker notes.\n\
+         2. Build a targeted quiz (`make`, `kind: \"quiz\"`) testing the core concepts and misconceptions from these slides.\n\
+         3. Build SM-2 flashcards (`make`, `kind: \"flashcards\"`) for key definitions, formulas, and takeaways.\n\
          4. Call `link_concepts` to connect the slideshow deck, quiz, and flashcards.\n",
     );
     if timeline.iter().any(|obs| obs.source == "misconception") {

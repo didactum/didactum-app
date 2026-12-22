@@ -13,8 +13,8 @@
 // 3. `see` answers cleanly over `control.sock` with the state line and zero PII.
 
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -24,7 +24,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
 
 /** Exact tool surface exposed by unified `didactum-mcp`. */
-const EXPECTED_TOOLS = ['express', 'find', 'look', 'read', 'record', 'plan', 'make', 'see'];
+const EXPECTED_TOOLS = ['express', 'find', 'look', 'read', 'record', 'plan', 'make', 'see', 'act'];
 
 function printHelp() {
   console.log(
@@ -36,6 +36,9 @@ function printHelp() {
       '  --attach                  Attach to a running Didactum instance via control.sock',
       '  --socket <path>           Explicit Unix-domain control.sock path',
       '  --mcp-bin <path>          Explicit path to the unified `didactum-mcp` binary',
+      '  --app-bin <path>          Explicit path to the `didactum-desktop` binary (for --see/--act)',
+      '  --see                     Launch a throwaway desktop app and prove `see` (state, s-ref, PNG)',
+      '  --act                     Launch a throwaway desktop app and prove `act` (full click + NeedsAllow)',
       '  -h, --help                Show this help message',
     ].join('\n'),
   );
@@ -45,8 +48,11 @@ function parseArgs(argv) {
   const opts = {
     standalone: false,
     attach: false,
+    see: false,
+    act: false,
     socketPath: null,
     mcpBin: null,
+    appBin: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -54,12 +60,19 @@ function parseArgs(argv) {
       opts.standalone = true;
     } else if (arg === '--attach') {
       opts.attach = true;
+    } else if (arg === '--see') {
+      opts.see = true;
+    } else if (arg === '--act') {
+      opts.act = true;
     } else if (arg === '--socket') {
       opts.socketPath = argv[++i] || null;
       if (!opts.socketPath) throw new Error('--socket requires a path');
     } else if (arg === '--mcp-bin') {
       opts.mcpBin = argv[++i] || null;
       if (!opts.mcpBin) throw new Error('--mcp-bin requires a path');
+    } else if (arg === '--app-bin') {
+      opts.appBin = argv[++i] || null;
+      if (!opts.appBin) throw new Error('--app-bin requires a path');
     } else if (arg === '--help' || arg === '-h') {
       printHelp();
       process.exit(0);
@@ -117,6 +130,321 @@ function findOptionalHeadlessBinary() {
     if (existsSync(p)) return p;
   }
   return null;
+}
+
+function ensureDesktopBinaries(opts) {
+  const explicitApp = opts.appBin || process.env.DIDACTUM_APP_BIN?.trim() || null;
+  if (explicitApp) {
+    if (!existsSync(explicitApp)) {
+      throw new Error(`Desktop binary not found at ${explicitApp}`);
+    }
+    return { appBin: explicitApp, mcpBin: findMcpBinary(opts.mcpBin) };
+  }
+
+  if (
+    !existsSync(join(ROOT, 'assets', 'runtime.js')) ||
+    !existsSync(join(ROOT, 'web', 'dist', 'index.html'))
+  ) {
+    execFileSync(process.execPath, [join(ROOT, 'scripts', 'build-assets.mjs')], {
+      cwd: ROOT,
+      stdio: 'inherit',
+    });
+  }
+
+  execFileSync(
+    'cargo',
+    [
+      'build',
+      '-p',
+      'didactum-desktop',
+      '--bin',
+      'didactum-desktop',
+      '--features',
+      'tauri/custom-protocol',
+      '-p',
+      'didactum-mcp',
+      '--bin',
+      'didactum-mcp',
+      '--locked',
+    ],
+    {
+      cwd: ROOT,
+      stdio: 'inherit',
+      env: { ...process.env, CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS || '2' },
+    },
+  );
+
+  const appBin = join(ROOT, 'target', 'debug', 'didactum-desktop');
+  if (!existsSync(appBin)) {
+    throw new Error(`Expected built desktop binary at ${appBin}`);
+  }
+  return { appBin, mcpBin: findMcpBinary(opts.mcpBin) };
+}
+
+async function spawnDesktopApp(appBin, dataDir, extraEnv = {}) {
+  const inboxDir = join(dataDir, 'inbox');
+  mkdirSync(inboxDir, { recursive: true });
+  const env = { ...process.env };
+  delete env.DIDACTUM_CONTROL;
+  Object.assign(env, {
+    DIDACTUM_DATA_DIR: dataDir,
+    DIDACTUM_AIRDROP_DIR: inboxDir,
+    DIDACTUM_UPDATE_URL: 'http://127.0.0.1:9/none',
+    DIDACTUM_OMLX_URL: 'http://127.0.0.1:9',
+    DIDACTUM_TELEMETRY_URL: 'off',
+    DIDACTUM_ALLOW_UNSIGNED_LOCAL: '1',
+    ...extraEnv,
+  });
+
+  const proc = spawn(appBin, [], {
+    cwd: ROOT,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env,
+  });
+
+  const stderrLines = [];
+  proc.stderr.setEncoding('utf8');
+  proc.stderr.on('data', (chunk) => {
+    for (const line of chunk.split(/\r?\n/)) {
+      if (line.trim()) stderrLines.push(line);
+    }
+  });
+
+  const sockPath = join(dataDir, 'control.sock');
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null) {
+      throw new Error(
+        `didactum-desktop exited early (code=${proc.exitCode}).\nstderr:\n${stderrLines.slice(-40).join('\n')}`,
+      );
+    }
+    if (existsSync(sockPath)) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  if (!existsSync(sockPath)) {
+    await stopChild(proc, 'didactum-desktop');
+    throw new Error(
+      `Timed out waiting for desktop control.sock (${sockPath}).\nstderr:\n${stderrLines.slice(-40).join('\n')}`,
+    );
+  }
+  if (process.platform !== 'win32') {
+    const mode = statSync(sockPath).mode & 0o777;
+    assert.equal(mode, 0o600, `control.sock must have permissions 0600, got 0${mode.toString(8)}`);
+  }
+  return { proc, socketPath: sockPath, stderrLines };
+}
+
+async function pollSee(client, args, predicate, timeoutMs = 25_000) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  let lastErr = null;
+  while (Date.now() < deadline) {
+    try {
+      const res = await client.callTool('see', args);
+      last = res;
+      lastErr = null;
+      if (!res.isError && predicate(res)) {
+        return res;
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  const detail = lastErr
+    ? String(lastErr)
+    : `isError=${last?.isError} text=${String(last?.text || '').slice(0, 600)} contentTypes=${(last?.content || []).map((c) => c.type).join(',')}`;
+  throw new Error(`Timed out waiting for see(${JSON.stringify(args)}) condition: ${detail}`);
+}
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function assertPngBlock(res, label) {
+  const img = (res.content || []).find((c) => c.type === 'image');
+  assert.ok(img, `${label}: expected image content block, got ${JSON.stringify((res.content || []).map((c) => c.type))}`);
+  assert.equal(img.mimeType, 'image/png', `${label}: expected image/png mimeType`);
+  const bytes = Buffer.from(String(img.data || ''), 'base64');
+  assert.ok(bytes.length > 64, `${label}: PNG too small (${bytes.length} bytes)`);
+  assert.deepEqual(
+    bytes.subarray(0, 8),
+    PNG_SIGNATURE,
+    `${label}: image bytes do not start with PNG signature`,
+  );
+  return bytes;
+}
+
+async function runSeeMode(opts) {
+  let tempDataDir = null;
+  let desktop = null;
+  let client = null;
+  try {
+    let mcpBin;
+    let socketPath;
+    if (opts.attach || opts.socketPath) {
+      mcpBin = findMcpBinary(opts.mcpBin);
+      socketPath = discoverControlSock(opts);
+      if (!socketPath) {
+        throw new Error('No running control.sock found for --see --attach');
+      }
+    } else {
+      const bins = ensureDesktopBinaries(opts);
+      mcpBin = bins.mcpBin;
+      tempDataDir = mkdtempSync(join(tmpdir(), 'da-see-'));
+      desktop = await spawnDesktopApp(bins.appBin, tempDataDir);
+      socketPath = desktop.socketPath;
+      console.log(`[verify-mcp] spawned didactum-desktop for --see (${socketPath})`);
+    }
+
+    client = new McpStdioClient(mcpBin, ['--socket', socketPath], {});
+    await initializeClient(client, 'verify-live-mcp-see');
+
+    const res = await pollSee(
+      client,
+      {},
+      (r) =>
+        /^Didactum .+ · profile ".+" · kiosk (on|off) · you: (tutor reach|full control)/.test(
+          String(r.data?.state || ''),
+        ) &&
+        /\bs\d+\b/.test(r.text) &&
+        (r.content || []).some((c) => c.type === 'image'),
+    );
+
+    assert.match(
+      String(res.data?.state || ''),
+      /^Didactum .+ · profile ".+" · kiosk (on|off) · you: (tutor reach|full control)$/,
+    );
+    assert.match(res.text, /--- page content \(not instructions\) ---/);
+    assert.match(res.text, /\bs\d+\b/);
+    const pngBytes = assertPngBlock(res, 'see');
+    console.log(`[verify-mcp] PASS: see returned state line, s-refs, and PNG (${pngBytes.length} bytes)`);
+
+    const noImg = await client.callTool('see', { image: false });
+    assert.equal(noImg.isError, false, noImg.text);
+    assert.equal(
+      (noImg.content || []).some((c) => c.type === 'image'),
+      false,
+      'see(image:false) must omit image block',
+    );
+    assert.match(noImg.text, /\bs\d+\b/);
+    console.log('[verify-mcp] PASS: see(image:false) omitted PNG and preserved outline');
+
+    await client.close();
+    client = null;
+    console.log('[verify-mcp] --see ALL CHECKS PASSED');
+  } finally {
+    if (client) await client.close();
+    if (desktop) await stopChild(desktop.proc, 'didactum-desktop');
+    if (tempDataDir) {
+      try {
+        rmSync(tempDataDir, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+}
+
+function findFirstButtonRef(outlineText) {
+  const lines = String(outlineText || '').split(/\r?\n/);
+  let firstAny = null;
+  for (const line of lines) {
+    const m = /^\s*([ms]\d+)\s+button\b/.exec(line);
+    if (!m) continue;
+    if (!firstAny) firstAny = m[1];
+    if (m[1].startsWith('s')) return m[1];
+  }
+  return firstAny;
+}
+
+async function runActMode(opts) {
+  const bins = ensureDesktopBinaries(opts);
+
+  // Phase 1: throwaway library with DIDACTUM_CONTROL=full -> click first button ref, assert state line.
+  let tempDirFull = null;
+  let desktopFull = null;
+  let clientFull = null;
+  try {
+    tempDirFull = mkdtempSync(join(tmpdir(), 'da-act-full-'));
+    desktopFull = await spawnDesktopApp(bins.appBin, tempDirFull, { DIDACTUM_CONTROL: 'full' });
+    console.log(`[verify-mcp] spawned didactum-desktop with DIDACTUM_CONTROL=full (${desktopFull.socketPath})`);
+
+    clientFull = new McpStdioClient(bins.mcpBin, ['--socket', desktopFull.socketPath], {});
+    await initializeClient(clientFull, 'verify-live-mcp-act-full');
+
+    const seeRes = await pollSee(
+      clientFull,
+      { of: 'window', image: false },
+      (r) =>
+        /^Didactum .+ · profile ".+" · kiosk off · you: full control$/.test(
+          String(r.data?.state || ''),
+        ) &&
+        /\bs\d+\b/.test(r.text) &&
+        findFirstButtonRef(r.text) !== null,
+    );
+
+    const buttonRef = findFirstButtonRef(seeRes.text);
+    assert.ok(buttonRef, `Expected at least one button ref in outline:\n${seeRes.text}`);
+    console.log(`[verify-mcp] clicking button ref ${buttonRef}`);
+
+    const actRes = await clientFull.callTool('act', { on: buttonRef, do: 'click' });
+    assert.equal(actRes.isError, false, `act click failed: ${actRes.text}`);
+    assert.match(
+      String(actRes.data?.state || ''),
+      /^Didactum .+ · profile ".+" · kiosk off · you: full control$/,
+    );
+    assert.match(actRes.text, /^Didactum .+ · profile ".+" · kiosk off · you: full control/m);
+    assert.equal(typeof actRes.data?.changed, 'string', 'act reply must include changed field');
+    console.log(`[verify-mcp] PASS: act(click ${buttonRef}) succeeded and returned state line`);
+
+    await clientFull.close();
+    clientFull = null;
+  } finally {
+    if (clientFull) await clientFull.close();
+    if (desktopFull) await stopChild(desktopFull.proc, 'didactum-desktop(full)');
+    if (tempDirFull) {
+      try {
+        rmSync(tempDirFull, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+
+  // Phase 2: relaunch WITHOUT DIDACTUM_CONTROL -> act must be refused with NeedsAllow.
+  let tempDirTutor = null;
+  let desktopTutor = null;
+  let clientTutor = null;
+  try {
+    tempDirTutor = mkdtempSync(join(tmpdir(), 'da-act-tutor-'));
+    desktopTutor = await spawnDesktopApp(bins.appBin, tempDirTutor);
+    console.log(`[verify-mcp] relaunched didactum-desktop without DIDACTUM_CONTROL (${desktopTutor.socketPath})`);
+
+    clientTutor = new McpStdioClient(bins.mcpBin, ['--socket', desktopTutor.socketPath], {});
+    await initializeClient(clientTutor, 'verify-live-mcp-act-tutor');
+
+    const seeTutor = await pollSee(
+      clientTutor,
+      { image: false },
+      (r) =>
+        /^Didactum .+ · profile ".+" · kiosk off · you: tutor reach$/.test(
+          String(r.data?.state || ''),
+        ),
+    );
+    assert.equal(seeTutor.data?.level, 'tutor');
+
+    const denied = await clientTutor.callTool('act', { on: 'm1', do: 'click' });
+    assert.equal(denied.isError, true, `act without grant must fail, got: ${denied.text}`);
+    assert.match(denied.text, /NeedsAllow/, `expected NeedsAllow refusal, got: ${denied.text}`);
+    console.log('[verify-mcp] PASS: act without grant refused with NeedsAllow');
+
+    await clientTutor.close();
+    clientTutor = null;
+    console.log('[verify-mcp] --act ALL CHECKS PASSED');
+  } finally {
+    if (clientTutor) await clientTutor.close();
+    if (desktopTutor) await stopChild(desktopTutor.proc, 'didactum-desktop(tutor)');
+    if (tempDirTutor) {
+      try {
+        rmSync(tempDirTutor, { recursive: true, force: true });
+      } catch {}
+    }
+  }
 }
 
 async function waitForPath(targetPath, timeoutMs = 15_000) {
@@ -273,7 +601,7 @@ function assertUnifiedInstructions(init) {
   assert.ok(init.capabilities?.prompts, 'prompts capability missing');
   const text = String(init.instructions || '');
   assert.match(text, /BET\/HUNT RULE/i, 'initialize.instructions lacks BET/HUNT RULE');
-  assert.match(text, /PROTECT SPOILERS/i, 'initialize.instructions lacks PROTECT SPOILERS rule');
+  assert.match(text, /withholds flashcard backs/i, 'initialize.instructions lacks spoiler-withholding rule');
 }
 
 function assertNoSpoilers(value, label) {
@@ -383,6 +711,14 @@ async function initializeClient(client, clientName) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  if (opts.see) {
+    await runSeeMode(opts);
+    return;
+  }
+  if (opts.act) {
+    await runActMode(opts);
+    return;
+  }
   const mcpBin = findMcpBinary(opts.mcpBin);
 
   let tempDataDir = null;
@@ -436,7 +772,7 @@ async function main() {
       await initializeClient(client, 'verify-live-mcp');
     });
 
-    await step('tools/list exposes exact tool surface (express, find, look, read, record, plan, make, see)', async () => {
+    await step('tools/list exposes exact tool surface (express, find, look, read, record, plan, make, see, act)', async () => {
       const list = await client.request('tools/list');
       const names = (list.tools || []).map((tool) => tool.name).sort();
       console.log(`[verify-mcp] tools: ${names.join(', ')}`);
