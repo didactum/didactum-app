@@ -184,11 +184,11 @@ async function startHtmlServer() {
   };
 }
 
-async function screenshotArtifacts(entry, label, outDir, browser, server) {
+async function screenshotArtifacts(entry, cacheKey, outDir, browser, server) {
   const shots = [];
   const artifacts = entry.transcript.artifacts || [];
   if (artifacts.length === 0) return shots;
-  const shotDir = path.join(outDir, 'screenshots', label);
+  const shotDir = path.join(outDir, '_cache', cacheKey);
   fs.mkdirSync(shotDir, { recursive: true });
 
   for (let i = 0; i < artifacts.length; i++) {
@@ -196,7 +196,7 @@ async function screenshotArtifacts(entry, label, outDir, browser, server) {
     if (!art.html_file) continue;
     const htmlPath = path.join(entry.repDir, art.html_file);
     if (!fs.existsSync(htmlPath)) continue;
-    const route = `/${label}-${i + 1}.html`;
+    const route = `/${cacheKey}-${i + 1}.html`;
     server.register(route, fs.readFileSync(htmlPath, 'utf8'));
 
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1 });
@@ -334,45 +334,55 @@ function runCommandAsync(bin, args, cwd, timeoutMs = 180000) {
   });
 }
 
-async function runJudgeCall(judgeName, promptText, outDir, agyModel, agyCwd) {
+async function runJudgeCall(judgeName, promptText, outDir, agyModel, agyParentDir) {
   if (judgeName === 'claude') {
-    const args = ['-p', promptText, '--add-dir', outDir, '--allowedTools', 'Read', '--output-format', 'text'];
-    const res = await runCommandAsync('claude', args, agyCwd, 180000);
-    return parseVerdict(res.stdout);
+    const cwd = fs.mkdtempSync(path.join(agyParentDir, 'claude-'));
+    try {
+      const args = ['-p', promptText, '--add-dir', outDir, '--allowedTools', 'Read', '--output-format', 'text'];
+      const res = await runCommandAsync('claude', args, cwd, 180000);
+      return parseVerdict(res.stdout);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
   }
   if (judgeName === 'agy') {
-    const args = [
-      '--print',
-      promptText,
-      '--add-dir',
-      outDir,
-      '--model',
-      agyModel,
-      '--output-format',
-      'stream-json',
-      '--dangerously-skip-permissions',
-      '--print-timeout',
-      '180s',
-    ];
-    const res = await runCommandAsync(AGY_BIN, args, agyCwd, 195000);
-    let responseText = '';
-    let streamedText = '';
-    for (const line of res.stdout.split('\n')) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith('{')) continue;
-      try {
-        const obj = JSON.parse(trimmed);
-        if (obj.event === 'step_update' && obj.step_update?.step_type === 'agent_response' && obj.step_update.text_delta) {
-          streamedText += obj.step_update.text_delta;
+    const cwd = fs.mkdtempSync(path.join(agyParentDir, 'agy-'));
+    try {
+      const args = [
+        '--print',
+        promptText,
+        '--add-dir',
+        outDir,
+        '--model',
+        agyModel,
+        '--output-format',
+        'stream-json',
+        '--dangerously-skip-permissions',
+        '--print-timeout',
+        '180s',
+      ];
+      const res = await runCommandAsync(AGY_BIN, args, cwd, 195000);
+      let responseText = '';
+      let streamedText = '';
+      for (const line of res.stdout.split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('{')) continue;
+        try {
+          const obj = JSON.parse(trimmed);
+          if (obj.event === 'step_update' && obj.step_update?.step_type === 'agent_response' && obj.step_update.text_delta) {
+            streamedText += obj.step_update.text_delta;
+          }
+          if (obj.event === 'result' && typeof obj.result?.response === 'string') {
+            responseText = obj.result.response;
+          }
+        } catch {
+          // ignore non-json
         }
-        if (obj.event === 'result' && typeof obj.result?.response === 'string') {
-          responseText = obj.result.response;
-        }
-      } catch {
-        // ignore non-json
       }
+      return parseVerdict(responseText || streamedText || res.stdout);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
     }
-    return parseVerdict(responseText || streamedText || res.stdout);
   }
   throw new Error(`Unknown judge: ${judgeName}`);
 }
@@ -470,42 +480,85 @@ async function main() {
   let bWins = 0;
   let aWins = 0;
   let undecided = 0;
+  let callCounter = 0;
 
   try {
+    const prepared = [];
     for (let idx = 0; idx < pairs.length; idx++) {
       const pair = pairs[idx];
-      const safeTag = pair.id.replace(/[^a-zA-Z0-9_-]+/g, '_');
-      const aShots = pair.gutA ? [] : await screenshotArtifacts(pair.aEntry, `${safeTag}-a`, opts.out, browser, htmlServer);
+      const aShots = pair.gutA ? [] : await screenshotArtifacts(pair.aEntry, `p${idx}-x`, opts.out, browser, htmlServer);
       const bShots = pair.bEntry === pair.aEntry && !pair.gutA
         ? aShots
-        : await screenshotArtifacts(pair.bEntry, `${safeTag}-b`, opts.out, browser, htmlServer);
+        : await screenshotArtifacts(pair.bEntry, `p${idx}-y`, opts.out, browser, htmlServer);
+      prepared.push({
+        pair,
+        sessionA: buildSessionData(pair.aEntry, aShots, pair.gutA),
+        sessionB: buildSessionData(pair.bEntry, bShots, false),
+        firstIsOriginalOrder: rng() < 0.5,
+      });
+    }
 
-      const sessionA = buildSessionData(pair.aEntry, aShots, pair.gutA);
-      const sessionB = buildSessionData(pair.bEntry, bShots, false);
-
-      const firstIsOriginalOrder = rng() < 0.5;
-      const votes = [];
+    const workItems = [];
+    for (let idx = 0; idx < prepared.length; idx++) {
+      const item = prepared[idx];
+      item.votes = [];
       for (const judgeName of opts.judges) {
-        const orderVotes = [];
-        for (const useFirstOrder of [firstIsOriginalOrder, !firstIsOriginalOrder]) {
-          const left = useFirstOrder ? sessionA : sessionB;
-          const right = useFirstOrder ? sessionB : sessionA;
-          const promptText = buildJudgePrompt(pair.request, left, right);
+        for (const useFirstOrder of [item.firstIsOriginalOrder, !item.firstIsOriginalOrder]) {
+          workItems.push({ idx, item, judgeName, useFirstOrder, callId: ++callCounter });
+        }
+      }
+    }
+
+    const CONCURRENCY = 6;
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < workItems.length) {
+        const w = workItems[cursor++];
+        const { item, judgeName, useFirstOrder, callId } = w;
+        const leftRaw = useFirstOrder ? item.sessionA : item.sessionB;
+        const rightRaw = useFirstOrder ? item.sessionB : item.sessionA;
+        const viewDir = path.join(opts.out, 'views', `c-${callId}`);
+        const dirA = path.join(viewDir, 'session-A');
+        const dirB = path.join(viewDir, 'session-B');
+        fs.mkdirSync(dirA, { recursive: true });
+        fs.mkdirSync(dirB, { recursive: true });
+        const leftShots = leftRaw.screenshots.map((src, sIdx) => {
+          const dst = path.join(dirA, `shot-${sIdx + 1}.png`);
+          fs.copyFileSync(src, dst);
+          return dst;
+        });
+        const rightShots = rightRaw.screenshots.map((src, sIdx) => {
+          const dst = path.join(dirB, `shot-${sIdx + 1}.png`);
+          fs.copyFileSync(src, dst);
+          return dst;
+        });
+        try {
+          const left = { messages: leftRaw.messages, screenshots: leftShots };
+          const right = { messages: rightRaw.messages, screenshots: rightShots };
+          const promptText = buildJudgePrompt(item.pair.request, left, right);
           const parsed = await runJudgeCall(judgeName, promptText, opts.out, agyModel, agyCwd);
           if (!parsed) {
-            votes.push({ judge: judgeName, order: useFirstOrder ? 'ab' : 'ba', vote: 'no-vote', why: '' });
-            orderVotes.push('no-vote');
+            item.votes.push({ judge: judgeName, order: useFirstOrder ? 'ab' : 'ba', vote: 'no-vote', why: '' });
           } else {
             const mapped = parsed.better === 'A'
               ? (useFirstOrder ? 'a' : 'b')
               : (useFirstOrder ? 'b' : 'a');
-            votes.push({ judge: judgeName, order: useFirstOrder ? 'ab' : 'ba', vote: mapped, why: parsed.why });
-            orderVotes.push(mapped);
+            item.votes.push({ judge: judgeName, order: useFirstOrder ? 'ab' : 'ba', vote: mapped, why: parsed.why });
           }
+        } finally {
+          fs.rmSync(viewDir, { recursive: true, force: true });
         }
-        if ((orderVotes[0] === 'a' || orderVotes[0] === 'b') && (orderVotes[1] === 'a' || orderVotes[1] === 'b')) {
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, workItems.length) }, worker));
+
+    for (const item of prepared) {
+      const { pair, votes } = item;
+      for (const judgeName of opts.judges) {
+        const jVotes = votes.filter((v) => v.judge === judgeName);
+        if (jVotes.length === 2 && (jVotes[0].vote === 'a' || jVotes[0].vote === 'b') && (jVotes[1].vote === 'a' || jVotes[1].vote === 'b')) {
           orderConsistentChecks += 1;
-          if (orderVotes[0] === orderVotes[1]) orderConsistentMatches += 1;
+          if (jVotes[0].vote === jVotes[1].vote) orderConsistentMatches += 1;
         }
       }
 
@@ -532,6 +585,8 @@ async function main() {
     await browser.close();
     await htmlServer.stop();
     fs.rmSync(agyCwd, { recursive: true, force: true });
+    fs.rmSync(path.join(opts.out, '_cache'), { recursive: true, force: true });
+    fs.rmSync(path.join(opts.out, 'views'), { recursive: true, force: true });
   }
 
   const total = pairs.length;
@@ -555,7 +610,7 @@ async function main() {
     pairs: pairResults,
   };
 
-  fs.writeFileSync(path.join(opts.out, 'judge.json'), JSON.stringify(summary, null, 2));
+  fs.writeFileSync(path.join(opts.out, 'judge.json'), `${JSON.stringify(summary, null, 2)}\n`);
   console.log(`mode=${summary.mode} pairs=${total} a=${aWins} b=${bWins} undecided=${undecided} b_pref=${(bPref * 100).toFixed(1)}% CI95=[${(ci.low * 100).toFixed(1)}%, ${(ci.high * 100).toFixed(1)}%] order_consistency=${(consistency * 100).toFixed(1)}%`);
 }
 

@@ -166,7 +166,7 @@ function main() {
 
   const scorePath = path.join(opts.outDir, 'score.json');
   fs.mkdirSync(opts.outDir, { recursive: true });
-  fs.writeFileSync(scorePath, JSON.stringify({ rows }, null, 2));
+  fs.writeFileSync(scorePath, `${JSON.stringify({ rows }, null, 2)}\n`);
 
   console.log('arm\tengine\tlessons>=3\tkinds_med\ttop_kind\ttop_share\tquick_max\tquick_plans\tunprompted\tleaks\thandrolled');
   for (const r of rows) {

@@ -80,10 +80,10 @@ function splitEffortSuffix(modelId) {
 
 function classifyFatalEngineError(msg) {
   const text = String(msg || '');
-  if (/not signed in|please sign in|unauthenticated|unauthorized|logged out|login required|authentication|\b401\b/i.test(text)) {
+  if (/\b(?:not signed in|please sign in|unauthenticated|unauthorized|logged out|login required|invalid api key|auth(?:entication)? (?:failed|error|required|expired)|http(?: status)? 401)\b/i.test(text)) {
     return 'dead';
   }
-  if (/quota|rate limit|exhausted|limit reached|too many requests|\b429\b|usage limit|capacity|out of credits/i.test(text)) {
+  if (/\b(?:quota exceeded|out of quota|rate limit(?: exceeded)?|usage limit(?: reached)?|hit your limit|too many requests|http(?: status)? 429|insufficient_quota|out of credits|credit balance is too low)\b/i.test(text)) {
     return 'exhausted';
   }
   return null;
@@ -100,6 +100,7 @@ async function spawnHeadless(binPath, dataDir) {
       DIDACTUM_DATA_DIR: dataDir,
       DIDACTUM_WEB_DIST: resolvedWebDist,
       DIDACTUM_BIND: '127.0.0.1:0',
+      DIDACTUM_AGY_BIN: process.env.DIDACTUM_AGY_BIN || AGY_BIN,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -341,16 +342,18 @@ async function runProbe(opts) {
     const msgs = await cmdCall(server.baseUrl, 'list_messages', { conversationId: conv.id });
     const reply = [...msgs].reverse().find((m) => m.role === 'assistant');
     if (!reply) throw new Error('Probe returned no assistant message');
-    const kind = classifyFatalEngineError(reply.content);
-    if (kind === 'dead') {
-      console.error(`ENGINE DEAD ${opts.engine}: not signed in`);
-      process.exitCode = 3;
-      return false;
-    }
-    if (kind === 'exhausted') {
-      console.error(`ENGINE EXHAUSTED ${opts.engine}`);
-      process.exitCode = 4;
-      return false;
+    if (!/^\s*OK\b/i.test(reply.content || '')) {
+      const kind = classifyFatalEngineError(reply.content);
+      if (kind === 'dead') {
+        console.error(`ENGINE DEAD ${opts.engine}: not signed in`);
+        process.exitCode = 3;
+        return false;
+      }
+      if (kind === 'exhausted') {
+        console.error(`ENGINE EXHAUSTED ${opts.engine}`);
+        process.exitCode = 4;
+        return false;
+      }
     }
     return true;
   } finally {
@@ -669,20 +672,6 @@ async function runPromptRep(opts, prompt, rep, promptsData) {
     }
 
     const messages = await cmdCall(server.baseUrl, 'list_messages', { conversationId: conv.id });
-    for (const m of messages) {
-      if (m.role === 'assistant') {
-        const fatal = classifyFatalEngineError(m.content);
-        if (fatal === 'dead') {
-          console.error(`ENGINE DEAD ${opts.engine}: not signed in`);
-          return { fatalCode: 3 };
-        }
-        if (fatal === 'exhausted') {
-          console.error(`ENGINE EXHAUSTED ${opts.engine}`);
-          return { fatalCode: 4 };
-        }
-      }
-    }
-
     const toolCalls = messages.flatMap((m) => Array.isArray(m.toolCalls) ? m.toolCalls : []);
     const transcript = {
       arm: opts.arm,
@@ -696,7 +685,7 @@ async function runPromptRep(opts, prompt, rep, promptsData) {
       seconds_per_turn: secondsPerTurn,
       artifacts,
     };
-    fs.writeFileSync(path.join(repDir, 'transcript.json'), JSON.stringify(transcript, null, 2));
+    fs.writeFileSync(path.join(repDir, 'transcript.json'), `${JSON.stringify(transcript, null, 2)}\n`);
     console.log(`[eval-range] ${opts.arm} ${opts.engine} ${prompt.id}#${rep}: ${secondsPerTurn.length} turns, ${artifacts.length} artifacts (${artifacts.map((a) => a.kind_norm).join(', ') || 'none'})`);
     return { fatalCode: 0 };
   } finally {
