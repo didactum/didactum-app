@@ -358,7 +358,7 @@ describe('deriveStageCrafting & intent detection', () => {
         error: null,
         tools: [
           { id: 't1', name: 'load_skill', running: false, ok: true, summary: 'loaded', explainerId: null },
-          { id: 't2', name: 'create_explainer', running: false, ok: true, summary: 'created', explainerId: 'exp-1' },
+          { id: 't2', name: 'make', kind: 'lesson', running: false, ok: true, summary: 'created', explainerId: 'exp-1' },
         ],
       },
       hasOpenTarget: true,
@@ -398,7 +398,7 @@ describe('StageCraftingOverlay & ExplainerStage polish in App', () => {
     expect(root.querySelectorAll('.chat .tool-pill')).toHaveLength(0);
 
     // Tool progression upgrades phase to building.
-    await emitTutor({ type: 'tool_started', conversation_id: 'conv-1', tool_id: 't-create', name: 'create_explainer' });
+    await emitTutor({ type: 'tool_started', conversation_id: 'conv-1', tool_id: 't-create', name: 'make', kind: 'lesson' });
     expect(root.querySelector('[data-testid="stage-crafting-stage"]')?.getAttribute('data-phase')).toBe('building');
     expect(root.querySelector('[data-step="thinking"]')?.getAttribute('data-status')).toBe('done');
     expect(root.querySelector('[data-step="building"]')?.getAttribute('data-status')).toBe('active');
@@ -431,7 +431,7 @@ describe('StageCraftingOverlay & ExplainerStage polish in App', () => {
     expect(root.querySelector('.titlebar-title')!.textContent).toBe('');
   });
 
-  it('floats a non-blocking crafting pill over an already-open ExplainerStage during patch_explainer', async () => {
+  it('floats a non-blocking crafting pill over an already-open ExplainerStage during make', async () => {
     await act(() => void render(<App />, root));
     await settle();
 
@@ -445,16 +445,16 @@ describe('StageCraftingOverlay & ExplainerStage polish in App', () => {
     });
     expect(root.querySelector('.board iframe')).not.toBeNull();
 
-    // Start a turn that patches the open explainer.
+    // Start a turn that runs make while an explainer is open.
     await sendInComposer('Add an orbital velocity slider');
-    await emitTutor({ type: 'tool_started', conversation_id: 'conv-1', tool_id: 't-patch', name: 'patch_explainer' });
+    await emitTutor({ type: 'tool_started', conversation_id: 'conv-1', tool_id: 't-make', name: 'make', kind: 'lesson' });
 
     const iframe = root.querySelector('.board iframe');
     const pill = root.querySelector('[data-testid="stage-crafting-pill"]');
     expect(iframe).not.toBeNull();
     expect(pill).not.toBeNull();
-    expect(pill!.getAttribute('data-phase')).toBe('patching');
-    expect(pill!.textContent).toContain('Gravity & Orbits');
+    expect(pill!.getAttribute('data-phase')).toBe('building');
+    expect(pill!.textContent).toContain('Crafting new lesson');
 
     // Finishing the turn clears the pill while keeping the iframe live.
     await emitTutor({ type: 'done', conversation_id: 'conv-1', message_id: 'a2' });

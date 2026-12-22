@@ -118,11 +118,8 @@ export function slashMatches(draft: string): typeof SLASH_COMMANDS {
 }
 
 const TOOLS = new Set([
-  'create_explainer',
-  'patch_explainer',
-  'create_quiz',
-  'create_flashcards',
-  'create_slideshow',
+  'make',
+  'plan',
   'create_subject',
   'inspect_attachment',
   'organize_library',
@@ -133,8 +130,24 @@ const TOOLS = new Set([
   'save_learner_profile',
 ]);
 
-const runningLabel = (name: string): string =>
-  TOOLS.has(name) ? t(`chat.tool.${name}` as MessageKey) : t('chat.toolRunning');
+const MAKE_KINDS = new Set([
+  'lesson',
+  'explainer',
+  'slideshow',
+  'notebook',
+  'quiz',
+  'test',
+  'flashcards',
+  'cheatsheet',
+]);
+
+const runningLabel = (tool: ToolActivity): string => {
+  if (tool.name === 'make') {
+    const kind = tool.kind && MAKE_KINDS.has(tool.kind) ? tool.kind : 'lesson';
+    return t(`chat.tool.make.${kind}` as MessageKey);
+  }
+  return TOOLS.has(tool.name) ? t(`chat.tool.${tool.name}` as MessageKey) : t('chat.toolRunning');
+};
 
 function Thinking({ text, live }: { text: string; live: boolean }) {
   return (
@@ -149,7 +162,7 @@ function Thinking({ text, live }: { text: string; live: boolean }) {
 }
 
 function ToolPill({ tool, onOpen }: { tool: ToolActivity; onOpen: (id: string) => void }) {
-  const label = tool.running ? runningLabel(tool.name) : tool.summary || t('chat.toolRunning');
+  const label = tool.running ? runningLabel(tool) : tool.summary || t('chat.toolRunning');
   const className = `tool-pill ${tool.running ? 'running' : 'ok'}`;
   const icon = <Icon name={tool.running ? 'tool' : 'check'} size={13} />;
   if (tool.explainerId && !tool.running) {
@@ -169,8 +182,8 @@ function ToolPill({ tool, onOpen }: { tool: ToolActivity; onOpen: (id: string) =
   );
 }
 
-/** Internal skill loading is never surfaced in chat, even while running. */
-const HIDDEN_TOOLS = new Set(['load_skill']);
+/** Internal skill loading and lesson planning are never surfaced in chat, even while running. */
+const HIDDEN_TOOLS = new Set(['load_skill', 'plan']);
 
 /** Lookups and bookkeeping the learner never asked to see: only their running state shows. */
 const PLUMBING = new Set(['search_library', 'get_explainer', 'log_mastery', 'save_learner_profile', 'inspect_attachment', 'create_subject']);

@@ -5,16 +5,11 @@ import { Icon, type IconName } from './Icons';
 export interface StageCraftingState {
   phase: 'thinking' | 'building' | 'patching';
   toolName?: string;
+  toolKind?: string;
   targetTitle?: string;
 }
 
-const BUILD_TOOLS = new Set([
-  'create_explainer',
-  'create_slideshow',
-  'create_quiz',
-  'create_flashcards',
-]);
-const PATCH_TOOLS = new Set(['patch_explainer']);
+const BUILD_TOOLS = new Set(['make']);
 const SKILL_TOOL = 'load_skill';
 
 const CREATION_VERB_RE =
@@ -50,18 +45,15 @@ export function deriveStageCrafting(params: {
   for (let i = turn.tools.length - 1; i >= 0; i--) {
     const tool = turn.tools[i]!;
     if (!tool.running) continue;
-    if (PATCH_TOOLS.has(tool.name)) {
-      return withTitle({ phase: 'patching', toolName: tool.name });
-    }
     if (BUILD_TOOLS.has(tool.name)) {
-      return withTitle({ phase: 'building', toolName: tool.name });
+      return withTitle({ phase: 'building', toolName: tool.name, toolKind: tool.kind });
     }
     if (tool.name === SKILL_TOOL) {
       return withTitle({ phase: 'thinking', toolName: tool.name });
     }
   }
 
-  // 2. If `load_skill` already ran and no build/patch tool has finished after it, stay alive while streaming the build.
+  // 2. If `load_skill` already ran and no build tool has finished after it, stay alive while streaming the build.
   let lastSkillIndex = -1;
   for (let i = turn.tools.length - 1; i >= 0; i--) {
     if (turn.tools[i]!.name === SKILL_TOOL) {
@@ -72,7 +64,7 @@ export function deriveStageCrafting(params: {
   if (lastSkillIndex >= 0) {
     const builtAfterSkill = turn.tools
       .slice(lastSkillIndex + 1)
-      .some((tool) => !tool.running && (BUILD_TOOLS.has(tool.name) || PATCH_TOOLS.has(tool.name)));
+      .some((tool) => !tool.running && BUILD_TOOLS.has(tool.name));
     if (!builtAfterSkill) {
       return withTitle({ phase: 'building', toolName: SKILL_TOOL });
     }
@@ -80,9 +72,7 @@ export function deriveStageCrafting(params: {
 
   // 3. Early creation intent before the first tool call starts (only when viewing the library).
   if (!hasOpenTarget) {
-    const alreadyBuilt = turn.tools.some(
-      (tool) => !tool.running && (BUILD_TOOLS.has(tool.name) || PATCH_TOOLS.has(tool.name)),
-    );
+    const alreadyBuilt = turn.tools.some((tool) => !tool.running && BUILD_TOOLS.has(tool.name));
     if (!alreadyBuilt && latestUserPrompt && hasCreationIntent(latestUserPrompt)) {
       return { phase: 'thinking' };
     }
@@ -92,28 +82,26 @@ export function deriveStageCrafting(params: {
 }
 
 function craftingMessage(crafting: StageCraftingState, mode: 'stage' | 'pill'): string {
-  if (crafting.phase === 'patching' || crafting.toolName === 'patch_explainer') {
+  if (crafting.phase === 'patching') {
     return crafting.targetTitle
       ? t('stage.crafting.patchingTitle', { title: crafting.targetTitle })
       : t('stage.crafting.patching');
   }
-  if (crafting.toolName === 'create_slideshow') return t('stage.crafting.slideshow');
-  if (crafting.toolName === 'create_quiz') return t('stage.crafting.quiz');
-  if (crafting.toolName === 'create_flashcards') return t('stage.crafting.flashcards');
-  if (crafting.toolName === 'create_explainer') {
-    return mode === 'pill' ? t('stage.crafting.newLesson') : t('stage.crafting.lesson');
-  }
-  if (crafting.phase === 'building') {
+  if (crafting.toolKind === 'slideshow') return t('stage.crafting.slideshow');
+  if (crafting.toolKind === 'quiz' || crafting.toolKind === 'test') return t('stage.crafting.quiz');
+  if (crafting.toolKind === 'flashcards') return t('stage.crafting.flashcards');
+  if (crafting.toolName === 'make' || crafting.phase === 'building') {
     return mode === 'pill' ? t('stage.crafting.newLesson') : t('stage.crafting.lesson');
   }
   return t('stage.crafting.thinking');
 }
 
-function craftingIcon(toolName?: string): IconName {
-  if (toolName === 'create_quiz') return 'quiz';
-  if (toolName === 'create_flashcards') return 'flashcards';
-  if (toolName === 'create_slideshow') return 'lesson';
-  if (toolName === 'create_explainer') return 'explainer';
+function craftingIcon(toolName?: string, toolKind?: string): IconName {
+  if (toolKind === 'quiz' || toolKind === 'test') return 'quiz';
+  if (toolKind === 'flashcards') return 'flashcards';
+  if (toolKind === 'slideshow' || toolKind === 'notebook') return 'lesson';
+  if (toolKind === 'explainer' || toolKind === 'cheatsheet') return 'explainer';
+  if (toolName === 'make') return 'explainer';
   return 'spark';
 }
 
@@ -208,7 +196,7 @@ export function StageCraftingOverlay(props: StageCraftingOverlayProps) {
           <div class="crafting-card">
             <div class="crafting-card-head">
               <span class="crafting-badge" aria-hidden="true">
-                <Icon name={craftingIcon(crafting.toolName)} size={18} />
+                <Icon name={craftingIcon(crafting.toolName, crafting.toolKind)} size={18} />
               </span>
               <div class="crafting-heading">
                 <h2 class="crafting-title" dir="auto">

@@ -19,7 +19,7 @@ const reply = (toolCalls: unknown[]) => ({
   retry: vi.fn(),
 });
 
-const failed = { id: 'a', name: 'create_explainer', ok: false, explainerId: null, summary: 'Tool error: expected `,` at line 9 column 13360' };
+const failed = { id: 'a', name: 'make', ok: false, explainerId: null, summary: 'Tool error: expected `,` at line 9 column 13360' };
 
 const pane = (chat: ReturnType<typeof reply>) =>
   mount(<ChatPane chat={chat as never} aiReady tutorName="Tutor" activeExplainer={null} onOpenExplainer={() => {}} thinking={false} onThinking={() => {}} />);
@@ -29,7 +29,7 @@ describe('failed builds', () => {
     const chat = reply([failed]);
     const root = pane(chat);
     expect(root.querySelector('[role="alert"] p')!.textContent).toBe('That lesson didn’t load.');
-    expect(root.innerHTML).not.toMatch(/column|Tool error|create_explainer/);
+    expect(root.innerHTML).not.toMatch(/column|Tool error|make/);
     root.querySelector<HTMLButtonElement>('[role="alert"] button')!.click();
     expect(chat.retry).toHaveBeenCalled();
   });

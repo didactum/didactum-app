@@ -141,7 +141,7 @@ describe('chat plumbing and library links', () => {
     const messages = [
       {
         id: 'a', role: 'assistant', attachments: [], reasoning: null, content: 'Try [Fourier series](lesson:fourier) or [Nowhere](x).',
-        toolCalls: [tool('load_skill'), tool('search_library'), tool('log_mastery'), tool('inspect_attachment'), tool('create_quiz', { explainerId: 'e9' })],
+        toolCalls: [tool('load_skill'), tool('plan'), tool('search_library'), tool('log_mastery'), tool('inspect_attachment'), tool('make', { explainerId: 'e9' })],
       },
     ];
     const turn = {
@@ -159,7 +159,7 @@ describe('chat plumbing and library links', () => {
       root,
     );
     await flush();
-    expect([...root.querySelectorAll('.tool-pill')].map((p) => p.textContent)).toEqual(['did create_quiz']);
+    expect([...root.querySelectorAll('.tool-pill')].map((p) => p.textContent)).toEqual(['did make']);
     await act(() => void root.querySelector<HTMLButtonElement>('button.md-link')!.click());
     expect(onOpen).toHaveBeenCalledWith('e7');
     expect(root.querySelectorAll('span.md-link').length).toBe(1);
