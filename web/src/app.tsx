@@ -14,13 +14,12 @@ import { LibraryView } from './components/LibraryView';
 import { LivingSheet } from './components/LivingSheet';
 import { type LibraryFilter, NavRail } from './components/NavRail';
 import { OmlxSetupModal } from './components/OmlxSetupModal';
-import { PaneLine } from './components/PaneLine';
+import { deriveWork, DraftPage, PaneLine } from './components/PaneLine';
 import { SyllabusModal } from './components/SyllabusModal';
 import { DECK_STARTER_SLUG, FLAGSHIP_STARTER_SLUG, GAME_STARTER_SLUG, LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from './lib/starters';
 import { ProfileSwitcher } from './components/ProfileSwitcher';
 import { type MasteryUpdate, type ReviewScope, ReviewDeck, restoredReviewScope, reviewLeft, useReviewSession } from './components/ReviewDeck';
 import { routeHit, SearchPalette } from './components/SearchPalette';
-import { deriveStageCrafting, StageCraftingOverlay } from './components/StageCraftingOverlay';
 import { SourceWorkbench } from './components/SourceWorkbench';
 import { StudioMenu } from './components/StudioMenu';
 import { IconButton, notify, Toasts } from './components/ui';
@@ -222,7 +221,10 @@ function Studio(props: StudioProps) {
   fromGraphRef.current = fromGraph;
   const graphMemory = useRef<GraphMemory | null>(null);
   const [paneArrivals, setPaneArrivals] = useState<Arrival[]>([]);
-  const [paneSaid, setPaneSaid] = useState('');
+  const [paneSaid, setPaneSaid] = useState<{ text: string; seq: number }>({ text: '', seq: 0 });
+  const announcePane = useCallback((text: string) => {
+    setPaneSaid((prev) => ({ text, seq: prev.seq + 1 }));
+  }, []);
   const [target, setTarget] = useState<StageTarget | null>(null);
   const [explainer, setExplainer] = useState<ExplainerDetail | null>(null);
   /** A learner's file on the Stage; never beside a lesson. */
@@ -285,10 +287,17 @@ function Studio(props: StudioProps) {
   const showLivingSheetRef = useRef(false);
   const viewingCastStageRef = useRef(false);
   const draftViewRef = useRef(false);
+  const turnStartedAt = useRef(0);
+  const prevStreamingRef = useRef(false);
   useEffect(() => {
+    if (isStreaming && !prevStreamingRef.current) {
+      turnStartedAt.current = performance.now();
+      setCraftingDismissed(false);
+    }
     if (!isStreaming) {
       followedInTurnRef.current = null;
     }
+    prevStreamingRef.current = isStreaming;
   }, [isStreaming]);
   /** The stored profile: a language change must not mark an unanswered profile configured. */
   const profileRef = useRef<LearnerProfile | null>(null);
@@ -467,14 +476,23 @@ function Studio(props: StudioProps) {
         if (a.fromTurn) {
           followedInTurnRef.current = a.id;
         }
-        setPaneSaid(t('live.opened', { title }));
+        announcePane(t('live.opened', { title }));
         return;
       }
-      setPaneSaid(t(a.id === openId ? 'live.newVersion' : 'live.ready', { title }));
+      announcePane(t(a.id === openId ? 'live.newVersion' : 'live.ready', { title }));
       setPaneArrivals((prev) => [a, ...prev.filter((item) => item.id !== a.id)].slice(0, 6));
     },
-    [openExplainer],
+    [announcePane, openExplainer],
   );
+
+  const handleFrameVersion = useCallback((id: string, slug: string, loadedVersion: number) => {
+    setPaneArrivals((prev) =>
+      prev.filter((a) => {
+        const matches = a.id === id || (a.slug !== undefined && a.slug === slug);
+        return !matches || a.version > loadedVersion;
+      }),
+    );
+  }, []);
 
   const [shareOpen, setShareOpen] = useState(false);
 
@@ -1484,22 +1502,20 @@ function Studio(props: StudioProps) {
 
   const viewingCastStage = mode === 'studio' && target === null && source === null && !hasLiveSheetOps && castStageOpen && cast?.running === true;
   const focused = focus && mode === 'studio' && (target !== null || source !== null || viewingCastStage || hasLiveSheetOps);
-  let latestUserPrompt: string | undefined;
-  for (let i = chat.messages.length - 1; i >= 0; i--) {
-    if (chat.messages[i]!.role === 'user') {
-      latestUserPrompt = chat.messages[i]!.content;
-      break;
-    }
-  }
-  const crafting = deriveStageCrafting({
-    turn: chat.turn,
-    latestUserPrompt,
-    hasOpenTarget: mode === 'studio' && target !== null && source === null,
-    targetTitle: onStage?.title,
-  });
+  const work = deriveWork({ turn: chat.turn ?? null, chatHidden: focused, since: turnStartedAt.current });
+  const showDraftPage = Boolean(
+    work &&
+      chat.turn?.draft &&
+      mode === 'studio' &&
+      !source &&
+      !showLivingSheet &&
+      !target &&
+      !(castStageOpen && cast?.running) &&
+      !craftingDismissed,
+  );
   showLivingSheetRef.current = showLivingSheet;
   viewingCastStageRef.current = viewingCastStage;
-  draftViewRef.current = Boolean(crafting && !craftingDismissed);
+  draftViewRef.current = showDraftPage;
 
   useEffect(() => {
     if (viewingCastStage && unreadCoachNotes > 0) {
@@ -1695,7 +1711,10 @@ function Studio(props: StudioProps) {
               <PaneLine
                 arrivals={paneArrivals}
                 openId={target ? (explainer?.id ?? target.idOrSlug) : null}
-                said={paneSaid}
+                said={paneSaid.text}
+                saidSeq={paneSaid.seq}
+                work={work}
+                hideWork={showDraftPage}
                 onOpen={openArrival}
                 onDismiss={(a) => setPaneArrivals((prev) => prev.filter((item) => item.id !== a.id))}
               />
@@ -1797,7 +1816,6 @@ function Studio(props: StudioProps) {
                 refreshNonce={refreshNonce}
                 focus={focused}
                 tutorName={tutorName}
-                crafting={crafting}
                 liveStageOps={chat.liveStageOps}
                 liveStageSource={chat.liveStageSource}
                 onBetCommit={() => chat.revealBetGate?.()}
@@ -1805,6 +1823,7 @@ function Studio(props: StudioProps) {
                 onToggleFocus={() => setFocus((f) => !f)}
                 onClose={closeExplainer}
                 onLoaded={handleExplainerLoaded}
+                onFrameVersion={handleFrameVersion}
                 onUse={(used) => (stageUsedRef.current = used)}
                 onFilter={(subjectId, topicId) => applyFilter({ view: 'all', subjectId, topicId })}
                 onLibraryChanged={reloadLibraryNow}
@@ -1857,11 +1876,10 @@ function Studio(props: StudioProps) {
                   sendOrPrefill(t('cast.deckPrompt'), { castDeckMode: true });
                 }}
               />
-            ) : crafting && !craftingDismissed ? (
-              <StageCraftingOverlay
-                mode="stage"
-                crafting={crafting}
-                tutorName={tutorName}
+            ) : showDraftPage && work ? (
+              <DraftPage
+                work={work}
+                outline={chat.turn?.draft?.outline ?? []}
                 onBrowseLibrary={() => setCraftingDismissed(true)}
               />
             ) : (

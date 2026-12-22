@@ -1,0 +1,179 @@
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+describe('didactum-test exam conditions, persistence, timer, and concept breakdown', () => {
+  let reports: any[];
+  let asked: { prompt: string; context?: Record<string, unknown> }[];
+  let stored: Record<string, unknown>;
+
+  beforeAll(async () => {
+    (HTMLCanvasElement.prototype as any).getContext = () => null;
+    await import('../src/solve.js');
+  });
+
+  beforeEach(() => {
+    reports = [];
+    asked = [];
+    stored = {};
+    (window as any).Didactum = {
+      reportProgress: (r: unknown) => {
+        reports.push(r);
+        return Promise.resolve({ ok: true, id: 'p1' });
+      },
+      reportFault: () => {},
+      askTutor: (prompt: string, context?: Record<string, unknown>) => {
+        asked.push({ prompt, context });
+        return Promise.resolve({ ok: true, id: 'a1' });
+      },
+      store: {
+        get: (k: string) => stored[k],
+        set: (k: string, v: unknown) => (stored[k] = v),
+      },
+    };
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    document.body.innerHTML = '';
+    delete (window as any).Didactum;
+  });
+
+  const sampleQuestions = JSON.stringify([
+    {
+      type: 'choice',
+      concept: 'derivatives',
+      prompt: 'Derivative of sin(x)?',
+      choices: ['cos(x)', '-cos(x)', 'sin(x)'],
+      correct_index: 0,
+      explanation: 'The slope of sin(x) at every x is cos(x).',
+    },
+    {
+      type: 'multi',
+      concept: 'integrals',
+      prompt: 'Which are antiderivatives of 2x?',
+      choices: ['x^2', 'x^2 + 5', '2'],
+      correct_indices: [0, 1],
+      explanation: 'Any constant C differentiates to zero.',
+    },
+    {
+      type: 'numeric',
+      concept: 'derivatives',
+      prompt: 'Derivative of x^2 at x = 3?',
+      answer: '6',
+      tolerance: 0.01,
+      explanation: '2 * 3 = 6.',
+    },
+    {
+      type: 'short',
+      concept: 'integrals',
+      prompt: 'Why is + C needed on an indefinite integral?',
+      answer: 'Every constant has derivative zero, so infinitely many shifted curves share one derivative.',
+      explanation: 'Differentiating removes any additive constant.',
+    },
+  ]);
+
+  const mountExam = (minutes = 10) => {
+    document.body.innerHTML = `
+      <didactum-test data-title="Calculus Check" data-minutes="${minutes}">
+        <script type="application/json">${sampleQuestions}</script>
+      </didactum-test>
+    `;
+    return document.body.firstElementChild as HTMLElement;
+  };
+
+  it('test_exam_hides_correctness_until_submit_and_reports_by_concept', () => {
+    vi.useFakeTimers();
+    const exam = mountExam(6);
+
+    // Before submit: answer Q1 (choice, right), flag & jump via numbered strip.
+    const q1Radios = exam.querySelectorAll<HTMLInputElement>('input[type="radio"]');
+    expect(q1Radios.length).toBe(3);
+    q1Radios[0].checked = true;
+    q1Radios[0].dispatchEvent(new Event('change'));
+
+    // Zero correctness signals, explanations, or model answers before submit.
+    expect(exam.querySelector('.dk-right')).toBeNull();
+    expect(exam.querySelector('.dk-wrong')).toBeNull();
+    expect(exam.textContent).not.toContain('The slope of sin(x)');
+    expect(exam.textContent).not.toContain('Every constant has derivative zero');
+    expect(reports).toHaveLength(0);
+
+    // Jump to Q2 via numbered strip, flag it, pick only one of two correct checkboxes (wrong).
+    const jumpButtons = () => [...exam.querySelectorAll<HTMLButtonElement>('.dk-test-jump')];
+    jumpButtons()[1].click();
+    const flagBtn = [...exam.querySelectorAll('button')].find((b) => b.textContent === 'Flag')!;
+    flagBtn.click();
+    expect(jumpButtons()[1].getAttribute('data-flagged')).toBe('true');
+
+    const q2Checks = exam.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+    q2Checks[0].checked = true;
+    q2Checks[0].dispatchEvent(new Event('change'));
+
+    // Jump to Q3 (numeric): answer 12/2 (equivalent to 6).
+    jumpButtons()[2].click();
+    const numInput = exam.querySelector<HTMLInputElement>('input[type="text"]')!;
+    numInput.value = '12/2';
+    numInput.dispatchEvent(new Event('input'));
+
+    // Jump to Q4 (short): enter free text.
+    jumpButtons()[3].click();
+    const area = exam.querySelector<HTMLTextAreaElement>('textarea')!;
+    area.value = 'Constants vanish when taking the derivative.';
+    area.dispatchEvent(new Event('input'));
+
+    // Polite timer announcements at 5 min and 1 min without revealing correctness.
+    vi.advanceTimersByTime(60_000);
+    expect(exam.querySelector('[aria-live="polite"]')?.textContent).toContain('5 min');
+    expect(exam.querySelector('.dk-right')).toBeNull();
+    expect(exam.querySelector('.dk-wrong')).toBeNull();
+
+    // Reloading resumes saved answers and flag state, still hiding correctness.
+    const resumed = mountExam(6);
+    expect(resumed.querySelector<HTMLButtonElement>('.dk-test-jump[data-flagged="true"]')?.textContent).toBe('2');
+    expect(resumed.querySelector('.dk-right')).toBeNull();
+    expect(resumed.querySelector('.dk-wrong')).toBeNull();
+    expect(resumed.textContent).not.toContain('The slope of sin(x)');
+    expect(reports).toHaveLength(0);
+
+    // Submit reveals score, per-concept breakdown, answers, explanations, and reports quiz_submit.
+    const submitBtn = [...resumed.querySelectorAll('button')].find((b) => b.textContent === 'Submit test')!;
+    submitBtn.click();
+
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toMatchObject({
+      kind: 'quiz_submit',
+      correctCount: 2,
+      totalCount: 4,
+      missedConcepts: ['integrals'],
+      source: 'test',
+      byConcept: {
+        derivatives: { right: 2, total: 2 },
+        integrals: { right: 0, total: 2 },
+      },
+    });
+    expect(resumed.textContent).toContain('The slope of sin(x)');
+    expect(resumed.textContent).toContain('Every constant has derivative zero');
+    expect(resumed.querySelector('.dk-test-concepts')?.textContent).toContain('derivatives');
+    expect(resumed.querySelector('.dk-test-concepts')?.textContent).toContain('integrals');
+
+    // Learner self-marks short answer as right -> score & concept breakdown update.
+    const markRightBtn = [...resumed.querySelectorAll('button')].find((b) => b.textContent === 'I got it')!;
+    markRightBtn.click();
+    expect(reports.at(-1)).toMatchObject({
+      kind: 'quiz_submit',
+      correctCount: 3,
+      totalCount: 4,
+      missedConcepts: ['integrals'],
+      source: 'test',
+      byConcept: {
+        derivatives: { right: 2, total: 2 },
+        integrals: { right: 1, total: 2 },
+      },
+    });
+
+    // Clicking review button asks tutor about missed concepts.
+    const askBtn = resumed.querySelector<HTMLButtonElement>('.dk-ask')!;
+    askBtn.click();
+    expect(asked).toHaveLength(1);
+    expect(asked[0].context).toMatchObject({ missedConcepts: ['integrals'], source: 'test' });
+  });
+});

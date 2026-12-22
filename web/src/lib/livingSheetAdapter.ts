@@ -866,7 +866,17 @@ export function adaptLiveStageOps(
 }
 
 function mapExplainerKind(kind?: string): PinnedStudyKitArtifact['kind'] {
-  if (kind === 'quiz' || kind === 'flashcards' || kind === 'cheatsheet') return kind;
+  if (
+    kind === 'quiz' ||
+    kind === 'flashcards' ||
+    kind === 'cheatsheet' ||
+    kind === 'board' ||
+    kind === 'slideshow' ||
+    kind === 'notebook' ||
+    kind === 'test'
+  ) {
+    return kind;
+  }
   return 'explainer';
 }
 

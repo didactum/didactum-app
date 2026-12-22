@@ -43,4 +43,72 @@ describe('tutor stream', () => {
     expect(cleanStagePulse({ kind: 'heavy', target: 'bob' })).toEqual({ kind: 'heavy', target: 'bob' });
     expect(cleanStagePulse({ kind: 'vibrate_raw_500ms' })).toBeNull();
   });
+
+  it("a draft becomes the tool's own pill", () => {
+    let turn = newTurn();
+    turn = reduceTurn(
+      turn,
+      normalizeTutorEvent({
+        type: 'drafting',
+        conversation_id: 'c1',
+        draft_id: 'd1',
+        tool: 'create_explainer',
+        title: 'Wave Optics',
+        outline: ['Interference'],
+        items: 0,
+      })!,
+    );
+    expect(turn.draft).toEqual({
+      id: 'd1',
+      tool: 'create_explainer',
+      kind: undefined,
+      title: 'Wave Optics',
+      outline: ['Interference'],
+      items: 0,
+    });
+    expect(turn.tools).toEqual([
+      { id: 'draft:d1', name: 'create_explainer', running: true, ok: true, summary: '', explainerId: null },
+    ]);
+
+    turn = reduceTurn(
+      turn,
+      normalizeTutorEvent({
+        type: 'tool_started',
+        conversation_id: 'c1',
+        tool_id: 't1',
+        name: 'create_explainer',
+      })!,
+    );
+    expect(turn.tools).toEqual([
+      { id: 't1', name: 'create_explainer', running: true, ok: true, summary: '', explainerId: null },
+    ]);
+
+    turn = reduceTurn(
+      turn,
+      normalizeTutorEvent({
+        type: 'tool_finished',
+        conversation_id: 'c1',
+        record: { id: 't1', name: 'create_explainer', summary: 'Built Wave Optics', explainerId: 'e1', ok: true },
+      })!,
+    );
+    expect(turn.draft).toBeNull();
+    expect(turn.tools).toEqual([
+      { id: 't1', name: 'create_explainer', summary: 'Built Wave Optics', explainerId: 'e1', ok: true, running: false },
+    ]);
+
+    // A stray running draft pill is dropped on done/error.
+    let abandoned = reduceTurn(
+      newTurn(),
+      normalizeTutorEvent({
+        type: 'drafting',
+        conversation_id: 'c1',
+        draft_id: 'd2',
+        tool: 'make',
+        kind: 'quiz',
+      })!,
+    );
+    abandoned = reduceTurn(abandoned, normalizeTutorEvent({ type: 'done', conversation_id: 'c1', message_id: 'm2' })!);
+    expect(abandoned.draft).toBeNull();
+    expect(abandoned.tools).toEqual([]);
+  });
 });

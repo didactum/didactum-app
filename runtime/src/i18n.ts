@@ -88,6 +88,57 @@ export function kitText(key: keyof KitStrings, vars: Record<string, string | num
   return template.replace(/\{(\w+)\}/g, (whole, name: string) => (name in vars ? String(vars[name]) : whole));
 }
 
+export interface TestStrings {
+  submit: string;
+  flag: string;
+  flagged: string;
+  timeLeft: string; // {time}
+  minutesWarning: string; // {n}
+  modelAnswer: string;
+  markRight: string;
+  markWrong: string;
+  byConcept: string;
+  yourAnswer: string;
+  correctAnswer: string;
+  unanswered: string;
+  questionNav: string;
+  answeredCount: string; // {done} {total}
+}
+
+/** Lazy-only strings for `<didactum-test>`: tree-shaken out of core `kit.js`. */
+export const TEST_STRINGS = /*#__PURE__*/ (() => {
+  const keys =
+    'submit flag flagged timeLeft minutesWarning modelAnswer markRight markWrong byConcept yourAnswer correctAnswer unanswered questionNav answeredCount'.split(
+      ' ',
+    ) as (keyof TestStrings)[];
+  const rows = [
+    'Submit test|Flag|Flagged|{time} left|{n} min remaining|Model answer|I got it|I missed it|By concept|Your answer|Correct answer|Unanswered|Questions|{done} of {total} answered',
+    'Entregar examen|Marcar|Marcada|Quedan {time}|Quedan {n} min|Respuesta modelo|La acerté|La fallé|Por concepto|Tu respuesta|Respuesta correcta|Sin responder|Preguntas|{done} de {total} respondidas',
+    '提交测验|标记|已标记|剩余 {time}|剩余 {n} 分钟|参考答案|我答对了|我答错了|按知识点|你的答案|正确答案|未作答|题目导航|已答 {done} / {total} 题',
+    'परीक्षा जमा करें|चिह्नित करें|चिह्नित|{time} शेष|{n} मिनट शेष|आदर्श उत्तर|सही था|गलत था|अवधारणा के अनुसार|आपका उत्तर|सही उत्तर|अनुत्तरित|प्रश्न|{total} में से {done} उत्तर दिए',
+    'إرسال الاختبار|تحديد|محدّد|المتبقي {time}|تبقّى {n} دقيقة|الإجابة النموذجية|أجبتُ بشكل صحيح|أخطأتُ فيها|حسب المفهوم|إجابتك|الإجابة الصحيحة|دون إجابة|الأسئلة|تمت الإجابة عن {done} من {total}',
+    'Soumettre le contrôle|Signaler|Signalée|Reste {time}|Plus que {n} min|Réponse modèle|J’ai juste|J’ai raté|Par concept|Votre réponse|Bonne réponse|Sans réponse|Questions|{done} sur {total} répondues',
+    'Enviar prova|Marcar|Marcada|Restam {time}|Faltam {n} min|Resposta modelo|Acertei|Errei|Por conceito|Sua resposta|Resposta correta|Sem resposta|Questões|{done} de {total} respondidas',
+    'Prüfung abgeben|Markieren|Markiert|Noch {time}|Noch {n} Min.|Musterlösung|Richtig|Verfehlt|Nach Konzept|Deine Antwort|Richtige Antwort|Unbeantwortet|Fragen|{done} von {total} beantwortet',
+    'テストを提出|フラグ|フラグ付き|残り {time}|残り {n} 分|模範解答|正解した|間違えた|単元別|あなたの解答|正解|未回答|問題一覧|{total} 問中 {done} 問回答',
+    '시험 제출|표시|표시됨|{time} 남음|{n}분 남음|모범 답안|맞았어요|틀렸어요|개념별 점수|내 답안|정답|미응답|문제 목록|{total}문제 중 {done}문제 응답',
+    'Сдать контрольную|Отметить|Отмечен|Осталось {time}|Осталось {n} мин|Образец ответа|Верно|Ошибся|По темам|Ваш ответ|Правильный ответ|Без ответа|Вопросы|Отвечено {done} из {total}',
+    'Kirim ujian|Tandai|Ditandai|Sisa {time}|Sisa {n} mnt|Jawaban model|Saya benar|Saya salah|Per konsep|Jawaban Anda|Jawaban benar|Belum dijawab|Daftar soal|{done} dari {total} dijawab',
+  ];
+  return Object.fromEntries(
+    LOCALES.map((loc, j) => {
+      const parts = rows[j].split('|');
+      return [loc, Object.fromEntries(keys.map((k, i) => [k, parts[i]]))];
+    }),
+  ) as Record<Locale, TestStrings>;
+})();
+
+/** A `<didactum-test>` string in the page's language (tree-shaken out of core `kit.js`). */
+export function testText(key: keyof TestStrings, vars: Record<string, string | number> = {}, locale = pageLocale()): string {
+  const template = TEST_STRINGS[locale][key] || TEST_STRINGS.en[key];
+  return template.replace(/\{(\w+)\}/g, (whole, name: string) => (name in vars ? String(vars[name]) : whole));
+}
+
 /**
  * Gives the page the learner's language and direction when it did not declare its
  * own. A page that says `lang` keeps it: its content is in that language.

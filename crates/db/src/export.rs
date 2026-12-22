@@ -381,7 +381,9 @@ fn needs_stage_bundle(html: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::needs_stage_bundle;
+    use super::{export_standalone_html, needs_stage_bundle, ExportAppearance, ExportAssets};
+    use protocol::locale::DEFAULT_LOCALE;
+    use protocol::types::{Difficulty, ExplainerDetail, ExplainerKind, ExplainerSummary};
 
     #[test]
     fn injects_stage_bundle_for_stage_kinetic_and_stack_tags() {
@@ -390,5 +392,65 @@ mod tests {
         assert!(needs_stage_bundle("<didactum-stack></didactum-stack>"));
         assert!(!needs_stage_bundle("<didactum-quiz></didactum-quiz>"));
         assert!(!needs_stage_bundle("<p>didactum-stack in text</p>"));
+    }
+
+    #[test]
+    fn exported_board_escapes_html_comment_before_script_tag_in_inlined_stage_js() {
+        let detail = ExplainerDetail {
+            summary: ExplainerSummary {
+                id: "exp-board".into(),
+                slug: "export-board".into(),
+                title: "Export Board".into(),
+                kind: ExplainerKind::Board,
+                difficulty: Difficulty::Intermediate,
+                summary: "Stage board".into(),
+                subject_id: None,
+                subject_name: None,
+                subject_color: None,
+                topic_id: None,
+                topic_name: None,
+                tags: vec!["stage".into()],
+                pinned: false,
+                mastery_score: 0.0,
+                current_version: 1,
+                due_cards: 0,
+                created_at: 0,
+                updated_at: 0,
+                last_studied_at: None,
+            },
+            state: serde_json::json!({}),
+            state_revision: 0,
+            store: serde_json::json!({}),
+            versions: vec![],
+            links: vec![],
+            flashcards: vec![],
+            recent_quizzes: vec![],
+        };
+        let raw_html = "<!doctype html><html><head><title>Board</title></head><body><didactum-stage data-ir=\"1\"><script type=\"application/json\">[]</script></didactum-stage></body></html>";
+        let fake_stage_js = r#"function esc(s){return s.replace(/<!--/g,"\\u003c!--");}const t=`<script>${x}</script>`;"#;
+        let exported = export_standalone_html(
+            &detail,
+            raw_html,
+            &ExportAssets {
+                kit_css: "",
+                runtime_js: "",
+                kit_js: "",
+                siblings: &[("stage", fake_stage_js)],
+            },
+            &ExportAppearance {
+                theme: "light",
+                skin: "modern",
+                locale: DEFAULT_LOCALE,
+            },
+        );
+        let stage_tag = "<script data-didactum-kit data-didactum-lazy=\"stage\">";
+        let start = exported.find(stage_tag).expect("inlined stage script");
+        let rest = &exported[start + stage_tag.len()..];
+        let end = rest.find("</script>").expect("closing stage script tag");
+        let inlined = &rest[..end];
+        assert!(!inlined.contains("<!--"), "raw <!-- puts HTML parser into double-escaped script state");
+        assert!(inlined.contains("<\\u0021--"), "escaped comment preserves JS string/regex semantics");
+        assert!(!inlined.contains("</script"), "raw </script must stay escaped");
+        assert!(exported[start + stage_tag.len() + end..].contains("<didactum-stage"));
     }
 }
