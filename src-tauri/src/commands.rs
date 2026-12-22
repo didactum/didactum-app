@@ -5331,13 +5331,14 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     }
     // Transient like Live Cast Sight: part of this turn's prompt only, never stored with the
     // message and never in the static system prompt (the KV prefix cache stays intact).
-    if let Some(note) = stage_focus_note(opt_str(&args, "stageFocus")) {
-        turn_user_text = if turn_user_text.trim().is_empty() {
-            note
-        } else {
-            format!("{note}\n\n{turn_user_text}")
-        };
-    }
+    let control_view = state.control.current_view();
+    let last_learner = state.control.last_learner_activity();
+    prepend_turn_view_notes(
+        &mut turn_user_text,
+        opt_str(&args, "stageFocus"),
+        control_view.as_ref(),
+        last_learner.as_ref(),
+    );
     if let Some(source) = args.get("sourcePage").filter(|v| !v.is_null()) {
         processed_attachments
             .extend(source_page_attachment(state, source, supports_vision).await);
@@ -6058,17 +6059,87 @@ fn diagnostic_note(raw: Option<&str>) -> Option<String> {
     Some(format!("[PAGE ERROR to fix (read it, find the cause, save a new version):\n{bounded}\n]"))
 }
 
-fn stage_focus_note(raw: Option<&str>) -> Option<String> {
-    let flat: String = raw?
+const LEARNER_VIEW_MAX_CHARS: usize = 300;
+
+fn flatten_note_segment(raw: &str) -> String {
+    let flat: String = raw
         .chars()
         .map(|c| if c.is_control() || c == '[' || c == ']' { ' ' } else { c })
         .collect();
-    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    flat.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn stage_focus_note(raw: Option<&str>) -> Option<String> {
+    let flat = flatten_note_segment(raw?);
     if flat.is_empty() {
         return None;
     }
     let bounded: String = flat.chars().take(STAGE_FOCUS_MAX_CHARS).collect();
     Some(format!("[STAGE FOCUS: {bounded}]"))
+}
+
+fn learner_view_note(
+    view: &crate::control::ControlView,
+    last: Option<&crate::control::ActivityEntry>,
+) -> Option<String> {
+    let mode_raw = view.mode.trim();
+    if mode_raw.is_empty() && view.title.is_none() && view.explainer_id.is_none() {
+        return None;
+    }
+    let mut parts = vec![crate::control::format_mode_label(mode_raw).to_string()];
+    if let Some(title) = view
+        .title
+        .as_deref()
+        .map(flatten_note_segment)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("\"{title}\" v{}", view.version.unwrap_or(1)));
+    }
+    if let (Some(slide), Some(count)) = (view.slide, view.slide_count) {
+        if count > 0 {
+            parts.push(format!("slide {slide}/{count}"));
+        }
+    }
+    if let (Some(answered), Some(total)) = (view.answered, view.total) {
+        if total > 0 {
+            parts.push(format!("answered {answered} of {total}"));
+        }
+    }
+    if let Some(ev) = last {
+        let sentence = flatten_note_segment(&ev.sentence);
+        if !sentence.is_empty() {
+            let age_s = ev.at.elapsed().as_secs();
+            parts.push(format!("last: {sentence}, {age_s} s ago"));
+        }
+    }
+    const PREFIX: &str = "[LEARNER VIEW: ";
+    const SUFFIX: &str = "]";
+    let max_body = LEARNER_VIEW_MAX_CHARS.saturating_sub(PREFIX.len() + SUFFIX.len());
+    let body = parts.join(" · ");
+    let bounded: String = body.chars().take(max_body).collect();
+    Some(format!("{PREFIX}{bounded}{SUFFIX}"))
+}
+
+fn prepend_turn_view_notes(
+    turn_user_text: &mut String,
+    stage_focus: Option<&str>,
+    view: Option<&crate::control::ControlView>,
+    last: Option<&crate::control::ActivityEntry>,
+) {
+    if let Some(note) = view.and_then(|v| learner_view_note(v, last)) {
+        *turn_user_text = if turn_user_text.trim().is_empty() {
+            note
+        } else {
+            format!("{note}\n\n{turn_user_text}")
+        };
+    }
+    if let Some(note) = stage_focus_note(stage_focus) {
+        *turn_user_text = if turn_user_text.trim().is_empty() {
+            note
+        } else {
+            format!("{note}\n\n{turn_user_text}")
+        };
+    }
 }
 
 fn wants_multi_slide(prompt: &str) -> bool {
@@ -7232,6 +7303,60 @@ mod tests {
         let long = "x".repeat(5000);
         let note = stage_focus_note(Some(&long)).unwrap();
         assert_eq!(note.chars().count(), "[STAGE FOCUS: ]".chars().count() + STAGE_FOCUS_MAX_CHARS);
+    }
+
+    #[test]
+    fn learner_view_note_is_transient_bounded_and_absent_from_static_prompt() {
+        assert!(
+            !tutor::DIDACTUM_STATIC_SYSTEM_PROMPT.contains("[LEARNER VIEW"),
+            "learner view must never be baked into the static KV-cached system prompt"
+        );
+
+        let hub = crate::control::ControlHub::with_env_full(false);
+        assert!(hub.current_view().is_none(), "no view pushed yet");
+        let mut plain_turn = "Explain this step".to_string();
+        prepend_turn_view_notes(&mut plain_turn, None, hub.current_view().as_ref(), None);
+        assert_eq!(plain_turn, "Explain this step");
+
+        let view = crate::control::ControlView {
+            mode: "studio".to_string(),
+            title: Some("Light reactions".to_string()),
+            version: Some(3),
+            slide: Some(4),
+            slide_count: Some(9),
+            answered: Some(2),
+            total: Some(5),
+            ..Default::default()
+        };
+        let last = crate::control::ActivityEntry {
+            seq: 7,
+            at: std::time::Instant::now()
+                .checked_sub(Duration::from_secs(40))
+                .unwrap_or_else(std::time::Instant::now),
+            kind: "did".to_string(),
+            by_agent: false,
+            sentence: "flipped card 3".to_string(),
+        };
+        let line = learner_view_note(&view, Some(&last)).expect("learner view line");
+        assert!(line.starts_with("[LEARNER VIEW: Studio · \"Light reactions\" v3 · slide 4/9 · answered 2 of 5 · last: flipped card 3, "));
+        assert!(line.ends_with(" s ago]"));
+        assert!(line.chars().count() <= LEARNER_VIEW_MAX_CHARS);
+
+        let mut turn = "Explain this step".to_string();
+        prepend_turn_view_notes(&mut turn, None, Some(&view), Some(&last));
+        assert!(turn.starts_with(&line));
+        assert!(turn.ends_with("Explain this step"));
+
+        let oversized = crate::control::ControlView {
+            mode: "studio".to_string(),
+            title: Some(format!("{} [evil]", "x".repeat(400))),
+            version: Some(1),
+            ..Default::default()
+        };
+        let bounded = learner_view_note(&oversized, None).expect("bounded line");
+        assert!(bounded.chars().count() <= LEARNER_VIEW_MAX_CHARS);
+        assert_eq!(bounded.matches('[').count(), 1);
+        assert_eq!(bounded.matches(']').count(), 1);
     }
 
     #[tokio::test]

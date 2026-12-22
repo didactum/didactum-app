@@ -58,6 +58,10 @@ pub struct ControlView {
     pub busy: bool,
     #[serde(default)]
     pub focus: Option<String>,
+    #[serde(default)]
+    pub answered: Option<u32>,
+    #[serde(default)]
+    pub total: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -382,11 +386,54 @@ impl ControlHub {
     }
 
     pub fn current_view(&self) -> Option<ControlView> {
-        self.inner
+        let mut view = self
+            .inner
             .view
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .clone()?;
+        if view.answered.is_none() || view.total.is_none() {
+            if let Some(id) = view.explainer_id.as_deref() {
+                if let Some((answered, total)) = self.quiz_progress_for(id) {
+                    view.answered = Some(answered as u32);
+                    view.total = Some(total as u32);
+                }
+            }
+        }
+        Some(view)
+    }
+
+    pub fn last_learner_activity(&self) -> Option<ActivityEntry> {
+        let guard = self
+            .inner
+            .activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .ring
+            .iter()
+            .rev()
+            .find(|e| !e.by_agent && !matches!(e.kind.as_str(), "turn_started" | "turn_done"))
+            .cloned()
+    }
+
+    fn quiz_progress_for(&self, explainer_id: &str) -> Option<(usize, usize)> {
+        let prefix = format!("{explainer_id}:");
+        let guard = self
+            .inner
+            .activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let rows = guard
+            .last_quiz_picks
+            .iter()
+            .find(|(k, _)| k.starts_with(&prefix))
+            .map(|(_, v)| v)?;
+        if rows.is_empty() {
+            return None;
+        }
+        let answered = rows.iter().filter(|r| !r.is_empty()).count();
+        Some((answered, rows.len()))
     }
 
     pub fn current_seq(&self) -> u64 {
