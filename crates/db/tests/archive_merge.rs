@@ -414,7 +414,7 @@ fn a_prerequisite_that_would_close_a_loop_is_skipped() {
 fn a_newer_format_archive_is_refused() {
     let (_, base) = origin();
     let mut newer = base.clone();
-    newer.version = 1 + 1;
+    newer.version = db::archive::ARCHIVE_VERSION + 1;
     assert!(DidactumDb::open_in_memory().unwrap().merge_archive(&newer, None, None).is_err());
     assert!(Archive::from_bytes(&newer.to_bytes().unwrap()).is_err());
 }

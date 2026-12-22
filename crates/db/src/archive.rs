@@ -23,9 +23,11 @@ use crate::db::{new_id, now_secs, sync_explainer_fts_many, DidactumDb};
 use crate::error::DbError;
 
 pub const ARCHIVE_FORMAT: &str = "didactum-archive";
-pub const ARCHIVE_VERSION: i64 = 1;
+pub const ARCHIVE_VERSION: i64 = 2;
 /// File extension of an exported archive, without the dot.
 pub const ARCHIVE_EXTENSION: &str = "didactum-archive";
+
+const LEGACY_ARCHIVE_KINDS: &[&str] = &["lesson", "quiz", "flashcards", "explainer", "cheatsheet"];
 
 type Row = Map<String, Value>;
 
@@ -259,13 +261,22 @@ impl DidactumDb {
             walk_blobs(dir, dir, &mut blobs)?;
         }
         self.read(|c| {
+            let explainers = select_rows(c, "explainers", EXPLAINER_COLS, "id")?;
+            let version = if explainers
+                .iter()
+                .any(|row| !LEGACY_ARCHIVE_KINDS.contains(&s(row, "kind").as_str()))
+            {
+                ARCHIVE_VERSION
+            } else {
+                1
+            };
             Ok(Archive {
                 format: ARCHIVE_FORMAT.to_string(),
-                version: ARCHIVE_VERSION,
+                version,
                 learner: learner.to_string(),
                 subjects: select_rows(c, "subjects", SUBJECT_COLS, "id")?,
                 topics: select_rows(c, "topics", TOPIC_COLS, "id")?,
-                explainers: select_rows(c, "explainers", EXPLAINER_COLS, "id")?,
+                explainers,
                 explainer_versions: select_rows(c, "explainer_versions", VERSION_COLS, "id")?,
                 explainer_links: select_rows(c, "explainer_links", LINK_COLS, "source_id, target_id, relation")?,
                 flashcards: select_rows(c, "flashcards", CARD_COLS, "id")?,
@@ -679,6 +690,16 @@ fn merge_rows(tx: &Connection, a: &Archive, blobs_dir: Option<&Path>) -> Result<
             if !before.contains(&vid) {
                 report.versions_added += 1;
             }
+        }
+        for (vid, canon) in &alias {
+            tx.execute(
+                "UPDATE OR IGNORE conversation_trail SET version_id = ?2 WHERE version_id = ?1",
+                rusqlite::params![vid, canon],
+            )?;
+            tx.execute(
+                "DELETE FROM conversation_trail WHERE version_id = ?1",
+                rusqlite::params![vid],
+            )?;
         }
         let mut row = merged_row;
         if let Some(no) = win_cur.map(|c| number_of(&c)) {
