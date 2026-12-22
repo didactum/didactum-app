@@ -4,6 +4,7 @@
  */
 import { compileExpression, expressionVariables } from './expression.js';
 import { kitText, testText } from './i18n.js';
+import { appendRichText } from './math.js';
 import type { ConceptScore, DidactumSdk, TrapMiss } from './types.js';
 
 const sdk = (): Partial<DidactumSdk> | undefined => (window as any).Didactum;
@@ -64,6 +65,16 @@ const el = <K extends keyof HTMLElementTagNameMap>(
   const node = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
   node.append(...kids);
+  return node;
+};
+
+const richEl = <K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  attrs: Record<string, string>,
+  text: string,
+): HTMLElementTagNameMap[K] => {
+  const node = el(tag, attrs);
+  appendRichText(node, text);
   return node;
 };
 
@@ -866,19 +877,19 @@ function mountTest(host: HTMLElement): () => void {
       const reviewItems = questions.map((q, i) => {
         const ok = isRight(i);
         const kids: (Node | string)[] = [
-          el('p', { class: 'dk-test-prompt' }, `${i + 1}. ${q.prompt}`),
-          el(
+          richEl('p', { class: 'dk-test-prompt' }, `${i + 1}. ${q.prompt}`),
+          richEl(
             'p',
             { class: ok ? 'dk-right' : 'dk-wrong' },
             `${ok ? kitText('correct') : kitText('notQuite')} — ${testText('yourAnswer')}: ${formatGiven(q, i)}`,
           ),
-          el(
+          richEl(
             'p',
             {},
             `${q.type === 'short' ? testText('modelAnswer') : testText('correctAnswer')}: ${formatExpected(q)}`,
           ),
         ];
-        if (q.explanation) kids.push(el('p', { class: 'dk-count' }, q.explanation));
+        if (q.explanation) kids.push(richEl('p', { class: 'dk-count' }, q.explanation));
         if (q.type === 'short') {
           const markedRight = shortMarks[String(i)] === true;
           const markedWrong = shortMarks[String(i)] === false;
@@ -992,12 +1003,12 @@ function mountTest(host: HTMLElement): () => void {
           persist();
           render();
         });
-        return el('label', { class: 'dk-test-opt' }, input, el('span', {}, choice));
+        return el('label', { class: 'dk-test-opt' }, input, richEl('span', {}, choice));
       });
       questionNode = el(
         'fieldset',
         { class: 'dk-test-q' },
-        el('legend', {}, `${kitText('question', { n: index + 1 })}: ${q.prompt}`),
+        richEl('legend', {}, `${kitText('question', { n: index + 1 })}: ${q.prompt}`),
         el('div', { class: 'dk-test-opts' }, ...opts),
       );
     } else if (q.type === 'numeric') {
@@ -1015,7 +1026,7 @@ function mountTest(host: HTMLElement): () => void {
       questionNode = el(
         'div',
         { class: 'dk-test-q' },
-        el('label', { for: fieldId, class: 'dk-test-prompt' }, `${kitText('question', { n: index + 1 })}: ${q.prompt}`),
+        richEl('label', { for: fieldId, class: 'dk-test-prompt' }, `${kitText('question', { n: index + 1 })}: ${q.prompt}`),
         input,
       );
     } else {
@@ -1032,7 +1043,7 @@ function mountTest(host: HTMLElement): () => void {
       questionNode = el(
         'div',
         { class: 'dk-test-q' },
-        el('label', { for: fieldId, class: 'dk-test-prompt' }, `${kitText('question', { n: index + 1 })}: ${q.prompt}`),
+        richEl('label', { for: fieldId, class: 'dk-test-prompt' }, `${kitText('question', { n: index + 1 })}: ${q.prompt}`),
         textarea,
       );
     }

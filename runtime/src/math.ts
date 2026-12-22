@@ -5,8 +5,8 @@ const SYMBOLS = new Map<string, string>(
     'alpha:α beta:β gamma:γ delta:δ epsilon:ε varepsilon:ε zeta:ζ eta:η theta:θ iota:ι kappa:κ ' +
     'lambda:λ mu:μ nu:ν xi:ξ pi:π rho:ρ sigma:σ tau:τ upsilon:υ phi:φ varphi:φ chi:χ psi:ψ ' +
     'omega:ω Gamma:Γ Delta:Δ Theta:Θ Lambda:Λ Xi:Ξ Pi:Π Sigma:Σ Phi:Φ Psi:Ψ Omega:Ω ' +
-    'sum:∑ int:∫ pm:± le:≤ leq:≤ ge:≥ geq:≥ ne:≠ neq:≠ infty:∞ to:→ cdot:· times:× approx:≈ ' +
-    'partial:∂ nabla:∇'
+    'sum:∑ int:∫ pm:± le:≤ leq:≤ ge:≥ geq:≥ ne:≠ neq:≠ infty:∞ to:→ rightarrow:→ leftarrow:← ' +
+    'implies:⇒ iff:⇔ cdot:· times:× div:÷ approx:≈ partial:∂ nabla:∇'
   )
     .split(' ')
     .map((pair) => pair.split(':') as [string, string]),
@@ -98,10 +98,20 @@ export function mathNodes(source: string, extend?: MathExtension): DocumentFragm
       at = end < 0 ? source.length : end + 1;
       return el('span', 'dk-text', words);
     }
-    if (name === 'frac') {
+    if (name === 'frac' || name === 'dfrac' || name === 'tfrac') {
       const top = argument(depth + 1);
       const bottom = argument(depth + 1);
       return el('span', 'dk-frac', el('span', 'dk-num', top), el('span', 'dk-den', bottom));
+    }
+    if (name === 'bar' || name === 'overline' || name === 'hat' || name === 'tilde' || name === 'vec') {
+      const mark = name === 'hat' ? '\u0302' : name === 'tilde' ? '\u0303' : name === 'vec' ? '\u20D7' : '\u0304';
+      const inner = argument(depth + 1);
+      return el('span', '', inner, txt(mark));
+    }
+    if (name === 'stackrel') {
+      const top = argument(depth + 1);
+      const base = argument(depth + 1);
+      return el('span', '', base, el('sup', '', top));
     }
     if (name === 'sqrt') {
       const root = el('span', 'dk-sqrt');
@@ -141,9 +151,17 @@ export function appendRichText(target: Element, text: string): void {
   let i = 0;
   for (const m of str.matchAll(/\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)|\*\*(?!\s)([^*\n]+?)(?<!\s)\*\*|`([^`\n]+?)`/g)) {
     if (m.index! > i) target.append(str.slice(i, m.index));
-    const node = m[1] ? el('span', '', m[1]) : el(m[2] ? 'strong' : 'code', '', m[2] || m[3]);
-    if (m[1]) renderMath(node);
-    target.append(node);
+    if (m[1]) {
+      const node = el('span', '', m[1]);
+      renderMath(node);
+      target.append(node);
+    } else if (m[2]) {
+      const node = el('strong', '');
+      appendRichText(node, m[2]);
+      target.append(node);
+    } else {
+      target.append(el('code', '', m[3]));
+    }
     i = m.index! + m[0].length;
   }
   if (i < str.length) target.append(str.slice(i));

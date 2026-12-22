@@ -196,4 +196,32 @@ describe('didactum-test exam conditions, persistence, timer, and concept breakdo
     const withoutAttr = document.body.querySelector('didactum-test')!;
     expect(withoutAttr.querySelector('.dk-test-head h2')).toBeNull();
   });
+
+  it('test_exam_renders_inline_math_and_markdown_in_prompts_and_choices', () => {
+    const mathQuestions = JSON.stringify([
+      {
+        type: 'choice',
+        concept: 'hypotheses',
+        prompt: 'Test **$H_0: \\mu = 40$** using $\\bar{x}$ and $\\dfrac{a}{b}$.',
+        choices: ['$H_1: \\mu < 40$', '$H_1: \\hat{p} \\neq 0.5$'],
+        correct_index: 0,
+        explanation: 'Compare $\\bar{x}$ with $\\mu = 40$.',
+      },
+    ]);
+    document.body.innerHTML = `
+      <didactum-test data-minutes="5">
+        <script type="application/json">${mathQuestions}</script>
+      </didactum-test>
+    `;
+    const exam = document.body.querySelector('didactum-test')!;
+    expect(exam.querySelectorAll('.dk-math').length).toBeGreaterThanOrEqual(4);
+    expect(exam.querySelector('strong')).not.toBeNull();
+    const visibleText = exam.textContent ?? '';
+    expect(visibleText).not.toContain('$H_0');
+    expect(visibleText).not.toContain('\\mu');
+    expect(visibleText).not.toContain('\\bar');
+    expect(visibleText).not.toContain('\\hat');
+    expect(visibleText).not.toContain('\\dfrac');
+    expect(visibleText).toContain('μ');
+  });
 });
