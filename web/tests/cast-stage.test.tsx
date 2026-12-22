@@ -729,7 +729,7 @@ describe('CastStage unified Receive + Send UI', () => {
     // The tutor puts a lesson on the Stage.
     await act(async () => {
       for (const sub of [...subscribers]) {
-        sub.tutorEvent?.({ type: 'explainer_updated', conversation_id: 'conv-1', explainerId: 'e1', slug: 'tides', title: 'Tides', version: 1 });
+        sub.libraryChanged?.({ explainerId: 'e1', slug: 'tides', title: 'Tides', version: 1, fresh: true });
       }
     });
     await settle();
@@ -801,7 +801,7 @@ describe('CastStage unified Receive + Send UI', () => {
     await settle();
     await act(async () => {
       for (const sub of [...subscribers]) {
-        sub.tutorEvent?.({ type: 'explainer_updated', conversation_id: 'conv-1', explainerId: 'e1', slug: 'tides', title: 'Tides', version: 1 });
+        sub.libraryChanged?.({ explainerId: 'e1', slug: 'tides', title: 'Tides', version: 1, fresh: true });
       }
     });
     await settle();
@@ -859,17 +859,18 @@ describe('CastStage unified Receive + Send UI', () => {
     expect(String(sendCalls[0]!.content)).toContain('Slide 2');
     expect(String(sendCalls[0]!.content)).toContain('Lunar torque (2)');
 
-    // When the tutor saves v2, ExplainerStage loads v2 and refreshes /study so SSE pushes the update.
+    // When the tutor saves v2 while casting, the room's screen holds and PaneLine offers Show;
+    // clicking Show loads v2 and refreshes /study so SSE pushes the update.
     version = 2;
     await act(async () => {
       for (const sub of [...subscribers]) {
-        sub.tutorEvent?.({ type: 'explainer_updated', conversation_id: 'conv-1', explainerId: 'e1', slug: 'tides', title: 'Tides', version: 2 });
+        sub.libraryChanged?.({ explainerId: 'e1', slug: 'tides', title: 'Tides', version: 2, fresh: true });
       }
     });
     await settle();
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 20));
-    });
+    const showBtn = root.querySelector<HTMLButtonElement>('.pane-line .button');
+    expect(showBtn).not.toBeNull();
+    await act(() => void showBtn!.click());
     await settle();
     expect(call).toHaveBeenCalledWith('cast_share_lesson', { explainerId: 'e1', version: 2, refresh: true });
   });

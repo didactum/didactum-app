@@ -264,7 +264,7 @@ describe('flashcard answer privacy and recall check', () => {
 describe('review continuity during tutor turns and Concept Graph round-trip', () => {
   const emitExplainer = (id: string) =>
     act(async () => {
-      for (const sub of [...subscribers]) sub.tutorEvent?.({ type: 'explainer_updated', conversation_id: 'conv-1', explainer_id: id, slug: id, version: 1 });
+      for (const sub of [...subscribers]) sub.libraryChanged?.({ explainerId: id, slug: id, version: 1, fresh: true, title: id });
     });
   const fullAppMock = () =>
     call.mockImplementation(async (cmd: string, args: Record<string, unknown> = {}) => {
@@ -312,7 +312,7 @@ describe('review continuity during tutor turns and Concept Graph round-trip', ()
     await flush();
     expect(root.querySelector('.review')).not.toBeNull();
     expect(root.querySelector('iframe')).toBeNull();
-    await act(() => root.querySelector<HTMLButtonElement>('.review-open-lesson')!.click());
+    await act(() => root.querySelector<HTMLButtonElement>('.pane-line .button')!.click());
     await flush();
     expect(root.querySelector('iframe')).not.toBeNull();
     expect(button('Resume review (1 left)')).toBeTruthy();
@@ -325,7 +325,7 @@ describe('review continuity during tutor turns and Concept Graph round-trip', ()
     await emitExplainer('e-repair-2');
     await flush();
     expect(root.querySelector('.review')).not.toBeNull();
-    expect(root.querySelector('.review-open-lesson')).not.toBeNull();
+    expect(root.querySelector('.pane-line .button')).not.toBeNull();
   });
 
   it('contextualizes Concept Graph navigation, frontier focus, and round-trip lesson continuity', async () => {

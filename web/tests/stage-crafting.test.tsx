@@ -178,6 +178,19 @@ const emitTutor = async (event: unknown) => {
   await settle();
 };
 
+const emitLibraryChanged = async (payload: {
+  explainerId?: string;
+  slug?: string;
+  version?: number;
+  fresh?: boolean;
+  title?: string;
+}) => {
+  await act(async () => {
+    for (const sub of [...subscribers]) sub.libraryChanged?.(payload);
+  });
+  await settle();
+};
+
 const sendInComposer = async (text: string) => {
   const textarea = root.querySelector<HTMLTextAreaElement>('.composer textarea')!;
   textarea.value = text;
@@ -397,12 +410,12 @@ describe('StageCraftingOverlay & ExplainerStage polish in App', () => {
     expect(root.querySelector('.library')).not.toBeNull();
 
     // Once the lesson lands, the stage auto-opens with fullscreen + safe sandbox + fade-in reveal.
-    await emitTutor({
-      type: 'explainer_updated',
-      conversation_id: 'conv-1',
-      explainer_id: 'exp-1',
+    await emitLibraryChanged({
+      explainerId: 'exp-1',
       slug: 'gravity',
       version: 1,
+      fresh: true,
+      title: 'Gravity & Orbits',
     });
     const iframe = root.querySelector<HTMLIFrameElement>('.board iframe');
     expect(iframe).not.toBeNull();
@@ -423,12 +436,12 @@ describe('StageCraftingOverlay & ExplainerStage polish in App', () => {
     await settle();
 
     // Open an existing explainer first.
-    await emitTutor({
-      type: 'explainer_updated',
-      conversation_id: 'conv-1',
-      explainer_id: 'exp-1',
+    await emitLibraryChanged({
+      explainerId: 'exp-1',
       slug: 'gravity',
       version: 1,
+      fresh: true,
+      title: 'Gravity & Orbits',
     });
     expect(root.querySelector('.board iframe')).not.toBeNull();
 
@@ -476,12 +489,12 @@ describe('StageCraftingOverlay & ExplainerStage polish in App', () => {
 
     // Open an explainer in Studio first.
     await sendInComposer('Show gravity');
-    await emitTutor({
-      type: 'explainer_updated',
-      conversation_id: 'conv-1',
-      explainer_id: 'exp-1',
+    await emitLibraryChanged({
+      explainerId: 'exp-1',
       slug: 'gravity',
       version: 1,
+      fresh: true,
+      title: 'Gravity & Orbits',
     });
     await emitTutor({ type: 'done', conversation_id: 'conv-1', message_id: 'a1' });
     expect(root.querySelector('.composer-context')?.textContent).toContain('Gravity & Orbits');
