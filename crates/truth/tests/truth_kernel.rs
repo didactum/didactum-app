@@ -910,4 +910,31 @@ fn verify_math_lie_leaves_non_math_and_undecidable_claims_unverified() {
         !verify_batch(&identity_beside_prose).refutations.is_empty(),
         "universal algebraic identity marked as lie beside prose must be refuted"
     );
+
+    // Ruling 37c: decide a marked line on its `$...$` part so "(add five)" on the marked line
+    // itself does not hide a true sum (and a false sum inside `$...$` still passes as a lie).
+    let marked_line_with_prose_true = [
+        "scene \"Arithmetic\"",
+        "write s1 \"$3 * 4 = 12$\"",
+        "write s2 \"$12 + 5 = 17$ (add five)\" below s1",
+        "write s3 \"$17 - 9 = 8$\" below s2",
+        "mark s2 lie why:\"valid\"",
+    ];
+    assert!(
+        !verify_batch(&marked_line_with_prose_true).refutations.is_empty(),
+        "true `$12 + 5 = 17$` with trailing `(add five)` on the marked line must be refuted"
+    );
+
+    let marked_line_with_prose_false = [
+        "scene \"Arithmetic lie\"",
+        "write s1 \"$3 * 4 = 12$\"",
+        "write s2 \"$12 + 5 = 18$ (add five)\" below s1",
+        "write s3 \"$17 - 9 = 8$\" below s2",
+        "mark s2 lie why:\"12 + 5 is 17\"",
+    ];
+    assert!(
+        verify_batch(&marked_line_with_prose_false).refutations.is_empty(),
+        "genuinely false `$12 + 5 = 18$` with trailing `(add five)` must pass as a lie: {:?}",
+        verify_batch(&marked_line_with_prose_false).refutations
+    );
 }

@@ -197,10 +197,11 @@ describe('adaptLiveStageOps', () => {
     expect(res.liveOps[3]).toMatchObject({ id: 'math.named', label: 'Quadratic Formula', altLabel: 'Quadratic Formula', svgKind: 'math' });
   });
 
-  it('clears stale ops when a retried board emits a new scene', () => {
-    const res = adaptLiveStageOps([
+  it('clears stale ops on refused, new stageId, or conflicting stageId:seq while preserving multi-scene beats', () => {
+    const retryFreshId = adaptLiveStageOps([
       {
         stageId: 'stage-conv-ext',
+        seq: 1,
         ops: [
           { op: 'scene', title: 'Bad' },
           { op: 'text', id: 's1', text: 'refuted board' },
@@ -209,17 +210,79 @@ describe('adaptLiveStageOps', () => {
       },
       {
         stageId: 'stage-conv-ext-r1',
+        seq: 1,
         ops: [
           { op: 'scene', title: 'Fixed' },
           { op: 'text', id: 'r1', text: 'repaired board' },
         ],
       },
     ]);
-    expect(res.title).toBe('Fixed');
-    expect(res.sheetId).toBe('stage-conv-ext-r1');
-    expect(res.liveOps.map((o) => ({ id: o.id, body: o.body }))).toEqual([
+    expect(retryFreshId.title).toBe('Fixed');
+    expect(retryFreshId.sheetId).toBe('stage-conv-ext-r1');
+    expect(retryFreshId.liveOps.map((o) => ({ id: o.id, body: o.body }))).toEqual([
       { id: 'r1', body: 'repaired board' },
     ]);
+
+    // Multi-scene board in the same stageId keeps maxBeat across scenes while clearing prior drawn ops.
+    const twoScenes = adaptLiveStageOps([
+      {
+        stageId: 'stage-multi',
+        seq: 1,
+        ops: [
+          { op: 'scene', title: 'Scene 1' },
+          { op: 'text', id: 'a1', text: 'First scene' },
+          { op: 'beat', n: 1 },
+        ],
+      },
+      {
+        stageId: 'stage-multi',
+        seq: 2,
+        ops: [
+          { op: 'scene', title: 'Scene 2' },
+          { op: 'text', id: 'a2', text: 'Second scene' },
+          { op: 'beat', n: 2 },
+        ],
+      },
+    ]);
+    expect(twoScenes.title).toBe('Scene 2');
+    expect(twoScenes.maxBeat).toBe(2);
+    expect(twoScenes.liveOps.map((o) => o.id)).toEqual(['a2']);
+
+    // Conflicting re-send of seen stageId:seq resets prior beats and drawn ops.
+    const conflictingResend = adaptLiveStageOps([
+      {
+        stageId: 'stage-same',
+        seq: 1,
+        ops: [
+          { op: 'text', id: 'old', text: 'old content' },
+          { op: 'beat', n: 3 },
+        ],
+      },
+      {
+        stageId: 'stage-same',
+        seq: 1,
+        ops: [{ op: 'text', id: 'fresh', text: 'fresh content' }],
+      },
+    ]);
+    expect(conflictingResend.liveOps.map((o) => o.id)).toEqual(['fresh']);
+    expect(conflictingResend.maxBeat).toBe(4); // reset back to default (no beat=3 retained as timeline)
+    expect(conflictingResend.hasTimeline).toBe(false);
+
+    // Refused delta wipes prior ops.
+    const refused = adaptLiveStageOps([
+      {
+        stageId: 'stage-ref',
+        seq: 1,
+        ops: [{ op: 'text', id: 'old', text: 'bad' }],
+      },
+      {
+        stageId: 'stage-ref',
+        seq: 0,
+        refused: true,
+        ops: [{ op: 'clear' }],
+      },
+    ]);
+    expect(refused.liveOps).toEqual([]);
   });
 });
 

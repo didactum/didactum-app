@@ -254,13 +254,27 @@ describe('didactum-test exam conditions, persistence, timer, and concept breakdo
     expect(promptEl?.textContent).toContain('Explain why α matters.');
   });
 
-  it('renders rich math and bold once from data-prompt without sibling text comparison', async () => {
-    document.body.innerHTML =
-      '<didactum-scratchpad id="pad-math" data-prompt="Explain why $\\alpha$ and **beta** matter."></didactum-scratchpad>';
+  it('renders rich math and bold once from data-prompt and suppresses duplicate compiler prompt structurally', async () => {
+    document.body.innerHTML = `
+      <didactum-scratchpad id="pad-math" data-prompt="Explain why $\\alpha$ and **beta** matter."></didactum-scratchpad>
+      <section class="dk-cell" id="legacy-cell">
+        <p>Explain why <span class="dk-math">α</span> matters.</p>
+        <didactum-scratchpad id="pad-legacy" data-prompt="Explain why $\\alpha$ matters."></didactum-scratchpad>
+      </section>
+      <div class="free-lesson">
+        <p>Intro paragraph outside a notebook cell.</p>
+        <didactum-scratchpad id="pad-standalone" data-prompt="Sketch your own proof."></didactum-scratchpad>
+      </div>
+    `;
     await new Promise((r) => setTimeout(r, 0));
     const prompts = document.querySelectorAll('#pad-math .dk-prompt');
     expect(prompts).toHaveLength(1);
     expect(prompts[0]?.textContent).toContain('Explain why α and beta matter.');
     expect(prompts[0]?.querySelector('strong')?.textContent).toBe('beta');
+
+    // Legacy saved notebook cell already has the compiler's preceding <p>; scratchpad drops its own structurally.
+    expect(document.querySelectorAll('#pad-legacy .dk-prompt')).toHaveLength(0);
+    // Standalone scratchpad after a normal paragraph outside .dk-cell still renders its prompt.
+    expect(document.querySelectorAll('#pad-standalone .dk-prompt')).toHaveLength(1);
   });
 });

@@ -235,6 +235,48 @@ const ALLOWED_SVG_ATTRS = new Set([
 
 const SAFE_LOCAL_URL_RE = /^url\(\s*#[a-zA-Z0-9_-]+\s*\)$/;
 
+const ALLOWED_SVG_STYLE_PROPS = new Set([
+  'color',
+  'fill',
+  'fill-opacity',
+  'fill-rule',
+  'opacity',
+  'stop-color',
+  'stop-opacity',
+  'stroke',
+  'stroke-width',
+  'stroke-opacity',
+  'stroke-linecap',
+  'stroke-linejoin',
+  'stroke-dasharray',
+  'stroke-dashoffset',
+  'stroke-miterlimit',
+  'font',
+  'font-family',
+  'font-size',
+  'font-style',
+  'font-weight',
+  'font-variant',
+  'letter-spacing',
+  'text-anchor',
+  'dominant-baseline',
+  'alignment-baseline',
+]);
+
+function sanitizeSvgStyle(raw: string): string {
+  const kept: string[] = [];
+  for (const part of raw.split(';')) {
+    const colon = part.indexOf(':');
+    if (colon <= 0) continue;
+    const prop = part.slice(0, colon).trim().toLowerCase();
+    const val = part.slice(colon + 1).trim();
+    if (!ALLOWED_SVG_STYLE_PROPS.has(prop) || !val) continue;
+    if (/url\s*\(|expression\s*\(|javascript\s*:|@import|\\(?=[0-9a-f])/i.test(val)) continue;
+    kept.push(`${prop}:${val}`);
+  }
+  return kept.join('; ');
+}
+
 function parseSafeSvgElement(rawSvg: string, label: string, fallbackW: number, fallbackH: number): SVGSVGElement | null {
   if (typeof DOMParser !== 'function') return null;
   const doc = new DOMParser().parseFromString(rawSvg, 'image/svg+xml');
@@ -253,6 +295,12 @@ function parseSafeSvgElement(rawSvg: string, label: string, fallbackW: number, f
     for (const attr of [...node.attributes]) {
       const name = attr.name.toLowerCase();
       const val = attr.value.trim();
+      if (name === 'style') {
+        const clean = sanitizeSvgStyle(val);
+        if (clean) node.setAttribute('style', clean);
+        else node.removeAttribute(attr.name);
+        continue;
+      }
       if (!ALLOWED_SVG_ATTRS.has(name)) {
         node.removeAttribute(attr.name);
         continue;
@@ -1204,6 +1252,28 @@ export function applyDeltaToState(state: StageSceneState, delta: StageDelta): Ap
   for (const op of delta.ops ?? []) {
     switch (op.op) {
       case 'scene':
+        if (
+          state.nodes.size > 0 ||
+          state.links.size > 0 ||
+          state.handles.size > 0 ||
+          state.svgs.size > 0 ||
+          state.embeds.size > 0 ||
+          state.fields.size > 0 ||
+          state.notes.size > 0 ||
+          state.lies.size > 0
+        ) {
+          state.nodes.clear();
+          state.links.clear();
+          state.handles.clear();
+          state.svgs.clear();
+          state.embeds.clear();
+          state.fields.clear();
+          state.notes.clear();
+          state.binds = [];
+          state.lies.clear();
+          state.misses.clear();
+          state.nextOrder = 0;
+        }
         if (typeof op.title === 'string') state.title = op.title;
         break;
       case 'beat':
@@ -2058,21 +2128,25 @@ export class DidactumStage extends BASE_ELEMENT {
       return;
     }
     const sid = delta.stageId ?? delta.stage_id ?? '';
-    const dedupKey = `${sid}:${delta.seq}:${delta.frame}`;
     const ops = delta.ops ?? [];
-    const startsScene = ops.some((op) => op.op === 'scene');
-    const opsSig = delta.seq > 0 ? JSON.stringify(ops) : '';
+    const frame = delta.frame ?? '';
+    const hasSeq = typeof delta.seq === 'number' && delta.seq > 0;
+    const seqKey = `${sid}:${delta.seq}`;
+    const opsSig = hasSeq ? `${frame}\0${JSON.stringify(ops)}` : '';
 
-    if (delta.seq > 0) {
-      const prevSig = this._seenSeq.get(dedupKey);
-      if (prevSig !== undefined && (!startsScene || prevSig === opsSig)) return;
-    }
-
-    if (startsScene && this._log.length > 0) {
+    if (hasSeq) {
+      const prevSig = this._seenSeq.get(seqKey);
+      if (prevSig !== undefined) {
+        if (prevSig === opsSig) return;
+        this._resetScene(sid);
+      } else if (sid && this._state.stageId && sid !== this._state.stageId && this._log.length > 0) {
+        this._resetScene(sid);
+      }
+    } else if (sid && this._state.stageId && sid !== this._state.stageId && this._log.length > 0) {
       this._resetScene(sid);
     }
 
-    if (delta.seq > 0) this._seenSeq.set(dedupKey, opsSig);
+    if (hasSeq) this._seenSeq.set(seqKey, opsSig);
 
     this._log.push(delta);
     this._applyOrBuffer(delta);

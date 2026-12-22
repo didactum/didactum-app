@@ -292,7 +292,7 @@ impl Arc {
         false
     }
 
-    fn as_now_views(&self) -> Vec<protocol::arc_now::ArcStepView<'_>> {
+    fn as_now_views(&self, external_agent: bool) -> Vec<protocol::arc_now::ArcStepView<'_>> {
         self.steps
             .iter()
             .map(|s| protocol::arc_now::ArcStepView {
@@ -302,14 +302,14 @@ impl Arc {
                 has_artifact: s.artifact_id.is_some(),
                 done: s.done.as_deref(),
                 passive: s.passive || matches!(s.kind.as_str(), "cheatsheet" | "explainer" | "board"),
-                learner_replied: s.learner_replied,
+                learner_replied: external_agent || s.learner_replied,
             })
             .collect()
     }
 
     /// Computes the single imperative `NOW:` line for this arc state via the shared formatter.
     pub fn now_line(&self) -> String {
-        let steps = self.as_now_views();
+        let steps = self.as_now_views(false);
         protocol::arc_now::compute_arc_now_line(&protocol::arc_now::ArcNowView {
             goal: &self.goal,
             steps: &steps,
@@ -320,7 +320,20 @@ impl Arc {
 
     /// Renders the `[LESSON ARC]` block and its `NOW:` line via the shared formatter.
     pub fn render_tail(&self) -> String {
-        let steps = self.as_now_views();
+        let steps = self.as_now_views(false);
+        protocol::arc_now::render_arc_tail(&protocol::arc_now::ArcNowView {
+            goal: &self.goal,
+            steps: &steps,
+            paused: self.paused,
+            closed: self.closed,
+        })
+    }
+
+    /// Renders the `[LESSON ARC]` tail for an outside MCP agent, where the learner speaks in the
+    /// agent's own chat rather than Didactum's composer so passive steps include the passive-step
+    /// `NOW:` guidance (Ruling 37f).
+    pub fn render_tail_for_external(&self) -> String {
+        let steps = self.as_now_views(true);
         protocol::arc_now::render_arc_tail(&protocol::arc_now::ArcNowView {
             goal: &self.goal,
             steps: &steps,

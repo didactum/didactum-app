@@ -527,11 +527,62 @@ export function adaptLiveStageOps(
     }
   };
 
+  let activeStageId: string | null = null;
+  const seenSeq = new Map<string, string>();
+
+  const clearDrawn = () => {
+    liveOpOrder.length = 0;
+    liveOpMap.clear();
+    fieldOrder.length = 0;
+    fieldMap.clear();
+    controlOps.length = 0;
+    controlIds.clear();
+    lastNumericControlId = null;
+    hasBetGate = false;
+  };
+
+  const resetAll = () => {
+    clearDrawn();
+    maxBeat = 0;
+    maxCueMs = 0;
+    durationMs = DEFAULT_DURATION_MS;
+    explicitDuration = false;
+    seenSeq.clear();
+  };
+
   for (const delta of deltas) {
     if (!isRecord(delta)) continue;
 
-    const dSheet = asString(delta.sheetId) ?? asString(delta.stageId);
-    if (dSheet) sheetId = dSheet;
+    if (delta.refused === true) {
+      resetAll();
+      activeStageId = null;
+      continue;
+    }
+
+    const dSheet = asString(delta.sheetId) ?? asString(delta.stageId) ?? asString(delta.stage_id);
+    const ops = extractOpsFromDelta(delta);
+    const seq = asFiniteNumber(delta.seq);
+    const frame = asString(delta.frame) ?? '';
+    if (seq !== undefined && seq > 0) {
+      const sidForKey = dSheet ?? activeStageId ?? '';
+      const seqKey = `${sidForKey}:${seq}`;
+      const opsSig = `${frame}\0${JSON.stringify(ops)}`;
+      const prevSig = seenSeq.get(seqKey);
+      if (prevSig !== undefined) {
+        if (prevSig === opsSig) continue;
+        resetAll();
+      } else if (dSheet && activeStageId && dSheet !== activeStageId) {
+        resetAll();
+      }
+      seenSeq.set(seqKey, opsSig);
+    } else if (dSheet && activeStageId && dSheet !== activeStageId) {
+      resetAll();
+    }
+
+    if (dSheet) {
+      activeStageId = dSheet;
+      sheetId = dSheet;
+    }
     const dTitle = asString(delta.title);
     if (dTitle) title = dTitle;
     const dDur = asFiniteNumber(delta.durationMs ?? delta.duration_ms);
@@ -544,35 +595,20 @@ export function adaptLiveStageOps(
       maxBeat = Math.round(dMaxBeat);
     }
 
-    for (const op of extractOpsFromDelta(delta)) {
+    for (const op of ops) {
       const opName = (asString(op.op) ?? asString(op.type) ?? '').trim();
       const norm = opName.toLowerCase();
       const step = asFiniteNumber(op.step);
 
       if (norm === 'clear') {
-        liveOpOrder.length = 0;
-        liveOpMap.clear();
-        fieldOrder.length = 0;
-        fieldMap.clear();
-        controlOps.length = 0;
-        controlIds.clear();
-        lastNumericControlId = null;
-        hasBetGate = false;
+        clearDrawn();
         continue;
       }
 
       if (norm === 'scene') {
-        // A new scene op (e.g. a repaired board on retry) replaces any prior scene's ops so
-        // stale nodes from a refuted attempt never linger alongside the repaired scene.
+        // A later scene in the same stage may clear what is drawn while preserving seen seqs and beats.
         if (liveOpOrder.length > 0 || fieldOrder.length > 0 || controlOps.length > 0) {
-          liveOpOrder.length = 0;
-          liveOpMap.clear();
-          fieldOrder.length = 0;
-          fieldMap.clear();
-          controlOps.length = 0;
-          controlIds.clear();
-          lastNumericControlId = null;
-          hasBetGate = false;
+          clearDrawn();
         }
         const sceneTitle = asString(op.title);
         if (sceneTitle) title = sceneTitle;

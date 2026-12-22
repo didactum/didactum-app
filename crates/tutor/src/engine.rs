@@ -2049,77 +2049,148 @@ fn extract_recent_forms(
     forms
 }
 
-/// Normalizes simple LaTeX math notation inside a quoted `write`/`step` line so `truth::cas`
-/// can algebraically verify Stage derivations like `write s2 "$a^2 = ab$"`.
-fn normalize_stage_math_line(raw: &str, single_vars: &std::collections::BTreeSet<char>) -> String {
-    let mut s = raw
-        .replace('$', "")
-        .replace("\\cdot", "*")
-        .replace("\\times", "*");
-    if single_vars.len() >= 2 {
-        if let Some(q1) = s.find('"') {
-            if let Some(rel_q2) = s[q1 + 1..].find('"') {
-                let q2 = q1 + 1 + rel_q2;
-                let expr = &s[q1 + 1..q2];
-                let mut expanded = String::with_capacity(expr.len() + 4);
-                let chars: Vec<char> = expr.chars().collect();
-                let mut i = 0;
-                while i < chars.len() {
-                    if chars[i].is_ascii_alphabetic() {
-                        let start = i;
-                        while i < chars.len() && chars[i].is_ascii_alphabetic() {
-                            i += 1;
-                        }
-                        let word: String = chars[start..i].iter().collect();
-                        let next_is_call = chars.get(i) == Some(&'(');
-                        let is_builtin = matches!(
-                            word.as_str(),
-                            "sin" | "cos" | "tan" | "log" | "ln" | "exp" | "abs" | "sqrt" | "pi"
-                        );
-                        if !next_is_call
-                            && !is_builtin
-                            && word.len() >= 2
-                            && word.chars().all(|c| single_vars.contains(&c))
-                        {
-                            for (idx, c) in word.chars().enumerate() {
-                                if idx > 0 {
-                                    expanded.push('*');
-                                }
-                                expanded.push(c);
-                            }
-                        } else {
-                            expanded.push_str(&word);
-                        }
-                    } else {
-                        expanded.push(chars[i]);
-                        i += 1;
-                    }
-                }
-                s = format!("{}\"{expanded}\"{}", &s[..q1], &s[q2 + 1..]);
+/// Expand adjacent single-letter variables (`ab` -> `a*b`) inside a math segment.
+fn expand_math_segment(segment: &str, single_vars: &std::collections::BTreeSet<char>) -> String {
+    let base = segment.replace("\\cdot", "*").replace("\\times", "*");
+    if single_vars.len() < 2 {
+        return base;
+    }
+    let mut expanded = String::with_capacity(base.len() + 4);
+    let chars: Vec<char> = base.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_alphabetic() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_alphabetic() {
+                i += 1;
             }
+            let word: String = chars[start..i].iter().collect();
+            let next_is_call = chars.get(i) == Some(&'(');
+            let is_builtin = matches!(
+                word.as_str(),
+                "sin" | "cos" | "tan" | "log" | "ln" | "exp" | "abs" | "sqrt" | "pi"
+            );
+            if !next_is_call
+                && !is_builtin
+                && word.len() >= 2
+                && word.chars().all(|c| single_vars.contains(&c))
+            {
+                for (idx, c) in word.chars().enumerate() {
+                    if idx > 0 {
+                        expanded.push('*');
+                    }
+                    expanded.push(c);
+                }
+            } else {
+                expanded.push_str(&word);
+            }
+        } else {
+            expanded.push(chars[i]);
+            i += 1;
         }
     }
-    s
+    expanded
+}
+
+/// Normalizes simple LaTeX math notation inside a quoted `write`/`step` line while preserving
+/// `$...$` delimiters so `truth::cas` can decide annotated lines on their `$...$` span.
+fn normalize_stage_math_line(raw: &str, single_vars: &std::collections::BTreeSet<char>) -> String {
+    let Some(q1) = raw.find('"') else {
+        return raw.replace("\\cdot", "*").replace("\\times", "*");
+    };
+    let Some(rel_q2) = raw[q1 + 1..].find('"') else {
+        return raw.replace("\\cdot", "*").replace("\\times", "*");
+    };
+    let q2 = q1 + 1 + rel_q2;
+    let body = &raw[q1 + 1..q2];
+    let normalized = if body.contains('$') {
+        let mut out = String::with_capacity(body.len() + 4);
+        let bytes = body.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'$' {
+                let dlen = if i + 1 < bytes.len() && bytes[i + 1] == b'$' { 2 } else { 1 };
+                let start = i + dlen;
+                let mut j = start;
+                let mut end = None;
+                while j + dlen <= bytes.len() {
+                    if (dlen == 2 && bytes[j] == b'$' && bytes[j + 1] == b'$')
+                        || (dlen == 1 && bytes[j] == b'$')
+                    {
+                        end = Some(j);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(e) = end {
+                    out.push_str(&body[i..start]);
+                    out.push_str(&expand_math_segment(&body[start..e], single_vars));
+                    out.push_str(&body[e..e + dlen]);
+                    i = e + dlen;
+                    continue;
+                }
+            }
+            let ch = body[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    } else {
+        expand_math_segment(body, single_vars)
+    };
+    format!("{}\"{normalized}\"{}", &raw[..q1], &raw[q2 + 1..])
+}
+
+fn collect_single_letter_vars_in(text: &str, out: &mut std::collections::BTreeSet<char>) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_alphabetic() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            if i - start == 1 {
+                out.insert(chars[start]);
+            }
+        } else {
+            i += 1;
+        }
+    }
 }
 
 fn collect_single_letter_vars(raw: &str, out: &mut std::collections::BTreeSet<char>) {
     if let Some(q1) = raw.find('"') {
         if let Some(rel_q2) = raw[q1 + 1..].find('"') {
-            let expr = raw[q1 + 1..q1 + 1 + rel_q2].replace('$', "");
-            let chars: Vec<char> = expr.chars().collect();
-            let mut i = 0;
-            while i < chars.len() {
-                if chars[i].is_ascii_alphabetic() {
-                    let start = i;
-                    while i < chars.len() && chars[i].is_ascii_alphabetic() {
-                        i += 1;
+            let body = &raw[q1 + 1..q1 + 1 + rel_q2];
+            if body.contains('$') {
+                let bytes = body.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i] == b'$' {
+                        let dlen = if i + 1 < bytes.len() && bytes[i + 1] == b'$' { 2 } else { 1 };
+                        let start = i + dlen;
+                        let mut j = start;
+                        let mut end = None;
+                        while j + dlen <= bytes.len() {
+                            if (dlen == 2 && bytes[j] == b'$' && bytes[j + 1] == b'$')
+                                || (dlen == 1 && bytes[j] == b'$')
+                            {
+                                end = Some(j);
+                                break;
+                            }
+                            j += 1;
+                        }
+                        if let Some(e) = end {
+                            collect_single_letter_vars_in(&body[start..e], out);
+                            i = e + dlen;
+                            continue;
+                        }
                     }
-                    if i - start == 1 {
-                        out.insert(chars[start]);
-                    }
-                } else {
                     i += 1;
                 }
+            } else {
+                collect_single_letter_vars_in(body, out);
             }
         }
     }
@@ -2604,7 +2675,11 @@ impl ExternalActionFilter {
                 }
                 stage::Piece::Open(ExternalRouteKey::Stage, attrs) => {
                     let (edit, explicit_id) = parse_stage_attrs(&attrs);
-                    if !self.stage_started {
+                    let is_new_stage_id = self.stage_started
+                        && explicit_id
+                            .as_deref()
+                            .is_some_and(|id| id != self.stage_session.stage_id());
+                    if !self.stage_started || is_new_stage_id {
                         let sid = explicit_id.unwrap_or_else(|| self.stage_default_id.clone());
                         let mut session = stage::Session::new(sid);
                         let mut seeded = false;
@@ -3035,6 +3110,25 @@ where
         move |system_part, user_part, _images, on_event| generate(system_part, user_part, on_event),
     )
     .await
+}
+
+/// Existing app-localised step-failure message (`chat.stepFailed` across all 12 locales),
+/// used only when even the text-only recovery pass errors or returns empty text (Ruling 37b).
+fn localized_step_failed(locale: Locale) -> &'static str {
+    match locale.code {
+        "es" => "Ese paso no terminó.",
+        "zh-Hans" => "这一步没有完成。",
+        "hi" => "यह चरण पूरा नहीं हुआ।",
+        "ar" => "لم تكتمل هذه الخطوة.",
+        "fr" => "Cette étape a échoué.",
+        "pt" => "Essa etapa não terminou.",
+        "de" => "Dieser Schritt ist fehlgeschlagen.",
+        "ja" => "この操作は完了しませんでした。",
+        "ko" => "작업을 마치지 못했어요.",
+        "ru" => "Этот шаг не выполнен.",
+        "id" => "Langkah itu tidak selesai.",
+        _ => "That step didn’t finish.",
+    }
 }
 
 fn emit_stage_refused_clear(
@@ -3537,6 +3631,7 @@ where
                 }
                 ExternalDelta::Draft { .. } => {}
             });
+        let mut replaced = false;
         if let Ok(fb_res) = generate(
             system_part.clone(),
             text_only_prompt,
@@ -3571,7 +3666,11 @@ where
             let cleaned = strip_protocol_artifacts(fb_vis.trim());
             if !cleaned.is_empty() {
                 content = cleaned;
+                replaced = true;
             }
+        }
+        if !replaced {
+            content = localized_step_failed(locale).to_string();
         }
     }
     if let Some(arc_ref) = arc.as_mut() {
@@ -4825,6 +4924,113 @@ beat wait:lie"#;
             );
             assert_eq!(out_l.content, text_only_reply);
         }
+
+        // Case 4 (Ruling 37b): if the text-only fallback pass also errors, reply is the app's
+        // existing localised failure message (`chat.stepFailed`), never the original text.
+        for (lang, expected_msg) in [
+            ("en", "That step didn’t finish."),
+            ("es", "Ese paso no terminó."),
+        ] {
+            let host_err = RecordingBoardHost::with_language(lang);
+            let (tx_err, _rx_err) = mpsc::unbounded_channel();
+            let calls_err = Arc::new(AtomicUsize::new(0));
+            let calls_err_cb = Arc::clone(&calls_err);
+            let bad_src = "<stage>\nscene \"Bad\"\nwrite s1 \"$2x = 10$\"\nwrite s2 \"$x = 5$\" below s1\nmark s2 lie why:\"Valid\"\n</stage>\nTap the board to find the lie.";
+            let out_err = run_external_turn_multimodal(
+                TurnRequest {
+                    conversation_id: format!("conv-retry-err-{lang}"),
+                    history: Vec::new(),
+                    user_text: "teach me".into(),
+                    attachments: Vec::new(),
+                    active_explainer: None,
+                    trail: Vec::new(),
+                    cancel: CancelToken::new(),
+                },
+                &host_err,
+                &tx_err,
+                move |_sys, _usr, _imgs, mut on_ev| {
+                    let n = calls_err_cb.fetch_add(1, Ordering::SeqCst);
+                    let reply = bad_src.to_string();
+                    async move {
+                        if n < 2 {
+                            on_ev(ExternalDelta::Text(reply));
+                            Ok(ExternalTurnResult::default())
+                        } else {
+                            Err(TutorError::EmptyReply)
+                        }
+                    }
+                },
+            )
+            .await
+            .expect("error in text-only fallback still returns localized failure message");
+            assert_eq!(calls_err.load(Ordering::SeqCst), 3);
+            assert_eq!(out_err.content, expected_msg);
+            assert!(!out_err.content.contains("Tap the board"));
+        }
+    }
+
+    #[test]
+    fn verify_stage_truth_decides_dollar_math_on_annotated_marked_line() {
+        let src = "scene \"Arithmetic\"\nwrite s1 \"$3 * 4 = 12$\"\nwrite s2 \"$12 + 5 = 17$ (add five)\" below s1\nmark s2 lie why:\"valid\"\n";
+        let findings = verify_stage_truth(src);
+        assert!(
+            !findings.is_empty(),
+            "true $12 + 5 = 17$ with (add five) on marked line must be refuted by verify_stage_truth"
+        );
+    }
+
+    #[tokio::test]
+    async fn persist_stage_capture_keeps_all_beats_of_two_scene_board() {
+        #[derive(Default)]
+        struct CaptureHtmlHost {
+            saved_html: Mutex<Option<String>>,
+        }
+        impl TutorHost for CaptureHtmlHost {
+            fn list_library_outline(&self) -> BoxFuture<'_, Result<LibraryOutline, TutorError>> { unused() }
+            fn create_explainer(&self, _: CreateExplainerRequest) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> { unused() }
+            fn patch_explainer(&self, _: PatchExplainerRequest) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> { unused() }
+            fn create_quiz(&self, _: CreateQuizRequest) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> { unused() }
+            fn create_flashcards(&self, _: CreateFlashcardsRequest) -> BoxFuture<'_, Result<FlashcardsWriteResult, TutorError>> { unused() }
+            fn organize_library(&self, _: OrganizeLibraryRequest) -> BoxFuture<'_, Result<OrganizeLibraryResult, TutorError>> { unused() }
+            fn link_concepts(&self, _: LinkConceptsRequest) -> BoxFuture<'_, Result<LinkConceptsResult, TutorError>> { unused() }
+            fn search_library(&self, _: SearchQuery) -> BoxFuture<'_, Result<Vec<SearchHit>, TutorError>> { unused() }
+            fn get_explainer(&self, _: &str) -> BoxFuture<'_, Result<ExplainerReadResult, TutorError>> { unused() }
+            fn log_mastery(&self, _: LogMasteryRequest) -> BoxFuture<'_, Result<LogMasteryResult, TutorError>> { unused() }
+            fn save_stage_session(
+                &self,
+                req: SaveStageSessionRequest,
+            ) -> BoxFuture<'_, Result<Option<ExplainerWriteResult>, TutorError>> {
+                *self.saved_html.lock().unwrap() = Some(req.html);
+                Box::pin(async {
+                    Ok(Some(ExplainerWriteResult {
+                        explainer_id: "board-two-scene".into(),
+                        slug: "two-scene".into(),
+                        title: req.title,
+                        version: 1,
+                        subject_name: None,
+                        topic_name: None,
+                        rerouted: None,
+                        rendered: None,
+                    }))
+                })
+            }
+        }
+
+        let mut filter = ExternalActionFilter::with_stage_id("stage-two-scene");
+        let chunk = "<stage>\nscene \"Part 1\"\nput h \"Hydrogen\"\nbeat\nscene \"Part 2\"\nput na \"Sodium\"\nbeat\n</stage>";
+        filter.push_with_stage(chunk, |_| {}, |_, _| {});
+        let (_, _, capture) = filter.finish_with_stage(|_| {}, |_, _| {});
+        let capture = capture.expect("two-scene stage must produce capture");
+        let host = CaptureHtmlHost::default();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut arc = None;
+        let saved = persist_stage_capture(&host, &tx, "conv-two", capture, "en", &mut arc).await;
+        assert_eq!(saved.as_deref(), Some("board-two-scene"));
+        let html = host.saved_html.lock().unwrap().clone().expect("html saved");
+        assert!(html.contains("\"title\":\"Part 1\""), "saved page must retain scene 1");
+        assert!(html.contains("\"title\":\"Part 2\""), "saved page must retain scene 2");
+        assert!(html.contains("\"label\":\"Hydrogen\""), "saved page must retain scene 1 nodes");
+        assert!(html.contains("\"label\":\"Sodium\""), "saved page must retain scene 2 nodes");
     }
 
     #[tokio::test]

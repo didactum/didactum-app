@@ -1217,7 +1217,7 @@ describe('<didactum-stage>', () => {
           label: 'SVG (320x260)',
           width: 320,
           height: 260,
-          svg: '<svg viewBox="0 0 320 260" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="g1"><stop offset="0%" stop-color="#fff"/></linearGradient></defs><rect x="10" y="10" width="100" height="100" fill="url(#g1)" onclick="evil()" style="fill:url(https://evil.example/x)"/><path d="M0 0 L10 10" fill="url(https://evil.example/y)"/><text x="60" y="60">x²</text><script>alert(1)</script><foreignObject><div>nope</div></foreignObject><animate attributeName="x" from="0" to="10"/><style>rect{fill:red}</style><a href="https://evil.example"><circle cx="5" cy="5" r="5"/></a><image href="https://evil.example/i.png"/></svg>',
+          svg: '<svg viewBox="0 0 320 260" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="g1"><stop offset="0%" stop-color="#fff"/></linearGradient></defs><rect x="10" y="10" width="100" height="100" fill="url(#g1)" onclick="evil()" style="fill:url(https://evil.example/x)"/><circle cx="160" cy="80" r="24" style="fill:#3b82f6; stroke:#1d4ed8; stroke-width:2px; font-weight:600; background-image:url(https://evil.example/a); position:fixed"/><path d="M0 0 L10 10" fill="url(https://evil.example/y)"/><text x="60" y="60" style="font-size:14px; color:#f5f1e8">x²</text><script>alert(1)</script><foreignObject><div>nope</div></foreignObject><animate attributeName="x" from="0" to="10"/><style>rect{fill:red}</style><a href="https://evil.example"><circle cx="5" cy="5" r="5"/></a><image href="https://evil.example/i.png"/></svg>',
         },
         { op: 'text', id: 's1', text: 'Paso 1' },
         { op: 'mark', target: 's1', mark: 'lie', why: 'Falso' },
@@ -1233,6 +1233,16 @@ describe('<didactum-stage>', () => {
     expect(renderedSvg?.querySelector('rect')?.getAttribute('fill')).toBe('url(#g1)');
     expect(renderedSvg?.querySelector('rect')?.hasAttribute('onclick')).toBe(false);
     expect(renderedSvg?.querySelector('rect')?.hasAttribute('style')).toBe(false);
+    const circleStyle = renderedSvg?.querySelector('circle')?.getAttribute('style') ?? '';
+    expect(circleStyle).toContain('fill:#3b82f6');
+    expect(circleStyle).toContain('stroke:#1d4ed8');
+    expect(circleStyle).toContain('stroke-width:2px');
+    expect(circleStyle).toContain('font-weight:600');
+    expect(circleStyle).not.toContain('url(');
+    expect(circleStyle).not.toContain('position');
+    const textStyle = renderedSvg?.querySelector('text')?.getAttribute('style') ?? '';
+    expect(textStyle).toContain('font-size:14px');
+    expect(textStyle).toContain('color:#f5f1e8');
     expect(renderedSvg?.querySelector('path')?.hasAttribute('fill')).toBe(false);
     expect(renderedSvg?.querySelector('script')).toBeNull();
     expect(renderedSvg?.querySelector('foreignObject')).toBeNull();
@@ -1247,6 +1257,53 @@ describe('<didactum-stage>', () => {
     expect(huntText).not.toContain('Reveal');
     stage.destroy();
     document.documentElement.removeAttribute('lang');
+  });
+
+  it('replays first beats of a two-scene board without dropping log or applied deltas', () => {
+    const stage = new DidactumStage({ muted: true });
+    document.body.append(stage);
+    stage.applyDelta({
+      stageId: 'two-scene',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'scene', title: 'Rows 1 and 2' },
+        { op: 'put', id: 'h', label: 'Hydrogen' },
+        { op: 'beat', n: 1 },
+      ],
+    });
+    stage.applyDelta({
+      stageId: 'two-scene',
+      seq: 2,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'scene', title: 'Rows 3 and 4' },
+        { op: 'put', id: 'na', label: 'Sodium' },
+        { op: 'beat', n: 2 },
+      ],
+    });
+
+    // Both deltas remain in the log; live canvas shows scene 2.
+    expect(stage.deltas).toHaveLength(2);
+    expect(stage.state.maxBeat).toBe(2);
+    expect(stage.state.title).toBe('Rows 3 and 4');
+    expect(stage.querySelector('svg')?.textContent ?? '').toContain('Sodium');
+    expect(stage.querySelector('svg')?.textContent ?? '').not.toContain('Hydrogen');
+    expect(stage.liveSceneHash()).toBe(stage.sceneHash(2));
+
+    // Scrubbing back to beat 1 replays scene 1 faithfully.
+    stage.scrubToBeat(1);
+    expect(stage.querySelector('.ds-title')?.textContent).toBe('Rows 1 and 2');
+    expect(stage.querySelector('svg')?.textContent ?? '').toContain('Hydrogen');
+    expect(stage.querySelector('svg')?.textContent ?? '').not.toContain('Sodium');
+
+    // Scrubbing forward to beat 2 restores scene 2.
+    stage.scrubToBeat(2);
+    expect(stage.querySelector('.ds-title')?.textContent).toBe('Rows 3 and 4');
+    expect(stage.querySelector('svg')?.textContent ?? '').toContain('Sodium');
+    stage.destroy();
   });
 
   it('replaces a refuted scene when a retried board arrives under the same or a fresh stageId', () => {

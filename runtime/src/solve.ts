@@ -616,7 +616,13 @@ function mountScratchpad(host: HTMLElement): void {
     sdk()?.askTutor?.(host.getAttribute('data-prompt') ?? 'Where does my working go wrong?', context)?.catch?.(() => {});
   });
   const promptText = host.getAttribute('data-prompt')?.trim() ?? '';
-  const promptNodes: Node[] = promptText ? [richEl('p', { class: 'dk-prompt' }, promptText)] : [];
+  const prevEl = host.previousElementSibling;
+  const hasCompilerPrompt =
+    Boolean(host.parentElement?.classList.contains('dk-cell')) &&
+    prevEl?.tagName === 'P' &&
+    !prevEl.classList.contains('dk-cell-label');
+  const promptNodes: Node[] =
+    promptText && !hasCompilerPrompt ? [richEl('p', { class: 'dk-prompt' }, promptText)] : [];
   host.replaceChildren(...promptNodes, canvas, el('div', { class: 'dk-row' }, undo, clear, ask));
   paint();
   new MutationObserver(paint).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-skin'] });
