@@ -1227,7 +1227,6 @@ where
 
 /// Everything one external-CLI chat turn needs besides the prompts.
 #[derive(Clone)]
-#[derive(Clone)]
 pub(crate) struct CliTurnConfig {
     pub(crate) provider: CliProvider,
     pub(crate) model: String,
