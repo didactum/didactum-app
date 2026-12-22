@@ -130,7 +130,7 @@ function stageUi() {
 
 const UNSAFE_SVG_TAGS = new Set(['script', 'foreignobject', 'iframe', 'object', 'embed', 'audio', 'video', 'link']);
 
-function parseSafeSvgElement(rawSvg: string, label: string): SVGSVGElement | null {
+function parseSafeSvgElement(rawSvg: string, label: string, fallbackW: number, fallbackH: number): SVGSVGElement | null {
   if (typeof DOMParser !== 'function') return null;
   const doc = new DOMParser().parseFromString(rawSvg, 'image/svg+xml');
   const root = doc.documentElement;
@@ -159,6 +159,14 @@ function parseSafeSvgElement(rawSvg: string, label: string): SVGSVGElement | nul
   };
   sanitizeNode(root);
   const imported = document.importNode(root, true) as unknown as SVGSVGElement;
+  const vbParts = (imported.getAttribute('viewBox') ?? '')
+    .trim()
+    .split(/[\s,]+/)
+    .map(Number);
+  const vbW = vbParts.length === 4 && fin(vbParts[2]) && vbParts[2] > 0 ? vbParts[2] : fallbackW;
+  const vbH = vbParts.length === 4 && fin(vbParts[3]) && vbParts[3] > 0 ? vbParts[3] : fallbackH;
+  if (!imported.getAttribute('width') && vbW > 0) imported.setAttribute('width', String(Math.round(vbW)));
+  if (!imported.getAttribute('height') && vbH > 0) imported.setAttribute('height', String(Math.round(vbH)));
   if (!imported.getAttribute('role')) imported.setAttribute('role', 'img');
   if (!imported.getAttribute('aria-label') && label) imported.setAttribute('aria-label', label);
   return imported;
@@ -2526,9 +2534,9 @@ export class DidactumStage extends BASE_ELEMENT {
         if (n.y - halfH < minY) minY = n.y - halfH;
         if (n.y + halfH > maxY) maxY = n.y + halfH;
       }
-      const pad = 44;
+      const pad = state.svgs.size > 0 ? 24 : 44;
       let vbW = Math.max(640, maxX - minX + pad * 2);
-      let vbH = Math.max(320, maxY - minY + pad * 2);
+      let vbH = Math.max(state.svgs.size > 0 ? 96 : 320, maxY - minY + pad * 2);
       const cx = (minX + maxX) / 2;
       const cy = (minY + maxY) / 2;
       this._svg.setAttribute(
@@ -2839,7 +2847,7 @@ export class DidactumStage extends BASE_ELEMENT {
     for (const [id, item] of state.svgs) {
       const prev = this._svgEls.get(id);
       if (prev && prev.raw === item.svg) continue;
-      const parsed = parseSafeSvgElement(item.svg, item.label);
+      const parsed = parseSafeSvgElement(item.svg, item.label, item.width, item.height);
       if (!parsed) continue;
       const card = prev?.el ?? htmlEl('div', { class: 'ds-svg-card', 'data-id': id });
       card.replaceChildren(parsed);
@@ -2847,6 +2855,7 @@ export class DidactumStage extends BASE_ELEMENT {
       this._svgEls.set(id, { el: card, raw: item.svg });
     }
     const hasSvgs = this._svgEls.size > 0;
+    this._canvasWrapEl.classList.toggle('has-svgs', hasSvgs);
     this._svgsEl.toggleAttribute('hidden', !hasSvgs);
     this._svg.toggleAttribute('hidden', hasSvgs && state.nodes.size === 0 && state.links.size === 0);
   }

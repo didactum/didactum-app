@@ -1184,6 +1184,21 @@ fn format_inline_rich_escaped(escaped: &str) -> String {
     let mut i = 0;
 
     while i < len {
+        // Display math: `$$...$$` (must run before single `$...$` so outer `$` signs never leak).
+        if bytes[i] == b'$' && i + 1 < len && bytes[i + 1] == b'$' {
+            if let Some(rel) = escaped[i + 2..].find("$$") {
+                let close = i + 2 + rel;
+                let inner = escaped[i + 2..close].trim();
+                if !inner.is_empty() {
+                    out.push_str("<span class=\"math\">");
+                    out.push_str(inner);
+                    out.push_str("</span>");
+                    i = close + 2;
+                    continue;
+                }
+            }
+        }
+
         // Inline math: `$...$` (not `$$`, not `$ `, not followed by digit after closing `$`).
         if bytes[i] == b'$' && i + 1 < len && bytes[i + 1] != b'$' && !bytes[i + 1].is_ascii_whitespace() {
             let mut j = i + 1;
@@ -4077,7 +4092,7 @@ mod tests {
                 NotebookCell {
                     id: "intro".into(),
                     cell_type: "text".into(),
-                    text: "Always add **half squared**: $\\left(\\frac{b}{2}\\right)^2$ (costs $50 if you skip $H_0: \\mu = 40$).".into(),
+                    text: "Always add **half squared**: $$\\left(\\frac{b}{2}\\right)^2$$ (costs $50 if you skip $H_0: \\mu = 40$).".into(),
                     ..Default::default()
                 },
                 NotebookCell {
@@ -4165,6 +4180,8 @@ mod tests {
         );
 
         assert!(notebook.contains("<span class=\"math\">\\left(\\frac{b}{2}\\right)^2</span>"));
+        assert!(!notebook.contains("$<span class=\"math\">"));
+        assert!(!notebook.contains("</span>$"));
         assert!(notebook.contains("<strong>half squared</strong>"));
         assert!(notebook.contains("$50"));
         assert!(notebook.contains("<span class=\"math\">x^2 + 6x - 7 = 0</span>"));

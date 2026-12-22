@@ -1226,6 +1226,9 @@ describe('<didactum-stage>', () => {
 
     const renderedSvg = stage.querySelector('.ds-svgs svg');
     expect(renderedSvg).not.toBeNull();
+    expect(renderedSvg?.getAttribute('width')).toBe('320');
+    expect(renderedSvg?.getAttribute('height')).toBe('260');
+    expect(stage.querySelector('.ds-canvas')?.classList.contains('has-svgs')).toBe(true);
     expect(renderedSvg?.querySelector('rect')).not.toBeNull();
     expect(renderedSvg?.querySelector('rect')?.hasAttribute('onclick')).toBe(false);
     expect(renderedSvg?.querySelector('script')).toBeNull();

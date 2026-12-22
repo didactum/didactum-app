@@ -71,14 +71,20 @@ didactum-stage [hidden] {
   unicode-bidi: isolate;
 }
 
+.ds-canvas.has-svgs .ds-svg {
+  flex: 0 0 auto;
+  max-height: 150px;
+}
+
 .ds-svgs {
+  flex: 1 1 auto;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: center;
   gap: 0.75rem;
   width: 100%;
-  padding: 0.75rem;
+  padding: 0.5rem 0.75rem 0.75rem;
   box-sizing: border-box;
 }
 
@@ -86,15 +92,15 @@ didactum-stage [hidden] {
   display: flex;
   align-items: center;
   justify-content: center;
+  width: 100%;
   max-width: 100%;
 }
 
 .ds-svg-card svg {
   display: block;
-  max-width: 100%;
-  width: auto;
+  width: min(100%, 640px);
   height: auto;
-  max-height: max(220px, calc(100dvh - 240px));
+  max-height: max(220px, calc(100dvh - 300px));
 }
 
 .ds-svg {
