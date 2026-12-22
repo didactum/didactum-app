@@ -1289,13 +1289,111 @@ fn is_decidable_math_step(step: &str) -> bool {
     }
 }
 
-/// Extract the `$...$` (or `$$...$$`) math span from a step line when present, so trailing
-/// prose annotations like `"$12 + 5 = 17$ (add five)"` on the marked line do not hide a
-/// decidable mathematical claim.
+const MATH_FUNCS_AND_CONSTS: &[&str] = &[
+    "sin", "cos", "tan", "sec", "csc", "cot", "asin", "acos", "atan",
+    "sinh", "cosh", "tanh", "log", "ln", "exp", "sqrt", "abs", "lim",
+    "pi", "tau",
+];
+
+fn has_non_math_word(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            let word = &s[start..i];
+            if word.len() >= 2
+                && !MATH_FUNCS_AND_CONSTS.contains(&word.to_ascii_lowercase().as_str())
+            {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Strips a trailing parenthetical prose annotation such as `"12 + 5 = 17 (add five)"` while
+/// preserving mathematical parenthetical expressions such as `"(a - b)*(a + b) = b*(a - b)"` or
+/// `"2*x = 2 (x + 1)"`.
+fn strip_trailing_prose_note(s: &str) -> &str {
+    let trimmed = s.trim();
+    if !trimmed.ends_with(')') {
+        return trimmed;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0i32;
+    let mut open_idx = None;
+    for i in (0..bytes.len()).rev() {
+        match bytes[i] {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    open_idx = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(open) = open_idx else {
+        return trimmed;
+    };
+    if open == 0 || !bytes[open - 1].is_ascii_whitespace() {
+        return trimmed;
+    }
+    let prefix = trimmed[..open].trim_end();
+    if prefix.is_empty() || !prefix.contains('=') {
+        return trimmed;
+    }
+    if prefix
+        .chars()
+        .last()
+        .is_some_and(|c| matches!(c, '+' | '-' | '*' | '/' | '^' | '=' | '('))
+    {
+        return trimmed;
+    }
+    let inner = trimmed[open + 1..trimmed.len() - 1].trim();
+    if inner.is_empty() {
+        return trimmed;
+    }
+    let looks_like_prose = has_adjacent_prose_words(inner)
+        || (has_non_math_word(inner)
+            && !inner
+                .chars()
+                .any(|c| matches!(c, '+' | '-' | '*' | '/' | '^' | '=')))
+        || !is_decidable_math_step(inner);
+    if looks_like_prose {
+        prefix
+    } else {
+        trimmed
+    }
+}
+
+fn normalize_latex_mul(raw: &str) -> Cow<'_, str> {
+    if raw.contains("\\cdot") || raw.contains("\\times") {
+        Cow::Owned(raw.replace("\\cdot", "*").replace("\\times", "*"))
+    } else {
+        Cow::Borrowed(raw)
+    }
+}
+
+/// Extract the decidable math claim from a step line:
+/// - If a single `$...$` (or `$$...$$`) span holds an equation, decide that span (so
+///   `"$12 + 5 = 17$ (add five)"` is decided on `12 + 5 = 17`).
+/// - If `$` marks appear but no single `$...$` span holds an equation (for example
+///   `"$12 + 5$ = $17$"` or `"$12 + 5$ = $17$ (add five)"`), decide the line with `$` removed.
+/// - Strip any trailing parenthetical prose note (for example `"12 + 5 = 17 (add five)"`).
 fn extract_math_claim(step: &str) -> Cow<'_, str> {
     let trimmed = step.trim();
     if !trimmed.contains('$') {
-        return Cow::Borrowed(trimmed);
+        let stripped = strip_trailing_prose_note(trimmed);
+        return normalize_latex_mul(stripped);
     }
     let bytes = trimmed.as_bytes();
     let mut spans: Vec<&str> = Vec::new();
@@ -1333,24 +1431,13 @@ fn extract_math_claim(step: &str) -> Cow<'_, str> {
         }
         i += 1;
     }
-    let picked = if spans.len() == 1 {
-        Some(spans[0])
-    } else {
-        let eq_spans: Vec<&str> = spans.iter().copied().filter(|s| s.contains('=')).collect();
-        if eq_spans.len() == 1 {
-            Some(eq_spans[0])
-        } else {
-            None
-        }
-    };
-    let Some(raw_math) = picked else {
-        return Cow::Borrowed(trimmed);
-    };
-    if raw_math.contains("\\cdot") || raw_math.contains("\\times") {
-        Cow::Owned(raw_math.replace("\\cdot", "*").replace("\\times", "*"))
-    } else {
-        Cow::Borrowed(raw_math)
+    let eq_spans: Vec<&str> = spans.iter().copied().filter(|s| s.contains('=')).collect();
+    if eq_spans.len() == 1 {
+        return normalize_latex_mul(eq_spans[0]);
     }
+    let without_dollars = trimmed.replace('$', "");
+    let stripped = strip_trailing_prose_note(&without_dollars);
+    Cow::Owned(normalize_latex_mul(stripped).into_owned())
 }
 
 /// Verify a single standalone mathematical equation marked as `lie` on a mixed board
@@ -1490,21 +1577,12 @@ pub fn verify_math_lie(steps: &[&str], lie_index: usize) -> TruthVerdict {
             continue;
         }
 
-        // Any standalone constant equation (e.g. `3 * 4 = 12` or `17 - 9 = 8`) or universal
-        // algebraic identity (e.g. `(x + 1)^2 = x^2 + 2*x + 1`) is decided on its own regardless
-        // of what other lines on the board contain.
+        // Any standalone constant equation (e.g. `3 * 4 = 12` or `17 - 9 = 8`) is decided on its
+        // own regardless of what other lines on the board contain.
         if let Some((l, r)) = split_equation(claim_refs[i]) {
             if eval_constant_complex(l).is_some() && eval_constant_complex(r).is_some() {
                 step_verdicts.push(verify_equivalence(l, r).with_line(i + 1));
                 continue;
-            }
-            if i == lie_index {
-                if let v @ TruthVerdict::Verified { .. } =
-                    verify_equivalence(l, r).with_line(i + 1)
-                {
-                    step_verdicts.push(v);
-                    continue;
-                }
             }
         }
 

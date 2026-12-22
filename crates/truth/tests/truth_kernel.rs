@@ -937,4 +937,51 @@ fn verify_math_lie_leaves_non_math_and_undecidable_claims_unverified() {
         "genuinely false `$12 + 5 = 18$` with trailing `(add five)` must pass as a lie: {:?}",
         verify_batch(&marked_line_with_prose_false).refutations
     );
+
+    // Ruling 38d: a true sum split across `$` marks, and a plain `12 + 5 = 17 (add five)`
+    // without `$`, must both be refuted when marked as the lie (and false versions still pass).
+    let split_dollar_true = [
+        "scene \"Split dollars\"",
+        "write s1 \"$3 * 4$ = $12$\"",
+        "write s2 \"$12 + 5$ = $17$\" below s1",
+        "mark s2 lie why:\"valid\"",
+    ];
+    assert!(
+        !verify_batch(&split_dollar_true).refutations.is_empty(),
+        "true sum split across `$` marks (`$12 + 5$ = $17$`) must be refuted when marked as lie"
+    );
+
+    let split_dollar_annotated_true = [
+        "scene \"Split dollars with note\"",
+        "write s1 \"$3 * 4$ = $12$\"",
+        "write s2 \"$12 + 5$ = $17$ (add five)\" below s1",
+        "mark s2 lie why:\"valid\"",
+    ];
+    assert!(
+        !verify_batch(&split_dollar_annotated_true).refutations.is_empty(),
+        "true sum split across `$` marks with trailing note must be refuted when marked as lie"
+    );
+
+    let plain_annotated_true = [
+        "scene \"Plain annotated\"",
+        "write s1 \"3 * 4 = 12\"",
+        "write s2 \"12 + 5 = 17 (add five)\" below s1",
+        "mark s2 lie why:\"valid\"",
+    ];
+    assert!(
+        !verify_batch(&plain_annotated_true).refutations.is_empty(),
+        "plain `12 + 5 = 17 (add five)` without `$` must be refuted when marked as lie"
+    );
+
+    let plain_annotated_false = [
+        "scene \"Plain annotated false\"",
+        "write s1 \"3 * 4 = 12\"",
+        "write s2 \"12 + 5 = 18 (add five)\" below s1",
+        "mark s2 lie why:\"12 + 5 is 17\"",
+    ];
+    assert!(
+        verify_batch(&plain_annotated_false).refutations.is_empty(),
+        "genuinely false plain `12 + 5 = 18 (add five)` must pass as a lie: {:?}",
+        verify_batch(&plain_annotated_false).refutations
+    );
 }
