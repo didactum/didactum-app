@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use db::{CreateExplainerInput, DidactumDb};
-use protocol::types::TrailOrigin;
+use protocol::types::{ExplainerKind, SearchQuery, TrailOrigin};
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 
@@ -68,14 +68,46 @@ fn a_v13_library_gets_its_trail_and_open_kinds_with_nothing_lost() {
     }
 
     // open_read_only on a v13 file never migrates and returns empty trail / no arc.
-    {
+    let pre_upgrade_lessons: Vec<String> = {
         let ro = DidactumDb::open_read_only(&path).expect("open_read_only v13");
         assert!(ro.list_trail("c1").expect("ro list_trail").is_empty());
         assert!(!ro.trail_has("c1", "e1").expect("ro trail_has"));
         assert_eq!(ro.get_conversation_arc("c1").expect("ro arc"), None);
-    }
+        let mut ids: Vec<String> = ro
+            .list_explainers(&SearchQuery {
+                kind: Some(ExplainerKind::Lesson),
+                ..Default::default()
+            })
+            .expect("ro lessons")
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(pre_upgrade_lessons, vec!["e-board", "e-deck", "e1"]);
 
     let db = DidactumDb::open(&path).expect("upgrade v13 -> v15");
+    // Interim bridge: relabelled boards and decks stay in the Lessons view and read back as Lesson until RANGE R1.
+    let post_upgrade_lessons = db
+        .list_explainers(&SearchQuery {
+            kind: Some(ExplainerKind::Lesson),
+            ..Default::default()
+        })
+        .expect("post lessons");
+    let mut post_ids: Vec<String> = post_upgrade_lessons.iter().map(|e| e.id.clone()).collect();
+    post_ids.sort();
+    assert_eq!(post_ids, pre_upgrade_lessons, "relabelled boards and decks must stay in Lessons view");
+    assert!(post_upgrade_lessons.iter().all(|e| e.kind == ExplainerKind::Lesson));
+    assert!(
+        db.list_explainers(&SearchQuery {
+            kind: Some(ExplainerKind::Explainer),
+            ..Default::default()
+        })
+        .expect("explainer filter")
+        .is_empty(),
+        "relabelled boards and decks must not leak into Explainer view"
+    );
     let t1 = db.list_trail("c1").expect("list c1");
     assert_eq!(t1.len(), 2);
     assert_eq!((t1[0].version, t1[0].origin, t1[0].message_id.as_deref()), (1, TrailOrigin::Made, Some("m1")));

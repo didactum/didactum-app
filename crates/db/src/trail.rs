@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use protocol::types::{ExplainerKind, TrailEntry, TrailOrigin};
+use protocol::types::{TrailEntry, TrailOrigin};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
@@ -422,7 +422,7 @@ impl DidactumDb {
                 explainer_id: eid,
                 slug,
                 title,
-                kind: ExplainerKind::parse(&kind_str).unwrap_or(ExplainerKind::Explainer),
+                kind: crate::explainers::decode_explainer_kind(&kind_str),
                 version: target_version,
                 current_version,
                 origin,
@@ -468,7 +468,7 @@ impl DidactumDb {
                     explainer_id: r.get(3)?,
                     slug: r.get(4)?,
                     title: r.get(5)?,
-                    kind: ExplainerKind::parse(&kind_str).unwrap_or(ExplainerKind::Explainer),
+                    kind: crate::explainers::decode_explainer_kind(&kind_str),
                     version: r.get(7)?,
                     current_version: r.get(8)?,
                     origin: TrailOrigin::parse(&origin_str),
