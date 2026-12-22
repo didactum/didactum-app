@@ -1,5 +1,6 @@
 //! App-owned control hub: decides each peer's level and enforces S1–S10.
 
+pub mod native;
 pub mod policy;
 
 use std::collections::HashMap;

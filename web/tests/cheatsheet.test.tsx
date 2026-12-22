@@ -332,6 +332,6 @@ describe('ExplainerStage Print / Save PDF, HTML export, and Cheatsheet enrichmen
     await flush();
     expect(call).toHaveBeenCalledWith('enrich_cheatsheet', { explainerId: 'cs1' });
     expect(onLibraryChanged).toHaveBeenCalled();
-    expect(notifications.some((n) => n.includes('v2'))).toBe(true);
+    expect(notifications).toContain('Cheatsheet enriched');
   });
 });

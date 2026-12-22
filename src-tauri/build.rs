@@ -76,6 +76,16 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=AVFoundation");
         println!("cargo:rustc-link-lib=framework=AVFAudio");
         println!("cargo:rustc-link-lib=framework=AudioToolbox");
+
+        println!("cargo:rerun-if-changed=native/macos_control.m");
+        cc::Build::new()
+            .file("native/macos_control.m")
+            .flag("-fobjc-arc")
+            .flag("-Wall")
+            .flag("-Wextra")
+            .compile("didactum_macos_control");
+        println!("cargo:rustc-link-lib=framework=WebKit");
+        println!("cargo:rustc-link-lib=framework=AppKit");
     }
 
     tauri_build::build()

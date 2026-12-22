@@ -9,6 +9,7 @@ export interface StageFocus extends StageContext {
   slide?: number;
   slideCount?: number;
   slideTitle?: string;
+  earlier?: { shown: number; latest: number };
 }
 
 let current: StageFocus | null = null;
@@ -38,6 +39,9 @@ export function stageFocusLine(focus: StageFocus): string {
   const parts = [focus.title];
   if (focus.slide) {
     parts.push(`slide ${focus.slide}/${focus.slideCount}${focus.slideTitle ? ` "${focus.slideTitle}"` : ''}`);
+  }
+  if (focus.earlier) {
+    parts.push(`viewing an earlier version (${focus.earlier.shown} of ${focus.earlier.latest}), not the latest`);
   }
   if (focus.step) parts.push(`step ${focus.step}/${focus.stepCount}`);
   if (focus.params) parts.push(`plot ${Object.entries(focus.params).map(([k, v]) => `${k}=${v}`).join(', ')}`);

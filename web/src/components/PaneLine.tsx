@@ -156,6 +156,7 @@ export function PaneLine(props: {
   saidSeq?: number;
   work?: PaneWork | null;
   hideWork?: boolean;
+  inline?: boolean;
   onOpen: (a: Arrival) => void;
   onDismiss: (a: Arrival) => void;
 }) {
@@ -249,8 +250,15 @@ export function PaneLine(props: {
     return t(a.id === props.openId ? 'live.newVersion' : 'live.ready', { title });
   };
 
+  const hasVisible = Boolean(first) || showWork;
+  const wrapClass = props.inline
+    ? hasVisible
+      ? 'pane-line-wrap inline'
+      : 'pane-line-wrap inline is-empty'
+    : 'pane-line-wrap';
+
   return (
-    <div class="pane-line-wrap">
+    <div class={wrapClass}>
       <span class="pane-line-sr" role="status" aria-live="polite" aria-atomic="true">
         {live.text ? <span key={live.key}>{live.text}</span> : null}
       </span>

@@ -205,6 +205,7 @@ describe('App handover', () => {
   let explainersDb: Map<string, ExplainerDetail>;
   let conversationsDb: Conversation[];
   let messagesDb: Map<string, ChatMessage[]>;
+  let trailDb: Map<string, unknown[]>;
   let kioskState: KioskStatus;
 
   const settle = () =>
@@ -270,6 +271,7 @@ describe('App handover', () => {
         ],
       ],
     ]);
+    trailDb = new Map();
     kioskState = {
       active: false,
       hasPassword: true,
@@ -323,6 +325,8 @@ describe('App handover', () => {
           return [...explainersDb.values()];
         case 'list_conversations':
           return [...conversationsDb];
+        case 'list_conversation_trail':
+          return [...(trailDb.get(String(args.conversationId)) ?? [])];
         case 'list_messages':
           return [...(messagesDb.get(String(args.conversationId)) ?? [])];
         case 'get_explainer': {
@@ -432,6 +436,7 @@ describe('App handover', () => {
     );
     const paneLine = root.querySelector('.pane-line');
     expect(paneLine).not.toBeNull();
+    expect(root.querySelector('.pane-line-wrap')?.classList.contains('inline')).toBe(false);
     expect(paneLine!.textContent).toContain('Ready: Gravity & Orbits');
     const status = root.querySelector('.pane-line-wrap [role="status"]');
     expect(status?.textContent).toBe('Ready: Gravity & Orbits');
@@ -449,7 +454,7 @@ describe('App handover', () => {
     expect(root.querySelector('.pane-line')).toBeNull();
   });
 
-  it('a held new version is reachable from the version stepper', async () => {
+  it('a held new version is reachable from the timeline', async () => {
     await act(() => void render(<App />, root));
     await settle();
     const card = [...root.querySelectorAll<HTMLButtonElement>('.card .card-open')].find((c) =>
@@ -481,13 +486,16 @@ describe('App handover', () => {
     await settle();
     expect(root.querySelector('.pane-line')).toBeNull();
 
-    await act(() => void root.querySelector<HTMLButtonElement>('.organize-toggle')!.click());
-    await settle();
-    const forward = root.querySelectorAll<HTMLButtonElement>('.organize .version-stepper button')[1]!;
-    expect(root.querySelector('.organize .version-now')?.textContent).toBe('v1');
-    expect(forward.disabled).toBe(false);
+    const slider = root.querySelector<HTMLInputElement>('.timeline input[type="range"]')!;
+    expect(slider).not.toBeNull();
+    expect(slider.value).toBe('0');
+    expect(slider.max).toBe('1');
+    expect(root.querySelector('.timeline-when')?.textContent).toMatch(/^As it was /);
 
-    await act(() => void forward.click());
+    await act(() => {
+      slider.value = '1';
+      slider.dispatchEvent(new Event('input', { bubbles: true }));
+    });
     await act(async () => {
       await new Promise((r) => setTimeout(r, 100));
     });
@@ -495,6 +503,89 @@ describe('App handover', () => {
     expect(root.querySelector<HTMLIFrameElement>('iframe')?.src).toBe(
       'http://127.0.0.1:4123/s/tok-exp-1-v2/v/2/',
     );
+  });
+
+  it('places arrivals and live work inline in the trail bar row when the trail bar is visible', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    trailDb.set('conv-1', [
+      {
+        id: 't1',
+        conversationId: 'conv-1',
+        seq: 1,
+        explainerId: 'exp-2',
+        slug: 'photosynthesis',
+        title: 'Photosynthesis',
+        kind: 'lesson',
+        version: 1,
+        currentVersion: 1,
+        origin: 'made',
+        messageId: 'm1',
+        deleted: false,
+        createdAt: nowSec,
+      },
+      {
+        id: 't2',
+        conversationId: 'conv-1',
+        seq: 2,
+        explainerId: 'exp-1',
+        slug: 'gravity',
+        title: 'Gravity & Orbits',
+        kind: 'quiz',
+        version: 1,
+        currentVersion: 1,
+        origin: 'made',
+        messageId: 'm1',
+        deleted: false,
+        createdAt: nowSec + 1,
+      },
+    ]);
+
+    await act(() => void render(<App />, root));
+    await settle();
+
+    const chatBtn = [...root.querySelectorAll<HTMLButtonElement>('.rail-section.chats button')].find((b) =>
+      b.textContent?.includes('Physics Study'),
+    )!;
+    await act(() => void chatBtn.click());
+    await settle();
+
+    await emitLibraryChanged({
+      explainerId: 'exp-2',
+      slug: 'photosynthesis',
+      version: 1,
+      fresh: true,
+      title: 'Photosynthesis',
+    });
+    const frame = root.querySelector<HTMLIFrameElement>('iframe')!;
+    await act(() => {
+      frame.focus();
+      window.dispatchEvent(new Event('blur'));
+    });
+
+    // Live work streams inline in the same .stage-bar row as .trail-bar.
+    await emitTutor({
+      type: 'drafting',
+      conversation_id: 'conv-1',
+      draft_id: 'd-live-1',
+      tool: 'create_explainer',
+      title: 'Orbital Mechanics',
+      outline: ['Kepler laws'],
+      items: 0,
+    });
+    const stageBar = root.querySelector('.stage-bar');
+    expect(stageBar).not.toBeNull();
+    expect(stageBar!.querySelector('.trail-bar')).not.toBeNull();
+    expect(stageBar!.querySelector('.pane-line-wrap.inline:not(.is-empty) .pane-line-work')).not.toBeNull();
+
+    // A held arrival also stays inline in the same .stage-bar row.
+    await emitLibraryChanged({
+      explainerId: 'exp-1',
+      slug: 'gravity',
+      version: 1,
+      fresh: true,
+      title: 'Gravity & Orbits',
+    });
+    expect(stageBar!.querySelector('.pane-line-wrap.inline:not(.is-empty) .pane-line')).not.toBeNull();
   });
 
   it('clears a held arrival when the frame reaches that version and re-announces identical arrival text', async () => {
@@ -548,18 +639,23 @@ describe('App handover', () => {
     expect(status.firstElementChild).not.toBe(firstNode);
     expect(root.querySelector('.pane-line')?.textContent).toContain('New version of Gravity & Orbits');
 
-    // Step the frame itself forward to v2 (still < v3: line stays), then to v3 (line clears).
-    await act(() => void root.querySelector<HTMLButtonElement>('.organize-toggle')!.click());
-    await settle();
-    const forward = () => root.querySelectorAll<HTMLButtonElement>('.organize .version-stepper button')[1]!;
-    await act(() => void forward().click());
+    // Step the frame itself forward to v2 via the timeline (still < v3: line stays), then to v3 (line clears).
+    const slider = () => root.querySelector<HTMLInputElement>('.timeline input[type="range"]')!;
+    expect(slider()).not.toBeNull();
+    await act(() => {
+      slider().value = '1';
+      slider().dispatchEvent(new Event('input', { bubbles: true }));
+    });
     await settle();
     expect(root.querySelector<HTMLIFrameElement>('iframe')?.src).toBe(
       'http://127.0.0.1:4123/s/tok-exp-1-v2/v/2/',
     );
     expect(root.querySelector('.pane-line')).not.toBeNull();
 
-    await act(() => void forward().click());
+    await act(() => {
+      slider().value = '2';
+      slider().dispatchEvent(new Event('input', { bubbles: true }));
+    });
     await settle();
     expect(root.querySelector<HTMLIFrameElement>('iframe')?.src).toBe(
       'http://127.0.0.1:4123/s/tok-exp-1-v3/v/3/',
