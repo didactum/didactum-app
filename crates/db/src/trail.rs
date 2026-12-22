@@ -100,13 +100,37 @@ pub(crate) fn open_explainer_kinds(tx: &Connection) -> Result<(), DbError> {
 
 /// Relabels legacy boards (`stage`-tagged lessons) and decks (`slideshow`-tagged lessons)
 /// to their real kinds once the CHECK constraint has been removed (RANGE T10).
+/// Rows whose `tags_json` is unreadable or not a JSON array keep their kind.
 pub(crate) fn relabel_legacy_kinds(tx: &Connection) -> Result<(), DbError> {
-    tx.execute_batch(
-        "UPDATE explainers SET kind = 'board'
-          WHERE kind = 'lesson' AND EXISTS (SELECT 1 FROM json_each(explainers.tags_json) WHERE value = 'stage');
-         UPDATE explainers SET kind = 'slideshow'
-          WHERE kind = 'lesson' AND EXISTS (SELECT 1 FROM json_each(explainers.tags_json) WHERE value = 'slideshow');",
-    )?;
+    let mut updates: Vec<(String, &'static str)> = Vec::new();
+    {
+        let mut stmt = tx.prepare("SELECT id, tags_json FROM explainers WHERE kind = 'lesson'")?;
+        let rows = stmt.query_map([], |r| {
+            let id: String = r.get(0)?;
+            let tags_raw: rusqlite::types::Value = r.get(1)?;
+            Ok((id, tags_raw))
+        })?;
+        for row in rows {
+            let (id, tags_raw) = row?;
+            let rusqlite::types::Value::Text(raw) = tags_raw else {
+                continue;
+            };
+            let Ok(Value::Array(tags)) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            if tags.iter().any(|t| t.as_str() == Some("stage")) {
+                updates.push((id, "board"));
+            } else if tags.iter().any(|t| t.as_str() == Some("slideshow")) {
+                updates.push((id, "slideshow"));
+            }
+        }
+    }
+    if !updates.is_empty() {
+        let mut update_stmt = tx.prepare("UPDATE explainers SET kind = ?1 WHERE id = ?2")?;
+        for (id, new_kind) in updates {
+            update_stmt.execute(params![new_kind, id])?;
+        }
+    }
     Ok(())
 }
 
@@ -165,7 +189,7 @@ pub(crate) fn backfill(tx: &Connection) -> Result<(), DbError> {
     {
         let mut stmt = tx.prepare(
             "SELECT id, conversation_id, role,
-                    CASE WHEN role = 'assistant' AND tool_calls_json != '[]' THEN tool_calls_json ELSE '' END,
+                    CASE WHEN role = 'assistant' AND typeof(tool_calls_json) = 'text' AND tool_calls_json != '[]' THEN tool_calls_json ELSE '' END,
                     created_at
              FROM messages
              ORDER BY conversation_id, created_at ASC, rowid ASC",

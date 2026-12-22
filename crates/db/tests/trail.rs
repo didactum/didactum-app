@@ -49,6 +49,8 @@ fn a_v13_library_gets_its_trail_and_open_kinds_with_nothing_lost() {
                 VALUES ('e-board', 'board1', 'Board 1', 'lesson', '[\"stage\"]', 1, 'board body', 100, 100);
              INSERT INTO explainers (id, slug, title, kind, tags_json, current_version, body_text, created_at, updated_at)
                 VALUES ('e-deck', 'deck1', 'Deck 1', 'lesson', '[\"slideshow\"]', 1, 'deck body', 100, 100);
+             INSERT INTO explainers (id, slug, title, kind, tags_json, current_version, body_text, created_at, updated_at)
+                VALUES ('e-bad-tags', 'bad-tags', 'Bad Tags', 'lesson', 'not-json', 1, 'bad tags body', 100, 100);
              INSERT INTO explainer_versions (id, explainer_id, version, note, body_text, created_at)
                 VALUES ('v1', 'e1', 1, 'v1', 'v1 body', 100),
                        ('v2', 'e1', 2, 'v2', 'v2 body', 200);
@@ -85,7 +87,7 @@ fn a_v13_library_gets_its_trail_and_open_kinds_with_nothing_lost() {
         ids.sort();
         ids
     };
-    assert_eq!(pre_upgrade_lessons, vec!["e-board", "e-deck", "e1"]);
+    assert_eq!(pre_upgrade_lessons, vec!["e-bad-tags", "e-board", "e-deck", "e1"]);
 
     let db = DidactumDb::open(&path).expect("upgrade v13 -> v15");
     // Interim bridge: relabelled boards and decks stay in the Lessons view and read back as Lesson until RANGE R1.
@@ -126,10 +128,12 @@ fn a_v13_library_gets_its_trail_and_open_kinds_with_nothing_lost() {
     let cards: i64 = conn.query_row("SELECT COUNT(*) FROM flashcards WHERE explainer_id = 'e1'", [], |r| r.get(0)).expect("cards");
     assert_eq!((versions, cards), (2, 1));
 
-    // T10 relabel: legacy stage-tagged lesson -> board, slideshow-tagged lesson -> slideshow.
+    // T10 relabel: legacy stage-tagged lesson -> board, slideshow-tagged lesson -> slideshow;
+    // unreadable tags_json keeps its kind and does not stop the upgrade.
     let board_kind: String = conn.query_row("SELECT kind FROM explainers WHERE id = 'e-board'", [], |r| r.get(0)).expect("board kind");
     let deck_kind: String = conn.query_row("SELECT kind FROM explainers WHERE id = 'e-deck'", [], |r| r.get(0)).expect("deck kind");
-    assert_eq!((board_kind.as_str(), deck_kind.as_str()), ("board", "slideshow"));
+    let bad_tags_kind: String = conn.query_row("SELECT kind FROM explainers WHERE id = 'e-bad-tags'", [], |r| r.get(0)).expect("bad tags kind");
+    assert_eq!((board_kind.as_str(), deck_kind.as_str(), bad_tags_kind.as_str()), ("board", "slideshow", "lesson"));
 
     // Open kinds: raw insert with kind = 'board' succeeds; difficulty CHECK still holds.
     conn.execute(
