@@ -116,6 +116,105 @@ export function useControl(options: UseControlOptions): ControlState {
           pointerTimerRef.current = null;
           setPointer((cur) => (cur?.key === key ? null : cur));
         }, duration);
+      } else if (ev.kind === 'show') {
+        const reply = (ok: boolean, outcome?: string, error?: string) => {
+          void call('control_reply', {
+            id: ev.id,
+            ok,
+            ...(outcome ? { outcome } : {}),
+            ...(error ? { error } : {}),
+          }).catch(() => {});
+        };
+
+        const op = ev.op ?? {};
+        const opts = optsRef.current;
+        let outcome: 'opened' | 'offered' | 'unchanged' = 'unchanged';
+
+        if (typeof op.view === 'string') {
+          const nextMode = op.view as ControlMode;
+          if (nextMode !== 'studio' && nextMode !== 'review' && nextMode !== 'graph') {
+            reply(false, undefined, `unknown view '${op.view}'`);
+            return;
+          }
+          if (opts.mode !== nextMode) {
+            opts.setMode(nextMode);
+            outcome = 'opened';
+          }
+        }
+
+        if (typeof op.conversation === 'string') {
+          if (ev.level !== 'full' || opts.locked) {
+            reply(false, undefined, 'opening a conversation requires full control');
+            return;
+          }
+          opts.openChat(op.conversation);
+          outcome = 'opened';
+        }
+
+        if (typeof op.source === 'string') {
+          if (ev.level !== 'full' || opts.locked) {
+            reply(false, undefined, 'opening a source requires full control');
+            return;
+          }
+          opts.openSource(op.source);
+          outcome = 'opened';
+        }
+
+        if (op.artifact && typeof op.artifact === 'object') {
+          const art = op.artifact as {
+            id?: string;
+            slug?: string;
+            version?: number;
+            title?: string;
+            kind?: string;
+          };
+          const artId = typeof art.id === 'string' ? art.id : '';
+          const artSlug = typeof art.slug === 'string' ? art.slug : undefined;
+          const artVersion = typeof art.version === 'number' ? art.version : 1;
+          if (!artId) {
+            reply(false, undefined, 'artifact id missing');
+            return;
+          }
+          const alreadyShowing =
+            opts.mode === 'studio' &&
+            opts.source === null &&
+            opts.target !== null &&
+            (opts.target.idOrSlug === artId || (artSlug !== undefined && opts.target.idOrSlug === artSlug)) &&
+            (opts.target.version === undefined || opts.target.version === artVersion);
+
+          if (ev.level === 'full') {
+            if (!alreadyShowing) {
+              opts.openExplainer(artId, artVersion);
+              outcome = 'opened';
+            }
+            reply(true, outcome);
+            return;
+          }
+
+          if (alreadyShowing) {
+            reply(true, outcome);
+            return;
+          }
+
+          opts.autoOpenExplainer({
+            id: artId,
+            slug: artSlug,
+            version: artVersion,
+            title: typeof art.title === 'string' ? art.title : undefined,
+            kind: typeof art.kind === 'string' ? art.kind : undefined,
+            fromTurn: true,
+          });
+          setTimeout(() => {
+            const after = optsRef.current.target;
+            const opened =
+              after !== null &&
+              (after.idOrSlug === artId || (artSlug !== undefined && after.idOrSlug === artSlug));
+            reply(true, opened ? 'opened' : 'offered');
+          }, 0);
+          return;
+        }
+
+        reply(true, outcome);
       }
     };
 

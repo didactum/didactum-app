@@ -6,6 +6,8 @@ use serde_json::json;
 
 pub const SEE_DESC: &str = "See what the learner sees right now: one line of app state, an outline of what is on screen with short refs, and a picture. Use it before you point, open or act.";
 
+pub const SHOW_DESC: &str = "Put something in front of the learner: open an artifact, go to a slide, switch view, or point at a word or control on the page. Returns what is on screen afterwards.";
+
 pub const ACT_DESC: &str = "Use the app as the learner would: click, type, press a key, scroll, drag, or drop a file. Works after the learner allows it in Didactum. Returns what is on screen afterwards.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -14,6 +16,24 @@ pub struct SeeArgs {
     pub of: Option<String>,
     #[serde(default)]
     pub image: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ShowArgs {
+    #[serde(default)]
+    pub artifact: Option<String>,
+    #[serde(default)]
+    pub version: Option<i64>,
+    #[serde(default)]
+    pub slide: Option<u32>,
+    #[serde(default)]
+    pub view: Option<String>,
+    #[serde(default)]
+    pub point: Option<String>,
+    #[serde(default)]
+    pub conversation: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -55,6 +75,47 @@ pub fn control_tools() -> Vec<Tool> {
             },
             "annotations": {
                 "readOnlyHint": true
+            }
+        }),
+        json!({
+            "name": "show",
+            "description": SHOW_DESC,
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "artifact": {
+                        "type": "string",
+                        "description": "Explainer/lesson/quiz/deck id or slug to put on stage."
+                    },
+                    "version": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional version number of the artifact to show."
+                    },
+                    "slide": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "1-based slide number to move to in the open deck."
+                    },
+                    "view": {
+                        "type": "string",
+                        "enum": ["studio", "review", "graph"],
+                        "description": "Workspace view to switch to."
+                    },
+                    "point": {
+                        "type": "string",
+                        "description": "Short ref (e.g. 's3') or visible text on the lesson page to highlight."
+                    },
+                    "conversation": {
+                        "type": "string",
+                        "description": "Conversation id to open (requires Full control)."
+                    },
+                    "source": {
+                        "type": "string",
+                        "description": "Source attachment id to open (requires Full control)."
+                    }
+                }
             }
         }),
         json!({

@@ -25,7 +25,7 @@ use stage::Senses;
 
 use crate::argstream::parse_argstream_preview;
 use crate::backend::{ExpressOutcome, InMemoryBackend, LookOutcome, SheetHostBackend};
-use crate::control_surface::{ActArgs, SeeArgs};
+use crate::control_surface::{ActArgs, SeeArgs, ShowArgs};
 use crate::pedagogy::UNIFIED_INSTRUCTIONS;
 use crate::playbooks::find_unified;
 use crate::primitives::{
@@ -113,6 +113,7 @@ impl DidactumMcpServer {
             "read" => self.handle_read(arguments).await?,
             "record" => self.handle_record(arguments).await?,
             "see" => self.handle_see(arguments).await?,
+            "show" => self.handle_show(arguments).await?,
             "act" => self.handle_act(arguments).await?,
             other => {
                 return Err(McpError::invalid_params(
@@ -325,6 +326,42 @@ impl DidactumMcpServer {
                 Ok(res)
             }
             Err(err) => Ok(tool_error("CONTROL_SEE_FAILED", err)),
+        }
+    }
+
+    async fn handle_show(&self, arguments: Value) -> Result<CallToolResult, McpError> {
+        let args: ShowArgs = if arguments.is_null() {
+            ShowArgs::default()
+        } else {
+            match serde_json::from_value(arguments) {
+                Ok(a) => a,
+                Err(e) => {
+                    return Ok(tool_error(
+                        "INVALID_SHOW_ARGS",
+                        format!(
+                            "Repair: invalid `show` arguments ({e}). Expected optional artifact, version, slide, view, point, conversation, or source."
+                        ),
+                    ));
+                }
+            }
+        };
+        let payload_args = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
+        match self.backend.control("show", payload_args).await {
+            Ok(payload) => {
+                let text = payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| payload.get("state").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        serde_json::to_string_pretty(&payload)
+                            .unwrap_or_else(|_| payload.to_string())
+                    });
+                let mut res = CallToolResult::success(vec![ContentBlock::text(text)]);
+                res.structured_content = Some(payload);
+                Ok(res)
+            }
+            Err(err) => Ok(tool_error("CONTROL_SHOW_FAILED", err)),
         }
     }
 

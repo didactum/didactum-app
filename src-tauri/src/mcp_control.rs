@@ -565,13 +565,23 @@ fn format_state_line(state: &AppState, level: Level) -> String {
         .find(|p| p.id == profiles.active_profile_id)
         .map(|p| p.name.as_str())
         .unwrap_or(profiles.active_profile_id.as_str());
-    format!(
-        "Didactum {} · profile \"{}\" · kiosk {} · you: {}",
-        env!("CARGO_PKG_VERSION"),
-        profile_name,
-        if kiosk_active { "on" } else { "off" },
-        level.state_label(),
-    )
+    let mut parts = vec![
+        format!("Didactum {}", env!("CARGO_PKG_VERSION")),
+        format!("profile \"{profile_name}\""),
+    ];
+    let deck = state.cast.deck_state().filter(|d| d.slide_count > 0);
+    if let Some(showing) = state.control.current_showing() {
+        let mut seg = format!("showing \"{}\" v{}", showing.title, showing.version);
+        if let Some(d) = deck {
+            seg.push_str(&format!(" slide {}/{}", d.slide_index + 1, d.slide_count));
+        }
+        parts.push(seg);
+    } else if let Some(d) = deck {
+        parts.push(format!("slide {}/{}", d.slide_index + 1, d.slide_count));
+    }
+    parts.push(format!("kiosk {}", if kiosk_active { "on" } else { "off" }));
+    parts.push(format!("you: {}", level.state_label()));
+    parts.join(" · ")
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1687,6 +1697,72 @@ async fn dispatch_control_sock_rpc(
                 .unwrap_or(true);
             match exec_control_see(ctx, level, requested_of, want_image).await {
                 Ok(payload) => ControlRpcResponse::ok(payload),
+                Err(err) => ControlRpcResponse::err(err),
+            }
+        }
+        "control_show" => {
+            let reach_cap = parse_reach_cap(
+                req.reach
+                    .as_deref()
+                    .or_else(|| req.params.get("reach").and_then(Value::as_str)),
+            );
+            let kiosk_active = ctx.state.kiosk.is_active();
+            let level = match ctx.state.control.level(
+                &peer.audit_token,
+                Verb::Show,
+                kiosk_active,
+                reach_cap,
+            ) {
+                Ok(level) => level,
+                Err(refusal) => return refusal_response(refusal),
+            };
+            let show_req: crate::control::ShowRequest = match serde_json::from_value(req.params) {
+                Ok(r) => r,
+                Err(e) => return ControlRpcResponse::err(format!("invalid show params: {e}")),
+            };
+            let show_res = match ctx
+                .state
+                .control
+                .show(&ctx.state, ctx.desktop_handle.as_ref(), level, show_req)
+                .await
+            {
+                Ok(res) => res,
+                Err(err) => return ControlRpcResponse::err(err),
+            };
+            if let Some(app) = ctx.desktop_handle.as_ref() {
+                let _ = crate::control::native::eval(
+                    app,
+                    0,
+                    "settle",
+                    json!({ "quiet_ms": 150, "cap_ms": 2000 }),
+                )
+                .await;
+                let _ = crate::control::native::eval(
+                    app,
+                    1,
+                    "settle",
+                    json!({ "quiet_ms": 150, "cap_ms": 2000 }),
+                )
+                .await;
+            }
+            match exec_control_see(ctx, level, None, false).await {
+                Ok(mut payload) => {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert(
+                            "outcome".to_string(),
+                            Value::String(show_res.outcome.clone()),
+                        );
+                        if let Some(text) =
+                            obj.get("text").and_then(Value::as_str).map(str::to_string)
+                        {
+                            obj.insert(
+                                "text".to_string(),
+                                Value::String(format!("{text}\noutcome: {}", show_res.outcome)),
+                            );
+                        }
+                    }
+                    ControlRpcResponse::ok(payload)
+                }
                 Err(err) => ControlRpcResponse::err(err),
             }
         }

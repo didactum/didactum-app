@@ -24,7 +24,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
 
 /** Exact tool surface exposed by unified `didactum-mcp`. */
-const EXPECTED_TOOLS = ['express', 'find', 'look', 'read', 'record', 'see', 'act'];
+const EXPECTED_TOOLS = ['express', 'find', 'look', 'read', 'record', 'see', 'show', 'act'];
 
 function printHelp() {
   console.log(
@@ -39,6 +39,7 @@ function printHelp() {
       '  --app-bin <path>          Explicit path to the `didactum-desktop` binary (for --see/--act)',
       '  --see                     Launch a throwaway desktop app and prove `see` (state, s-ref, PNG)',
       '  --act                     Launch a throwaway desktop app and prove `act` (full click + NeedsAllow)',
+      '  --show                    Launch a throwaway desktop app and prove `show` (open slideshow + slide 3)',
       '  -h, --help                Show this help message',
     ].join('\n'),
   );
@@ -50,6 +51,7 @@ function parseArgs(argv) {
     attach: false,
     see: false,
     act: false,
+    show: false,
     socketPath: null,
     mcpBin: null,
     appBin: null,
@@ -64,6 +66,8 @@ function parseArgs(argv) {
       opts.see = true;
     } else if (arg === '--act') {
       opts.act = true;
+    } else if (arg === '--show') {
+      opts.show = true;
     } else if (arg === '--socket') {
       opts.socketPath = argv[++i] || null;
       if (!opts.socketPath) throw new Error('--socket requires a path');
@@ -447,6 +451,86 @@ async function runActMode(opts) {
   }
 }
 
+async function runShowMode(opts) {
+  const bins = ensureDesktopBinaries(opts);
+  let tempDir = null;
+  let desktop = null;
+  let client = null;
+  try {
+    tempDir = mkdtempSync(join(tmpdir(), 'da-show-'));
+    desktop = await spawnDesktopApp(bins.appBin, tempDir);
+    console.log(`[verify-mcp] spawned didactum-desktop for --show (${desktop.socketPath})`);
+
+    client = new McpStdioClient(bins.mcpBin, ['--socket', desktop.socketPath], {});
+    await initializeClient(client, 'verify-live-mcp-show');
+
+    // Wait until the app window and stage are ready.
+    await pollSee(
+      client,
+      { image: false },
+      (r) => /^Didactum .+ · profile ".+"/.test(String(r.data?.state || '')),
+    );
+
+    const deckTitle = 'Wave Optics Deck';
+    const deckHtml = `<!doctype html>
+<html>
+<body>
+  <didactum-deck>
+    <didactum-slide><h1>Slide One</h1><p>Introduction to interference.</p></didactum-slide>
+    <didactum-slide><h1>Slide Two</h1><p>Constructive overlap.</p></didactum-slide>
+    <didactum-slide><h1>Slide Three</h1><p>Destructive nodes and fringes.</p></didactum-slide>
+    <didactum-slide><h1>Slide Four</h1><p>Summary of wave optics.</p></didactum-slide>
+  </didactum-deck>
+</body>
+</html>`;
+
+    const seeded = await client.callTool('record', {
+      kind: 'explainer',
+      title: deckTitle,
+      summary: 'Four-slide wave optics deck for show verification.',
+      content: deckHtml,
+    });
+    assert.equal(seeded.isError, false, `seed slideshow failed: ${seeded.text}`);
+    const artifactId = seeded.data?.id || seeded.data?.explainer_id || seeded.data?.slug;
+    assert.ok(artifactId, `expected seeded slideshow id, got: ${JSON.stringify(seeded.data)}`);
+    console.log(`[verify-mcp] seeded slideshow artifact ${artifactId}`);
+
+    const openRes = await client.callTool('show', { artifact: artifactId });
+    assert.equal(openRes.isError, false, `show(artifact) failed: ${openRes.text}`);
+    assert.ok(
+      String(openRes.data?.state || '').includes(deckTitle),
+      `expected state line to name "${deckTitle}", got: ${openRes.data?.state}`,
+    );
+    console.log(`[verify-mcp] PASS: show(artifact) opened "${deckTitle}" (outcome=${openRes.data?.outcome})`);
+
+    const slideRes = await client.callTool('show', { slide: 3 });
+    assert.equal(slideRes.isError, false, `show(slide: 3) failed: ${slideRes.text}`);
+    const slideState = String(slideRes.data?.state || '');
+    assert.ok(
+      slideState.includes(deckTitle),
+      `expected state line to name "${deckTitle}", got: ${slideState}`,
+    );
+    assert.match(
+      slideState,
+      /slide 3\//,
+      `expected state line to contain "slide 3/", got: ${slideState}`,
+    );
+    console.log(`[verify-mcp] PASS: show(slide: 3) state="${slideState}"`);
+
+    await client.close();
+    client = null;
+    console.log('[verify-mcp] --show ALL CHECKS PASSED');
+  } finally {
+    if (client) await client.close();
+    if (desktop) await stopChild(desktop.proc, 'didactum-desktop(show)');
+    if (tempDir) {
+      try {
+        rmSync(tempDir, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+}
+
 async function waitForPath(targetPath, timeoutMs = 15_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -719,6 +803,10 @@ async function main() {
     await runActMode(opts);
     return;
   }
+  if (opts.show) {
+    await runShowMode(opts);
+    return;
+  }
   const mcpBin = findMcpBinary(opts.mcpBin);
 
   let tempDataDir = null;
@@ -772,7 +860,7 @@ async function main() {
       await initializeClient(client, 'verify-live-mcp');
     });
 
-    await step('tools/list exposes exact tool surface (express, find, look, read, record, see, act)', async () => {
+    await step('tools/list exposes exact tool surface (express, find, look, read, record, see, show, act)', async () => {
       const list = await client.request('tools/list');
       const names = (list.tools || []).map((tool) => tool.name).sort();
       console.log(`[verify-mcp] tools: ${names.join(', ')}`);

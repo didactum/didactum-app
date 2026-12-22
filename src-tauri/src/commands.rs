@@ -360,6 +360,14 @@ pub async fn dispatch_command(
         "telemetry_report_frontend_error" => {
             off_state(state, move |s| cmd_telemetry_report_frontend_error(s, &args)).await
         }
+        "control_reply" => {
+            let id = req_str(&args, "id")?;
+            let ok = args.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            let outcome = opt_str(&args, "outcome").map(str::to_string);
+            let error = opt_str(&args, "error").map(str::to_string);
+            let matched = state.control.reply_show(id, ok, outcome, error);
+            Ok(json!({ "ok": matched }))
+        }
 
         unknown => Err(ApiError::not_found(format!("unknown command '{unknown}'"))),
     }
@@ -371,6 +379,7 @@ fn is_status_poll(cmd: &str) -> bool {
         cmd,
         "get_app_info"
             | "get_settings"
+            | "control_reply"
             | "omlx_status"
             | "omlx_models"
             | "agy_status"
@@ -2715,6 +2724,12 @@ fn cmd_open_explainer_showing(state: &Arc<AppState>, args: Value) -> Result<Valu
         skin,
         detail.state.clone(),
         detail.store.clone(),
+    );
+    state.control.record_showing(
+        &detail.summary.id,
+        &detail.summary.slug,
+        &detail.summary.title,
+        version,
     );
     state.register_showing_token(&detail.summary.id, showing.token.clone());
 

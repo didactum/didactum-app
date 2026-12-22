@@ -25,7 +25,47 @@ pub const GRANT_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 const REAPER_TICK: Duration = Duration::from_secs(2);
+const SHOW_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_SLIDE_STEPS: usize = 40;
 const MAX_LABEL_CHARS: usize = 40;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ShowRequest {
+    #[serde(default)]
+    pub artifact: Option<String>,
+    #[serde(default)]
+    pub version: Option<i64>,
+    #[serde(default)]
+    pub slide: Option<u32>,
+    #[serde(default)]
+    pub view: Option<String>,
+    #[serde(default)]
+    pub point: Option<String>,
+    #[serde(default)]
+    pub conversation: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShowResult {
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShowingSummary {
+    pub id: String,
+    pub slug: String,
+    pub title: String,
+    pub version: i64,
+}
+
+#[derive(Debug, Clone)]
+struct ControlReply {
+    ok: bool,
+    outcome: Option<String>,
+    error: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -75,6 +115,8 @@ struct PendingRequest {
 struct HubInner {
     grants: Mutex<HashMap<[u8; 32], Grant>>,
     pending: Mutex<HashMap<String, PendingRequest>>,
+    show_waiters: Mutex<HashMap<String, oneshot::Sender<ControlReply>>>,
+    showing: Mutex<Option<ShowingSummary>>,
     event_tx: broadcast::Sender<AppEvent>,
     env_full: bool,
     idle_timeout: Duration,
@@ -98,6 +140,8 @@ impl ControlHub {
             inner: Arc::new(HubInner {
                 grants: Mutex::new(HashMap::new()),
                 pending: Mutex::new(HashMap::new()),
+                show_waiters: Mutex::new(HashMap::new()),
+                showing: Mutex::new(None),
                 event_tx,
                 env_full,
                 idle_timeout: GRANT_IDLE_TIMEOUT,
@@ -119,6 +163,8 @@ impl ControlHub {
             inner: Arc::new(HubInner {
                 grants: Mutex::new(HashMap::new()),
                 pending: Mutex::new(HashMap::new()),
+                show_waiters: Mutex::new(HashMap::new()),
+                showing: Mutex::new(None),
                 event_tx,
                 env_full,
                 idle_timeout: GRANT_IDLE_TIMEOUT,
@@ -147,6 +193,315 @@ impl ControlHub {
             w,
             h,
         });
+    }
+
+    pub fn record_showing(&self, id: &str, slug: &str, title: &str, version: i64) {
+        let mut slot = self
+            .inner
+            .showing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(ShowingSummary {
+            id: id.to_string(),
+            slug: slug.to_string(),
+            title: title.to_string(),
+            version,
+        });
+    }
+
+    pub fn current_showing(&self) -> Option<ShowingSummary> {
+        self.inner
+            .showing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn reply_show(
+        &self,
+        id: &str,
+        ok: bool,
+        outcome: Option<String>,
+        error: Option<String>,
+    ) -> bool {
+        let tx = self
+            .inner
+            .show_waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+        if let Some(tx) = tx {
+            let _ = tx.send(ControlReply { ok, outcome, error });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Executes a `show` request (artifact, version, slide, view, point, conversation, source).
+    pub async fn show(
+        &self,
+        state: &Arc<crate::state::AppState>,
+        app: Option<&tauri::AppHandle>,
+        level: Level,
+        req: ShowRequest,
+    ) -> Result<ShowResult, String> {
+        if level == Level::Tutor && (req.conversation.is_some() || req.source.is_some()) {
+            return Err(
+                "Tutor reach cannot open conversations or sources; Full control is required."
+                    .to_string(),
+            );
+        }
+        if let Some(view) = req.view.as_deref() {
+            if !matches!(view, "studio" | "review" | "graph") {
+                return Err(format!(
+                    "unknown view '{view}' (expected studio|review|graph)"
+                ));
+            }
+        }
+        if req.artifact.is_none()
+            && req.slide.is_none()
+            && req.view.is_none()
+            && req.point.is_none()
+            && req.conversation.is_none()
+            && req.source.is_none()
+        {
+            return Err(
+                "show requires at least one of artifact, slide, view, point, conversation, or source"
+                    .to_string(),
+            );
+        }
+
+        let mut outcome = "unchanged".to_string();
+        let has_ui_op = req.artifact.is_some()
+            || req.view.is_some()
+            || req.conversation.is_some()
+            || req.source.is_some();
+
+        if has_ui_op {
+            let mut op = serde_json::Map::new();
+            if let Some(art) = req.artifact.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let detail = state
+                    .db()
+                    .get_explainer(art)
+                    .map_err(|e| format!("artifact '{art}' not found: {e}"))?;
+                let ver = req.version.unwrap_or(detail.summary.current_version);
+                op.insert(
+                    "artifact".to_string(),
+                    serde_json::json!({
+                        "id": detail.summary.id,
+                        "slug": detail.summary.slug,
+                        "version": ver,
+                        "title": detail.summary.title,
+                        "kind": detail.summary.kind.as_str(),
+                    }),
+                );
+            }
+            if let Some(view) = req.view.as_deref() {
+                op.insert("view".to_string(), Value::String(view.to_string()));
+            }
+            if let Some(conv) = req.conversation.as_deref() {
+                op.insert("conversation".to_string(), Value::String(conv.to_string()));
+            }
+            if let Some(src) = req.source.as_deref() {
+                op.insert("source".to_string(), Value::String(src.to_string()));
+            }
+
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            let (tx, rx) = oneshot::channel::<ControlReply>();
+            {
+                let mut waiters = self
+                    .inner
+                    .show_waiters
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                waiters.insert(id.clone(), tx);
+            }
+            self.emit_control(ControlEvent::Show {
+                id: id.clone(),
+                level: level.as_str().to_string(),
+                op: Value::Object(op),
+            });
+
+            let reply = match tokio::time::timeout(SHOW_REPLY_TIMEOUT, rx).await {
+                Ok(Ok(reply)) => reply,
+                Ok(Err(_)) => {
+                    self.inner
+                        .show_waiters
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&id);
+                    return Err("show UI reply channel closed".to_string());
+                }
+                Err(_) => {
+                    self.inner
+                        .show_waiters
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&id);
+                    return Err("timed out waiting for UI to apply show".to_string());
+                }
+            };
+            if !reply.ok {
+                return Err(reply.error.unwrap_or_else(|| "show failed in UI".to_string()));
+            }
+            if let Some(out) = reply.outcome {
+                outcome = out;
+            }
+        }
+
+        if let Some(target_slide) = req.slide {
+            if target_slide == 0 {
+                return Err("slide must be >= 1".to_string());
+            }
+            let mut deck_rx = state.cast.subscribe_deck_state();
+            let deck = match state.cast.deck_state().filter(|d| d.slide_count > 0) {
+                Some(d) => d,
+                None => {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+                    loop {
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            return Err("no slideshow deck is open on stage".to_string());
+                        }
+                        if tokio::time::timeout(remaining, deck_rx.changed())
+                            .await
+                            .is_err()
+                        {
+                            return Err("no slideshow deck is open on stage".to_string());
+                        }
+                        if let Some(d) = deck_rx.borrow().clone().filter(|d| d.slide_count > 0) {
+                            break d;
+                        }
+                    }
+                }
+            };
+            let target_idx = (target_slide - 1) as usize;
+            if target_idx >= deck.slide_count {
+                return Err(format!(
+                    "slide {target_slide} is out of range (deck has {} slides)",
+                    deck.slide_count
+                ));
+            }
+            let mut cur_idx = deck.slide_index;
+            let delta = target_idx as isize - cur_idx as isize;
+            if delta != 0 {
+                let action = if delta > 0 { "next" } else { "prev" };
+                let steps = delta.unsigned_abs().min(MAX_SLIDE_STEPS);
+                for _ in 0..steps {
+                    if cur_idx == target_idx {
+                        break;
+                    }
+                    let mut step_rx = state.cast.subscribe_deck_state();
+                    let prev_idx = cur_idx;
+                    state.emit(AppEvent::DeckCommand(crate::cast::DeckCommandEvent {
+                        action: action.to_string(),
+                    }));
+                    let step_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+                    loop {
+                        let rem = step_deadline
+                            .saturating_duration_since(tokio::time::Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        if tokio::time::timeout(rem, step_rx.changed()).await.is_err() {
+                            break;
+                        }
+                        if let Some(next_deck) = step_rx.borrow().clone() {
+                            if next_deck.slide_index != prev_idx {
+                                cur_idx = next_deck.slide_index;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if outcome == "unchanged" {
+                    outcome = "opened".to_string();
+                }
+            }
+        }
+
+        if let Some(point_raw) = req.point.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let app = app.ok_or_else(|| "no window".to_string())?;
+            let stage_val = native::eval(app, 0, "stage", serde_json::json!({})).await?;
+            let iframe_offset = stage_val
+                .get("iframe")
+                .or(Some(&stage_val))
+                .and_then(|v| Some((v.get("x")?.as_f64()?, v.get("y")?.as_f64()?)))
+                .unwrap_or((0.0, 0.0));
+
+            let is_s_ref = point_raw.starts_with('s')
+                && point_raw.len() > 1
+                && point_raw[1..].bytes().all(|b| b.is_ascii_digit());
+            let is_m_ref = point_raw.starts_with('m')
+                && point_raw.len() > 1
+                && point_raw[1..].bytes().all(|b| b.is_ascii_digit());
+
+            let (frame, loc_val) = if is_s_ref || point_raw.starts_with('#') {
+                match native::eval(
+                    app,
+                    1,
+                    "locate",
+                    serde_json::json!({ "ref": point_raw, "reveal": true }),
+                )
+                .await
+                {
+                    Ok(v) => (1, v),
+                    Err(_) if point_raw.starts_with('#') => {
+                        let v = native::eval(
+                            app,
+                            0,
+                            "locate",
+                            serde_json::json!({ "ref": point_raw, "reveal": true }),
+                        )
+                        .await?;
+                        (0, v)
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else if is_m_ref && level == Level::Full {
+                let v = native::eval(
+                    app,
+                    0,
+                    "locate",
+                    serde_json::json!({ "ref": point_raw, "reveal": true }),
+                )
+                .await?;
+                (0, v)
+            } else {
+                let v = native::eval(
+                    app,
+                    1,
+                    "locate",
+                    serde_json::json!({ "text": point_raw, "reveal": true }),
+                )
+                .await?;
+                (1, v)
+            };
+
+            let x = loc_val
+                .get("x")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "point locate missing x".to_string())?;
+            let y = loc_val
+                .get("y")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "point locate missing y".to_string())?;
+            let w = loc_val.get("w").and_then(Value::as_f64);
+            let h = loc_val.get("h").and_then(Value::as_f64);
+            let (wx, wy) = if frame == 1 {
+                (x + iframe_offset.0, y + iframe_offset.1)
+            } else {
+                (x, y)
+            };
+            self.emit_pointer("point", wx, wy, w, h);
+            if outcome == "unchanged" {
+                outcome = "opened".to_string();
+            }
+        }
+
+        Ok(ShowResult { outcome })
     }
 
     pub fn active_grant_labels(&self) -> Vec<String> {
