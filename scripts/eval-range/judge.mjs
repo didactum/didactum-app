@@ -7,6 +7,10 @@ import os from 'node:os';
 import path from 'node:path';
 
 const AGY_BIN = '/opt/homebrew/bin/agy';
+const USAGE = [
+  'Usage: node scripts/eval-range/judge.mjs --a <armdir> [--b <armdir> | --aa | --gut] [--judges claude,agy] --out <dir>',
+  '  --out should be a durable folder outside /tmp when keeping judge outputs with transcripts.',
+].join('\n');
 
 function parseArgs(argv) {
   const opts = {
@@ -29,12 +33,12 @@ function parseArgs(argv) {
     else if (arg === '--gut') opts.gut = true;
     else if (arg === '--seed' && argv[i + 1]) opts.seed = Number.parseInt(argv[++i], 10) || opts.seed;
     else if (arg === '--help' || arg === '-h') {
-      console.log('Usage: node scripts/eval-range/judge.mjs --a <armdir> [--b <armdir> | --aa | --gut] [--judges claude,agy] --out <dir>');
+      console.log(USAGE);
       process.exit(0);
     }
   }
   if (!opts.a || !opts.out || (!opts.b && !opts.aa && !opts.gut)) {
-    console.error('Usage: node scripts/eval-range/judge.mjs --a <armdir> [--b <armdir> | --aa | --gut] [--judges claude,agy] --out <dir>');
+    console.error(USAGE);
     process.exit(2);
   }
   return opts;
@@ -150,7 +154,8 @@ function cleanTutorMessage(content, toolNames) {
   for (const name of toolNames) {
     if (!name) continue;
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    text = text.replace(new RegExp(`\\b${escaped}\\b`, 'g'), '[tool]');
+    text = text.replace(new RegExp(`\`${escaped}\``, 'g'), '[tool]');
+    text = text.replace(new RegExp(`\\b${escaped}(?=\\s*\\{|\\()`, 'g'), '[tool]');
   }
   return text.trim();
 }
@@ -596,6 +601,20 @@ async function main() {
     ? Number((orderConsistentMatches / orderConsistentChecks).toFixed(4))
     : 0;
 
+  const judgeStats = {};
+  for (const judgeName of opts.judges) {
+    judgeStats[judgeName] = { valid: 0, no_vote: 0 };
+  }
+  for (const pair of pairResults) {
+    for (const v of pair.votes) {
+      if (!judgeStats[v.judge]) judgeStats[v.judge] = { valid: 0, no_vote: 0 };
+      if (v.vote === 'a' || v.vote === 'b') judgeStats[v.judge].valid += 1;
+      else judgeStats[v.judge].no_vote += 1;
+    }
+  }
+  const noVotes = Object.fromEntries(opts.judges.map((j) => [j, judgeStats[j].no_vote]));
+  const totalNoVotes = Object.values(noVotes).reduce((sum, n) => sum + n, 0);
+
   const summary = {
     mode: opts.aa ? 'aa' : opts.gut ? 'gut' : 'ab',
     judges: opts.judges,
@@ -604,6 +623,8 @@ async function main() {
     a_wins: aWins,
     b_wins: bWins,
     undecided,
+    no_votes: noVotes,
+    no_votes_total: totalNoVotes,
     b_preference: bPref,
     wilson_95: ci,
     order_consistency: consistency,
@@ -611,7 +632,14 @@ async function main() {
   };
 
   fs.writeFileSync(path.join(opts.out, 'judge.json'), `${JSON.stringify(summary, null, 2)}\n`);
-  console.log(`mode=${summary.mode} pairs=${total} a=${aWins} b=${bWins} undecided=${undecided} b_pref=${(bPref * 100).toFixed(1)}% CI95=[${(ci.low * 100).toFixed(1)}%, ${(ci.high * 100).toFixed(1)}%] order_consistency=${(consistency * 100).toFixed(1)}%`);
+  const noVoteSummary = opts.judges.map((j) => `${j}:${noVotes[j]}`).join(',');
+  console.log(`mode=${summary.mode} pairs=${total} a=${aWins} b=${bWins} undecided=${undecided} no_votes=${noVoteSummary} b_pref=${(bPref * 100).toFixed(1)}% CI95=[${(ci.low * 100).toFixed(1)}%, ${(ci.high * 100).toFixed(1)}%] order_consistency=${(consistency * 100).toFixed(1)}%`);
+
+  const silentJudges = opts.judges.filter((j) => judgeStats[j].valid === 0);
+  if (silentJudges.length > 0) {
+    console.error(`JUDGE FAILED: no valid votes from ${silentJudges.join(', ')}`);
+    process.exitCode = 1;
+  }
 }
 
 main().catch((err) => {
