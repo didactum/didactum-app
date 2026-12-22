@@ -1307,24 +1307,28 @@ export function ExplainerStage(props: ExplainerStageProps) {
               <Icon name="chevron" size={12} />
             </>
           )}
-          {detail?.subjectId && (
-            <>
-              <button type="button" onClick={() => props.onFilter(detail.subjectId!)}>
-                {detail.subjectName}
-              </button>
-              <Icon name="chevron" size={12} />
-            </>
-          )}
-          {detail?.topicId && (
-            <>
-              <button type="button" onClick={() => props.onFilter(detail.subjectId!, detail.topicId!)}>
-                {detail.topicName}
-              </button>
-              <Icon name="chevron" size={12} />
-            </>
+          {(detail?.subjectId || detail?.topicId) && (
+            <span class="crumbs-path">
+              {detail.subjectId && (
+                <>
+                  <button type="button" title={detail.subjectName ?? undefined} onClick={() => props.onFilter(detail.subjectId!)}>
+                    {detail.subjectName}
+                  </button>
+                  <Icon name="chevron" size={12} />
+                </>
+              )}
+              {detail.topicId && (
+                <>
+                  <button type="button" title={detail.topicName ?? undefined} onClick={() => props.onFilter(detail.subjectId!, detail.topicId!)}>
+                    {detail.topicName}
+                  </button>
+                  <Icon name="chevron" size={12} />
+                </>
+              )}
+            </span>
           )}
           <span class="stage-title">
-            <h1 class="ellipsis" dir="auto">{detail?.title ?? t('stage.opening')}</h1>
+            <h1 class="ellipsis" dir="auto" title={detail?.title ?? undefined}>{detail?.title ?? t('stage.opening')}</h1>
             {detail && <MasteryRing score={detail.masteryScore} size={26} />}
           </span>
         </div>

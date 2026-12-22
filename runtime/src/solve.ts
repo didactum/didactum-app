@@ -19,6 +19,7 @@ didactum-test{padding-block:1rem;padding-inline:1.1rem;background:var(--dk-surfa
 .dk-test-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:.5rem 1rem;margin-block-end:.85rem;padding-block-end:.6rem;border-block-end:1px solid var(--dk-line)}
 .dk-test-head h2{margin:0;font-size:1.15rem}
 .dk-test-meta{display:flex;flex-wrap:wrap;align-items:center;gap:.75rem;font-size:.9rem;color:var(--dk-muted);font-variant-numeric:tabular-nums}
+.dk-test-meta:only-child{flex:1;justify-content:space-between}
 .dk-test-timer{font-weight:600;color:var(--dk-fg)}
 .dk-test-strip{display:flex;flex-wrap:wrap;gap:.35rem;margin-block-end:1rem}
 .dk-test-jump{min-inline-size:2.2rem;min-block-size:2.2rem;padding-block:.25rem;padding-inline:.55rem;border:1px solid var(--dk-line);border-radius:var(--dk-radius-sm,8px);background:transparent;color:var(--dk-fg);font:inherit;font-size:.88rem;font-variant-numeric:tabular-nums;cursor:pointer;position:relative}
@@ -834,10 +835,12 @@ function mountTest(host: HTMLElement): () => void {
       timerText.textContent = testText('timeLeft', { time: formatClock(remainingSec) });
       metaKids.push(timerText);
     }
+    const pageH1 = document.querySelector('h1')?.textContent?.trim() || '';
+    const showTitle = Boolean(title) && title !== pageH1;
     const header = el(
       'header',
       { class: 'dk-test-head' },
-      el('h2', {}, title || kitText('question', { n: index + 1 })),
+      ...(showTitle ? [el('h2', {}, title)] : []),
       el('div', { class: 'dk-test-meta' }, ...metaKids),
     );
 

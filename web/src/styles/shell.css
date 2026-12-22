@@ -1254,8 +1254,32 @@ button.tool-pill:hover {
   font-size: 12px;
 }
 
-.crumbs > .icon {
+.crumbs > .icon,
+.crumbs-path > .icon {
   flex: none;
+}
+
+.stage-head .crumbs {
+  gap: 0;
+}
+
+.stage-head .crumbs > .stage-back {
+  flex: none;
+}
+
+.stage-head .crumbs > .stage-back,
+.stage-head .crumbs > .stage-back + .icon,
+.crumbs-path > .icon:last-child {
+  margin-inline-end: 5px;
+}
+
+.crumbs-path {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 10000 auto;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .crumbs button {
@@ -1267,6 +1291,10 @@ button.tool-pill:hover {
   white-space: nowrap;
 }
 
+.crumbs-path button {
+  flex: 0 1 auto;
+}
+
 .crumbs button:hover {
   color: var(--accent);
   text-decoration: underline;
@@ -1276,8 +1304,13 @@ button.tool-pill:hover {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  flex: 1 0 min(160px, 100%);
-  min-width: min(160px, 100%);
+  flex: 1 1 auto;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.stage-title > svg {
+  flex: none;
 }
 
 .stage .crumbs h1 {
@@ -1773,6 +1806,7 @@ button.tool-pill:hover {
 /* ---- narrow windows ---- */
 
 @container (max-width: 460px) {
+  .stage .crumbs .crumbs-path,
   .stage .crumbs button,
   .stage .crumbs button + .icon {
     display: none;

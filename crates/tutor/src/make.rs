@@ -776,9 +776,50 @@ async fn execute_make_update(
             let title = explicit_title
                 .clone()
                 .unwrap_or_else(|| existing.detail.summary.title.clone());
-            let mut merged_args = args.clone();
-            if let Some(obj) = merged_args.as_object_mut() {
+            let mut incoming_args = args.clone();
+            if let Some(obj) = incoming_args.as_object_mut() {
                 obj.insert("title".to_string(), Value::String(title.clone()));
+            }
+            let incoming_build = match tallied(host, |t| {
+                parse_create_slideshow_args_tallied(&incoming_args, locale, t)
+            }) {
+                Ok(b) => b,
+                Err(msg) => return (make_refusal(msg), true),
+            };
+            if let WriteCheckVerdict::SaveAsNew { instead_of_title } = host
+                .judge_write(
+                    Some(target_id),
+                    ExplainerKind::Slideshow,
+                    explicit_title.as_deref(),
+                    &incoming_build.request.html,
+                )
+                .await
+            {
+                let count = incoming_build.slide_ids.len();
+                let mut create_req = incoming_build.request;
+                let (subject_name, topic_name) = rerouted_subject_and_topic(
+                    &existing,
+                    ExplainerKind::Slideshow,
+                    explicit_title.as_deref(),
+                    &create_req.html,
+                    args,
+                );
+                create_req.subject_name = subject_name;
+                create_req.topic_name = topic_name;
+                let note = rerouted_as_new_note(&instead_of_title);
+                return (
+                    create_explainer_outcome(
+                        host,
+                        ExplainerKind::Slideshow,
+                        create_req,
+                        incoming_build.warnings,
+                        Some(("slideIds", json!(incoming_build.slide_ids))),
+                        Some(format!("{count} slides")),
+                        Some(note),
+                    )
+                    .await,
+                    false,
+                );
             }
             let (html, warnings) = if existing.detail.summary.kind == ExplainerKind::Slideshow {
                 if let Some(source) = extract_dk_source(&existing.html) {
@@ -786,12 +827,6 @@ async fn execute_make_update(
                         .get("slides")
                         .and_then(|v| serde_json::from_value::<Vec<SlideInput>>(v.clone()).ok())
                     {
-                        let incoming_build = match tallied(host, |t| {
-                            parse_create_slideshow_args_tallied(&merged_args, locale, t)
-                        }) {
-                            Ok(b) => b,
-                            Err(msg) => return (make_refusal(msg), true),
-                        };
                         let incoming_source = extract_dk_source(&incoming_build.request.html);
                         let incoming_slides: Vec<SlideInput> = incoming_source
                             .as_ref()
@@ -830,12 +865,7 @@ async fn execute_make_update(
                             Err(msg) => return (make_refusal(msg), true),
                         }
                     } else {
-                        match tallied(host, |t| {
-                            parse_create_slideshow_args_tallied(&merged_args, locale, t)
-                        }) {
-                            Ok(build) => (build.request.html, build.warnings),
-                            Err(msg) => return (make_refusal(msg), true),
-                        }
+                        (incoming_build.request.html, incoming_build.warnings)
                     }
                 } else {
                     // Without an embedded dk-source (e.g., after a `slide_html` edit or on a pre-R1 deck),
@@ -855,54 +885,13 @@ async fn execute_make_update(
                             true,
                         );
                     }
-                    match tallied(host, |t| {
-                        parse_create_slideshow_args_tallied(&merged_args, locale, t)
-                    }) {
-                        Ok(build) => (build.request.html, build.warnings),
-                        Err(msg) => return (make_refusal(msg), true),
-                    }
+                    (incoming_build.request.html, incoming_build.warnings)
                 }
             } else {
-                match tallied(host, |t| {
-                    parse_create_slideshow_args_tallied(&merged_args, locale, t)
-                }) {
-                    Ok(build) => (build.request.html, build.warnings),
-                    Err(msg) => return (make_refusal(msg), true),
-                }
+                (incoming_build.request.html, incoming_build.warnings)
             };
 
             let req = build_patch_request(target_id, args, html, "Updated slideshow");
-            if let WriteCheckVerdict::SaveAsNew { instead_of_title } = host
-                .judge_write(
-                    Some(target_id),
-                    ExplainerKind::Slideshow,
-                    explicit_title.as_deref(),
-                    &req.html,
-                )
-                .await
-            {
-                let create_req = create_from_patch(
-                    Some(&existing),
-                    ExplainerKind::Slideshow,
-                    args,
-                    req,
-                    &instead_of_title,
-                );
-                let note = rerouted_as_new_note(&instead_of_title);
-                return (
-                    create_explainer_outcome(
-                        host,
-                        ExplainerKind::Slideshow,
-                        create_req,
-                        warnings,
-                        None,
-                        None,
-                        Some(note),
-                    )
-                    .await,
-                    false,
-                );
-            }
             (apply_patch(host, kind, req, warnings, None).await, true)
         }
         ExplainerKind::Notebook => {
@@ -915,13 +904,74 @@ async fn execute_make_update(
             let title = explicit_title
                 .clone()
                 .unwrap_or_else(|| existing.detail.summary.title.clone());
-            let summary = optional_trimmed(args, "summary")
-                .map(|s| truncate_chars(&s, limits::SUMMARY_MAX))
-                .unwrap_or_else(|| existing.detail.summary.summary.clone());
+            let explicit_summary = optional_trimmed(args, "summary")
+                .map(|s| truncate_chars(&s, limits::SUMMARY_MAX));
+            let incoming_summary = explicit_summary
+                .clone()
+                .unwrap_or_else(|| format!("Interactive notebook on {title}"));
             let incoming_cells = match parse_notebook_cells(args) {
                 Ok(c) => c,
                 Err(msg) => return (make_refusal(msg), true),
             };
+            let incoming_html = compile_notebook_html(&title, &incoming_summary, &incoming_cells, locale);
+            let incoming_sanitized = match tallied(host, |t| {
+                sanitize_model_html(&incoming_html, ExplainerKind::Notebook, t)
+            }) {
+                Ok(s) => s,
+                Err(msg) => return (make_refusal(msg), true),
+            };
+            if let WriteCheckVerdict::SaveAsNew { instead_of_title } = host
+                .judge_write(
+                    Some(target_id),
+                    ExplainerKind::Notebook,
+                    explicit_title.as_deref(),
+                    &incoming_sanitized.html,
+                )
+                .await
+            {
+                let cell_count = incoming_cells.len();
+                let slug = normalize_slug(optional_str(args, "slug"), &title);
+                let difficulty = optional_str(args, "difficulty")
+                    .map(Difficulty::parse)
+                    .unwrap_or(Difficulty::Intermediate);
+                let (subject_name, topic_name) = rerouted_subject_and_topic(
+                    &existing,
+                    ExplainerKind::Notebook,
+                    explicit_title.as_deref(),
+                    &incoming_sanitized.html,
+                    args,
+                );
+                let create_req = CreateExplainerRequest {
+                    title,
+                    slug,
+                    kind: ExplainerKind::Notebook,
+                    difficulty,
+                    summary: incoming_summary,
+                    subject_name,
+                    topic_name,
+                    tags: parse_tags(args.get("tags")),
+                    html: incoming_sanitized.html,
+                    version_note: optional_trimmed_alias(args, &["version_note", "versionNote", "note"])
+                        .map(|s| truncate_chars(&s, 240))
+                        .unwrap_or_else(|| "Initial notebook".to_string()),
+                };
+                let note = rerouted_as_new_note(&instead_of_title);
+                return (
+                    create_explainer_outcome(
+                        host,
+                        ExplainerKind::Notebook,
+                        create_req,
+                        incoming_sanitized.warnings,
+                        Some(("cellCount", json!(cell_count))),
+                        Some(format!("{cell_count} cells")),
+                        Some(note),
+                    )
+                    .await,
+                    false,
+                );
+            }
+            let summary = explicit_summary
+                .unwrap_or_else(|| existing.detail.summary.summary.clone());
             let merged_cells = if existing.detail.summary.kind == ExplainerKind::Notebook {
                 if let Some(source) = extract_dk_source(&existing.html) {
                     if let Some(mut existing_cells) = source
@@ -960,37 +1010,6 @@ async fn execute_make_update(
             match tallied(host, |t| sanitize_model_html(&html, ExplainerKind::Notebook, t)) {
                 Ok(sanitized) => {
                     let req = build_patch_request(target_id, args, sanitized.html, "Updated notebook");
-                    if let WriteCheckVerdict::SaveAsNew { instead_of_title } = host
-                        .judge_write(
-                            Some(target_id),
-                            ExplainerKind::Notebook,
-                            explicit_title.as_deref(),
-                            &req.html,
-                        )
-                        .await
-                    {
-                        let create_req = create_from_patch(
-                            Some(&existing),
-                            ExplainerKind::Notebook,
-                            args,
-                            req,
-                            &instead_of_title,
-                        );
-                        let note = rerouted_as_new_note(&instead_of_title);
-                        return (
-                            create_explainer_outcome(
-                                host,
-                                ExplainerKind::Notebook,
-                                create_req,
-                                sanitized.warnings,
-                                None,
-                                None,
-                                Some(note),
-                            )
-                            .await,
-                            false,
-                        );
-                    }
                     (apply_patch(host, kind, req, sanitized.warnings, None).await, true)
                 }
                 Err(msg) => (make_refusal(msg), true),
@@ -1469,6 +1488,113 @@ fn with_source_alias(args: &Value, target_key: &str) -> Value {
     cloned
 }
 
+/// Strips tags and raw script/style blocks to plain text for topic-overlap comparison.
+fn plain_text_for_overlap(html: &str) -> String {
+    use protocol::markup::{find_closing_raw_tag_positions, find_tag_end};
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len() / 2);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let tag_end = find_tag_end(html, i);
+            let tag = html[i + 1..tag_end].trim_end_matches('>').trim_start();
+            let closing = tag.starts_with('/');
+            let name = tag
+                .trim_start_matches('/')
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("");
+            out.push(' ');
+            i = tag_end;
+            if !closing
+                && ["script", "style", "noscript", "template"]
+                    .iter()
+                    .any(|h| name.eq_ignore_ascii_case(h))
+            {
+                if let Some((_, close_end)) = find_closing_raw_tag_positions(html, tag_end, name) {
+                    i = close_end;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        let ch = html[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    protocol::text::collapse_whitespace(&out)
+}
+
+fn same_topic_as_existing(
+    existing_title: &str,
+    existing_html: &str,
+    explicit_title: Option<&str>,
+    incoming_html: &str,
+) -> bool {
+    let draft_text = plain_text_for_overlap(incoming_html);
+    let target_text = plain_text_for_overlap(existing_html);
+    let draft_tokens = protocol::text::content_tokens(&draft_text);
+    let target_tokens = protocol::text::content_tokens(&target_text);
+    let draft_has_min = draft_text.split_whitespace().count().max(draft_tokens.len()) >= 12;
+    let target_has_min = target_text.split_whitespace().count().max(target_tokens.len()) >= 12;
+    if draft_has_min
+        && target_has_min
+        && protocol::text::containment(&draft_tokens, &target_tokens) < 0.15
+    {
+        if let Some(raw_title) = explicit_title.map(str::trim).filter(|s| !s.is_empty()) {
+            let dt = protocol::text::content_tokens(raw_title);
+            let tt = protocol::text::content_tokens(existing_title);
+            let shares = if !dt.is_empty() && !tt.is_empty() {
+                !dt.is_disjoint(&tt)
+            } else {
+                protocol::text::collapse_whitespace(raw_title).to_lowercase()
+                    == protocol::text::collapse_whitespace(existing_title).to_lowercase()
+            };
+            if !shares {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Keeps the old page's subject only when it still fits: the caller named the same subject, or
+/// named none and only the kind differs (same topic). Never misfiles an unrelated topic under the
+/// old subject, and never leaves a same-topic kind switch unfiled.
+fn rerouted_subject_and_topic(
+    existing: &ExplainerReadResult,
+    kind: ExplainerKind,
+    explicit_title: Option<&str>,
+    incoming_html: &str,
+    args: &Value,
+) -> (Option<String>, Option<String>) {
+    let explicit_subject = optional_trimmed_alias(args, &["subject", "subject_name"]);
+    let explicit_topic = optional_trimmed_alias(args, &["topic", "topic_name"]);
+    let only_kind_differs = existing.detail.summary.kind != kind
+        && same_topic_as_existing(
+            &existing.detail.summary.title,
+            &existing.html,
+            explicit_title,
+            incoming_html,
+        );
+    let old_subject = existing.detail.summary.subject_name.as_deref();
+    let subject_name = match (explicit_subject, old_subject) {
+        (Some(named), Some(old)) if named.eq_ignore_ascii_case(old) => Some(old.to_string()),
+        (Some(named), _) => Some(named),
+        (None, Some(old)) if only_kind_differs => Some(old.to_string()),
+        (None, _) => None,
+    };
+    let topic_name = explicit_topic.or_else(|| {
+        if only_kind_differs && subject_name.as_deref() == old_subject {
+            existing.detail.summary.topic_name.clone()
+        } else {
+            None
+        }
+    });
+    (subject_name, topic_name)
+}
+
 /// Counts `<didactum-slide>` elements in a saved slideshow HTML document.
 fn count_deck_slides(html: &str) -> usize {
     html.match_indices("<didactum-slide")
@@ -1510,6 +1636,10 @@ mod tests {
         created: Mutex<Vec<CreateExplainerRequest>>,
         patched: Mutex<Vec<PatchExplainerRequest>>,
         stored_html: Mutex<std::collections::HashMap<String, String>>,
+        stored_title: Mutex<std::collections::HashMap<String, String>>,
+        stored_subject: Mutex<std::collections::HashMap<String, Option<String>>>,
+        stored_topic: Mutex<std::collections::HashMap<String, Option<String>>>,
+        stored_version: Mutex<std::collections::HashMap<String, i64>>,
         stored_kind: Mutex<std::collections::HashMap<String, ExplainerKind>>,
         quizzes: Mutex<Vec<CreateQuizRequest>>,
         flashcards: Mutex<Vec<CreateFlashcardsRequest>>,
@@ -1530,10 +1660,25 @@ mod tests {
             let id = format!("exp-{}", created.len() + 1);
             let slug = req.slug.clone();
             let title = req.title.clone();
+            let subject_name = req.subject_name.clone();
+            let topic_name = req.topic_name.clone();
             self.stored_html
                 .lock()
                 .unwrap()
                 .insert(id.clone(), req.html.clone());
+            self.stored_title
+                .lock()
+                .unwrap()
+                .insert(id.clone(), title.clone());
+            self.stored_subject
+                .lock()
+                .unwrap()
+                .insert(id.clone(), subject_name.clone());
+            self.stored_topic
+                .lock()
+                .unwrap()
+                .insert(id.clone(), topic_name.clone());
+            self.stored_version.lock().unwrap().insert(id.clone(), 1);
             self.stored_kind.lock().unwrap().insert(id.clone(), req.kind);
             created.push(req);
             Box::pin(async move {
@@ -1542,8 +1687,8 @@ mod tests {
                     slug,
                     title,
                     version: 1,
-                    subject_name: None,
-                    topic_name: None,
+                    subject_name,
+                    topic_name,
                     rerouted: None,
                     rendered: None,
                 })
@@ -1559,14 +1704,31 @@ mod tests {
                 .unwrap()
                 .insert(req.explainer_id.clone(), req.html.clone());
             let id = req.explainer_id.clone();
-            let title = req.title.clone().unwrap_or_else(|| "Patched".into());
+            let title = req.title.clone().unwrap_or_else(|| {
+                self.stored_title
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| "Patched".into())
+            });
+            self.stored_title
+                .lock()
+                .unwrap()
+                .insert(id.clone(), title.clone());
+            let next_ver = {
+                let mut vers = self.stored_version.lock().unwrap();
+                let v = vers.get(&id).copied().unwrap_or(1) + 1;
+                vers.insert(id.clone(), v);
+                v
+            };
             self.patched.lock().unwrap().push(req);
             Box::pin(async move {
                 Ok(ExplainerWriteResult {
                     explainer_id: id,
                     slug: "patched".into(),
                     title,
-                    version: 2,
+                    version: next_ver,
                     subject_name: None,
                     topic_name: None,
                     rerouted: None,
@@ -1663,26 +1825,54 @@ mod tests {
                 .get(&id)
                 .copied()
                 .unwrap_or(ExplainerKind::Lesson);
+            let title = self
+                .stored_title
+                .lock()
+                .unwrap()
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| "T".into());
+            let current_version = self
+                .stored_version
+                .lock()
+                .unwrap()
+                .get(&id)
+                .copied()
+                .unwrap_or(1);
+            let subject_name = self
+                .stored_subject
+                .lock()
+                .unwrap()
+                .get(&id)
+                .cloned()
+                .flatten();
+            let topic_name = self
+                .stored_topic
+                .lock()
+                .unwrap()
+                .get(&id)
+                .cloned()
+                .flatten();
             Box::pin(async move {
                 Ok(ExplainerReadResult {
                     detail: ExplainerDetail {
                         summary: ExplainerSummary {
                             id,
                             slug: "s".into(),
-                            title: "T".into(),
+                            title,
                             kind,
                             difficulty: Difficulty::Intermediate,
                             summary: String::new(),
                             subject_id: None,
-                            subject_name: None,
+                            subject_name,
                             subject_color: None,
                             topic_id: None,
-                            topic_name: None,
+                            topic_name,
                             tags: vec![],
                             pinned: false,
                             mastery_score: 0.0,
                             due_cards: 0,
-                            current_version: 1,
+                            current_version,
                             created_at: 0,
                             updated_at: 0,
                             last_studied_at: None,
@@ -1726,18 +1916,31 @@ mod tests {
 
         fn judge_write(
             &self,
-            _update_target: Option<&str>,
-            _kind: ExplainerKind,
-            _title: Option<&str>,
-            _html: &str,
+            update_target: Option<&str>,
+            kind: ExplainerKind,
+            title: Option<&str>,
+            html: &str,
         ) -> BoxFuture<'_, WriteCheckVerdict> {
-            let v = self
-                .verdict
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or(WriteCheckVerdict::AsAsked);
-            Box::pin(async move { v })
+            if let Some(v) = self.verdict.lock().unwrap().clone() {
+                return Box::pin(async move { v });
+            }
+            let verdict = if let Some(target_id) = update_target {
+                let target_html = self.stored_html.lock().unwrap().get(target_id).cloned();
+                let target_title = self.stored_title.lock().unwrap().get(target_id).cloned();
+                let target_kind = self.stored_kind.lock().unwrap().get(target_id).copied();
+                if let (Some(t_html), Some(t_title), Some(t_kind)) = (target_html, target_title, target_kind) {
+                    if t_kind != kind || !same_topic_as_existing(&t_title, &t_html, title, html) {
+                        WriteCheckVerdict::SaveAsNew { instead_of_title: t_title }
+                    } else {
+                        WriteCheckVerdict::AsAsked
+                    }
+                } else {
+                    WriteCheckVerdict::AsAsked
+                }
+            } else {
+                WriteCheckVerdict::AsAsked
+            };
+            Box::pin(async move { verdict })
         }
     }
 
@@ -2021,5 +2224,308 @@ mod tests {
             parsed2["rerouted"],
             json!("Saved as the next state of \"Photosynthesis\", already in this conversation.")
         );
+    }
+
+    #[tokio::test]
+    async fn test_slideshow_update_with_unrelated_topic_makes_new_page_and_related_slide_updates() {
+        let host = MockMakeHost::default();
+        let mut turn = TurnMade::new();
+
+        let created = execute_make(
+            &host,
+            &json!({
+                "kind": "slideshow",
+                "title": "Photosynthesis Overview",
+                "subject": "Biology",
+                "topic": "Plant Cells",
+                "slides": [
+                    {
+                        "id": "light-stage",
+                        "title": "Light-Dependent Reactions",
+                        "bodyHtml": "<p>Chlorophyll molecules inside thylakoid membranes absorb solar photons, splitting water molecules into oxygen gas while generating adenosine triphosphate and nicotinamide adenine dinucleotide phosphate.</p>"
+                    },
+                    {
+                        "id": "calvin-stage",
+                        "title": "Calvin Cycle Carbon Fixation",
+                        "bodyHtml": "<p>Enzymes in the chloroplast stroma fix atmospheric carbon dioxide into organic glucose sugars using stored chemical energy from the thylakoid electron transport chain.</p>"
+                    }
+                ]
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn,
+        )
+        .await;
+        assert!(created.record.ok, "initial deck failed: {}", created.compact_json);
+        let old_id = created.record.explainer_id.expect("old deck id");
+
+        // 1. Update targeting old_id with new slide ids on an unrelated topic must make a new page
+        //    from the incoming slides only, leaving the old deck at version 1.
+        let mut turn_unrelated = TurnMade::new();
+        let unrelated = execute_make(
+            &host,
+            &json!({
+                "kind": "slideshow",
+                "update": old_id,
+                "title": "Roman Aqueduct Engineering",
+                "slides": [
+                    {
+                        "id": "arch-design",
+                        "title": "Semicircular Stone Arches",
+                        "bodyHtml": "<p>Roman surveyors built monumental masonry arcades across valleys using pozzolana mortar and semicircular voussoir arches to maintain a gentle downhill hydraulic gradient.</p>"
+                    },
+                    {
+                        "id": "distribution-cisterns",
+                        "title": "Urban Castellum Distribution",
+                        "bodyHtml": "<p>Settling basins filtered river silt before gravity-fed lead conduits delivered municipal water to public baths, street fountains, and imperial villas.</p>"
+                    }
+                ]
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn_unrelated,
+        )
+        .await;
+        assert!(unrelated.record.ok, "unrelated update failed: {}", unrelated.compact_json);
+        let new_id = unrelated.record.explainer_id.expect("new deck id");
+        assert_ne!(new_id, old_id, "unrelated topic update must create a new deck, not overwrite the old one");
+        assert_eq!(host.stored_version.lock().unwrap().get(&old_id).copied(), Some(1), "old deck version must remain 1");
+        assert!(host.patched.lock().unwrap().is_empty(), "old deck must not be patched");
+        let new_html = host.stored_html.lock().unwrap().get(&new_id).unwrap().clone();
+        assert!(new_html.contains("Semicircular Stone Arches"), "new deck must contain incoming slides");
+        assert!(!new_html.contains("Chlorophyll"), "new deck must not merge old deck slides");
+        assert_eq!(
+            host.stored_subject.lock().unwrap().get(&new_id).cloned().flatten(),
+            None,
+            "unrelated new deck without a subject must not inherit the old deck's subject"
+        );
+        let old_html = host.stored_html.lock().unwrap().get(&old_id).unwrap().clone();
+        assert!(!old_html.contains("Roman surveyors"), "old deck must stay unchanged");
+
+        // 1b. A deck saved as new when only the kind differs (targeting a Biology lesson on the
+        //     same topic with no subject named) keeps the old page's subject so it is not unfiled.
+        let mut turn_lesson = TurnMade::new();
+        let lesson = execute_make(
+            &host,
+            &json!({
+                "kind": "lesson",
+                "title": "Photosynthesis Overview",
+                "subject": "Biology",
+                "topic": "Plant Cells",
+                "html": "<article><h1>Photosynthesis Overview</h1><p>Chlorophyll in thylakoid membranes absorbs solar photons and splits water while the chloroplast stroma runs the Calvin cycle to fix carbon dioxide into glucose.</p></article>"
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn_lesson,
+        )
+        .await;
+        let lesson_id = lesson.record.explainer_id.expect("lesson id");
+        let mut turn_kind_switch = TurnMade::new();
+        let kind_switch = execute_make(
+            &host,
+            &json!({
+                "kind": "slideshow",
+                "update": lesson_id,
+                "title": "Photosynthesis Deck",
+                "slides": [
+                    {
+                        "id": "s-photo",
+                        "title": "Chloroplast Reactions",
+                        "bodyHtml": "<p>Chlorophyll absorbs solar photons in thylakoid membranes and powers the Calvin cycle inside the chloroplast stroma to produce glucose.</p>"
+                    }
+                ]
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn_kind_switch,
+        )
+        .await;
+        assert!(kind_switch.record.ok, "kind-switch slideshow failed: {}", kind_switch.compact_json);
+        let kind_switch_id = kind_switch.record.explainer_id.expect("kind-switch deck id");
+        assert_ne!(kind_switch_id, lesson_id);
+        assert_eq!(
+            host.stored_subject.lock().unwrap().get(&kind_switch_id).cloned().flatten().as_deref(),
+            Some("Biology"),
+            "same-topic kind switch must keep the old page's subject"
+        );
+
+        // 2. Adding a related slide with a new id still updates and merges into the old deck.
+        let mut turn_related = TurnMade::new();
+        let related = execute_make(
+            &host,
+            &json!({
+                "kind": "slideshow",
+                "update": old_id,
+                "title": "Photosynthesis Overview",
+                "slides": [
+                    {
+                        "id": "stomata-exchange",
+                        "title": "Stomata and Gas Exchange",
+                        "bodyHtml": "<p>Guard cells open leaf stomata so carbon dioxide enters the chloroplast stroma for the Calvin cycle while oxygen from thylakoid water splitting exits.</p>"
+                    }
+                ]
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn_related,
+        )
+        .await;
+        assert!(related.record.ok, "related slide update failed: {}", related.compact_json);
+        assert_eq!(related.record.explainer_id.as_deref(), Some(old_id.as_str()));
+        assert_eq!(host.stored_version.lock().unwrap().get(&old_id).copied(), Some(2), "related slide must bump old deck to v2");
+        let updated_html = host.stored_html.lock().unwrap().get(&old_id).unwrap().clone();
+        assert!(updated_html.contains("Light-Dependent Reactions"), "merged deck must keep old slides");
+        assert!(updated_html.contains("Stomata and Gas Exchange"), "merged deck must include new related slide");
+    }
+
+    #[tokio::test]
+    async fn test_notebook_update_with_unrelated_topic_makes_new_page_and_related_cell_updates() {
+        let host = MockMakeHost::default();
+        let mut turn = TurnMade::new();
+
+        let created = execute_make(
+            &host,
+            &json!({
+                "kind": "notebook",
+                "title": "Photosynthesis Lab Notebook",
+                "subject": "Biology",
+                "topic": "Plant Cells",
+                "cells": [
+                    {
+                        "id": "c-light",
+                        "type": "text",
+                        "text": "Chlorophyll pigments inside thylakoid membranes absorb sunlight photons and split water into oxygen while producing adenosine triphosphate and nicotinamide adenine dinucleotide phosphate."
+                    },
+                    {
+                        "id": "c-calvin",
+                        "type": "text",
+                        "text": "Inside the chloroplast stroma, rubisco enzymes fix carbon dioxide into glucose sugars through the cyclic reactions of the Calvin pathway."
+                    }
+                ]
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn,
+        )
+        .await;
+        assert!(created.record.ok, "initial notebook failed: {}", created.compact_json);
+        let old_id = created.record.explainer_id.expect("old notebook id");
+
+        // 1. Update targeting old_id with new cell ids on an unrelated topic must make a new page
+        //    from the incoming cells only, leaving the old notebook at version 1.
+        let mut turn_unrelated = TurnMade::new();
+        let unrelated = execute_make(
+            &host,
+            &json!({
+                "kind": "notebook",
+                "update": old_id,
+                "title": "Roman Aqueduct Engineering",
+                "cells": [
+                    {
+                        "id": "aq-gradient",
+                        "type": "text",
+                        "text": "Roman surveyors laid masonry channels with a steady downhill hydraulic gradient across hills and valleys using semicircular stone arches and pozzolana mortar."
+                    },
+                    {
+                        "id": "aq-cistern",
+                        "type": "text",
+                        "text": "Settling basins removed river silt before urban castellum cisterns routed gravity-fed water through lead conduits to public baths and fountains."
+                    }
+                ]
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn_unrelated,
+        )
+        .await;
+        assert!(unrelated.record.ok, "unrelated notebook update failed: {}", unrelated.compact_json);
+        let new_id = unrelated.record.explainer_id.expect("new notebook id");
+        assert_ne!(new_id, old_id, "unrelated topic update must create a new notebook, not overwrite the old one");
+        assert_eq!(host.stored_version.lock().unwrap().get(&old_id).copied(), Some(1), "old notebook version must remain 1");
+        assert!(host.patched.lock().unwrap().is_empty(), "old notebook must not be patched");
+        let new_html = host.stored_html.lock().unwrap().get(&new_id).unwrap().clone();
+        assert!(new_html.contains("Roman surveyors"), "new notebook must contain incoming cells");
+        assert!(!new_html.contains("Chlorophyll"), "new notebook must not merge old notebook cells");
+        assert_eq!(
+            host.stored_subject.lock().unwrap().get(&new_id).cloned().flatten(),
+            None,
+            "unrelated new notebook without a subject must not inherit the old notebook's subject"
+        );
+        let old_html = host.stored_html.lock().unwrap().get(&old_id).unwrap().clone();
+        assert!(!old_html.contains("Roman surveyors"), "old notebook must stay unchanged");
+
+        // 1b. A notebook saved as new when only the kind differs keeps the old page's subject.
+        let mut turn_lesson = TurnMade::new();
+        let lesson = execute_make(
+            &host,
+            &json!({
+                "kind": "lesson",
+                "title": "Photosynthesis Lab",
+                "subject": "Biology",
+                "topic": "Plant Cells",
+                "html": "<article><h1>Photosynthesis Lab</h1><p>Chlorophyll pigments in thylakoid membranes absorb sunlight photons and split water while rubisco in the chloroplast stroma fixes carbon dioxide in the Calvin cycle.</p></article>"
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn_lesson,
+        )
+        .await;
+        let lesson_id = lesson.record.explainer_id.expect("lesson id");
+        let mut turn_kind_switch = TurnMade::new();
+        let kind_switch = execute_make(
+            &host,
+            &json!({
+                "kind": "notebook",
+                "update": lesson_id,
+                "title": "Photosynthesis Practice Notebook",
+                "cells": [
+                    {
+                        "id": "nb-photo",
+                        "type": "text",
+                        "text": "Chlorophyll pigments in thylakoid membranes absorb sunlight photons and drive the Calvin cycle inside the chloroplast stroma."
+                    }
+                ]
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn_kind_switch,
+        )
+        .await;
+        assert!(kind_switch.record.ok, "kind-switch notebook failed: {}", kind_switch.compact_json);
+        let kind_switch_id = kind_switch.record.explainer_id.expect("kind-switch notebook id");
+        assert_ne!(kind_switch_id, lesson_id);
+        assert_eq!(
+            host.stored_subject.lock().unwrap().get(&kind_switch_id).cloned().flatten().as_deref(),
+            Some("Biology"),
+            "same-topic kind switch must keep the old page's subject"
+        );
+
+        // 2. Adding a related cell with a new id still updates and merges into the old notebook.
+        let mut turn_related = TurnMade::new();
+        let related = execute_make(
+            &host,
+            &json!({
+                "kind": "notebook",
+                "update": old_id,
+                "title": "Photosynthesis Lab Notebook",
+                "cells": [
+                    {
+                        "id": "c-stomata",
+                        "type": "text",
+                        "text": "Leaf stomata regulate carbon dioxide diffusion into the chloroplast stroma for the Calvin cycle while releasing oxygen from thylakoid water splitting."
+                    }
+                ]
+            }),
+            DEFAULT_LOCALE,
+            None,
+            &mut turn_related,
+        )
+        .await;
+        assert!(related.record.ok, "related cell update failed: {}", related.compact_json);
+        assert_eq!(related.record.explainer_id.as_deref(), Some(old_id.as_str()));
+        assert_eq!(host.stored_version.lock().unwrap().get(&old_id).copied(), Some(2), "related cell must bump old notebook to v2");
+        let updated_html = host.stored_html.lock().unwrap().get(&old_id).unwrap().clone();
+        assert!(updated_html.contains("Chlorophyll pigments"), "merged notebook must keep old cells");
+        assert!(updated_html.contains("Leaf stomata regulate"), "merged notebook must include new related cell");
     }
 }

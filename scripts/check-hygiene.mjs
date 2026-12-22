@@ -225,6 +225,41 @@ function scanText(label, text, patterns, { wholeStart = false } = {}) {
   return findings;
 }
 
+const BUILT_OUTPUT_DIRS = ['assets', join('web', 'dist')];
+
+function listRepoFiles(root) {
+  try {
+    // Tracked files plus newly staged files in the index, plus gitignored built bundles
+    // (`assets/`, `web/dist/`) that ship in releases; ignores untracked scratch files elsewhere.
+    const out = execFileSync('git', ['ls-files', '-z'], {
+      cwd: root,
+      encoding: 'utf8',
+      maxBuffer: 1 << 26,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const seen = new Set();
+    const files = [];
+    const add = (full) => {
+      if (seen.has(full)) return;
+      if (!existsSync(full) || !lstatSync(full).isFile()) return;
+      seen.add(full);
+      files.push(full);
+    };
+    for (const rel of out.split('\0')) {
+      if (rel) add(join(root, rel));
+    }
+    for (const sub of BUILT_OUTPUT_DIRS) {
+      const dir = join(root, sub);
+      if (existsSync(dir) && lstatSync(dir).isDirectory()) {
+        for (const full of walkRepo(dir)) add(full);
+      }
+    }
+    return files;
+  } catch {
+    return walkRepo(root); // not a git checkout (e.g. a source tarball)
+  }
+}
+
 function main() {
   const argv = process.argv.slice(2);
   let binaryPath = null;
@@ -239,7 +274,7 @@ function main() {
     }
   }
 
-  const files = walkRepo(ROOT);
+  const files = listRepoFiles(ROOT);
   const violations = [];
 
   if (files.length === 0) {

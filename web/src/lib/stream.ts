@@ -51,7 +51,26 @@ function artifactFamily(tool: { name: string; kind?: string; summary?: string })
   }
   return 'lesson';
 }
-const READ_ONLY = new Set(['search_library', 'get_explainer', 'load_skill', 'plan', 'show']);
+const READ_ONLY = new Set(['search_library', 'get_explainer', 'load_skill', 'plan', 'show', 'find', 'look', 'read', 'see', 'wait']);
+
+/** Tools that make or change something and therefore warrant a live draft entry. */
+const WRITING_TOOLS = new Set([
+  'make',
+  'express',
+  'record',
+  'create_explainer',
+  'create_slideshow',
+  'create_quiz',
+  'create_flashcards',
+  'patch_explainer',
+  'create_subject',
+  'organize_library',
+  'link_concepts',
+  'log_mastery',
+  'save_learner_profile',
+  'show',
+  'act',
+]);
 
 /** What the learner still has to be told about: a failure no later call made good. */
 export function unsavedWork(tools: { name: string; kind?: string; summary?: string; ok: boolean }[]): 'lesson' | 'step' | null {
@@ -146,6 +165,13 @@ export function reduceTurn(turn: LiveTurn, event: TutorEvent): LiveTurn {
         betGateActive: Boolean(turn.betGateActive || event.betGate),
       };
     case 'drafting': {
+      const draftToolId = `draft:${event.draftId}`;
+      const existingById = turn.tools.findIndex((t) => t.id === draftToolId && t.running);
+      if (!WRITING_TOOLS.has(event.tool) && event.tool !== 'working') {
+        const tools = existingById >= 0 ? turn.tools.filter((_, i) => i !== existingById) : turn.tools;
+        const draft = turn.draft?.id === event.draftId ? null : turn.draft;
+        return tools === turn.tools && draft === turn.draft ? turn : { ...turn, draft, tools };
+      }
       const draft: LiveDraft = {
         id: event.draftId,
         tool: event.tool,
@@ -154,8 +180,6 @@ export function reduceTurn(turn: LiveTurn, event: TutorEvent): LiveTurn {
         outline: event.outline ?? [],
         items: event.items ?? 0,
       };
-      const draftToolId = `draft:${event.draftId}`;
-      const existingById = turn.tools.findIndex((t) => t.id === draftToolId && t.running);
       let tools = turn.tools;
       if (existingById >= 0) {
         tools = turn.tools.map((t, i) =>
