@@ -128,12 +128,13 @@ verify_mcp() {
   local step
   run() { step="$1"; shift; echo "==> $step"; "$@"; }
   trap 'echo "VERIFY-MCP FAILED at: $step" >&2' ERR
-  if [[ ! -f assets/runtime.js || ! -f assets/kit.js || ! -f assets/kit.css ]]; then
+  if [[ ! -f assets/runtime.js || ! -f assets/kit.js || ! -f assets/kit.css || ! -f web/dist/index.html ]]; then
     run "build assets" node scripts/build-assets.mjs
   fi
   run "build didactum_headless + didactum-mcp" \
     cargo build -p didactum-desktop --bin didactum_headless -p didactum-mcp --bin didactum-mcp --locked
   run "live MCP harness" node scripts/verify-live-mcp.mjs "$@"
+  run "lesson through MCP" node scripts/lesson-through-mcp.mjs
   echo "VERIFY-MCP PASSED"
 }
 

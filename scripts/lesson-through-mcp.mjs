@@ -694,7 +694,11 @@ async function main() {
     assertPngBlock(emptyImgTimed, 'initial window see');
     console.log(`[lesson] step 1 ok: Studio empty stage (${emptyTextTimed.data?.state})`);
 
-    // Locate `#chat-input` (falls back to textbox ref if running before E3 adds data-control).
+    // Locate `#chat-input` (and verify both E3 `data-control` markers on local dev builds).
+    if (!opts.installed && !opts.socketPath) {
+      assert.match(emptyTextSee.text, /#chat-input\b/, `missing #chat-input in outline:\n${emptyTextSee.text}`);
+      assert.match(emptyTextSee.text, /#chat-send\b/, `missing #chat-send in outline:\n${emptyTextSee.text}`);
+    }
     const chatTarget = /#chat-input\b/.test(emptyTextSee.text)
       ? '#chat-input'
       : findRef(emptyTextSee.text, 'textbox', /Ask, or drop|Message/i, 'm');
