@@ -220,7 +220,6 @@ export const en = {
 
   'stage.label': 'Lesson canvas',
   'stage.opening': 'Opening…',
-  'stage.versions': 'Version history',
   'stage.pin': 'Pin',
   'stage.unpin': 'Unpin',
   'stage.shareLive': 'Share live',
@@ -728,7 +727,6 @@ export const en = {
   'chat.cmd.quiz': 'Quiz me on this',
   'chat.cmd.cards': 'Make flashcards from this',
   'chat.cmd.teachBack': 'Explain it back and find the gap',
-  'stage.versionGo': 'Go to version {n}',
   'chat.copy': 'Copy',
   'chat.copied': 'Copied',
   'chat.jumpLatest': 'Jump to latest',
@@ -894,7 +892,16 @@ export const en = {
   'stage.print': 'Print / Save PDF',
   'stage.enrichCheatsheet': 'Enrich with {tutor}',
   'stage.enrichingCheatsheet': 'Enriching…',
-  'stage.cheatsheetEnriched': 'Saved enriched version v{version}',
+  'stage.cheatsheetEnriched': 'Cheatsheet enriched',
+  'trail.label': 'In this conversation',
+  'trail.new': 'New',
+  'trail.made': 'Made {title}',
+  'trail.updated': 'Updated {title}',
+  'timeline.label': 'Earlier and now',
+  'timeline.now': 'Now',
+  'timeline.asItWas': 'As it was {when}',
+  'timeline.bringBack': 'Bring this back',
+  'timeline.note': 'Brought back from {when}',
 } as const;
 
 export type MessageKey = keyof typeof en;

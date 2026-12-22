@@ -156,6 +156,24 @@ export interface ExplainerVersion {
   createdAt: number;
 }
 
+export type TrailOrigin = 'made' | 'opened';
+
+export interface TrailEntry {
+  id: string;
+  conversationId: string;
+  seq: number;
+  explainerId: string;
+  slug: string;
+  title: string;
+  kind: ExplainerKind;
+  version: number;
+  currentVersion: number;
+  origin: TrailOrigin;
+  messageId: string | null;
+  deleted: boolean;
+  createdAt: number;
+}
+
 export interface ExplainerLink {
   sourceId: string;
   targetId: string;
