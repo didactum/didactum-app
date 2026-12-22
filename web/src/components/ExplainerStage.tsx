@@ -1639,7 +1639,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
               <iframe
                 key={generation.current}
                 ref={frame}
-                class={frameReady ? (document.hidden ? 'is-ready at-once' : 'is-ready') : undefined}
+                class={frameReady ? 'is-ready' : undefined}
                 title={showing.explainer.title}
                 sandbox={SANDBOX}
                 allow="fullscreen"

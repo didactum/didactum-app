@@ -380,12 +380,12 @@ body,
   display: contents;
 }
 
+/* One row: a notice takes its share from the trail, so the page does not move when it arrives. */
 .stage-bar {
   flex: none;
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 4px 12px;
+  gap: 12px;
   padding-block: 8px 0;
   padding-inline: 8px 12px;
   min-width: 0;
@@ -403,7 +403,7 @@ body,
 }
 
 .stage-bar > .trail-bar {
-  flex: 1 1 200px;
+  flex: 1 1 0;
   min-width: 0;
   padding: 0;
 }
@@ -459,7 +459,7 @@ body,
   inset: auto;
   flex: 0 1 auto;
   min-width: 0;
-  max-inline-size: min(420px, 100%);
+  max-inline-size: min(420px, 50%);
   align-items: flex-end;
   pointer-events: auto;
 }
@@ -477,7 +477,13 @@ body,
 
 .pane-line-wrap.inline .pane-line {
   padding-block: 2px;
+  min-width: 0;
   max-inline-size: 100%;
+}
+
+/* A narrow row shortens the title, never the buttons. */
+.pane-line-wrap.inline .pane-line > button {
+  flex: none;
 }
 
 .pane-line-wrap.inline .pane-line-list {
@@ -1704,16 +1710,10 @@ button.tool-pill:hover {
   border-radius: 6px;
   background: var(--canvas);
   opacity: 0;
-  transition: opacity var(--motion-base) var(--ease);
 }
 
 .board iframe.is-ready {
   opacity: 1;
-}
-
-/* A hidden or locked screen pauses transitions, and an agent's picture would show no lesson. */
-.board iframe.at-once {
-  transition: none;
 }
 
 .focused .stage {
@@ -1755,10 +1755,6 @@ button.tool-pill:hover {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .board iframe {
-    opacity: 1;
-    transition: none;
-  }
   .chat-waiting span,
   .draft-page-outline li {
     animation: none;
