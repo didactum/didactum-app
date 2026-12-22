@@ -1,0 +1,44 @@
+{
+  "rows": [
+    {
+      "arm": "v120",
+      "engine": "agy",
+      "lessons_with_3_kinds": {
+        "count": 12,
+        "total": 18
+      },
+      "lessons_with_3_kinds_before_nudge": {
+        "count": 2,
+        "total": 18
+      },
+      "kinds_median": 3,
+      "top_kind": "lesson",
+      "top_share": 0.339,
+      "quick_max_artifacts": 1,
+      "quick_plans": 0,
+      "unprompted": 1.22,
+      "leaks": 0,
+      "handrolled": 20
+    },
+    {
+      "arm": "v120",
+      "engine": "claude",
+      "lessons_with_3_kinds": {
+        "count": 0,
+        "total": 18
+      },
+      "lessons_with_3_kinds_before_nudge": {
+        "count": 0,
+        "total": 18
+      },
+      "kinds_median": 1,
+      "top_kind": "board",
+      "top_share": 0.556,
+      "quick_max_artifacts": 0,
+      "quick_plans": 0,
+      "unprompted": 0.89,
+      "leaks": 0,
+      "handrolled": 8
+    }
+  ]
+}
