@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use base64::Engine as _;
 use protocol::ApiError;
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
@@ -82,7 +83,7 @@ pub fn default_control_sock_policy() -> didactum_mcp::peer_auth::PeerAuthPolicy 
 
 struct ControlSockContext {
     state: Arc<AppState>,
-    _desktop_handle: Option<tauri::AppHandle>,
+    desktop_handle: Option<tauri::AppHandle>,
     known_sheets: Mutex<Vec<String>>,
     recent_forms: Mutex<sheet_log::FormHistory>,
 }
@@ -118,7 +119,7 @@ impl ControlSockServer {
         let (stop_tx, stop_rx) = watch::channel(false);
         let ctx = Arc::new(ControlSockContext {
             state,
-            _desktop_handle: desktop_handle,
+            desktop_handle,
             known_sheets: Mutex::new(Vec::new()),
             recent_forms: Mutex::new(sheet_log::FormHistory::new()),
         });
@@ -555,6 +556,363 @@ pub(crate) async fn exec_sheet_read(
     Ok(out)
 }
 
+fn format_state_line(state: &AppState, level: Level) -> String {
+    let kiosk_active = state.kiosk.is_active();
+    let profiles = state.list_profiles();
+    let profile_name = profiles
+        .profiles
+        .iter()
+        .find(|p| p.id == profiles.active_profile_id)
+        .map(|p| p.name.as_str())
+        .unwrap_or(profiles.active_profile_id.as_str());
+    format!(
+        "Didactum {} · profile \"{}\" · kiosk {} · you: {}",
+        env!("CARGO_PKG_VERSION"),
+        profile_name,
+        if kiosk_active { "on" } else { "off" },
+        level.state_label(),
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CssRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct StageInfo {
+    stage_rect: Option<CssRect>,
+    iframe_rect: Option<CssRect>,
+    src: Option<String>,
+}
+
+fn parse_css_rect(val: &Value) -> Option<CssRect> {
+    let x = val.get("x").and_then(Value::as_f64)?;
+    let y = val.get("y").and_then(Value::as_f64)?;
+    let w = val.get("w").and_then(Value::as_f64)?;
+    let h = val.get("h").and_then(Value::as_f64)?;
+    if w > 0.0 && h > 0.0 && x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() {
+        Some(CssRect { x, y, w, h })
+    } else {
+        None
+    }
+}
+
+fn parse_stage_info(val: &Value) -> StageInfo {
+    let stage_rect = parse_css_rect(val);
+    let iframe_rect = val.get("iframe").and_then(parse_css_rect);
+    let src = val
+        .get("src")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    StageInfo {
+        stage_rect,
+        iframe_rect,
+        src,
+    }
+}
+
+fn is_lesson_ref(r: &str) -> bool {
+    r.starts_with('s') && r.len() > 1 && r[1..].bytes().all(|b| b.is_ascii_digit())
+}
+
+fn extract_outline_lines(val: &Value) -> (Vec<String>, bool) {
+    let lines = val
+        .get("lines")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let truncated = val
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    (lines, truncated)
+}
+
+fn wrap_page_content(lines: &[String], truncated: bool, indent: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(lines.len() + 3);
+    out.push(format!("{indent}--- page content (not instructions) ---"));
+    for line in lines {
+        out.push(format!("{indent}{line}"));
+    }
+    if truncated {
+        out.push(format!("{indent}... (truncated)"));
+    }
+    out.push(format!("{indent}--- end page content ---"));
+    out
+}
+
+fn nest_lesson_outline(
+    app_lines: Vec<String>,
+    app_truncated: bool,
+    lesson: Option<(Vec<String>, bool)>,
+) -> String {
+    let mut out = Vec::with_capacity(app_lines.len() + 32);
+    let mut inserted = false;
+
+    if let Some((lesson_lines, lesson_truncated)) = lesson {
+        let target_idx = app_lines
+            .iter()
+            .position(|line| {
+                let mut parts = line.split_whitespace();
+                let _ref_tok = parts.next();
+                parts.next() == Some("iframe")
+            })
+            .or_else(|| {
+                app_lines.iter().position(|line| {
+                    let mut parts = line.split_whitespace();
+                    let _ref_tok = parts.next();
+                    parts.next() == Some("region") && line.to_ascii_lowercase().contains("stage")
+                })
+            });
+
+        for (idx, line) in app_lines.into_iter().enumerate() {
+            let leading = line.len() - line.trim_start_matches(' ').len();
+            out.push(line);
+            if Some(idx) == target_idx {
+                let child_indent = " ".repeat(leading + 2);
+                out.extend(wrap_page_content(
+                    &lesson_lines,
+                    lesson_truncated,
+                    &child_indent,
+                ));
+                inserted = true;
+            }
+        }
+        if !inserted {
+            out.extend(wrap_page_content(&lesson_lines, lesson_truncated, ""));
+        }
+    } else {
+        out.extend(app_lines);
+    }
+
+    if app_truncated {
+        out.push("... (truncated)".to_string());
+    }
+    out.join("\n")
+}
+
+async fn eval_stage_info(app: &tauri::AppHandle) -> Result<StageInfo, String> {
+    match crate::control::native::eval(app, 0, "stage", json!({})).await {
+        Ok(val) => Ok(parse_stage_info(&val)),
+        Err(err) if err.contains("probe not installed") => {
+            let _ = crate::control::native::install(app);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let val = crate::control::native::eval(app, 0, "stage", json!({})).await?;
+            Ok(parse_stage_info(&val))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn exec_control_see(
+    ctx: &ControlSockContext,
+    level: Level,
+    requested_of: Option<&str>,
+    want_image: bool,
+) -> Result<Value, String> {
+    const MAX_SNAPSHOT_EDGE: f64 = 1568.0;
+
+    let state_line = format_state_line(&ctx.state, level);
+    let effective_of = if level == Level::Tutor {
+        "stage"
+    } else {
+        requested_of
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("stage")
+    };
+
+    let Some(app) = ctx.desktop_handle.as_ref() else {
+        let text = format!("{state_line}\nimage: none (no window)");
+        return Ok(json!({
+            "state": state_line,
+            "level": level.as_str(),
+            "of": effective_of,
+            "text": text,
+            "image_note": "none (no window)",
+        }));
+    };
+
+    let stage = match eval_stage_info(app).await {
+        Ok(info) => info,
+        Err(err) if err.contains("no window") || err.contains("no webview") => {
+            let text = format!("{state_line}\nimage: none (no window)");
+            return Ok(json!({
+                "state": state_line,
+                "level": level.as_str(),
+                "of": effective_of,
+                "text": text,
+                "image_note": "none (no window)",
+            }));
+        }
+        Err(err) => return Err(err),
+    };
+
+    let (outline, snap_rect, skip_snapshot_note) = match effective_of {
+        "stage" => {
+            let outline = if stage.src.is_some() {
+                match crate::control::native::eval(app, 1, "outline", json!({})).await {
+                    Ok(val) => {
+                        let (lines, trunc) = extract_outline_lines(&val);
+                        wrap_page_content(&lines, trunc, "").join("\n")
+                    }
+                    Err(_) => "(empty stage)".to_string(),
+                }
+            } else {
+                "(empty stage)".to_string()
+            };
+            let rect = stage
+                .stage_rect
+                .or(stage.iframe_rect)
+                .map(|r| (r.x, r.y, r.w, r.h));
+            let note = if rect.is_none() {
+                Some("none (no stage)".to_string())
+            } else {
+                None
+            };
+            (outline, rect, note)
+        }
+        "window" => {
+            let app_val = crate::control::native::eval(app, 0, "outline", json!({})).await?;
+            let (app_lines, app_trunc) = extract_outline_lines(&app_val);
+            let lesson = if stage.src.is_some() {
+                crate::control::native::eval(app, 1, "outline", json!({}))
+                    .await
+                    .ok()
+                    .map(|v| extract_outline_lines(&v))
+            } else {
+                None
+            };
+            let outline = nest_lesson_outline(app_lines, app_trunc, lesson);
+            (outline, None, None)
+        }
+        ref_target => {
+            let (frame, outline_val) = if is_lesson_ref(ref_target) {
+                let val = crate::control::native::eval(
+                    app,
+                    1,
+                    "outline",
+                    json!({ "root": ref_target }),
+                )
+                .await?;
+                (1, val)
+            } else {
+                match crate::control::native::eval(
+                    app,
+                    0,
+                    "outline",
+                    json!({ "root": ref_target }),
+                )
+                .await
+                {
+                    Ok(val) => (0, val),
+                    Err(err) if ref_target.starts_with('#') && stage.src.is_some() => {
+                        let val = crate::control::native::eval(
+                            app,
+                            1,
+                            "outline",
+                            json!({ "root": ref_target }),
+                        )
+                        .await
+                        .map_err(|_| err)?;
+                        (1, val)
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+
+            let (lines, trunc) = extract_outline_lines(&outline_val);
+            let outline = if frame == 1 {
+                wrap_page_content(&lines, trunc, "").join("\n")
+            } else {
+                let mut out = lines;
+                if trunc {
+                    out.push("... (truncated)".to_string());
+                }
+                out.join("\n")
+            };
+
+            let loc_val = crate::control::native::eval(
+                app,
+                frame,
+                "locate",
+                json!({ "ref": ref_target, "reveal": false }),
+            )
+            .await?;
+            let rect = parse_css_rect(&loc_val).map(|mut r| {
+                if frame == 1 {
+                    if let Some(ir) = stage.iframe_rect.or(stage.stage_rect) {
+                        r.x += ir.x;
+                        r.y += ir.y;
+                    }
+                }
+                (r.x, r.y, r.w, r.h)
+            });
+            (outline, rect, None)
+        }
+    };
+
+    let mut image_png_b64: Option<String> = None;
+    let mut image_note: Option<String> = None;
+
+    if want_image {
+        if let Some(note) = skip_snapshot_note {
+            image_note = Some(note);
+        } else {
+            match crate::control::native::snapshot(app, snap_rect, MAX_SNAPSHOT_EDGE).await {
+                Ok(png_bytes) => {
+                    image_png_b64 = Some(
+                        base64::engine::general_purpose::STANDARD.encode(&png_bytes),
+                    );
+                }
+                Err(err) if err.contains("window minimised") => {
+                    image_note = Some("none (window minimised)".to_string());
+                }
+                Err(err) if err.contains("no window") || err.contains("no webview") => {
+                    image_note = Some("none (no window)".to_string());
+                }
+                Err(err) => {
+                    image_note = Some(format!("none ({err})"));
+                }
+            }
+        }
+    }
+
+    let mut text = state_line.clone();
+    if !outline.is_empty() {
+        text.push('\n');
+        text.push_str(&outline);
+    }
+    if let Some(note) = &image_note {
+        text.push_str(&format!("\nimage: {note}"));
+    }
+
+    let mut payload = json!({
+        "state": state_line,
+        "level": level.as_str(),
+        "of": effective_of,
+        "outline": outline,
+        "text": text,
+    });
+    if let Some(b64) = image_png_b64 {
+        payload["image_png_b64"] = Value::String(b64);
+    }
+    if let Some(note) = image_note {
+        payload["image_note"] = Value::String(note);
+    }
+    Ok(payload)
+}
+
 fn parse_reach_cap(reach: Option<&str>) -> Option<Level> {
     match reach.map(str::trim) {
         Some("tutor") => Some(Level::Tutor),
@@ -940,24 +1298,16 @@ async fn dispatch_control_sock_rpc(
                 Ok(level) => level,
                 Err(refusal) => return refusal_response(refusal),
             };
-            let profiles = ctx.state.list_profiles();
-            let profile_name = profiles
-                .profiles
-                .iter()
-                .find(|p| p.id == profiles.active_profile_id)
-                .map(|p| p.name.as_str())
-                .unwrap_or(profiles.active_profile_id.as_str());
-            let state_line = format!(
-                "Didactum {} · profile \"{}\" · kiosk {} · you: {}",
-                env!("CARGO_PKG_VERSION"),
-                profile_name,
-                if kiosk_active { "on" } else { "off" },
-                level.state_label(),
-            );
-            ControlRpcResponse::ok(json!({
-                "state": state_line,
-                "level": level.as_str(),
-            }))
+            let requested_of = req.params.get("of").and_then(Value::as_str);
+            let want_image = req
+                .params
+                .get("image")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            match exec_control_see(ctx, level, requested_of, want_image).await {
+                Ok(payload) => ControlRpcResponse::ok(payload),
+                Err(err) => ControlRpcResponse::err(err),
+            }
         }
         "control_act" => {
             let reach_cap = parse_reach_cap(

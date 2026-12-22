@@ -292,18 +292,34 @@ impl DidactumMcpServer {
                 }
             }
         };
+        let want_image = args.image.unwrap_or(true);
         let payload_args = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
         match self.backend.control("see", payload_args).await {
-            Ok(payload) => {
+            Ok(mut payload) => {
+                let png_b64 = payload
+                    .as_object_mut()
+                    .and_then(|obj| obj.remove("image_png_b64"))
+                    .and_then(|v| v.as_str().map(str::to_string));
+                let has_image = want_image && png_b64.is_some();
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("has_image".to_string(), Value::Bool(has_image));
+                }
                 let text = payload
-                    .get("state")
+                    .get("text")
                     .and_then(Value::as_str)
+                    .or_else(|| payload.get("state").and_then(Value::as_str))
                     .map(str::to_string)
                     .unwrap_or_else(|| {
                         serde_json::to_string_pretty(&payload)
                             .unwrap_or_else(|_| payload.to_string())
                     });
-                let mut res = CallToolResult::success(vec![ContentBlock::text(text)]);
+                let mut blocks = vec![ContentBlock::text(text)];
+                if want_image {
+                    if let Some(b64) = png_b64 {
+                        blocks.push(ContentBlock::image(b64, "image/png"));
+                    }
+                }
+                let mut res = CallToolResult::success(blocks);
                 res.structured_content = Some(payload);
                 Ok(res)
             }
