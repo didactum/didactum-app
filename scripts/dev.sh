@@ -66,6 +66,7 @@ app() {
   data_dir="$(node -e '
     const fs = require("node:fs");
     const path = require("node:path");
+    const realpath = fs.realpathSync.native || fs.realpathSync;
     function canonical(target) {
       let cur = path.resolve(target);
       const tail = [];
@@ -75,13 +76,21 @@ app() {
         tail.unshift(path.basename(cur));
         cur = parent;
       }
-      const base = fs.existsSync(cur) ? fs.realpathSync(cur) : cur;
+      const base = fs.existsSync(cur) ? realpath(cur) : cur;
       return path.join(base, ...tail);
     }
     const resolvedData = canonical(process.argv[1]);
     const resolvedPlatform = canonical(process.argv[2]);
-    const rel = path.relative(resolvedPlatform, resolvedData);
-    const sameOrInside = rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+    const fold = process.platform === "darwin" || process.platform === "win32"
+      ? (p) => p.toLowerCase()
+      : (p) => p;
+    const rel = path.relative(fold(resolvedPlatform), fold(resolvedData));
+    let sameOrInside = rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+    if (!sameOrInside && fs.existsSync(resolvedData) && fs.existsSync(resolvedPlatform)) {
+      const sd = fs.statSync(resolvedData);
+      const sp = fs.statSync(resolvedPlatform);
+      if (sd.dev === sp.dev && sd.ino === sp.ino) sameOrInside = true;
+    }
     if (sameOrInside) {
       console.error(`refusing to launch dev app against platform data dir: ${resolvedData}`);
       process.exit(1);
