@@ -2,6 +2,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+const USAGE = [
+  'Usage: node scripts/eval-range/score.mjs <out_dir> [--arm <name>] [--gate new|baseline]',
+  '  <out_dir> should be a durable folder outside /tmp so baseline transcripts and scores outlive temp cleanup.',
+].join('\n');
+
 function parseArgs(argv) {
   const opts = {
     outDir: '',
@@ -13,14 +18,14 @@ function parseArgs(argv) {
     if (a === '--arm' && argv[i + 1]) opts.arm = argv[++i];
     else if (a === '--gate' && argv[i + 1]) opts.gate = argv[++i];
     else if (a === '--help' || a === '-h') {
-      console.log('Usage: node scripts/eval-range/score.mjs <out_dir> [--arm <name>] [--gate new|baseline]');
+      console.log(USAGE);
       process.exit(0);
     } else if (!a.startsWith('--') && !opts.outDir) {
       opts.outDir = path.resolve(a);
     }
   }
   if (!opts.outDir) {
-    console.error('Usage: node scripts/eval-range/score.mjs <out_dir> [--arm <name>] [--gate new|baseline]');
+    console.error(USAGE);
     process.exit(2);
   }
   if (opts.gate && !['new', 'baseline'].includes(opts.gate)) {
