@@ -1212,31 +1212,27 @@ button.tool-pill:hover {
   cursor: default;
 }
 
-.version-stepper {
+.timeline {
   display: inline-flex;
   align-items: center;
-  margin-inline-end: 4px;
+  gap: 8px;
   color: var(--ink-muted);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 
-.version-stepper button {
-  padding: 2px 5px;
-  font-size: 9px;
-  color: inherit;
-  background: none;
+.timeline input {
+  width: auto;
+  padding: 0;
   border: 0;
-  cursor: pointer;
+  background: transparent;
+  accent-color: var(--ink-muted);
 }
 
-.version-stepper button:disabled {
-  opacity: 0.35;
-  cursor: default;
-}
-
-.version-stepper button:not(:disabled):hover {
-  color: var(--ink);
+.timeline input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
 }
 
 .slash-menu {

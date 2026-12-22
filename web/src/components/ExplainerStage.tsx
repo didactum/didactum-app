@@ -23,6 +23,7 @@ import { takeRestored, useCheckpoint } from '../lib/checkpoint';
 import { Icon } from './Icons';
 import { OrganizePopover } from './OrganizePopover';
 import { StageCraftingOverlay, type StageCraftingState } from './StageCraftingOverlay';
+import { formatTimelineWhen, Timeline } from './Timeline';
 import { IconButton, MasteryRing, notify } from './ui';
 
 /** Never add allow-same-origin: the explainer is generated code. */
@@ -515,33 +516,6 @@ function SharePopover(props: {
   );
 }
 
-/** `◀ v2 ▶`: steps through saved versions; the note of the version shown is its tooltip. */
-function VersionStepper(props: {
-  versions: ExplainerDetail['versions'];
-  shown: number;
-  current: number;
-  onPick: (version: number) => void;
-}) {
-  const ordered = [...props.versions].map((v) => v.version).sort((a, b) => a - b);
-  const at = Math.max(0, ordered.indexOf(props.shown));
-  const note = props.versions.find((v) => v.version === props.shown)?.note;
-  const step = (by: number) => props.onPick(ordered[Math.min(ordered.length - 1, Math.max(0, at + by))]);
-  const label = (n: number) => t('stage.versionGo', { n });
-  return (
-    <span class="version-stepper" role="group" aria-label={t('stage.versions')} title={note || t('stage.versions')}>
-      <button type="button" aria-label={label(ordered[at - 1] ?? props.shown)} disabled={at === 0} onClick={() => step(-1)}>
-        ◀
-      </button>
-      <span class="version-now" aria-live="polite">
-        v{props.shown}
-      </span>
-      <button type="button" aria-label={label(ordered[at + 1] ?? props.shown)} disabled={at === ordered.length - 1} onClick={() => step(1)}>
-        ▶
-      </button>
-    </span>
-  );
-}
-
 export function ExplainerStage(props: ExplainerStageProps) {
   const locale = useLocale();
   const [showing, setShowing] = useState<Showing | null>(null);
@@ -563,6 +537,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
   const [teachBackText, setTeachBackText] = useState('');
   const [teachBackConcepts, setTeachBackConcepts] = useState<string[]>([]);
   const [enrichingCheatsheet, setEnrichingCheatsheet] = useState(false);
+  const [bringingBack, setBringingBack] = useState(false);
   const teachBackSpoken = useRef('');
   const teachBackVoice = useVoiceInput({
     lang: locale,
@@ -608,6 +583,9 @@ export function ExplainerStage(props: ExplainerStageProps) {
       explainerId: d.id,
       title: d.title,
       ...(deck ? { slide: deck.slideIndex + 1, slideCount: deck.slideCount, slideTitle: deck.title || undefined } : {}),
+      ...(versionRef.current !== undefined && versionRef.current !== d.currentVersion
+        ? { earlier: { shown: versionRef.current, latest: d.currentVersion } }
+        : {}),
       ...widgets,
     });
   }, []);
@@ -795,7 +773,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
   // The title is known once the lesson loads; the page's own context follows it.
   useEffect(() => {
     if (showing && detail) publishFocus();
-  }, [showing, detail?.id, detail?.title, publishFocus]);
+  }, [showing, detail?.id, detail?.title, detail?.currentVersion, version, publishFocus]);
   useEffect(() => () => setStageFocus(null), []);
 
   useEffect(() => host.current?.setTheme({ theme: props.theme, skin: props.skin ?? 'classic' }), [props.theme, props.skin]);
@@ -922,7 +900,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
       setVersion(undefined);
       setReload((n) => n + 1);
       props.onLibraryChanged();
-      notify(t('stage.cheatsheetEnriched', { version: res?.version ?? detail.currentVersion + 1 }));
+      notify(t('stage.cheatsheetEnriched'));
     } catch (reason) {
       notify(errorText(reason), 'bad');
     } finally {
@@ -931,6 +909,28 @@ export function ExplainerStage(props: ExplainerStageProps) {
   };
 
   const shownVersion = version ?? detail?.currentVersion;
+
+  const bringBack = async () => {
+    if (!detail || shownVersion === undefined || shownVersion === detail.currentVersion || bringingBack) return;
+    setBringingBack(true);
+    try {
+      const picked = detail.versions.find((v) => v.version === shownVersion);
+      const when = formatTimelineWhen(picked?.createdAt ?? 0, locale);
+      const res = await call<{ explainer?: ExplainerDetail; version?: number }>('bring_back_explainer_version', {
+        explainerId: detail.id,
+        version: shownVersion,
+        note: t('timeline.note', { when }),
+      });
+      if (res?.explainer) adopt(res.explainer);
+      setVersion(undefined);
+      setReload((n) => n + 1);
+      props.onLibraryChanged();
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+    } finally {
+      setBringingBack(false);
+    }
+  };
 
   const stopNarration = useCallback(() => {
     if (readableFallbackTimerRef.current) {
@@ -1129,6 +1129,16 @@ export function ExplainerStage(props: ExplainerStageProps) {
             {detail && <MasteryRing score={detail.masteryScore} size={26} />}
           </span>
         </div>
+        {detail && detail.versions.length > 1 && (
+          <Timeline
+            versions={detail.versions}
+            shown={shownVersion ?? detail.currentVersion}
+            current={detail.currentVersion}
+            busy={bringingBack}
+            onPick={(v) => setVersion(v === detail.currentVersion ? undefined : v)}
+            onBringBack={() => void bringBack()}
+          />
+        )}
         <div class="stage-actions">
           {props.onReturnToLivingSheet && (
             <button
@@ -1214,14 +1224,6 @@ export function ExplainerStage(props: ExplainerStageProps) {
                   >
                     <div class="lesson-menu" role="group" aria-label={t('stage.actions')}>
                       <div class="lesson-menu-bar">
-                        {detail.versions.length > 1 && (
-                          <VersionStepper
-                            versions={detail.versions}
-                            shown={shownVersion ?? detail.currentVersion}
-                            current={detail.currentVersion}
-                            onPick={(chosen) => setVersion(chosen === detail.currentVersion ? undefined : chosen)}
-                          />
-                        )}
                         <ZoomControl index={zoomIdx} onChange={setZoomIdx} />
                       </div>
                       <button
