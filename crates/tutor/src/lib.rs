@@ -34,7 +34,7 @@ pub use engine::{
     clear_text_only_endpoints, extract_external_images, is_image_rejection_http_400,
     is_known_text_only_endpoint, mark_text_only_endpoint, run_external_turn,
     run_external_turn_multimodal, run_external_turn_with_callbacks, run_external_turn_with_system,
-    strip_protocol_artifacts, verify_stage_truth, ExplainerTagFilter, ExternalDelta,
+    strip_protocol_artifacts, verify_stage_truth, ExternalDelta,
     ExternalImage, ExternalTurnResult, EndpointRecovery, RecoveryCause, TurnOutput, TurnRequest,
     TutorEngine,
 };

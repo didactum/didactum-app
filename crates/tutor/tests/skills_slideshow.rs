@@ -64,7 +64,7 @@ fn the_registry_ships_builtin_skills_with_lookup_by_id() {
     assert!(find_skill("list").is_none() && find_skill("nope").is_none());
     let slideshow = find_skill("slideshow").unwrap();
     assert!(slideshow.instructions.contains("Eduardo De Bastiani"), "MIT attribution travels with the guide");
-    for needle in ["One dominant element per slide", "data-build", "data-slide-id", "patch_explainer", "create_slideshow"] {
+    for needle in ["One dominant element per slide", "data-build", "data-slide-id", "make", "update"] {
         assert!(slideshow.instructions.contains(needle), "slideshow guide misses {needle}");
     }
     let kit = find_skill("learning-game").unwrap();
@@ -302,7 +302,8 @@ fn one_slide_is_patched_surgically_and_everything_else_stays_byte_identical() {
     assert_eq!(&patched[..start], &deck[..start]);
     assert_eq!(&patched[patched.len() - (deck.len() - end)..], &deck[end..]);
     assert!(patched.contains(r#"<didactum-slide data-slide-id="two-burns" data-title="Two burns, drawn" data-layout="diagram">"#));
-    assert!(!patched.contains("Burn 1 stretches the orbit"));
+    let deck_only = patched.split("<script type=\"application/json\" id=\"dk-source\">").next().unwrap();
+    assert!(!deck_only.contains("Burn 1 stretches the orbit"));
     assert!(sanitize_explainer_html(&patched).errors.is_empty());
 
     let err = replace_slide(&deck, "nope", replacement).unwrap_err();
@@ -467,16 +468,27 @@ async fn a_slideshow_turn_auto_loads_the_skill_compiles_the_deck_and_patches_one
     let addr = listener.local_addr().unwrap();
     let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
     let sink = bodies.clone();
-    let new_slide = r#"<didactum-slide data-title="Burns, drawn" data-layout="diagram"><header><h2>Burns, drawn</h2></header><figure class="dk-visual"><svg viewBox="0 0 10 10"><circle r="3"/></svg></figure></didactum-slide>"#;
-
     let server = tokio::spawn(async move {
+        let mut deck_args = orbit_deck_args();
+        deck_args["kind"] = json!("slideshow");
         let turns = [
             (json!({ "tool_calls": [
                 call("c1", 0, "load_skill", json!({ "skill_id": "visual-explainer" })),
-                call("c2", 1, "create_slideshow", orbit_deck_args()),
+                call("c2", 1, "make", deck_args),
             ]}), "tool_calls"),
             (json!({ "tool_calls": [
-                call("c3", 0, "patch_explainer", json!({ "explainer_id": "exp_1", "version_note": "Redraw the burns", "slide_id": "two-burns", "slide_html": new_slide })),
+                call("c3", 0, "make", json!({
+                    "kind": "slideshow",
+                    "update": "exp_1",
+                    "title": "Hohmann Transfers",
+                    "version_note": "Redraw the burns",
+                    "slides": [{
+                        "id": "two-burns",
+                        "title": "Burns, drawn",
+                        "layout": "diagram",
+                        "visualSvg": "<svg viewBox=\"0 0 10 10\"><circle r=\"3\"/></svg>"
+                    }]
+                })),
             ]}), "tool_calls"),
             (json!({ "content": "Your Hohmann deck is ready: press G for the overview." }), "stop"),
         ];
@@ -515,7 +527,7 @@ async fn a_slideshow_turn_auto_loads_the_skill_compiles_the_deck_and_patches_one
         [
             ("Loaded skill \"kit\"", true),
             ("Created slideshow \"Hohmann Transfers\" (4 slides)", true),
-            ("Updated lesson \"Hohmann Transfers\" to v2", true),
+            ("Updated slideshow \"Hohmann Transfers\" to v2", true),
         ]
     );
     assert_eq!(output.updated_explainer_ids, ["exp_1"]);
@@ -529,7 +541,7 @@ async fn a_slideshow_turn_auto_loads_the_skill_compiles_the_deck_and_patches_one
     for body in bodies.iter() {
         assert_eq!(body["messages"][0], bodies[0]["messages"][0]);
         assert_eq!(body["tools"], bodies[0]["tools"]);
-        assert_eq!(body["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 10);
     }
     let tool_results: Vec<Value> = bodies[1]["messages"]
         .as_array()
@@ -543,14 +555,12 @@ async fn a_slideshow_turn_auto_loads_the_skill_compiles_the_deck_and_patches_one
     assert!(tool_results[1].to_string().len() < 512, "compact: the deck HTML is never echoed");
 
     let state = host.state.lock().unwrap();
-    let saved = &state.created[0].html;
     let patched = &state.patched[0];
     assert_eq!(patched.version_note, "Redraw the burns");
     assert!(patched.html.contains(r#"<didactum-slide data-slide-id="two-burns" data-title="Burns, drawn" data-layout="diagram">"#));
-    let untouched = saved.find(r#"<didactum-slide data-slide-id="delta-v-budget""#).unwrap();
-    assert!(patched.html.ends_with(&saved[untouched..]), "later slides are byte-identical");
-    let before = saved.find(r#"<didactum-slide data-slide-id="two-burns""#).unwrap();
-    assert_eq!(&patched.html[..before], &saved[..before], "earlier slides are byte-identical");
+    assert!(patched.html.contains(r#"<didactum-slide data-slide-id="why-orbits""#));
+    assert!(patched.html.contains(r#"<didactum-slide data-slide-id="delta-v-budget""#));
+    assert!(patched.html.contains(r#"<didactum-slide data-slide-id="check""#));
 
     let mut updated = 0;
     while let Ok(event) = rx.try_recv() {

@@ -468,8 +468,8 @@ async fn mock_omlx_sse_end_to_end_multimodal_tool_burst_compact_results_and_self
                                 "id":"call_bad_1",
                                 "type":"function",
                                 "function":{
-                                    "name":"create_explainer",
-                                    "arguments":"{\"title\":\"Standing Waves\",\"html\":\"<div>broken"
+                                    "name":"make",
+                                    "arguments":"{\"kind\":\"lesson\",\"title\":\"Standing Waves\",\"html\":\"<div>broken"
                                 }
                             }]
                         },
@@ -491,6 +491,7 @@ async fn mock_omlx_sse_end_to_end_multimodal_tool_burst_compact_results_and_self
             req_sink.lock().unwrap().push(req);
 
             let explainer_args = json!({
+                "kind": "lesson",
                 "title": "Standing Wave Harmonics",
                 "summary": "Explore nodes, antinodes, and resonant modes interactively.",
                 "subject": "Physics",
@@ -500,15 +501,14 @@ async fn mock_omlx_sse_end_to_end_multimodal_tool_burst_compact_results_and_self
             })
             .to_string();
 
-            let quiz_args = json!({
-                "title": "Harmonics Mastery Check",
+            let flashcards_args = json!({
+                "kind": "flashcards",
+                "title": "Harmonics Recall Cards",
                 "subject": "Physics",
                 "topic": "Waves",
-                "questions": [{
-                    "prompt": "How many nodes exist in the fundamental standing wave (excluding endpoints)?",
-                    "choices": ["0", "1", "2"],
-                    "correct_index": 0,
-                    "explanation": "The fundamental mode has nodes only at the fixed ends."
+                "cards": [{
+                    "front": "How many nodes exist in the fundamental standing wave (excluding endpoints)?",
+                    "back": "0 (nodes exist only at the fixed ends)."
                 }]
             })
             .to_string();
@@ -517,7 +517,7 @@ async fn mock_omlx_sse_end_to_end_multimodal_tool_burst_compact_results_and_self
             sock.write_all(resp_head.as_bytes()).await.unwrap();
             sock.write_all(b": keepalive\n\n").await.unwrap();
             sock.write_all(
-                sse_data(&json!({"choices":[{"delta":{"reasoning_content":"Fixing JSON and creating quiz."},"finish_reason":null}]})).as_bytes(),
+                sse_data(&json!({"choices":[{"delta":{"reasoning_content":"Fixing JSON and creating flashcards."},"finish_reason":null}]})).as_bytes(),
             )
             .await
             .unwrap();
@@ -530,13 +530,13 @@ async fn mock_omlx_sse_end_to_end_multimodal_tool_burst_compact_results_and_self
                                     "index":0,
                                     "id":"call_fix_2",
                                     "type":"function",
-                                    "function":{"name":"create_explainer","arguments":explainer_args}
+                                    "function":{"name":"make","arguments":explainer_args}
                                 },
                                 {
                                     "index":1,
-                                    "id":"call_quiz_3",
+                                    "id":"call_cards_3",
                                     "type":"function",
-                                    "function":{"name":"create_quiz","arguments":quiz_args}
+                                    "function":{"name":"make","arguments":flashcards_args}
                                 }
                             ]
                         },
@@ -615,15 +615,15 @@ async fn mock_omlx_sse_end_to_end_multimodal_tool_burst_compact_results_and_self
         .contains("Your interactive explainer and quiz are ready"));
     assert_eq!(
         output.reasoning.as_deref(),
-        Some("Inspecting uploaded wave diagram. \nFixing JSON and creating quiz.")
+        Some("Inspecting uploaded wave diagram. \nFixing JSON and creating flashcards.")
     );
     assert_eq!(output.tool_calls.len(), 3);
     assert!(!output.tool_calls[0].ok);
     assert!(output.tool_calls[1].ok);
     assert!(output.tool_calls[2].ok);
-    assert_eq!(output.updated_explainer_ids, vec!["exp_1", "quiz_1"]);
+    assert_eq!(output.updated_explainer_ids, vec!["exp_1", "deck_1"]);
 
-    // 2. Verify host received sanitized explainer HTML + compiled <didactum-quiz> HTML.
+    // 2. Verify host received sanitized explainer HTML + companion flashcards deck.
     {
         let state = host.state.lock().unwrap();
         assert_eq!(state.created_explainers.len(), 1);
@@ -635,8 +635,8 @@ async fn mock_omlx_sse_end_to_end_multimodal_tool_burst_compact_results_and_self
         );
         assert!(state.created_explainers[0].html.contains("<canvas id=\"c\">"));
 
-        assert_eq!(state.created_quizzes.len(), 1);
-        assert!(state.created_quizzes[0].html.contains("<didactum-quiz"));
+        assert_eq!(state.created_flashcards.len(), 1);
+        assert!(state.created_flashcards[0].deck_html.as_deref().unwrap_or("").contains("<didactum-flashcards"));
     }
 
     // 3. Verify requests sent to mock oMLX (headers, multimodal image_url, deterministic tools, compact tool results).
@@ -843,7 +843,7 @@ async fn external_turn_executes_multiple_didactum_tool_organize_library_calls_wi
                 r#"tool>{"name":"organize_library","arguments":{"action":"delete_item","explainer_id":"exp_dup_1"}}</didactum_"#,
                 "tool>",
                 r#"<didactum_tool>{"name":"organize_library","arguments":{"action":"update_item","explainer_id":"exp_keep","title":"Standing Waves Masterclass"}}</didactum_tool>"#,
-                r#"<didactum_tool>{"name":"update_explainer","arguments":{"explainer_id":"exp_keep","html":"<!doctype html><html><body><h1>Masterclass</h1></body></html>"}}</didactum_tool>"#,
+                r#"<didactum_tool>{"name":"make","arguments":{"kind":"lesson","update":"exp_keep","title":"Standing Waves Masterclass","html":"<!doctype html><html><body><h1>Masterclass</h1></body></html>"}}</didactum_tool>"#,
                 "Everything is tidy now.",
             ] {
                 emit(tutor::ExternalDelta::Text(chunk.to_string()));

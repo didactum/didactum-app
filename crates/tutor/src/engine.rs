@@ -17,28 +17,23 @@ use crate::client::{
     http_status_of, resend_limit, CancelToken, ChatCompletionMessage, InklingClient,
     MessageContent, StreamDelta, StreamTiming, StreamUsage, ToolDefinition,
 };
+use crate::arc::Arc as LessonArc;
 use crate::error::TutorError;
+use crate::make::{execute_make, execute_plan, ToolOutcome, TurnMade};
 use crate::media::{AttachmentKind, ProcessedAttachment};
 use crate::prompt::{
     build_system_prompt_for_turn_with_registry, build_tier2_context_tail,
     push_explainer_outline_line,
 };
 use crate::tools::{
-    execute_load_skill_with_registry, parse_create_explainer_args_tallied, parse_create_flashcards_args,
-    parse_create_quiz_args, parse_create_slideshow_args_tallied, parse_get_explainer_args,
-    inspect_attachment, parse_link_concepts_args, parse_log_mastery_args, parse_organize_library_args,
-    parse_patch_explainer_args_tallied, parse_save_learner_profile_args, parse_search_library_args,
-    repair_lesson_json, resolve_slide_patch, slide_patch_target, tutor_tool_definitions, InferenceSample,
-    LibraryOutline, OrganizeLibraryResult, SanitizerTally, SaveStageSessionRequest, TurnFault, TutorHost,
-    TOOL_GET_EXPLAINER, TOOL_INSPECT_ATTACHMENT, TOOL_LINK_CONCEPTS, TOOL_LOAD_SKILL, TOOL_LOG_MASTERY,
-    TOOL_ORGANIZE_LIBRARY, TOOL_SAVE_LEARNER_PROFILE, TOOL_SEARCH_LIBRARY,
+    execute_load_skill_with_registry, inspect_attachment, parse_get_explainer_args,
+    parse_link_concepts_args, parse_log_mastery_args, parse_organize_library_args,
+    parse_save_learner_profile_args, parse_search_library_args, repair_lesson_json,
+    tutor_tool_definitions, InferenceSample, LibraryOutline, OrganizeLibraryResult,
+    SaveStageSessionRequest, TurnFault, TutorHost, TOOL_GET_EXPLAINER, TOOL_INSPECT_ATTACHMENT,
+    TOOL_LINK_CONCEPTS, TOOL_LOAD_SKILL, TOOL_LOG_MASTERY, TOOL_MAKE, TOOL_ORGANIZE_LIBRARY,
+    TOOL_PLAN, TOOL_SAVE_LEARNER_PROFILE, TOOL_SEARCH_LIBRARY,
 };
-// Temporary aliases for R2.5 compilation; deleted in R2.6.
-const TOOL_CREATE_EXPLAINER: &str = "create_explainer";
-const TOOL_CREATE_FLASHCARDS: &str = "create_flashcards";
-const TOOL_CREATE_QUIZ: &str = "create_quiz";
-const TOOL_CREATE_SLIDESHOW: &str = "create_slideshow";
-const TOOL_PATCH_EXPLAINER: &str = "patch_explainer";
 
 const MAX_GET_EXPLAINER_HTML_BYTES: usize = 64 * 1024;
 
@@ -210,6 +205,8 @@ impl TutorEngine {
             Some(active) => host.get_explainer(&active.id).await.ok(),
             None => None,
         };
+        let mut arc = host.load_arc().await;
+        let mut turn_made = TurnMade::new();
         let active_prior_stage = prior_stage_from_read(active_explainer_read.as_ref());
         let recent_forms = extract_recent_forms(active_prior_stage.as_ref(), &req.history);
         let tier2_tail = build_tier2_context_tail(
@@ -217,7 +214,7 @@ impl TutorEngine {
             req.active_explainer.as_ref(),
             profile.as_ref(),
             &recent_forms,
-            None,
+            arc.as_ref(),
         );
         append_text(&mut user_message, &tier2_tail);
         let guard_ctx = AnswerGuardContext::extract(
@@ -453,8 +450,15 @@ impl TutorEngine {
                     stage_truth_repair = Some(details);
                 } else {
                     emitted_stage_ops = true;
-                    if let Some(saved_id) =
-                        persist_stage_capture(host, event_tx, &conv_id, capture, locale.code).await
+                    if let Some(saved_id) = persist_stage_capture(
+                        host,
+                        event_tx,
+                        &conv_id,
+                        capture,
+                        locale.code,
+                        &mut arc,
+                    )
+                    .await
                     {
                         updated_explainer_ids.push(saved_id);
                     }
@@ -609,23 +613,37 @@ impl TutorEngine {
                     return Err(TutorError::Cancelled);
                 }
 
-                let mut tool_name = tc.function.name.trim().to_string();
+                let tool_name = tc.function.name.trim().to_string();
                 let parsed_call = parse_call_arguments(&tool_name, &tc.function.arguments);
-                let parsed_call = parsed_call.map(|args_val| {
-                    let (name, args) =
-                        upgrade_tool_call(&conv_id, std::mem::take(&mut tool_name), args_val, &req, &outline);
-                    tool_name = name;
-                    args
-                });
+                let kind = if tool_name == TOOL_MAKE {
+                    parsed_call
+                        .as_ref()
+                        .ok()
+                        .and_then(|v| v.get("kind").and_then(Value::as_str))
+                        .map(str::to_string)
+                } else {
+                    None
+                };
                 let _ = event_tx.send(TutorStreamEvent::ToolStarted {
                     conversation_id: conv_id.clone(),
                     tool_id: tc.id.clone(),
                     name: tool_name.clone(),
+                    kind,
                 });
 
                 let outcome = match parsed_call {
                     Ok(args_val) => {
-                        execute_tool(&tc.id, &tool_name, &args_val, host, locale, &req.attachments).await
+                        execute_tool(
+                            &tc.id,
+                            &tool_name,
+                            &args_val,
+                            host,
+                            locale,
+                            &req.attachments,
+                            &mut arc,
+                            &mut turn_made,
+                        )
+                        .await
                     }
                     Err(parse_err) if truncated => {
                         warn!(conversation_id = %conv_id, tool = %tool_name, "tool call cut off by the token limit");
@@ -690,44 +708,6 @@ impl TutorEngine {
             message_id: output.message_id.clone(),
         });
         Ok(output)
-    }
-}
-
-struct ToolOutcome {
-    compact_json: String,
-    record: ToolCallRecord,
-    updated_explainer: Option<(String, String, i64)>,
-    library_changed: bool,
-}
-
-/// The one place a tool call is retargeted: a `create_explainer` that iterates on an existing
-/// explainer becomes a `patch_explainer` version bump. Returns the (possibly new) tool name and args.
-fn upgrade_tool_call(
-    conv_id: &str,
-    tool_name: String,
-    args: Value,
-    req: &TurnRequest,
-    outline: &LibraryOutline,
-) -> (String, Value) {
-    if tool_name != TOOL_CREATE_EXPLAINER {
-        return (tool_name, args);
-    }
-    match maybe_upgrade_create_to_patch(
-        &args,
-        req.active_explainer.as_ref(),
-        &req.history,
-        outline,
-        &req.user_text,
-    ) {
-        Some((target_id, patch_args)) => {
-            debug!(
-                conversation_id = %conv_id,
-                explainer_id = %target_id,
-                "upgrading create_explainer iteration to patch_explainer version bump"
-            );
-            (TOOL_PATCH_EXPLAINER.to_string(), patch_args)
-        }
-        None => (tool_name, args),
     }
 }
 
@@ -1246,7 +1226,7 @@ fn parse_tool_arguments(raw: &str) -> Result<Value, String> {
 }
 
 fn is_lesson_write(name: &str) -> bool {
-    matches!(name, TOOL_CREATE_EXPLAINER | TOOL_PATCH_EXPLAINER | "update_explainer")
+    name == TOOL_MAKE
 }
 
 /// [`parse_tool_arguments`], repairing a malformed lesson payload before giving up on it.
@@ -1261,19 +1241,53 @@ fn parse_call_arguments(tool_name: &str, raw: &str) -> Result<Value, String> {
 
 /// Which study artifact a tool writes, if any. A later success of the same family is a retry
 /// that worked. The chat pane applies the same rule.
-fn artifact_family(tool_name: &str) -> Option<&'static str> {
-    match tool_name {
-        TOOL_CREATE_EXPLAINER | TOOL_PATCH_EXPLAINER | TOOL_CREATE_SLIDESHOW => Some("lesson"),
-        "create_quiz" => Some("quiz"),
-        "create_flashcards" => Some("flashcards"),
-        _ => None,
+fn artifact_family(tool_name: &str, kind: Option<&str>) -> Option<&'static str> {
+    if tool_name != TOOL_MAKE {
+        return None;
     }
+    match kind.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("quiz") => Some("quiz"),
+        Some("flashcards") => Some("flashcards"),
+        Some("test") => Some("test"),
+        Some("notebook") => Some("notebook"),
+        Some("slideshow") => Some("slideshow"),
+        Some("cheatsheet") => Some("cheatsheet"),
+        Some("explainer") => Some("explainer"),
+        _ => Some("lesson"),
+    }
+}
+
+fn record_artifact_family(record: &ToolCallRecord) -> Option<&'static str> {
+    if record.name != TOOL_MAKE {
+        return None;
+    }
+    let lower = record.summary.to_ascii_lowercase();
+    for kind in [
+        "quiz",
+        "flashcards",
+        "test",
+        "notebook",
+        "slideshow",
+        "cheatsheet",
+        "explainer",
+        "lesson",
+    ] {
+        if lower.contains(kind) {
+            return artifact_family(&record.name, Some(kind));
+        }
+    }
+    artifact_family(&record.name, None)
 }
 
 fn has_unsaved_artifact(records: &[ToolCallRecord]) -> bool {
     records.iter().enumerate().any(|(at, failed)| {
-        let Some(family) = artifact_family(&failed.name) else { return false };
-        !failed.ok && !records[at + 1..].iter().any(|r| r.ok && artifact_family(&r.name) == Some(family))
+        let Some(family) = record_artifact_family(failed) else {
+            return false;
+        };
+        !failed.ok
+            && !records[at + 1..]
+                .iter()
+                .any(|r| r.ok && record_artifact_family(r) == Some(family))
     })
 }
 
@@ -1326,16 +1340,7 @@ fn assistant_history_text(msg: &ChatMessage) -> String {
     text
 }
 
-/// Run a parse that sanitizes model HTML, and hand the host what the sanitizer did.
-fn tallied<T>(host: &dyn TutorHost, parse: impl FnOnce(&mut Option<SanitizerTally>) -> T) -> T {
-    let mut tally = None;
-    let parsed = parse(&mut tally);
-    if let Some(tally) = tally {
-        host.record_sanitizer(tally);
-    }
-    parsed
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn execute_tool(
     tool_id: &str,
     tool_name: &str,
@@ -1343,6 +1348,8 @@ async fn execute_tool(
     host: &dyn TutorHost,
     locale: Locale,
     attachments: &[ProcessedAttachment],
+    arc: &mut Option<LessonArc>,
+    turn: &mut TurnMade,
 ) -> ToolOutcome {
     match tool_name {
         TOOL_INSPECT_ATTACHMENT => match inspect_attachment(attachments, args) {
@@ -1363,109 +1370,21 @@ async fn execute_tool(
             },
             Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
         },
-        TOOL_CREATE_EXPLAINER => match tallied(host, |t| parse_create_explainer_args_tallied(args, t)) {
-            Ok((req, warnings)) => match host.create_explainer(req).await {
-                Ok(res) => ToolOutcome {
-                    compact_json: json!({
-                        "ok": true,
-                        "explainerId": res.explainer_id,
-                        "slug": res.slug,
-                        "title": res.title,
-                        "version": res.version,
-                        "subject": res.subject_name,
-                        "topic": res.topic_name,
-                        "sanitizerWarnings": warnings,
-                    })
-                    .to_string(),
-                    record: ToolCallRecord {
-                        id: tool_id.to_string(),
-                        name: tool_name.to_string(),
-                        summary: format!("Created lesson \"{}\" (v{})", res.title, res.version),
-                        explainer_id: Some(res.explainer_id.clone()),
-                        ok: true,
-                    },
-                    updated_explainer: Some((res.explainer_id, res.slug, res.version)),
-                    library_changed: true,
-                },
-                Err(err) => tool_error_outcome(tool_id, tool_name, &err.to_string()),
-            },
-            Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
-        },
-        TOOL_PATCH_EXPLAINER => {
-            // A slide-level patch splices one <didactum-slide> into the saved deck first.
-            let spliced;
-            let args = match slide_patch_target(args) {
-                Some(id) => match host.get_explainer(&id).await {
-                    Ok(current) => match resolve_slide_patch(args, &current.html) {
-                        Ok(resolved) => {
-                            spliced = resolved;
-                            &spliced
-                        }
-                        Err(msg) => return tool_error_outcome(tool_id, tool_name, &msg),
-                    },
-                    Err(err) => return tool_error_outcome(tool_id, tool_name, &err.to_string()),
-                },
-                None => args,
-            };
-            match tallied(host, |t| parse_patch_explainer_args_tallied(args, t)) {
-                Ok((req, warnings)) => match host.patch_explainer(req).await {
-                    Ok(res) => ToolOutcome {
-                        compact_json: json!({
-                            "ok": true,
-                            "explainerId": res.explainer_id,
-                            "slug": res.slug,
-                            "title": res.title,
-                            "version": res.version,
-                            "sanitizerWarnings": warnings,
-                        })
-                        .to_string(),
-                        record: ToolCallRecord {
-                            id: tool_id.to_string(),
-                            name: tool_name.to_string(),
-                            summary: format!("Updated lesson \"{}\" to v{}", res.title, res.version),
-                            explainer_id: Some(res.explainer_id.clone()),
-                            ok: true,
-                        },
-                        updated_explainer: Some((res.explainer_id, res.slug, res.version)),
-                        library_changed: true,
-                    },
-                    Err(err) => tool_error_outcome(tool_id, tool_name, &err.to_string()),
-                },
-                Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
-            }
+        TOOL_MAKE => {
+            let mut outcome = execute_make(host, args, locale, arc.as_mut(), turn).await;
+            outcome.record.id = tool_id.to_string();
+            outcome
         }
-        TOOL_CREATE_SLIDESHOW => match tallied(host, |t| parse_create_slideshow_args_tallied(args, locale, t)) {
-            Ok(build) => match host.create_explainer(build.request).await {
-                Ok(res) => {
-                    let count = build.slide_ids.len();
-                    ToolOutcome {
-                        compact_json: json!({
-                            "ok": true,
-                            "explainerId": res.explainer_id,
-                            "slug": res.slug,
-                            "title": res.title,
-                            "version": res.version,
-                            "subject": res.subject_name,
-                            "topic": res.topic_name,
-                            "slideIds": build.slide_ids,
-                            "sanitizerWarnings": build.warnings,
-                        })
-                        .to_string(),
-                        record: ToolCallRecord {
-                            id: tool_id.to_string(),
-                            name: tool_name.to_string(),
-                            summary: format!("Created slideshow \"{}\" ({count} slides)", res.title),
-                            explainer_id: Some(res.explainer_id.clone()),
-                            ok: true,
-                        },
-                        updated_explainer: Some((res.explainer_id, res.slug, res.version)),
-                        library_changed: true,
-                    }
+        TOOL_PLAN => {
+            let mut outcome = execute_plan(host, args).await;
+            outcome.record.id = tool_id.to_string();
+            if outcome.record.ok {
+                if let Ok(new_arc) = LessonArc::from_plan(args, arc.as_ref()) {
+                    *arc = Some(new_arc);
                 }
-                Err(err) => tool_error_outcome(tool_id, tool_name, &err.to_string()),
-            },
-            Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
-        },
+            }
+            outcome
+        }
         TOOL_LOAD_SKILL => {
             let skills = host.skill_registry();
             match execute_load_skill_with_registry(args, &skills) {
@@ -1490,78 +1409,6 @@ async fn execute_tool(
                 Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
             }
         }
-        TOOL_CREATE_QUIZ => match parse_create_quiz_args(args, locale) {
-            Ok(req) => {
-                let q_count = req.questions.len();
-                match host.create_quiz(req).await {
-                    Ok(res) => ToolOutcome {
-                        compact_json: json!({
-                            "ok": true,
-                            "explainerId": res.explainer_id,
-                            "slug": res.slug,
-                            "title": res.title,
-                            "version": res.version,
-                            "questionCount": q_count,
-                        })
-                        .to_string(),
-                        record: ToolCallRecord {
-                            id: tool_id.to_string(),
-                            name: tool_name.to_string(),
-                            summary: format!(
-                                "Created quiz \"{}\" ({q_count} questions)",
-                                res.title
-                            ),
-                            explainer_id: Some(res.explainer_id.clone()),
-                            ok: true,
-                        },
-                        updated_explainer: Some((res.explainer_id, res.slug, res.version)),
-                        library_changed: true,
-                    },
-                    Err(err) => tool_error_outcome(tool_id, tool_name, &err.to_string()),
-                }
-            }
-            Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
-        },
-        TOOL_CREATE_FLASHCARDS => match parse_create_flashcards_args(args, locale) {
-            Ok(req) => match host.create_flashcards(req).await {
-                Ok(res) => {
-                    let count = res.card_ids.len();
-                    let updated = if res.deck_created {
-                        res.slug.clone().map(|slug| {
-                            (
-                                res.explainer_id.clone(),
-                                slug,
-                                res.version.unwrap_or(1),
-                            )
-                        })
-                    } else {
-                        None
-                    };
-                    ToolOutcome {
-                        compact_json: json!({
-                            "ok": true,
-                            "explainerId": res.explainer_id,
-                            "slug": res.slug,
-                            "version": res.version,
-                            "cardCount": count,
-                            "deckCreated": res.deck_created,
-                        })
-                        .to_string(),
-                        record: ToolCallRecord {
-                            id: tool_id.to_string(),
-                            name: tool_name.to_string(),
-                            summary: format!("Created {count} flashcards"),
-                            explainer_id: Some(res.explainer_id),
-                            ok: true,
-                        },
-                        updated_explainer: updated,
-                        library_changed: true,
-                    }
-                }
-                Err(err) => tool_error_outcome(tool_id, tool_name, &err.to_string()),
-            },
-            Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
-        },
         TOOL_ORGANIZE_LIBRARY => match parse_organize_library_args(args) {
             Ok(req) => {
                 let requested_kind = req.kind;
@@ -1897,7 +1744,7 @@ fn summarize_organize_library_result(
 fn tool_error_outcome(tool_id: &str, tool_name: &str, error_msg: &str) -> ToolOutcome {
     warn!(tool = %tool_name, error = %error_msg, "tool call failed");
     let mut result = json!({ "ok": false, "error": error_msg });
-    if artifact_family(tool_name).is_some() {
+    if artifact_family(tool_name, None).is_some() {
         result["canvas"] = json!("unchanged: nothing was saved. Do not tell the learner it was built unless a retry returns ok.");
     }
     ToolOutcome {
@@ -1966,43 +1813,17 @@ pub enum ExternalDelta {
     Thinking(String),
 }
 
-const EXTERNAL_EXPLAINER_PROTOCOL_NOTE: &str = "\n\n## Kiosk-Safe Didactum Study Studio Protocol\n\
-You are running inside Didactum's Kiosk-safe tutor runtime. Host OS, shell, filesystem, browser, \
-and MCP tools are disabled for safety — NEVER call any host, shell, file, browser, or MCP tools \
-(except `read_file` on an explicitly staged attachment path listed under Current Learner Message, if any).\n\
-However, **Didactum Study Studio tools ARE available and live** via XML tags executed directly \
-against the learner's local Didactum library:\n\
-1. **Didactum tools** — emit one or more `<didactum_tool>{\"name\":\"<tool_name>\",\"arguments\":{...}}</didactum_tool>` \
-blocks anywhere in your reply. Multiple `<didactum_tool>` blocks may be emitted in a single turn \
-(for example, deleting 3 duplicate explainers and renaming another in one reply). Use the exact \
-`explainer_id`, `subject_id`, and `topic_id` values shown in Current Library Context above.\n\
-   Available tools:\n\
-   - `organize_library`: full library management via `action`: `delete_item` (`explainer_id`), \
-`update_item` (`explainer_id`, plus any of `title`, `kind`, `difficulty`, `summary`, `subject`, `topic`, `tags`, `pinned`), \
-`create_subject` (`subject`, optional `topic`, `subject_color`, `subject_icon`), \
-`rename_subject` (`subject`, `new_name`), `delete_subject` (`subject`), \
-`rename_topic` (`topic`, `new_name`, optional `subject`), `delete_topic` (`topic`, optional `subject`), and `list`.\n\
-   - `create_explainer`, `create_slideshow`, `create_quiz`, `create_flashcards`, `update_explainer`, \
-`patch_explainer`, `link_concepts`, `log_mastery`, `search_library`, `save_learner_profile`.\n\
-2. **Choose the best creative medium — NEVER force everything into `<stage>`!**\n\
-   - **Visualizations, animated scenes, interactive simulations, games & full lessons** → emit `<explainer_json>...</explainer_json>` \
-containing a `create_explainer` JSON object (`title`, `kind`, `difficulty`, `summary`, `subject`, `topic`, `tags`, `html` \
-with rich full-bleed responsive SVG/Canvas/CSS/JS — set `body{margin:0;width:100%}` and fill the viewport cleanly!).\n\
-   - **Presentations & slide decks** → emit `<didactum_tool>{\"name\":\"create_slideshow\",\"arguments\":{...}}</didactum_tool>`.\n\
-   - **Flashcards** → emit `<didactum_tool>{\"name\":\"create_flashcards\",\"arguments\":{...}}</didactum_tool>`.\n\
-   - **Quizzes** → emit `<didactum_tool>{\"name\":\"create_quiz\",\"arguments\":{...}}</didactum_tool>`.\n\
-   - **Live bet-sliders, lie-hunts, live shader waves, or rhythm boards** → `<stage>...</stage>` is great here, \
-NOT for static boxes-and-arrows when an animated interactive visualizer or deck is far better.\n\
-   - **Version iterations** — when polishing, revising, or iterating on the Currently open explainer or an explainer \
-already created in this conversation, ALWAYS update it in place to a new version via \
-`<didactum_tool>{\"name\":\"patch_explainer\",\"arguments\":{\"explainer_id\":\"...\",\"version_note\":\"...\",\"title\":\"...\",\"summary\":\"...\",\"tags\":[...],\"html\":\"...\"}}</didactum_tool>` \
-(or include `\"explainer_id\"` and `\"version_note\"` inside `<explainer_json>...</explainer_json>`) — \
-NEVER create a duplicate v1 card for an iteration.\n\
-Answer directly in clear Markdown. NEVER wrap `<didactum_tool>` or `<explainer_json>` inside code fences; \
-Didactum parses and executes them silently without leaking JSON into chat bubbles. \
-Inside JSON strings escape every double quote, backslash and newline. You write your reply before \
-these actions run, so never say something was built, saved or put on the canvas: name what the \
-learner can try.";
+const EXTERNAL_EXPLAINER_PROTOCOL_NOTE: &str = "\n\n\
+HOW YOU ACT HERE\n\
+You run inside Didactum's tutor runtime. Host shell, filesystem, browser and MCP tools are off: never call one (except `read_file` on a staged attachment path listed under Current Learner Message).\n\
+Didactum's own tools are live. Call one by writing a tag in your reply:\n\
+<didactum_tool>{\"name\":\"<tool>\",\"arguments\":{...}}</didactum_tool>\n\
+- Tags run in the order written, after your reply ends. For a lesson: `plan` first, then the step's artifact.\n\
+- A board is a <stage> block, as described above. Every other artifact is `make`.\n\
+- Never wrap a tag in a code fence. Inside JSON strings escape every double quote, backslash and newline.\n\
+- No tool result comes back in this turn. Never say something was built or saved; say what the learner can do with it. The `kit` and `packs` playbooks are printed below, so do not call `load_skill`. The library is under Current Library Context: use its exact ids.\n\
+\n\
+TOOLS (JSON Schema)\n";
 
 /// Normalized visual attachment image extracted from [`ProcessedAttachment::image_data_uris`] for
 /// multimodal external CLI providers (`claude` stream-json image blocks, `agy` isolated attachment
@@ -2046,258 +1867,26 @@ pub fn extract_external_images(attachments: &[ProcessedAttachment]) -> Vec<Exter
     out
 }
 
-fn normalize_title_key(title: &str) -> String {
-    title
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
-}
-
-fn title_content_tokens(title: &str) -> std::collections::HashSet<String> {
-    const STOP: &[&str] = &[
-        "a", "an", "and", "as", "at", "by", "for", "from", "guide", "in", "interactive", "into",
-        "is", "it", "lesson", "of", "on", "or", "study", "the", "to", "with",
-    ];
-    title
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .map(|w| w.to_ascii_lowercase())
-        .filter(|w| w.len() >= 3 && !STOP.contains(&w.as_str()))
-        .collect()
-}
-
-fn user_explicitly_wants_separate_copy(user_text: &str) -> bool {
-    let lower = user_text.to_ascii_lowercase();
-    [
-        "separate lesson",
-        "separate explainer",
-        "separate card",
-        "separate copy",
-        "make a copy",
-        "keep the original",
-        "keep both",
-        "brand new lesson",
-        "brand-new lesson",
-        "brand new explainer",
-        "brand-new explainer",
-        "don't overwrite",
-        "do not overwrite",
-        "instead of updating",
-    ]
-    .iter()
-    .any(|phrase| lower.contains(phrase))
-}
-
-fn user_signals_iteration(user_text: &str) -> bool {
-    let lower = user_text.to_ascii_lowercase();
-    [
-        "polish",
-        "revise",
-        "revision",
-        "update",
-        "tweak",
-        "improve",
-        "refine",
-        "rework",
-        "adjust",
-        "weave",
-        "balance",
-        "turn it into",
-        "make it",
-        "set it up as",
-        "change ",
-        "fix ",
-        "edit ",
-        "combine",
-        "merge",
-        "the original",
-        "this original",
-        "v2",
-        "version",
-        "cleaner",
-        "redesign",
-        "simplify",
-        "expand",
-        "weekly plan",
-        "daily plan",
-        "user interface",
-        "the ui",
-        "layout",
-    ]
-    .iter()
-    .any(|cue| lower.contains(cue))
-}
-
-fn kinds_compatible_for_versioning(existing_kind: &str, new_kind: Option<&str>) -> bool {
-    let Some(nk) = new_kind.map(str::trim).filter(|s| !s.is_empty()) else {
-        return true;
-    };
-    let a = existing_kind.to_ascii_lowercase();
-    let b = nk.to_ascii_lowercase();
-    if a == b {
-        return true;
-    }
-    // `lesson` and `explainer` are used interchangeably by LLMs during canvas iterations.
-    matches!((a.as_str(), b.as_str()), ("lesson", "explainer") | ("explainer", "lesson"))
-}
-
-fn titles_share_topic(existing_title: &str, new_title: &str) -> bool {
-    let a = title_content_tokens(existing_title);
-    let b = title_content_tokens(new_title);
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    let overlap = a.intersection(&b).count();
-    let min_len = a.len().min(b.len());
-    overlap >= 2 || (min_len <= 2 && overlap >= 1) || (overlap * 2 >= min_len && overlap >= 1)
-}
-
-fn find_conversation_explainer<'a>(
-    active_explainer: Option<&'a ExplainerSummary>,
-    history: &[ChatMessage],
-    outline: &'a LibraryOutline,
-) -> Option<&'a ExplainerSummary> {
-    if let Some(active) = active_explainer {
-        return Some(active);
-    }
-    // Fall back to the most recent explainer created or updated in this conversation.
-    for msg in history.iter().rev() {
-        for tc in msg.tool_calls.iter().rev() {
-            if tc.ok {
-                if let Some(eid) = tc.explainer_id.as_deref() {
-                    if let Some(found) = outline.recent_explainers.iter().find(|e| e.id == eid) {
-                        return Some(found);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Upgrades a `create_explainer` (or `<explainer_json>`) payload into `patch_explainer` when the
-/// turn is clearly iterating on an existing explainer (explicit `explainer_id`, exact title match
-/// in the library, or same-conversation iteration) so the library keeps clean version history
-/// (`v1 -> v2 -> v3`) instead of piling up duplicate `(v1)` cards.
-pub(crate) fn maybe_upgrade_create_to_patch(
-    args: &Value,
-    active_explainer: Option<&ExplainerSummary>,
-    history: &[ChatMessage],
-    outline: &LibraryOutline,
-    user_text: &str,
-) -> Option<(String, Value)> {
-    let obj = args.as_object()?;
-    let new_title = obj
-        .get("title")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    let new_kind = obj.get("kind").and_then(Value::as_str);
-
-    // 1. Explicit explainer_id inside the payload (e.g. `<explainer_json>` with `"explainer_id"`).
-    if let Some(explicit_id) = obj
-        .get("explainer_id")
-        .or_else(|| obj.get("explainerId"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some((explicit_id.to_string(), build_patch_args_from_create(explicit_id, obj)));
-    }
-
-    if user_explicitly_wants_separate_copy(user_text) {
-        return None;
-    }
-
-    // 2. Exact normalized title match against active explainer or recent library items.
-    let norm_new = normalize_title_key(new_title);
-    if !norm_new.is_empty() {
-        if let Some(active) = active_explainer {
-            if normalize_title_key(&active.title) == norm_new
-                && kinds_compatible_for_versioning(active.kind.as_str(), new_kind)
-            {
-                return Some((active.id.clone(), build_patch_args_from_create(&active.id, obj)));
-            }
-        }
-        if let Some(existing) = outline.recent_explainers.iter().find(|e| {
-            normalize_title_key(&e.title) == norm_new
-                && kinds_compatible_for_versioning(e.kind.as_str(), new_kind)
-        }) {
-            return Some((existing.id.clone(), build_patch_args_from_create(&existing.id, obj)));
-        }
-    }
-
-    // 3. Same-conversation iteration on the open / most recently created explainer.
-    let target = find_conversation_explainer(active_explainer, history, outline)?;
-    if !kinds_compatible_for_versioning(target.kind.as_str(), new_kind) {
-        return None;
-    }
-    if user_signals_iteration(user_text) || titles_share_topic(&target.title, new_title) {
-        return Some((target.id.clone(), build_patch_args_from_create(&target.id, obj)));
-    }
-
-    None
-}
-
-fn build_patch_args_from_create(
-    explainer_id: &str,
-    obj: &serde_json::Map<String, Value>,
-) -> Value {
-    let mut patch = obj.clone();
-    patch.insert("explainer_id".to_string(), Value::String(explainer_id.to_string()));
-    let has_note = patch
-        .get("version_note")
-        .or_else(|| patch.get("versionNote"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    if !has_note {
-        let derived_note = patch
-            .get("summary")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().take(120).collect::<String>())
-            .unwrap_or_else(|| "Updated iteration".to_string());
-        patch.insert("version_note".to_string(), Value::String(derived_note));
-    }
-    Value::Object(patch)
-}
-
-const EXPLAINER_OPEN_TAG: &str = "<explainer_json>";
-const EXPLAINER_CLOSE_TAG: &str = "</explainer_json>";
 const DIDACTUM_TOOL_OPEN_TAG: &str = "<didactum_tool>";
 const DIDACTUM_TOOL_CLOSE_TAG: &str = "</didactum_tool>";
 
-const TRUNCATED_EXPLAINER_BLOCK_NOTE: &str =
-    "_(The lesson was cut off before finishing and was not saved. Ask me to retry.)_";
 const TRUNCATED_TOOL_BLOCK_NOTE: &str =
     "_(A Didactum library action was cut off before finishing, so that change was not applied. Ask me to retry and I will complete it.)_";
 
 /// A structured Didactum action extracted from an external CLI response stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalAction {
-    /// `<explainer_json>...</explainer_json>` payload routed to `create_explainer`.
-    ExplainerJson(String),
     /// `<didactum_tool>{"name":"...","arguments":{...}}</didactum_tool>` payload routed through `execute_tool`.
     DidactumTool(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExternalRouteKey {
-    ExplainerJson,
     DidactumTool,
     Stage,
 }
 
 const EXTERNAL_ROUTES: &[stage::Route<ExternalRouteKey>] = &[
-    stage::Route {
-        key: ExternalRouteKey::ExplainerJson,
-        open: &["<explainer_json"],
-        close: &[EXPLAINER_CLOSE_TAG],
-        stream: false,
-        swallow_stray_close: false,
-        nestable: false,
-    },
     stage::Route {
         key: ExternalRouteKey::DidactumTool,
         open: &["<didactum_tool"],
@@ -2693,6 +2282,7 @@ async fn persist_stage_capture(
     conv_id: &str,
     mut capture: StageCapture,
     lang: &str,
+    arc: &mut Option<LessonArc>,
 ) -> Option<String> {
     if capture.session.log().is_empty() {
         return None;
@@ -2733,6 +2323,14 @@ async fn persist_stage_capture(
         .await
     {
         Ok(Some(res)) => {
+            if let Some(arc_ref) = arc.as_mut() {
+                if let Some(idx) = arc_ref.next_unmade() {
+                    if arc_ref.steps[idx].kind == "board" {
+                        arc_ref.mark_made(idx, &res.explainer_id);
+                        host.save_arc(arc_ref).await;
+                    }
+                }
+            }
             let _ = event_tx.send(TutorStreamEvent::ExplainerUpdated {
                 conversation_id: conv_id.to_string(),
                 explainer_id: res.explainer_id.clone(),
@@ -2753,7 +2351,7 @@ async fn persist_stage_capture(
 }
 
 /// Streaming filter backed by `stage::TagRouter` that passes visible tutor prose straight through,
-/// captures `<explainer_json>` / `<didactum_tool>` blocks whole, and streams `<stage>` blocks
+/// captures `<didactum_tool>` blocks whole, and streams `<stage>` blocks
 /// incrementally through `stage::Session` (deduplicating identical consecutive `<stage>` blocks)
 /// with zero `<stage>` text leaking into chat.
 pub struct ExternalActionFilter {
@@ -2887,11 +2485,6 @@ impl ExternalActionFilter {
                     });
                 }
                 stage::Piece::Inner(..) => {}
-                stage::Piece::Close(ExternalRouteKey::ExplainerJson, payload) => {
-                    if !payload.trim().is_empty() {
-                        self.actions.push(ExternalAction::ExplainerJson(payload));
-                    }
-                }
                 stage::Piece::Close(ExternalRouteKey::DidactumTool, payload) => {
                     if !payload.trim().is_empty() {
                         self.actions.push(ExternalAction::DidactumTool(payload));
@@ -2915,20 +2508,6 @@ impl ExternalActionFilter {
                             }
                         }
                     }
-                }
-                stage::Piece::Unclosed(ExternalRouteKey::ExplainerJson, payload) => {
-                    warn!(
-                        tag = EXPLAINER_OPEN_TAG,
-                        dropped_bytes = payload.len(),
-                        "external CLI stream ended inside an unclosed action block"
-                    );
-                    let note = if self.visible.trim().is_empty() {
-                        TRUNCATED_EXPLAINER_BLOCK_NOTE.to_string()
-                    } else {
-                        format!("\n\n{TRUNCATED_EXPLAINER_BLOCK_NOTE}")
-                    };
-                    self.visible.push_str(&note);
-                    emit_text(note);
                 }
                 stage::Piece::Unclosed(ExternalRouteKey::DidactumTool, payload) => {
                     warn!(
@@ -3060,37 +2639,6 @@ impl ExternalActionFilter {
     }
 }
 
-/// Backwards-compatible wrapper around [`ExternalActionFilter`] that returns only
-/// `<explainer_json>` payloads.
-#[derive(Debug, Default)]
-pub struct ExplainerTagFilter {
-    inner: ExternalActionFilter,
-}
-
-impl ExplainerTagFilter {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Feeds the next streamed text chunk and invokes `emit` with any newly confirmed visible text.
-    pub fn push(&mut self, chunk: &str, emit: impl FnMut(String)) {
-        self.inner.push(chunk, emit);
-    }
-
-    /// Flushes any trailing buffered visible text once the stream completes.
-    pub fn finish(self, emit: impl FnMut(String)) -> (String, Vec<String>) {
-        let (visible, actions) = self.inner.finish(emit);
-        let blocks = actions
-            .into_iter()
-            .filter_map(|action| match action {
-                ExternalAction::ExplainerJson(raw) => Some(raw),
-                ExternalAction::DidactumTool(_) => None,
-            })
-            .collect();
-        (visible, blocks)
-    }
-}
-
 fn parse_external_didactum_tool(raw_block: &str) -> Result<(String, Value), String> {
     let envelope = parse_tool_arguments(raw_block)
         .or_else(|err| {
@@ -3145,34 +2693,6 @@ fn parse_external_didactum_tool(raw_block: &str) -> Result<(String, Value), Stri
 fn normalize_external_tool_invocation(name: &str, args: Value) -> (String, Value) {
     let trimmed = name.trim();
     if trimmed == "update_explainer" {
-        let has_content_patch = args
-            .get("html")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
-            || args
-                .get("slide_id")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-            || args
-                .get("slide_html")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
-        if has_content_patch {
-            let mut patched = args;
-            if let Some(obj) = patched.as_object_mut() {
-                let missing_note = obj
-                    .get("version_note")
-                    .and_then(Value::as_str)
-                    .is_none_or(|s| s.trim().is_empty());
-                if missing_note {
-                    obj.insert(
-                        "version_note".to_string(),
-                        Value::String("Updated lesson".to_string()),
-                    );
-                }
-            }
-            return (TOOL_PATCH_EXPLAINER.to_string(), patched);
-        }
         let mut org = args;
         if let Some(obj) = org.as_object_mut() {
             obj.entry("action".to_string())
@@ -3183,6 +2703,15 @@ fn normalize_external_tool_invocation(name: &str, args: Value) -> (String, Value
     (trimmed.to_string(), args)
 }
 
+const EXTERNAL_TOOL_NAMES: &[&str] = &[
+    TOOL_LINK_CONCEPTS,
+    TOOL_LOG_MASTERY,
+    TOOL_MAKE,
+    TOOL_ORGANIZE_LIBRARY,
+    TOOL_PLAN,
+    TOOL_SAVE_LEARNER_PROFILE,
+];
+
 fn build_external_prompt_parts(
     system_prompt: &str,
     tier2_tail: &str,
@@ -3191,9 +2720,26 @@ fn build_external_prompt_parts(
     user_text: &str,
     attachments: &[ProcessedAttachment],
 ) -> (String, String) {
-    let mut system_out = String::with_capacity(system_prompt.len() + 1024);
+    let mut system_out = String::with_capacity(system_prompt.len() + 22_000);
     system_out.push_str(system_prompt);
     system_out.push_str(EXTERNAL_EXPLAINER_PROTOCOL_NOTE);
+    let defs = tutor_tool_definitions();
+    let selected: Vec<_> = defs
+        .iter()
+        .filter(|d| EXTERNAL_TOOL_NAMES.contains(&d.function.name.as_str()))
+        .map(|d| &d.function)
+        .collect();
+    if let Ok(json_tools) = serde_json::to_string(&selected) {
+        system_out.push_str(&json_tools);
+    }
+    if let Some(kit) = crate::skills::find_skill("kit") {
+        system_out.push_str("\n\nPLAYBOOK kit\n");
+        system_out.push_str(kit.instructions);
+    }
+    if let Some(packs) = crate::skills::find_skill("packs") {
+        system_out.push_str("\n\nPLAYBOOK packs\n");
+        system_out.push_str(packs.instructions);
+    }
 
     let mut user_out = String::with_capacity(1536);
 
@@ -3266,7 +2812,7 @@ fn build_external_prompt_parts(
 
 /// Executes a tutor turn through an external text-streaming generator (such as Kiosk-safe `agy`),
 /// reusing Didactum's syllabus outline, learner profile, locale, streaming `TutorStreamEvent`s,
-/// `<explainer_json>` extraction + canonical syllabus snapping, and inference telemetry.
+/// `<didactum_tool>` extraction + canonical syllabus snapping, and inference telemetry.
 pub async fn run_external_turn<F, Fut>(
     req: TurnRequest,
     host: &dyn TutorHost,
@@ -3312,7 +2858,7 @@ where
 
 /// Executes a tutor turn through an external CLI provider that can stream BOTH live reasoning
 /// (`ExternalDelta::Thinking`) and visible prose (`ExternalDelta::Text`), persisting accumulated
-/// reasoning into [`TurnOutput::reasoning`] alongside extracted `<explainer_json>` artifacts.
+/// reasoning into [`TurnOutput::reasoning`] alongside extracted `<didactum_tool>` artifacts.
 pub async fn run_external_turn_with_callbacks<F, Fut>(
     req: TurnRequest,
     host: &dyn TutorHost,
@@ -3401,13 +2947,15 @@ where
             active_misconceptions: &outline.active_misconceptions,
         },
     );
+    let mut arc = host.load_arc().await;
+    let mut turn_made = TurnMade::new();
     let recent_forms = extract_recent_forms(active_prior_stage.as_ref(), &req.history);
     let tier2_tail = build_tier2_context_tail(
         &outline,
         req.active_explainer.as_ref(),
         profile.as_ref(),
         &recent_forms,
-        None,
+        arc.as_ref(),
     );
     let (system_part, mut user_part) = build_external_prompt_parts(
         &system_prompt,
@@ -3479,7 +3027,7 @@ where
                 emit_stage_delta(event_tx, &conv_id, stage_delta, bet_gate);
             });
             if let Some(cap) = capture {
-                let _ = persist_stage_capture(host, event_tx, &conv_id, cap, locale.code).await;
+                let _ = persist_stage_capture(host, event_tx, &conv_id, cap, locale.code, &mut arc).await;
             }
             if !matches!(err, TutorError::Cancelled) {
                 host.record_turn_fault(TurnFault::Stream { http_status: None }, 0);
@@ -3525,6 +3073,7 @@ where
     let mut updated_explainer_ids = Vec::new();
     let mut emitted_stage_ops = false;
 
+    let mut saved_stage_id: Option<String> = None;
     if let Some(capture) = stage_capture {
         if !capture.truth_errors.is_empty() {
             warn!(
@@ -3535,8 +3084,9 @@ where
         } else {
             emitted_stage_ops = true;
             if let Some(saved_id) =
-                persist_stage_capture(host, event_tx, &conv_id, capture, locale.code).await
+                persist_stage_capture(host, event_tx, &conv_id, capture, locale.code, &mut arc).await
             {
+                saved_stage_id = Some(saved_id.clone());
                 updated_explainer_ids.push(saved_id);
             }
         }
@@ -3551,42 +3101,69 @@ where
             return Err(TutorError::Cancelled);
         }
 
-        let (tool_id, mut tool_name, mut parsed_args) = match action {
-            ExternalAction::ExplainerJson(raw_block) => (
-                format!("ext-explainer-{}", idx + 1),
-                TOOL_CREATE_EXPLAINER.to_string(),
-                parse_call_arguments(TOOL_CREATE_EXPLAINER, raw_block)
-                    .map_err(|e| format!("Malformed explainer JSON: {e}")),
-            ),
+        let (tool_id, tool_name, parsed_args) = match action {
             ExternalAction::DidactumTool(raw_block) => {
                 let tool_id = format!("ext-tool-{}", idx + 1);
                 match parse_external_didactum_tool(raw_block) {
                     Ok((name, args)) => (tool_id, name, Ok(args)),
-                    Err(err) => (tool_id, "didactum_tool".to_string(), Err(err)),
+                    Err(err) => {
+                        let fallback_name = if raw_block.contains("\"make\"") {
+                            TOOL_MAKE.to_string()
+                        } else {
+                            "didactum_tool".to_string()
+                        };
+                        (tool_id, fallback_name, Err(err))
+                    }
                 }
             }
         };
 
-        parsed_args = parsed_args.map(|args_val| {
-            let (name, args) =
-                upgrade_tool_call(&conv_id, std::mem::take(&mut tool_name), args_val, &req, &outline);
-            tool_name = name;
-            args
-        });
-
+        let kind = if tool_name == TOOL_MAKE {
+            parsed_args
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("kind").and_then(Value::as_str))
+                .map(str::to_string)
+        } else {
+            None
+        };
         let _ = event_tx.send(TutorStreamEvent::ToolStarted {
             conversation_id: conv_id.clone(),
             tool_id: tool_id.clone(),
             name: tool_name.clone(),
+            kind,
         });
 
         let outcome = match parsed_args {
-            Ok(args_val) => execute_tool(&tool_id, &tool_name, &args_val, host, locale, &req.attachments).await,
+            Ok(args_val) => {
+                execute_tool(
+                    &tool_id,
+                    &tool_name,
+                    &args_val,
+                    host,
+                    locale,
+                    &req.attachments,
+                    &mut arc,
+                    &mut turn_made,
+                )
+                .await
+            }
             Err(parse_err) => {
                 host.record_turn_fault(TurnFault::MalformedToolJson, 0);
                 tool_error_outcome(&tool_id, &tool_name, &parse_err)
             }
         };
+
+        if tool_name == TOOL_PLAN && outcome.record.ok {
+            if let (Some(board_id), Some(arc_ref)) = (saved_stage_id.as_deref(), arc.as_mut()) {
+                if let Some(step_idx) = arc_ref.next_unmade() {
+                    if arc_ref.steps[step_idx].kind == "board" {
+                        arc_ref.mark_made(step_idx, board_id);
+                        host.save_arc(arc_ref).await;
+                    }
+                }
+            }
+        }
 
         publish_tool_outcome(event_tx, &conv_id, &outcome, &mut all_tool_records, &mut updated_explainer_ids);
     }
@@ -3766,13 +3343,15 @@ mod tests {
             &Quiet,
             protocol::locale::DEFAULT_LOCALE,
             &[],
+            &mut None,
+            &mut TurnMade::new(),
         )
         .await;
         let v: Value = serde_json::from_str(&ok.compact_json).unwrap();
         assert_eq!((v["ok"].clone(), v["profile"]["location"].clone()), (json!(true), json!("Dallas")));
         assert!(ok.record.ok && !ok.library_changed);
 
-        let missing = execute_tool("t2", TOOL_SAVE_LEARNER_PROFILE, &json!({"who": "nurse"}), &Quiet, protocol::locale::DEFAULT_LOCALE, &[]).await;
+        let missing = execute_tool("t2", TOOL_SAVE_LEARNER_PROFILE, &json!({"who": "nurse"}), &Quiet, protocol::locale::DEFAULT_LOCALE, &[], &mut None, &mut TurnMade::new()).await;
         assert!(!missing.record.ok);
         assert!(missing.compact_json.contains("location"), "{}", missing.compact_json);
     }
@@ -3843,26 +3422,6 @@ mod tests {
             .unwrap();
         assert_eq!(out.turns_used, 2);
         assert_eq!(out.content, "ANSWER: Voltage pushes current through resistance (I = V / R).");
-    }
-
-    #[test]
-    fn explainer_tag_filter_handles_chunked_boundaries_without_leaking_json() {
-        let mut filter = ExplainerTagFilter::new();
-        let mut streamed = String::new();
-        let chunks = [
-            "Here is your lesson! ",
-            "<explainer",
-            "_json>{\"title\":\"Waves\",\"html\":\"<p>Hi</p>\"}",
-            "</explainer_",
-            "json> Hope that helps!",
-        ];
-        for c in chunks {
-            filter.push(c, |v| streamed.push_str(&v));
-        }
-        let (visible, blocks) = filter.finish(|tail| streamed.push_str(&tail));
-        assert_eq!(visible, "Here is your lesson!  Hope that helps!");
-        assert_eq!(streamed, visible);
-        assert_eq!(blocks, vec![r#"{"title":"Waves","html":"<p>Hi</p>"}"#]);
     }
 
     #[tokio::test]
@@ -3998,21 +3557,21 @@ mod tests {
         }
 
         let locale = protocol::locale::DEFAULT_LOCALE;
-        let listed = execute_tool("t1", TOOL_ORGANIZE_LIBRARY, &json!({"action": "list"}), &OrgHost, locale, &[]).await;
+        let listed = execute_tool("t1", TOOL_ORGANIZE_LIBRARY, &json!({"action": "list"}), &OrgHost, locale, &[], &mut None, &mut TurnMade::new()).await;
         assert_eq!(listed.record.summary, "Listed 1 subject and 1 item");
         assert!(!listed.library_changed);
         let listed_json: Value = serde_json::from_str(&listed.compact_json).unwrap();
         assert_eq!((listed_json["ok"].clone(), listed_json["action"].clone()), (json!(true), json!("list")));
 
-        let reclass = execute_tool("t2", TOOL_ORGANIZE_LIBRARY, &json!({"action": "update_item", "explainer_id": "e1", "kind": "lesson"}), &OrgHost, locale, &[]).await;
+        let reclass = execute_tool("t2", TOOL_ORGANIZE_LIBRARY, &json!({"action": "update_item", "explainer_id": "e1", "kind": "lesson"}), &OrgHost, locale, &[], &mut None, &mut TurnMade::new()).await;
         assert_eq!(reclass.record.summary, "Reclassified 'Stoichiometry' as lesson");
         assert!(reclass.library_changed);
 
-        let deleted = execute_tool("t3", TOOL_ORGANIZE_LIBRARY, &json!({"action": "delete_item", "explainer_id": "e1"}), &OrgHost, locale, &[]).await;
+        let deleted = execute_tool("t3", TOOL_ORGANIZE_LIBRARY, &json!({"action": "delete_item", "explainer_id": "e1"}), &OrgHost, locale, &[], &mut None, &mut TurnMade::new()).await;
         assert_eq!(deleted.record.summary, "Deleted 'Old Draft'");
         assert!(deleted.library_changed);
 
-        let renamed_sub = execute_tool("t4", TOOL_ORGANIZE_LIBRARY, &json!({"action": "rename_subject", "subject": "Chem", "new_name": "Chemistry"}), &OrgHost, locale, &[]).await;
+        let renamed_sub = execute_tool("t4", TOOL_ORGANIZE_LIBRARY, &json!({"action": "rename_subject", "subject": "Chem", "new_name": "Chemistry"}), &OrgHost, locale, &[], &mut None, &mut TurnMade::new()).await;
         assert_eq!(renamed_sub.record.summary, "Renamed subject 'Chem' -> 'Chemistry'");
         assert!(renamed_sub.library_changed);
     }
@@ -4076,13 +3635,13 @@ mod tests {
     #[tokio::test]
     async fn malformed_lesson_json_is_repaired_and_a_hopeless_one_leaks_nothing_and_claims_nothing() {
         // Unescaped quotes (including inline kit JSON), a raw newline, LaTeX and a trailing comma.
-        let sloppy = "{\"title\":\"Null space\",\"html\":\"<p class=\"a\">$\\mathbf{x}$</p>\n<script type=\"application/json\">[{\"q\":\"Why?\",\"options\":[\"a\",\"b\"],\"answer\":0}]</script>\",}";
-        let args = parse_call_arguments(TOOL_CREATE_EXPLAINER, sloppy).expect("repairable");
+        let sloppy = "{\"kind\":\"lesson\",\"title\":\"Null space\",\"html\":\"<p class=\"a\">$\\mathbf{x}$</p>\n<script type=\"application/json\">[{\"q\":\"Why?\",\"options\":[\"a\",\"b\"],\"answer\":0}]</script>\",}";
+        let args = parse_call_arguments(TOOL_MAKE, sloppy).expect("repairable");
         assert_eq!(
             args["html"],
             "<p class=\"a\">$\\mathbf{x}$</p>\n<script type=\"application/json\">[{\"q\":\"Why?\",\"options\":[\"a\",\"b\"],\"answer\":0}]</script>"
         );
-        assert!(parse_call_arguments(TOOL_CREATE_EXPLAINER, "{\"title\":\"x\",\"html\":\"<p>cut").is_err());
+        assert!(parse_call_arguments(TOOL_MAKE, "{\"kind\":\"lesson\",\"title\":\"x\",\"html\":\"<p>cut").is_err());
         assert!(parse_call_arguments(TOOL_ORGANIZE_LIBRARY, "{\"action\":\"delete_item\",}").is_err());
 
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -4099,7 +3658,7 @@ mod tests {
             &tx,
             |_sys, _user, mut emit| async move {
                 emit(ExternalDelta::Text(
-                    "Built a new lab on the canvas. The null space solves Ax = 0.<explainer_json>{\"title\" oops</explainer_json>".into(),
+                    "Built a new lab on the canvas. The null space solves Ax = 0.<didactum_tool>{\"name\":\"make\",\"arguments\":{\"kind\":\"lesson\",\"title\" oops</didactum_tool>".into(),
                 ));
                 Ok(ExternalTurnResult::default())
             },
@@ -4146,146 +3705,6 @@ mod tests {
         assert_eq!(imgs[0].base64_data, "aGVsbG8=");
         assert_eq!(imgs[1].filename, "notes.pdf (page 1)");
         assert_eq!(imgs[2].filename, "notes.pdf (page 2)");
-    }
-
-    #[test]
-    fn iteration_guard_versions_same_title_and_conversation_iterations_but_preserves_new_topics() {
-        let existing = ExplainerSummary {
-            id: "exp-1".into(),
-            slug: "daily-fitness-routine-planner".into(),
-            title: "Daily Fitness Routine Planner".into(),
-            kind: protocol::ExplainerKind::Lesson,
-            difficulty: protocol::Difficulty::Intermediate,
-            summary: "Daily plan".into(),
-            subject_id: None,
-            subject_name: None,
-            subject_color: None,
-            topic_id: None,
-            topic_name: None,
-            tags: vec!["fitness".into()],
-            pinned: false,
-            mastery_score: 0.0,
-            due_cards: 0,
-            current_version: 1,
-            created_at: 0,
-            updated_at: 0,
-            last_studied_at: None,
-        };
-        let outline = LibraryOutline {
-            subjects: Vec::new(),
-            recent_explainers: vec![existing.clone()],
-            stats: Default::default(),
-            syllabus: None,
-            active_misconceptions: Vec::new(),
-        };
-        let history = vec![ChatMessage {
-            id: "m1".into(),
-            conversation_id: "c1".into(),
-            role: "assistant".into(),
-            content: "Built it".into(),
-            reasoning: None,
-            tool_calls: vec![ToolCallRecord {
-                id: "t1".into(),
-                name: TOOL_CREATE_EXPLAINER.into(),
-                summary: "Created explainer \"Daily Fitness Routine Planner\" (v1)".into(),
-                explainer_id: Some("exp-1".into()),
-                ok: true,
-            }],
-            attachments: Vec::new(),
-            created_at: 0,
-        }];
-
-        // 1. Iterating on the conversation's explainer ("polish the scheduler...") upgrades to patch_explainer!
-        let iter_args = json!({
-            "title": "Weekly Fitness Scheduler & Ankle-Weight Form Guide",
-            "kind": "lesson",
-            "summary": "Balanced 7-day alternating-intensity plan",
-            "html": "<!doctype html><html><body>Weekly</body></html>"
-        });
-        let (target_id, patch) = maybe_upgrade_create_to_patch(
-            &iter_args,
-            None,
-            &history,
-            &outline,
-            "polish the scheduler user interface; weave the new into the original to balance out. set it up as a weekly plan.",
-        )
-        .expect("iteration in same conversation must upgrade to patch_explainer");
-        assert_eq!(target_id, "exp-1");
-        assert_eq!(patch["explainer_id"], "exp-1");
-        assert_eq!(patch["version_note"], "Balanced 7-day alternating-intensity plan");
-
-        // 2. Exact title match in library upgrades even without conversation history.
-        let dup_args = json!({
-            "title": "  daily   fitness routine planner ",
-            "kind": "explainer",
-            "summary": "Refreshed",
-            "html": "<!doctype html><html><body>v2</body></html>"
-        });
-        let (dup_id, _) =
-            maybe_upgrade_create_to_patch(&dup_args, None, &[], &outline, "here is an update")
-                .expect("exact normalized title match must version instead of duplicating");
-        assert_eq!(dup_id, "exp-1");
-
-        // 3. Explicit explainer_id inside <explainer_json> routes to patch_explainer.
-        let explicit_args = json!({
-            "explainer_id": "exp-99",
-            "title": "Anything",
-            "html": "<!doctype html><html><body>v2</body></html>"
-        });
-        let (exp_id, _) =
-            maybe_upgrade_create_to_patch(&explicit_args, None, &[], &outline, "go")
-                .expect("explicit explainer_id must upgrade to patch");
-        assert_eq!(exp_id, "exp-99");
-
-        // 4. Genuine new unrelated topic stays create_explainer.
-        let unrelated = json!({
-            "title": "Fourier Transforms Visualized",
-            "kind": "lesson",
-            "summary": "Frequency decomposition",
-            "html": "<!doctype html><html><body>Fourier</body></html>"
-        });
-        assert!(
-            maybe_upgrade_create_to_patch(
-                &unrelated,
-                Some(&existing),
-                &history,
-                &outline,
-                "Now teach me Fourier transforms"
-            )
-            .is_none(),
-            "unrelated new topic must create a new explainer"
-        );
-
-        // 5. Explicit request for a separate copy stays create_explainer.
-        assert!(
-            maybe_upgrade_create_to_patch(
-                &iter_args,
-                Some(&existing),
-                &history,
-                &outline,
-                "make a separate copy for my weekly plan and keep the original"
-            )
-            .is_none(),
-            "explicit separate copy request must not overwrite"
-        );
-
-        // 6. Switching kind (quiz alongside a lesson) stays create_explainer.
-        let quiz_args = json!({
-            "title": "Daily Fitness Routine Quiz",
-            "kind": "quiz",
-            "html": "<!doctype html><html><body>Quiz</body></html>"
-        });
-        assert!(
-            maybe_upgrade_create_to_patch(
-                &quiz_args,
-                Some(&existing),
-                &history,
-                &outline,
-                "quiz me on this"
-            )
-            .is_none(),
-            "quiz alongside a lesson must create a quiz, not overwrite the lesson"
-        );
     }
 
     #[test]
