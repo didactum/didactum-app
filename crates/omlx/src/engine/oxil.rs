@@ -14,16 +14,40 @@ pub(crate) const OXIL_SERVER: &str = "oxil-server";
 pub(crate) const OXIL_VERSION_FILE: &str = ".oxil-version";
 
 /// The release a Didactum-installed `binary` came from. Nothing is run to find out.
+/// `None` once the binary no longer has the size and modification time it was recorded with.
 pub(crate) fn detect_oxil_version(binary: &Path) -> Option<String> {
-    let version = std::fs::read_to_string(binary.with_file_name(OXIL_VERSION_FILE)).ok()?;
-    Some(version.trim().to_string()).filter(|v| !v.is_empty())
+    let record = std::fs::read_to_string(binary.with_file_name(OXIL_VERSION_FILE)).ok()?;
+    let (version, stamp) = record.split_once('\n')?;
+    let current = binary_stamp(binary).ok()?;
+    Some(version.trim().to_string()).filter(|v| !v.is_empty() && stamp.trim() == current)
+}
+
+/// Record that `binary`, as it is now, came from release `version`. Written aside and renamed
+/// so a reader never sees half a record.
+pub(crate) fn write_oxil_version(binary: &Path, version: &str) -> std::io::Result<()> {
+    let record = format!("{version}\n{}\n", binary_stamp(binary)?);
+    let file = binary.with_file_name(OXIL_VERSION_FILE);
+    let temp = binary.with_file_name(format!("{OXIL_VERSION_FILE}.tmp"));
+    std::fs::write(&temp, record)?;
+    std::fs::rename(&temp, &file)
+}
+
+/// Size and modification time, enough to tell that a binary was replaced.
+fn binary_stamp(binary: &Path) -> std::io::Result<String> {
+    let meta = std::fs::metadata(binary)?;
+    let modified = meta
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(std::io::Error::other)?;
+    Ok(format!("{} {}", meta.len(), modified.as_nanos()))
 }
 
 /// `config.json` `model_type`s OXIL has kernels for.
-const MODEL_TYPES: [&str; 17] = [
+const MODEL_TYPES: [&str; 18] = [
     "qwen3_5",
     "qwen3_5_text",
     "qwen3_vl",
+    "qwen3_vl_text",
     "qwen4",
     "qwen4_moe",
     "qwen4_moe_text",

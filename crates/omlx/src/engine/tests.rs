@@ -134,7 +134,7 @@ fn config_json_outranks_the_name() {
         r#"{"text_config":{"model_type":"gemma3_text"}}"#,
         "renamed"
     ));
-    for kind in ["qwen3_5", "qwen3_5_text", "qwen3_vl"] {
+    for kind in ["qwen3_5", "qwen3_5_text", "qwen3_vl", "qwen3_vl_text"] {
         assert!(
             check(&format!(r#"{{"model_type":"{kind}"}}"#), "renamed"),
             "{kind}"

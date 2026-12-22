@@ -18,10 +18,7 @@ use protocol::constants::omlx_defaults;
 use protocol::{HardwareProfile, OmlxStatus};
 use rand::RngCore;
 
-use crate::catalog::{
-    model_family, model_short_name, scan_models_dir, validate_model_dir, GEMMA4_FAMILY,
-    INKLING_FAMILY, QWEN4_FAMILY, QWEN_FAMILY,
-};
+use crate::catalog::{model_family, model_short_name, scan_models_dir, validate_model_dir, GEMMA4_FAMILY, INKLING_FAMILY, QWEN4_FAMILY, QWEN_FAMILY, is_omlx_only_entry};
 use crate::discover::{
     self, discover_running_omlx, probe_candidates, DiscoveredServer, DiscoveryCandidate,
 };
@@ -889,7 +886,7 @@ impl OmlxSupervisor {
             _ => match self.select_engine(model.as_deref()) {
                 Some((engine, binary)) => (Some(engine.kind()), Some(binary)),
                 // OXIL is installed even while the chosen model needs oMLX.
-                None => match self.oxil_binary() {
+                None => match self.fallback_oxil() {
                     Some(binary) => (Some(EngineKind::Oxil), Some(binary)),
                     None => (None, None),
                 },
@@ -1046,7 +1043,7 @@ impl OmlxSupervisor {
         loop {
             let model = self.state().active_model.clone();
             let Some((engine, binary)) = self.select_engine(model.as_deref()) else {
-                return Err(oxil_failure.unwrap_or_else(|| match self.oxil_binary() {
+                return Err(oxil_failure.unwrap_or_else(|| match self.fallback_oxil() {
                     Some(_) => needs_omlx(model.as_deref().unwrap_or_default()),
                     None => OmlxError::NotFound("oMLX is not installed".into()),
                 }));
@@ -1650,11 +1647,19 @@ impl OmlxSupervisor {
             self.stop().await?;
         }
         emit(progress, "swapping", "Activating the new OXIL", None);
-        let swapped = installer.activate(&staged);
-        drop(staged);
+        let swapped = installer.activate(staged);
         // A failed swap left the old server in place; bring it back either way.
         if was_running {
-            self.resume(prev_model).await?;
+            if let Err(error) = self.resume(prev_model).await {
+                // The swap error is the cause; do not let the restart hide it.
+                return match swapped {
+                    Ok(_) => Err(error),
+                    Err(swap) => {
+                        tracing::error!(%error, "could not restart OXIL after a failed update");
+                        Err(swap)
+                    }
+                };
+            }
         }
         swapped?;
         Ok(self.probe_health().await)
@@ -1795,7 +1800,11 @@ impl OmlxSupervisor {
                 }
             }
             // Refused before anything is unloaded from the server that is working.
-            if !external && target.is_none() && self.running_kind() == Some(EngineKind::Oxil) {
+            if !external
+                && target.is_none()
+                && self.routing.preference != Some(EngineKind::Omlx)
+                && self.oxil_binary().is_some()
+            {
                 return Err(needs_omlx(model_id));
             }
             // A model the running engine was not chosen for needs the other one.
@@ -1999,6 +2008,9 @@ impl OmlxSupervisor {
         let local = self.inner.config.models_dir.join(owner).join(name);
         if !external && validate_model_dir(&local).is_ok() && !download_in_progress(&local) {
             return Ok(());
+        }
+        if is_omlx_only_entry(repo_id) && self.is_oxil_only() {
+            return Err(needs_omlx(name));
         }
 
         let status = self.status();

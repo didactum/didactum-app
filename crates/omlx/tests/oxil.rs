@@ -325,7 +325,10 @@ fn publish(server: &Server, dir: &Path, members: &[&str]) -> OxilInstaller {
 
     let mut installer = OxilInstaller::new(dir.join("base"));
     installer.release_url = format!("{}/release", server.url);
-    installer.xattr_cmd = "/usr/bin/true".into();
+    let xattr = dir.join("xattr");
+    let log = dir.join("xattr.log").display().to_string();
+    script(&xattr, &format!("#!/bin/sh\necho \"$@\" >> '{log}'\n"));
+    installer.xattr_cmd = xattr;
     installer
 }
 
@@ -518,7 +521,16 @@ async fn a_self_contained_release_installs_and_swaps_binary_and_libraries_togeth
     installer.install(progress.clone()).await.unwrap();
     assert_eq!(read(bin.join("lib/libmlx.dylib")), "one");
     assert_eq!(read(bin.join("lib/mlx.metallib")), "one");
-    assert_eq!(read(bin.join(".oxil-version")), "9.9.9");
+    assert!(read(bin.join(".oxil-version")).starts_with("9.9.9\n"));
+    assert!(!bin.join(".oxil-version.tmp").exists());
+    let cleared = read(dir.path().join("xattr.log"));
+    for file in ["/oxil-server", "/lib/libmlx.dylib", "/lib/mlx.metallib"] {
+        let wanted = |line: &str| {
+            line.starts_with("-dr com.apple.quarantine ")
+                && line.ends_with(&format!("{FOLDER}{file}"))
+        };
+        assert!(cleared.lines().any(wanted), "{file}: {cleared}");
+    }
 
     bundle(dir.path(), "two");
     let installer = publish(&server, dir.path(), &[FOLDER]);
@@ -704,6 +716,15 @@ async fn without_omlx_a_model_oxil_cannot_run_is_refused_and_oxil_stays_installe
     let supervisor = oxil_only(root, "managed");
     std::fs::write(root.join("base/ready"), "").unwrap();
 
+    // Refused while stopped too, and the choice is not recorded.
+    let error = supervisor
+        .set_active_model("gemma-4-12b")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("install oMLX"), "{error}");
+    assert_eq!(supervisor.status().active_model, None);
+    assert!(supervisor.process_ids().is_none());
+
     supervisor.restore_active_model(Some("gemma-4-12b".into()));
     assert!(supervisor.status().installed);
     let error = supervisor.start().await.unwrap_err().to_string();
@@ -779,4 +800,159 @@ async fn update_oxil_stages_before_stopping_and_restores_the_model() {
         "{log:?}"
     );
     supervisor.stop().await.unwrap();
+}
+
+/// Makes a path immutable until dropped, so a failing test still leaves it removable.
+struct Immutable<'a>(&'a Path);
+
+impl<'a> Immutable<'a> {
+    fn new(path: &'a Path) -> Self {
+        chflags("uchg", path);
+        Self(path)
+    }
+}
+
+impl Drop for Immutable<'_> {
+    fn drop(&mut self) {
+        chflags("nouchg", self.0);
+    }
+}
+
+#[tokio::test]
+async fn libraries_that_cannot_be_moved_aside_keep_the_older_backup() {
+    let server = Server::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("base/bin");
+    let (progress, _) = recorder();
+    for tag in ["one", "two"] {
+        bundle(dir.path(), tag);
+        let installer = publish(&server, dir.path(), &[FOLDER]);
+        installer.install(progress.clone()).await.unwrap();
+    }
+
+    bundle(dir.path(), "three");
+    let installer = publish(&server, dir.path(), &[FOLDER]);
+    let lib = bin.join("lib");
+    let locked = Immutable::new(&lib);
+    assert!(installer.install(progress).await.is_err());
+    drop(locked);
+
+    assert_eq!(read(lib.join("libmlx.dylib")), "two");
+    assert_eq!(read(bin.join(".lib.prev/libmlx.dylib")), "one");
+}
+
+#[tokio::test]
+async fn a_failed_swap_from_a_single_binary_to_a_bundle_leaves_no_libraries() {
+    let server = Server::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("base/bin");
+    let (progress, _) = recorder();
+    std::fs::create_dir(dir.path().join(FOLDER)).unwrap();
+    script(&dir.path().join(FOLDER).join("oxil-server"), "#!/bin/sh\n");
+    let installer = publish(&server, dir.path(), &[FOLDER]);
+    installer.install(progress.clone()).await.unwrap();
+
+    bundle(dir.path(), "two");
+    let installer = publish(&server, dir.path(), &[FOLDER]);
+    let installed = bin.join("oxil-server");
+    let locked = Immutable::new(&installed);
+    assert!(installer.install(progress).await.is_err());
+    drop(locked);
+
+    assert!(!bin.join("lib").exists() && !bin.join(".lib.prev").exists());
+    assert_eq!(read(installed.clone()), "#!/bin/sh\n");
+}
+
+#[tokio::test]
+async fn a_failed_swap_from_a_bundle_to_a_single_binary_keeps_the_libraries() {
+    let server = Server::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("base/bin");
+    let (progress, _) = recorder();
+    bundle(dir.path(), "one");
+    let installer = publish(&server, dir.path(), &[FOLDER]);
+    installer.install(progress.clone()).await.unwrap();
+
+    std::fs::remove_dir_all(dir.path().join(FOLDER).join("lib")).unwrap();
+    script(&dir.path().join(FOLDER).join("oxil-server"), "#!/bin/sh\n");
+    let installer = publish(&server, dir.path(), &[FOLDER]);
+    let installed = bin.join("oxil-server");
+    let locked = Immutable::new(&installed);
+    assert!(installer.install(progress).await.is_err());
+    drop(locked);
+
+    assert_eq!(read(bin.join("lib/libmlx.dylib")), "one");
+    assert!(!bin.join(".lib.prev").exists());
+    assert_eq!(read(installed.clone()), NEEDS_LIBS);
+}
+
+#[tokio::test]
+async fn a_replaced_binary_no_longer_reports_the_recorded_version() {
+    let server = Server::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let (progress, _) = recorder();
+    bundle(dir.path(), "one");
+    let installer = publish(&server, dir.path(), &[FOLDER]);
+    installer.install(progress).await.unwrap();
+
+    let mut config = OmlxConfig::new(&base, dir.path().join("models"));
+    config.auto_discover = false;
+    config.binary_override = Some(dir.path().join("no-omlx"));
+    let supervisor = OmlxSupervisor::new(config)
+        .with_oxil_binary(base.join("bin/oxil-server"))
+        .with_engine_preference(None);
+    assert_eq!(supervisor.status().omlx_version.as_deref(), Some("9.9.9"));
+
+    script(&base.join("bin/oxil-server"), "#!/bin/sh\n# by hand\n");
+    assert_eq!(supervisor.status().omlx_version, None);
+}
+
+#[tokio::test]
+async fn a_blank_release_tag_falls_back_to_the_tarball_name() {
+    let server = Server::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (progress, _) = recorder();
+    bundle(dir.path(), "one");
+    let installer = publish(&server, dir.path(), &[FOLDER]);
+    let mut release: Value = match server.routes.lock().unwrap().get("/release") {
+        Some(Route::Status(_, body)) | Some(Route::Body(body)) => {
+            serde_json::from_slice(body).unwrap()
+        }
+        _ => panic!("no release published"),
+    };
+    release["tag_name"] = json!("  ");
+    server.json("/release", release);
+    installer.install(progress).await.unwrap();
+    let record = read(dir.path().join("base/bin/.oxil-version"));
+    assert!(record.starts_with("9.9.9\n"), "{record}");
+}
+
+#[tokio::test]
+async fn an_omlx_only_model_is_not_downloaded_onto_an_oxil_only_mac() {
+    let dir = tempfile::tempdir().unwrap();
+    let supervisor = oxil_only(dir.path(), "managed");
+    assert!(supervisor.is_oxil_only());
+    let (progress, _) = recorder();
+    let error = supervisor
+        .download_model("mlx-community/Inkling-2-Mini-oQ4e-mtp", progress)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("install oMLX"), "{error}");
+}
+
+#[tokio::test]
+async fn asking_for_omlx_never_falls_back_to_oxil() {
+    let dir = tempfile::tempdir().unwrap();
+    let supervisor =
+        oxil_only(dir.path(), "managed").with_engine_preference(Some(EngineKind::Omlx));
+    assert!(!supervisor.is_oxil_only());
+    let status = supervisor.status();
+    assert!(
+        !status.installed && status.binary_path.is_none(),
+        "{status:?}"
+    );
+    let error = supervisor.start().await.unwrap_err().to_string();
+    assert!(error.contains("oMLX is not installed"), "{error}");
+    assert!(calls(dir.path()).is_empty());
 }

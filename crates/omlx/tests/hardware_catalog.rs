@@ -1,8 +1,9 @@
 use std::path::Path;
 
+use omlx::engine::LocalEngine;
 use omlx::{
-    classify_hardware, import_local_model_dir, model_catalog, model_catalog_with_pressure,
-    model_family, model_short_name, OmlxError,
+    classify_hardware, import_local_model_dir, model_catalog, model_catalog_for_engine,
+    model_catalog_with_pressure, model_family, model_short_name, OmlxError, OxilEngine,
 };
 
 const GIB: u64 = 1 << 30;
@@ -225,4 +226,48 @@ fn local_folders_are_validated_imported_and_marked_installed() {
         import_local_model_dir(&source, &models),
         Err(OmlxError::Conflict(_))
     ));
+}
+
+#[test]
+fn an_oxil_only_mac_is_always_recommended_one_model_oxil_can_run() {
+    let empty = tempfile::tempdir().unwrap();
+    for (ram, expected) in [
+        (8, "mlx-community/Qwen3.5-4B-MLX-4bit"),
+        (16, "mlx-community/Qwen3.5-9B-MLX-4bit"),
+        (24, "mlx-community/Qwen3.5-9B-MLX-4bit"),
+        (36, "mlx-community/Qwen3.5-9B-MLX-4bit"),
+        (48, "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"),
+        (64, "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"),
+    ] {
+        let hw = classify_hardware("arm64", "26.1", ram * GIB, Some(0), 500 * GIB);
+        let catalog = model_catalog_for_engine(&hw, empty.path(), None, None, true);
+        let recommended: Vec<_> = catalog.iter().filter(|m| m.recommended_for_host).collect();
+        assert_eq!(recommended.len(), 1, "{ram} GB");
+        assert_eq!(recommended[0].repo_id, expected, "{ram} GB");
+        assert_eq!(recommended[0].fit_label, "Recommended for your Mac");
+        assert!(OxilEngine.supports_model(&recommended[0].id, None));
+        for m in &catalog {
+            let runs = OxilEngine.supports_model(&m.repo_id, None);
+            assert_eq!(m.fit_label == "Requires oMLX", !runs, "{} {ram} GB", m.id);
+        }
+    }
+}
+
+#[test]
+fn an_installed_model_oxil_cannot_run_is_not_recommended_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().join("models");
+    let gemma = models.join("gemma-4-12B-it-MLX-4bit");
+    std::fs::create_dir_all(&gemma).unwrap();
+    std::fs::write(gemma.join("config.json"), r#"{"model_type":"gemma4"}"#).unwrap();
+    std::fs::write(gemma.join("model.safetensors"), b"stub").unwrap();
+    let hw = classify_hardware("arm64", "26.1", 16 * GIB, Some(0), 500 * GIB);
+
+    for (swap, expected) in [(None, "Qwen3.5-9B"), (Some(3802), "Qwen3.5-4B")] {
+        let catalog = model_catalog_for_engine(&hw, &models, swap, None, true);
+        let recommended: Vec<_> = catalog.iter().filter(|m| m.recommended_for_host).collect();
+        assert_eq!(recommended.len(), 1, "{swap:?}");
+        assert!(recommended[0].id.starts_with(expected), "{}", recommended[0].id);
+        assert!(catalog.iter().any(|m| m.installed && m.fit_label != "Requires oMLX"));
+    }
 }

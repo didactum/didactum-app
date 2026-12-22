@@ -699,11 +699,12 @@ async fn cmd_omlx_models(state: &Arc<AppState>) -> Result<Value, ApiError> {
         tokio::task::spawn_blocking(|| (omlx::swap_used_mb(), omlx::memory_pressure()))
             .await
             .map_err(|e| ApiError::internal(format!("memory probe failed: {e}")))?;
-    let mut models = omlx::model_catalog_with_pressure(
+    let mut models = omlx::model_catalog_for_engine(
         &status.hardware,
         &state.models_dir,
         swap,
         pressure,
+        state.omlx.is_oxil_only(),
     );
 
     // When connected to an externally managed oMLX server, weights sitting in Didactum's
@@ -918,7 +919,7 @@ async fn cmd_omlx_set_api_key(state: &Arc<AppState>, args: Value) -> Result<Valu
     to_json(status)
 }
 
-const OFFLINE_UPDATE_HINT: &str = "Turn off Strict Offline Mode to check GitHub for oMLX updates.";
+const OFFLINE_UPDATE_HINT: &str = "Turn off Strict Offline Mode to check GitHub for engine updates.";
 
 async fn cmd_omlx_check_update(state: &Arc<AppState>) -> Result<Value, ApiError> {
     let status = state.omlx.status();
@@ -931,7 +932,7 @@ async fn cmd_omlx_check_update(state: &Arc<AppState>) -> Result<Value, ApiError>
         .as_deref()
         .is_some_and(|p| Path::new(p).starts_with(&state.omlx_dir));
     let version = status.omlx_version.as_deref();
-    let info = if runs_managed_oxil(state, &status) {
+    let info = if runs_oxil(&status) {
         OxilInstaller::new(&state.omlx_dir)
             .check_update(version, managed_by_didactum)
             .await?
@@ -943,26 +944,33 @@ async fn cmd_omlx_check_update(state: &Arc<AppState>) -> Result<Value, ApiError>
     to_json(info)
 }
 
-/// Whether the engine in use (running, or next to run) is Didactum's own `oxil-server`.
-fn runs_managed_oxil(state: &AppState, status: &OmlxStatus) -> bool {
+/// Whether the engine in use (running, or next to run) is an `oxil-server`, ours or not.
+fn runs_oxil(status: &OmlxStatus) -> bool {
     status
         .binary_path
         .as_deref()
-        .map(Path::new)
-        .is_some_and(|p| {
-            p.starts_with(&state.omlx_dir) && p.file_name() == Some("oxil-server".as_ref())
-        })
+        .is_some_and(|p| Path::new(p).file_name() == Some("oxil-server".as_ref()))
 }
 
 async fn cmd_omlx_update(state: &Arc<AppState>) -> Result<Value, ApiError> {
     let current = state.omlx.status();
     if current.offline_mode {
         return Err(ApiError::bad_request(
-            "Turn off Strict Offline Mode to update oMLX.",
+            "Turn off Strict Offline Mode to check GitHub for engine updates.",
         ));
     }
     let sink = make_progress_sink(state);
-    let status = if runs_managed_oxil(state, &current) {
+    let status = if runs_oxil(&current) {
+        let managed = current
+            .binary_path
+            .as_deref()
+            .is_some_and(|p| Path::new(p).starts_with(&state.omlx_dir));
+        if !managed {
+            return Err(omlx::OmlxError::Conflict(
+                "this OXIL was not installed by Didactum; update it where you installed it".into(),
+            )
+            .into());
+        }
         let installer = OxilInstaller::new(&state.omlx_dir);
         state.omlx.update_oxil(&installer, sink).await?
     } else {

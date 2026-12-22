@@ -7,7 +7,7 @@ use std::time::Duration;
 use protocol::OmlxUpdateInfo;
 
 use crate::bundle::{clear_quarantine, run_bounded, swap_bundle_fast, DEFAULT_XATTR_CMD};
-use crate::engine::{DetectedBinary, OXIL_RELEASES_URL, OXIL_VERSION_FILE};
+use crate::engine::{write_oxil_version, DetectedBinary, OXIL_RELEASES_URL, OXIL_VERSION_FILE};
 use crate::error::{OmlxError, Result};
 use crate::http::{self, Request};
 use crate::installer::{
@@ -73,7 +73,7 @@ impl OxilInstaller {
     /// load its MLX library here is not activated.
     pub async fn install(&self, progress: ProgressSink) -> Result<DetectedBinary> {
         let result = match self.stage(&progress).await {
-            Ok(staged) => self.activate(&staged),
+            Ok(staged) => self.activate(staged),
             Err(error) => Err(error),
         };
         match &result {
@@ -153,7 +153,7 @@ impl OxilInstaller {
 
     /// Swap the staged binary and libraries in together: if either cannot move, both stay
     /// as they were. The replaced pair is kept as `.oxil-server.prev` and `.lib.prev`.
-    pub fn activate(&self, staged: &StagedOxil) -> Result<DetectedBinary> {
+    pub fn activate(&self, staged: StagedOxil) -> Result<DetectedBinary> {
         let io = || OmlxError::io("install oxil-server");
         let bin = self.base_dir.join("bin");
         std::fs::create_dir_all(&bin).map_err(OmlxError::io("create install folder"))?;
@@ -166,7 +166,11 @@ impl OxilInstaller {
         let new_lib = staged.folder.join(LIB);
         let had_lib = lib.symlink_metadata().is_ok();
         if had_lib {
-            std::fs::rename(&lib, &lib_backup).map_err(io())?;
+            if let Err(error) = std::fs::rename(&lib, &lib_backup) {
+                // The staging folder is about to be deleted with `retired` in it.
+                let _ = std::fs::rename(&retired, &lib_backup);
+                return Err(io()(error));
+            }
         }
         let restore_lib = || {
             let _ = std::fs::rename(&lib, &new_lib);
@@ -199,10 +203,9 @@ impl OxilInstaller {
             }
         }
         // `--version` does not tell two builds of one version apart; the release tag does.
-        let version_file = bin.join(OXIL_VERSION_FILE);
-        if let Err(error) = std::fs::write(&version_file, &staged.version) {
+        if let Err(error) = write_oxil_version(&path, &staged.version) {
             tracing::warn!(%error, "could not record the OXIL version");
-            let _ = std::fs::remove_file(&version_file);
+            let _ = std::fs::remove_file(bin.join(OXIL_VERSION_FILE));
         }
         Ok(DetectedBinary {
             path,
@@ -295,6 +298,8 @@ impl OxilInstaller {
         };
         let version = release["tag_name"]
             .as_str()
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
             .unwrap_or_else(|| name.trim_start_matches("oxil-").trim_end_matches(SUFFIX));
         Ok(Tarball {
             version: bare_version(version),

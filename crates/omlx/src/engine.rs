@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub use self::omlx::OmlxEngine;
-pub(crate) use self::oxil::{detect_oxil_version, OXIL_SERVER, OXIL_VERSION_FILE};
+pub(crate) use self::oxil::{
+    detect_oxil_version, write_oxil_version, OXIL_SERVER, OXIL_VERSION_FILE,
+};
 pub use self::oxil::{OxilEngine, OXIL_RELEASES_URL};
 pub use crate::installer::DetectedBinary;
 
