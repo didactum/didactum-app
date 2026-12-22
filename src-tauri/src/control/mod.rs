@@ -216,6 +216,7 @@ struct HubInner {
     activity_notify: Arc<Notify>,
     turn_running: AtomicBool,
     agent_show_until: Mutex<Option<Instant>>,
+    app_handle: Mutex<Option<tauri::AppHandle>>,
     event_tx: broadcast::Sender<AppEvent>,
     env_full: bool,
     idle_timeout: Duration,
@@ -246,6 +247,7 @@ impl ControlHub {
                 activity_notify: Arc::new(Notify::new()),
                 turn_running: AtomicBool::new(false),
                 agent_show_until: Mutex::new(None),
+                app_handle: Mutex::new(None),
                 event_tx,
                 env_full,
                 idle_timeout: GRANT_IDLE_TIMEOUT,
@@ -276,6 +278,7 @@ impl ControlHub {
                 activity_notify: Arc::new(Notify::new()),
                 turn_running: AtomicBool::new(false),
                 agent_show_until: Mutex::new(None),
+                app_handle: Mutex::new(None),
                 event_tx,
                 env_full,
                 idle_timeout: GRANT_IDLE_TIMEOUT,
@@ -320,6 +323,22 @@ impl ControlHub {
 
     pub fn env_full(&self) -> bool {
         self.inner.env_full
+    }
+
+    pub fn set_app_handle(&self, app: tauri::AppHandle) {
+        *self
+            .inner
+            .app_handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(app);
+    }
+
+    pub fn app_handle(&self) -> Option<tauri::AppHandle> {
+        self.inner
+            .app_handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<AppEvent> {
@@ -1416,6 +1435,68 @@ pub fn format_mode_label(mode: &str) -> &'static str {
         "graph" => "Graph",
         _ => "Studio",
     }
+}
+
+pub fn format_state_line(state: &crate::state::AppState, level: Level) -> String {
+    let kiosk_active = state.kiosk.is_active();
+    let profiles = state.list_profiles();
+    let profile_name = profiles
+        .profiles
+        .iter()
+        .find(|p| p.id == profiles.active_profile_id)
+        .map(|p| p.name.as_str())
+        .unwrap_or(profiles.active_profile_id.as_str());
+    let mut parts = vec![
+        format!("Didactum {}", env!("CARGO_PKG_VERSION")),
+        format!("profile \"{profile_name}\""),
+    ];
+    let view = state.control.current_view();
+    let deck = state.cast.deck_state().filter(|d| d.slide_count > 0);
+    if let Some(ref v) = view {
+        parts.push(format_mode_label(&v.mode).to_string());
+        if let Some(conv_title) = v
+            .conversation_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("conversation \"{conv_title}\""));
+        }
+    }
+    let showing_title = view
+        .as_ref()
+        .and_then(|v| v.title.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_string)
+        .or_else(|| state.control.current_showing().map(|s| s.title));
+    let showing_version = view
+        .as_ref()
+        .and_then(|v| v.version)
+        .or_else(|| state.control.current_showing().map(|s| s.version));
+    let slide_pair = deck
+        .map(|d| (d.slide_index + 1, d.slide_count))
+        .or_else(|| {
+            view.as_ref().and_then(|v| match (v.slide, v.slide_count) {
+                (Some(s), Some(c)) if c > 0 => Some((s as usize, c as usize)),
+                _ => None,
+            })
+        });
+
+    if let Some(title) = showing_title {
+        let mut seg = format!("showing \"{title}\" v{}", showing_version.unwrap_or(1));
+        if let Some((s, c)) = slide_pair {
+            seg.push_str(&format!(" slide {s}/{c}"));
+        }
+        parts.push(seg);
+    } else if let Some((s, c)) = slide_pair {
+        parts.push(format!("slide {s}/{c}"));
+    }
+    if let Some(ref v) = view {
+        let tutor_busy = v.busy || state.control.turn_running();
+        parts.push(format!("tutor {}", if tutor_busy { "working" } else { "idle" }));
+    }
+    parts.push(format!("kiosk {}", if kiosk_active { "on" } else { "off" }));
+    parts.push(format!("you: {}", level.state_label()));
+    parts.join(" · ")
 }
 
 fn choice_label(index: usize) -> String {

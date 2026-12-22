@@ -42,18 +42,21 @@ pub const ENV_CLAUDE_BIN: &str = "DIDACTUM_CLAUDE_BIN";
 pub const ENV_CLAUDE_NO_SEATBELT: &str = "DIDACTUM_CLAUDE_NO_SEATBELT";
 pub const ENV_MCP_BIN: &str = "DIDACTUM_MCP_BIN";
 
-/// Exact T5 Living Sheet MCP tools allowlisted for contained Claude Code turns.
-/// Any other tool (host `Bash`/`Read`/`Write`, `app_*`, `kiosk_*`, or third-party MCP) triggers
-/// an immediate Layer 2 kill.
+/// Exact Tutor-reach MCP tools allowlisted for contained Claude Code turns.
+/// Any other tool (host `Bash`/`Read`/`Write`, `mcp__didactum__act`, or third-party MCP)
+/// triggers an immediate Layer 2 kill.
 pub const CLAUDE_ALLOWED_MCP_TOOLS: &[&str] = &[
     "mcp__didactum__express",
     "mcp__didactum__find",
     "mcp__didactum__look",
     "mcp__didactum__read",
     "mcp__didactum__record",
+    "mcp__didactum__see",
+    "mcp__didactum__show",
+    "mcp__didactum__wait",
 ];
 
-/// Returns `true` ONLY for the 5 allowlisted T5 Living Sheet MCP tools (`mcp__didactum__*`).
+/// Returns `true` ONLY for the allowlisted Tutor-reach MCP tools (`mcp__didactum__*`, never `act`).
 pub fn is_allowed_claude_mcp_tool(tool_name: &str) -> bool {
     CLAUDE_ALLOWED_MCP_TOOLS.contains(&tool_name)
 }
@@ -1327,7 +1330,7 @@ echo escaped > {}
         assert!(args.windows(2).any(|w| {
             w == [
                 "--allowedTools",
-                "mcp__didactum__express,mcp__didactum__find,mcp__didactum__look,mcp__didactum__read,mcp__didactum__record",
+                "mcp__didactum__express,mcp__didactum__find,mcp__didactum__look,mcp__didactum__read,mcp__didactum__record,mcp__didactum__see,mcp__didactum__show,mcp__didactum__wait",
             ]
         }));
         assert!(args.windows(2).any(|w| w == ["--permission-prompts", "none"]));
@@ -1367,6 +1370,7 @@ echo escaped > {}
         for forbidden in [
             "Bash",
             "Read",
+            "mcp__didactum__act",
             "mcp__didactum__app_kiosk",
             "mcp__didactum__didactum_command",
             "mcp__didactum__app_settings",

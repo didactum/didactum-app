@@ -278,6 +278,26 @@ impl SaveLearnerProfileRequest {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowRequest {
+    #[serde(default)]
+    pub artifact: Option<String>,
+    #[serde(default)]
+    pub slide: Option<u32>,
+    #[serde(default)]
+    pub view: Option<String>,
+    #[serde(default)]
+    pub point: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowResult {
+    pub state: String,
+    pub outcome: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExplainerWriteResult {
@@ -566,6 +586,11 @@ pub trait TutorHost: Send + Sync {
     ) -> BoxFuture<'_, WriteCheckVerdict> {
         Box::pin(async { WriteCheckVerdict::AsAsked })
     }
+
+    /// Put an artifact, slide, view, or pointer highlight in front of the learner at Tutor reach.
+    fn show(&self, _req: ShowRequest) -> BoxFuture<'_, Result<ShowResult, String>> {
+        Box::pin(async { Err("not available".to_string()) })
+    }
 }
 
 /// Request to persist a live `<stage>` turn into a single-file `explainers/<id>/v<n>/index.html`.
@@ -590,6 +615,7 @@ pub const TOOL_ORGANIZE_LIBRARY: &str = "organize_library";
 pub const TOOL_PLAN: &str = "plan";
 pub const TOOL_SAVE_LEARNER_PROFILE: &str = "save_learner_profile";
 pub const TOOL_SEARCH_LIBRARY: &str = "search_library";
+pub const TOOL_SHOW: &str = "show";
 
 /// The tag every compiled slideshow carries alongside `ExplainerKind::Slideshow`.
 pub const SLIDESHOW_TAG: &str = "slideshow";
@@ -889,6 +915,24 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                     "subject": { "type": "string" },
                     "tag": { "type": "string" },
                     "topic": { "type": "string" }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            TOOL_SHOW,
+            "Put something in front of the learner: reopen an artifact, go to a slide, switch view, or point at a word on the page.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": [],
+                "properties": {
+                    "artifact": { "type": "string" },
+                    "point": { "type": "string" },
+                    "slide": { "type": "integer", "minimum": 1 },
+                    "view": {
+                        "type": "string",
+                        "enum": ["studio", "review", "graph"]
+                    }
                 }
             }),
         ),
@@ -2477,6 +2521,43 @@ pub fn parse_get_explainer_args(args: &Value) -> Result<String, String> {
         .to_string())
 }
 
+pub fn parse_show_args(args: &Value) -> Result<ShowRequest, String> {
+    let artifact = optional_trimmed_alias(args, &["artifact", "explainer_id", "explainerId", "id"]);
+    let slide = match args.get("slide").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let n = parse_u64_lenient(Some(v))
+                .ok_or_else(|| "field 'slide' must be a positive integer".to_string())?;
+            if n == 0 || n > u32::MAX as u64 {
+                return Err("field 'slide' must be >= 1".to_string());
+            }
+            Some(n as u32)
+        }
+    };
+    let view = match optional_trimmed(args, "view") {
+        None => None,
+        Some(raw) => {
+            let lower = raw.to_ascii_lowercase();
+            if !matches!(lower.as_str(), "studio" | "review" | "graph") {
+                return Err(format!(
+                    "unknown view '{raw}' (expected studio, review, or graph)"
+                ));
+            }
+            Some(lower)
+        }
+    };
+    let point = optional_trimmed(args, "point");
+    if artifact.is_none() && slide.is_none() && view.is_none() && point.is_none() {
+        return Err("show requires at least one of artifact, slide, view, or point".to_string());
+    }
+    Ok(ShowRequest {
+        artifact,
+        slide,
+        view,
+        point,
+    })
+}
+
 /// Largest slice of an attachment one `inspect_attachment` call returns.
 const INSPECT_ATTACHMENT_MAX_CHARS: usize = 6000;
 
@@ -3099,7 +3180,7 @@ mod tests {
     #[test]
     fn tool_schemas_are_sorted_and_byte_stable() {
         let defs = tutor_tool_definitions();
-        assert_eq!(defs.len(), 10);
+        assert_eq!(defs.len(), 11);
         let names: Vec<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
         assert_eq!(
             names,
@@ -3114,6 +3195,7 @@ mod tests {
                 "plan",
                 "save_learner_profile",
                 "search_library",
+                "show",
             ]
         );
         // Byte-identical across calls: the tool block is part of the cached request prefix.

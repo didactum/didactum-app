@@ -30,11 +30,12 @@ use crate::prompt::{
 use crate::tools::{
     execute_load_skill_with_registry, inspect_attachment, parse_get_explainer_args,
     parse_link_concepts_args, parse_log_mastery_args, parse_organize_library_args,
-    parse_save_learner_profile_args, parse_search_library_args, repair_lesson_json,
+    parse_save_learner_profile_args, parse_search_library_args, parse_show_args,
+    repair_lesson_json,
     tutor_tool_definitions, InferenceSample, LibraryOutline, OrganizeLibraryResult,
     SaveStageSessionRequest, TurnFault, TutorHost, TOOL_GET_EXPLAINER, TOOL_INSPECT_ATTACHMENT,
     TOOL_LINK_CONCEPTS, TOOL_LOAD_SKILL, TOOL_LOG_MASTERY, TOOL_MAKE, TOOL_ORGANIZE_LIBRARY,
-    TOOL_PLAN, TOOL_SAVE_LEARNER_PROFILE, TOOL_SEARCH_LIBRARY,
+    TOOL_PLAN, TOOL_SAVE_LEARNER_PROFILE, TOOL_SEARCH_LIBRARY, TOOL_SHOW,
 };
 
 const MAX_GET_EXPLAINER_HTML_BYTES: usize = 64 * 1024;
@@ -1492,6 +1493,29 @@ async fn execute_tool(
             },
             Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
         },
+        TOOL_SHOW => match parse_show_args(args) {
+            Ok(req) => match host.show(req).await {
+                Ok(res) => ToolOutcome {
+                    compact_json: json!({
+                        "ok": true,
+                        "state": res.state,
+                        "outcome": res.outcome,
+                    })
+                    .to_string(),
+                    record: ToolCallRecord {
+                        id: tool_id.to_string(),
+                        name: tool_name.to_string(),
+                        summary: format!("Show ({})", res.outcome),
+                        explainer_id: None,
+                        ok: true,
+                    },
+                    updated_explainer: None,
+                    library_changed: false,
+                },
+                Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
+            },
+            Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
+        },
         TOOL_SEARCH_LIBRARY => match parse_search_library_args(args) {
             Ok(query) => match host.search_library(query).await {
                 Ok(hits) => {
@@ -2774,6 +2798,7 @@ const EXTERNAL_TOOL_NAMES: &[&str] = &[
     TOOL_ORGANIZE_LIBRARY,
     TOOL_PLAN,
     TOOL_SAVE_LEARNER_PROFILE,
+    TOOL_SHOW,
 ];
 
 fn build_external_prompt_parts(

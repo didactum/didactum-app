@@ -1863,6 +1863,35 @@ impl TutorHost for AppTutorHost {
             }
         })
     }
+
+    fn show(
+        &self,
+        req: tutor::ShowRequest,
+    ) -> BoxFuture<'_, Result<tutor::ShowResult, String>> {
+        Box::pin(async move {
+            let ctrl_req = crate::control::ShowRequest {
+                artifact: req.artifact,
+                version: None,
+                slide: req.slide,
+                view: req.view,
+                point: req.point,
+                conversation: None,
+                source: None,
+            };
+            let app = self.state.control.app_handle();
+            let res = self
+                .state
+                .control
+                .show(&self.state, app.as_ref(), crate::control::Level::Tutor, ctrl_req)
+                .await?;
+            let state =
+                crate::control::format_state_line(&self.state, crate::control::Level::Tutor);
+            Ok(tutor::ShowResult {
+                state,
+                outcome: res.outcome,
+            })
+        })
+    }
 }
 
 #[cfg(test)]
