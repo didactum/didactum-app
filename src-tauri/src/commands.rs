@@ -5126,9 +5126,13 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 .collect()
         })
         .unwrap_or_default();
+    let continue_arc = args
+        .get("continueArc")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let active_explainer_id = opt_str(&args, "activeExplainerId").map(str::to_string);
 
-    if content.trim().is_empty() && attachment_ids.is_empty() {
+    if !continue_arc && content.trim().is_empty() && attachment_ids.is_empty() {
         return Err(ApiError::bad_request(
             "message content and attachmentIds cannot both be empty",
         ));
@@ -5140,12 +5144,23 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let conv_id_lookup = conversation_id.clone();
     let db_lookup = db.clone();
     let state_lookup = Arc::clone(state);
-    let (conv, settings) = off_worker(move || {
+    let (conv, settings, arc_can_continue) = off_worker(move || {
         let conv = db_lookup.get_conversation(&conv_id_lookup)?;
         let settings = state_lookup.get_settings()?;
-        Ok((conv, settings))
+        let arc_can_continue = if continue_arc {
+            db_lookup
+                .get_conversation_arc(&conv_id_lookup)?
+                .and_then(|raw| serde_json::from_str::<tutor::Arc>(&raw).ok())
+                .is_some_and(|arc| arc.may_continue().is_some())
+        } else {
+            true
+        };
+        Ok((conv, settings, arc_can_continue))
     })
     .await?;
+    if continue_arc && !arc_can_continue {
+        return Ok(json!({ "continued": false }));
+    }
     let thinking_enabled = settings.thinking_enabled;
 
     let backend = resolve_engine_backend(state, &settings, EngineSurface::Chat).await?;
@@ -5157,46 +5172,80 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let active_explainer_lookup = active_explainer_id.clone();
     let effective_explainer_id = active_explainer_id.or_else(|| conv.active_explainer_id.clone());
     let effective_explainer_lookup = effective_explainer_id.clone();
-    let (history, user_message, active_explainer) = off_worker(move || {
+    let turn_setup = off_worker(move || {
         let history = db_turn.list_messages(&conv_id_turn)?;
-        if let Ok(Some(raw)) = db_turn.get_conversation_arc(&conv_id_turn) {
-            if let Ok(mut arc) = serde_json::from_str::<tutor::Arc>(&raw) {
-                if arc.paused {
-                    arc.paused = false;
-                    if let Ok(updated) = serde_json::to_string(&arc) {
-                        let _ = db_turn.set_conversation_arc(&conv_id_turn, Some(&updated));
+        let user_message = if continue_arc {
+            let Some(raw) = db_turn.get_conversation_arc(&conv_id_turn)? else {
+                return Ok(None);
+            };
+            let Ok(mut arc) = serde_json::from_str::<tutor::Arc>(&raw) else {
+                return Ok(None);
+            };
+            let Some(step_idx) = arc.may_continue() else {
+                return Ok(None);
+            };
+            arc.steps[step_idx].auto = true;
+            arc.continued = arc.continued.saturating_add(1);
+            let updated = serde_json::to_string(&arc)
+                .map_err(|e| ApiError::internal(format!("failed to serialize arc: {e}")))?;
+            db_turn.set_conversation_arc(&conv_id_turn, Some(&updated))?;
+            None
+        } else {
+            if let Ok(Some(raw)) = db_turn.get_conversation_arc(&conv_id_turn) {
+                if let Ok(mut arc) = serde_json::from_str::<tutor::Arc>(&raw) {
+                    if arc.paused {
+                        arc.paused = false;
+                        if let Ok(updated) = serde_json::to_string(&arc) {
+                            let _ = db_turn.set_conversation_arc(&conv_id_turn, Some(&updated));
+                        }
                     }
                 }
             }
-        }
-        if let Some(ref eid) = active_explainer_lookup {
-            let _ = db_turn.update_conversation(&conv_id_turn, None, None, Some(Some(eid.as_str())));
-            let _ = db_turn.record_trail(&conv_id_turn, eid, None, TrailOrigin::Opened);
-        }
-        let user_message = db_turn.append_message(AppendMessageInput {
-            conversation_id: conv_id_turn,
-            role: "user".to_string(),
-            content: content_turn,
-            reasoning: None,
-            tool_calls: Vec::new(),
-            attachment_ids,
-        })?;
+            if let Some(ref eid) = active_explainer_lookup {
+                let _ = db_turn.update_conversation(
+                    &conv_id_turn,
+                    None,
+                    None,
+                    Some(Some(eid.as_str())),
+                );
+                let _ = db_turn.record_trail(&conv_id_turn, eid, None, TrailOrigin::Opened);
+            }
+            Some(db_turn.append_message(AppendMessageInput {
+                conversation_id: conv_id_turn,
+                role: "user".to_string(),
+                content: content_turn,
+                reasoning: None,
+                tool_calls: Vec::new(),
+                attachment_ids,
+            })?)
+        };
         let active_explainer = effective_explainer_lookup
             .as_deref()
             .and_then(|id| db_turn.get_explainer(id).ok())
             .map(|d| d.summary);
-        Ok((history, user_message, active_explainer))
+        Ok(Some((history, user_message, active_explainer)))
     })
     .await?;
+    let Some((history, user_message, active_explainer)) = turn_setup else {
+        return Ok(json!({ "continued": false }));
+    };
 
+    let user_attachments = user_message
+        .as_ref()
+        .map(|m| m.attachments.as_slice())
+        .unwrap_or(&[]);
     let mut processed_attachments = build_processed_attachments(
         state,
         &profile.blobs,
-        &user_message.attachments,
+        user_attachments,
         supports_vision,
     )
     .await;
-    let mut turn_user_text = content.clone();
+    let mut turn_user_text = if continue_arc {
+        "[CONTINUE] The learner finished the step. They have not written anything.".to_string()
+    } else {
+        content.clone()
+    };
     let has_voice = state.cast_sight.has_recent_utterances();
     let explicit_deck_mode = args
         .get("castDeckMode")
@@ -5298,7 +5347,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             }
         }
     }
-    for att in &user_message.attachments {
+    for att in user_attachments {
         if !source_refs.iter().any(|(id, _)| id == &att.id) {
             source_refs.push((att.id.clone(), 1));
         }
@@ -5310,13 +5359,11 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         .get("serviceGuided")
         .and_then(Value::as_bool)
         .unwrap_or(false)
-        || user_message
-            .attachments
+        || user_attachments
             .iter()
             .any(|att| att.source_app.is_some());
     if service_guided {
-        let source_label = user_message
-            .attachments
+        let source_label = user_attachments
             .iter()
             .find_map(|att| att.source_app.as_deref())
             .unwrap_or("the learner's selection");
@@ -5326,9 +5373,14 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         turn_user_text = format!("{guided_note}\n\n{turn_user_text}");
     }
     let cancel = CancelToken::new();
-    state.register_turn(&conversation_id, &cancel);
+    if continue_arc {
+        state.register_continuation_turn(&conversation_id, &cancel);
+    } else {
+        state.register_turn(&conversation_id, &cancel);
+    }
 
-    let user_message_id = user_message.id.clone();
+    let user_message_id = user_message.as_ref().map(|m| m.id.clone());
+    let baseline_message_count = history.len();
     let is_first_turn = history.is_empty();
     let original_title = conv.title.clone();
     let bg_state = Arc::clone(state);
@@ -5542,7 +5594,10 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                     let tool_calls = partial.tool_calls;
                     let partial_res = tokio::task::spawn_blocking(move || {
                         let still_latest = db_save.list_messages(&conv_id_save).is_ok_and(|all| {
-                            all.last().is_some_and(|m| m.id == user_message_id)
+                            match user_message_id.as_deref() {
+                                Some(uid) => all.last().is_some_and(|m| m.id == uid),
+                                None => all.len() == baseline_message_count,
+                            }
                         });
                         if !still_latest {
                             return Ok(());
@@ -5576,22 +5631,53 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         bg_state.finish_turn(&bg_conv_id, &cancel);
     });
 
-    Ok(json!({
-        "userMessage": user_message,
-    }))
+    if continue_arc {
+        Ok(json!({
+            "continued": true,
+        }))
+    } else {
+        Ok(json!({
+            "userMessage": user_message.expect("user message saved for non-continuation turn"),
+        }))
+    }
 }
 
 fn cmd_stop_chat_generation(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let conversation_id = req_str(&args, "conversationId")?;
-    let token = {
+    let (token, was_continuation) = {
         let mut turns = state
             .active_turns
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        turns.remove(conversation_id)
+        let tok = turns.remove(conversation_id);
+        let mut cont_turns = state
+            .active_continuation_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let was_cont = match (&tok, cont_turns.get(conversation_id)) {
+            (Some(t), Some(c)) if t.same_as(c) => {
+                cont_turns.remove(conversation_id);
+                true
+            }
+            _ => false,
+        };
+        (tok, was_cont)
     };
     let stopped = if let Some(tok) = token {
         tok.cancel();
+        if was_continuation {
+            let db = state.db();
+            if let Ok(Some(raw)) = db.get_conversation_arc(conversation_id) {
+                if let Ok(mut arc) = serde_json::from_str::<tutor::Arc>(&raw) {
+                    if !arc.paused {
+                        arc.paused = true;
+                        if let Ok(encoded) = serde_json::to_string(&arc) {
+                            let _ = db.set_conversation_arc(conversation_id, Some(&encoded));
+                        }
+                    }
+                }
+            }
+        }
         true
     } else {
         false

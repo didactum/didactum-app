@@ -591,6 +591,7 @@ pub struct AppState {
     pub telemetry: Telemetry,
     pub event_tx: broadcast::Sender<AppEvent>,
     pub active_turns: Mutex<HashMap<String, CancelToken>>,
+    pub active_continuation_turns: Mutex<HashMap<String, CancelToken>>,
     /// Ticks as each tutor turn starts, so background model work yields at once.
     pub(crate) turn_started: tokio::sync::watch::Sender<u64>,
     pub vision_cache: Mutex<VisionCache>,
@@ -881,6 +882,7 @@ impl AppState {
             telemetry,
             event_tx,
             active_turns: Mutex::new(HashMap::new()),
+            active_continuation_turns: Mutex::new(HashMap::new()),
             turn_started: tokio::sync::watch::Sender::new(0),
             vision_cache: Mutex::new(VisionCache::default()),
             attachment_gates: Mutex::new(HashMap::new()),
@@ -974,6 +976,10 @@ impl AppState {
 
     /// Registers `cancel` as the conversation's live turn, cancelling any turn it replaces.
     pub fn register_turn(&self, conversation_id: &str, cancel: &CancelToken) {
+        self.active_continuation_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(conversation_id);
         let prev = self
             .active_turns
             .lock()
@@ -983,6 +989,15 @@ impl AppState {
             prev.cancel();
         }
         self.turn_started.send_modify(|n| *n += 1);
+    }
+
+    /// Registers `cancel` as an automatic arc-continuation turn for `conversation_id`.
+    pub fn register_continuation_turn(&self, conversation_id: &str, cancel: &CancelToken) {
+        self.register_turn(conversation_id, cancel);
+        self.active_continuation_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(conversation_id.to_string(), cancel.clone());
     }
 
     /// Drops the conversation's entry only while it is still `cancel`'s own: a finishing older
@@ -997,6 +1012,16 @@ impl AppState {
             .is_some_and(|cur| cur.same_as(cancel))
         {
             turns.remove(conversation_id);
+            let mut cont_turns = self
+                .active_continuation_turns
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if cont_turns
+                .get(conversation_id)
+                .is_some_and(|cur| cur.same_as(cancel))
+            {
+                cont_turns.remove(conversation_id);
+            }
             self.steward.note_turn_finished();
         }
     }
@@ -1329,6 +1354,10 @@ impl AppState {
         &self,
         next: ActiveProfile,
     ) -> Result<(ProfileSummary, ProfileSwitchCleanup), ApiError> {
+        self.active_continuation_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         let tokens: Vec<CancelToken> = self
             .active_turns
             .lock()
@@ -1683,6 +1712,10 @@ impl AppState {
         self.cast_sight.stop().await;
         self.steward.stop().await;
         self.cast.stop().await;
+        self.active_continuation_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         let tokens: Vec<CancelToken> = {
             let mut turns = self
                 .active_turns
