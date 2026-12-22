@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>اختبار التفاضل والتكامل</title>
+<style>
+  :root { color-scheme: dark light; }
+  .dk-page { max-width: 46rem; margin: 0 auto; }
+  .dk-hero {
+    position: relative;
+    overflow: hidden;
+    margin-bottom: 1.4rem;
+    padding: 1.5rem 1.6rem;
+    border: 1px solid var(--dk-line, #3a4f46);
+    border-radius: 18px;
+    background: linear-gradient(135deg, var(--dk-surface, #1d312a), var(--dk-bg, #15251f));
+    color: var(--dk-fg, #f5f1e8);
+  }
+  .dk-hero::after {
+    content: '';
+    position: absolute;
+    right: -12%;
+    bottom: -70%;
+    width: 55%;
+    aspect-ratio: 1;
+    border-radius: 50%;
+    background: radial-gradient(closest-side, var(--dk-accent, #f7d16c), transparent);
+    opacity: 0.16;
+    pointer-events: none;
+  }
+  .dk-badge {
+    display: inline-block;
+    margin-bottom: 0.6rem;
+    padding: 0.15rem 0.7rem;
+    border: 1px solid var(--dk-accent, #f7d16c);
+    border-radius: 99px;
+    color: var(--dk-accent, #f7d16c);
+    font-size: 0.75rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .dk-hero h1 { margin: 0 0 0.3rem; font-size: 1.7rem; color: var(--dk-fg, #f5f1e8); }
+  .dk-hero p { margin: 0; color: var(--dk-muted, #bcc7bd); }
+  .dk-tip { margin: 1rem 0 0; text-align: center; color: var(--dk-muted, #bcc7bd); font-size: 0.9rem; }
+</style>
+</head>
+<body>
+<main class="dk-page">
+<header class="dk-hero">
+<span class="dk-badge">اختبار شامل · 15 min</span>
+<h1>اختبار التفاضل والتكامل</h1>
+<p>تظهر الدرجة والتفصيل حسب المفهوم بعد التسليم.</p>
+</header>
+<didactum-test data-title="اختبار التفاضل والتكامل" data-minutes="15">
+<script type="application/json">[{"choices":["3x²","x²","3x³"],"concept":"قاعدة القوة","correct_index":0,"explanation":"نضرب في الأس 3 ثم نطرح 1 من الأس.","points":1,"prompt":"ما مشتقة الدالة f(x) = x³؟","type":"choice"},{"answer":"8","concept":"قاعدة القوة","explanation":"2 × 4 = 8.","points":1,"prompt":"احسب قيمة مشتقة x² عند x = 4.","tolerance":0.01,"type":"numeric"}]</script>
+</didactum-test>
+<script type="application/json" id="dk-source">{"minutes":15,"questions":[{"answer":null,"choices":["3x²","x²","3x³"],"concept":"قاعدة القوة","correct_index":0,"correct_indices":[],"explanation":"نضرب في الأس 3 ثم نطرح 1 من الأس.","points":1,"prompt":"ما مشتقة الدالة f(x) = x³؟","tolerance":null,"type":"choice"},{"answer":"8","choices":[],"concept":"قاعدة القوة","correct_index":null,"correct_indices":[],"explanation":"2 × 4 = 8.","points":1,"prompt":"احسب قيمة مشتقة x² عند x = 4.","tolerance":0.01,"type":"numeric"}],"summary":"تظهر الدرجة والتفصيل حسب المفهوم بعد التسليم.","title":"اختبار التفاضل والتكامل"}</script>
+</main>
+</body>
+</html>

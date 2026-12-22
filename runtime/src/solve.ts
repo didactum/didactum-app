@@ -42,6 +42,7 @@ didactum-test{padding-block:1rem;padding-inline:1.1rem;background:var(--dk-surfa
 .dk-test-item.is-right{border-inline-start-color:var(--dk-good)}
 .dk-test-item.is-wrong{border-inline-start-color:var(--dk-bad)}
 .dk-test-item p{margin-block:.35rem}
+.dk-test-item .dk-count{text-align:start}
 .dk-test-sr{position:absolute;inline-size:1px;block-size:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 @media (prefers-reduced-motion:reduce){didactum-test *{transition:none!important;animation:none!important}}
 `;

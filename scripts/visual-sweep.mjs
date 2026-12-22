@@ -357,6 +357,51 @@ function createMockServer() {
       return;
     }
 
+    // Compiled-kind HTML fixtures from scripts/fixtures/kinds/ with Study Kit assets injected
+    if (url.pathname.startsWith('/__fixture/kinds/')) {
+      const name = url.pathname.slice('/__fixture/kinds/'.length);
+      if (!/^[a-z0-9-]+\.html$/.test(name)) {
+        res.writeHead(400);
+        res.end('Bad fixture');
+        return;
+      }
+      const fixturePath = join(ROOT, 'scripts', 'fixtures', 'kinds', name);
+      if (!existsSync(fixturePath)) {
+        res.writeHead(404);
+        res.end('Fixture not found');
+        return;
+      }
+      const reqTheme = url.searchParams.get('theme') === 'dark' ? 'dark' : 'light';
+      const reqSkin = ['classic', 'modern', 'minimalist'].includes(url.searchParams.get('skin') || '')
+        ? url.searchParams.get('skin')
+        : 'classic';
+      const boot = JSON.stringify({
+        protocol: 2,
+        offline: true,
+        appOrigins: [],
+        explainerId: `fixture-${name}`,
+        slug: name.replace(/\.html$/, ''),
+        version: 1,
+        theme: reqTheme,
+        skin: reqSkin,
+        state: {},
+        store: {},
+      });
+      const inject = [
+        '<link rel="stylesheet" href="/__assets/kit.css">',
+        `<script>window.__DIDACTUM__=${boot};</script>`,
+        '<script src="/__assets/runtime.js"></script>',
+        '<script src="/__assets/kit.js"></script>',
+        '<script src="/__assets/solve.js"></script>',
+      ].join('\n');
+      let html = readFileSync(fixturePath, 'utf8');
+      html = html.replace(/<html\b([^>]*)>/i, `<html$1 data-theme="${reqTheme}" data-skin="${reqSkin}">`);
+      html = html.replace(/<\/head>/i, `${inject}\n</head>`);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html);
+      return;
+    }
+
     // Real full-bleed HTML explainer page (reproduces Balancing Organic Chemistry Equations with kit.css)
     if (url.pathname === '/__fixture/chemistry.html') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -983,6 +1028,149 @@ async function main() {
       });
       await context.close();
     }
+
+    // ---- Scenarios 8-11: Compiled Kinds (notebook, test before/after, cheatsheet, slideshow) x 4 modes (16 screenshots) ----
+    const kindVariants = [
+      { suffix: 'light', fileSuffix: '', theme: 'light', skin: 'classic', reducedMotion: 'no-preference', rtl: false },
+      { suffix: 'dark', fileSuffix: '', theme: 'dark', skin: 'classic', reducedMotion: 'no-preference', rtl: false },
+      { suffix: 'ar_rtl', fileSuffix: '-ar', theme: 'light', skin: 'modern', reducedMotion: 'no-preference', rtl: true },
+      { suffix: 'reduced_motion', fileSuffix: '', theme: 'dark', skin: 'modern', reducedMotion: 'reduce', rtl: false },
+    ];
+
+    async function runKindCheck(kind, seqBase, verifyFn) {
+      for (let idx = 0; idx < kindVariants.length; idx++) {
+        const v = kindVariants[idx];
+        const seq = String(seqBase + idx).padStart(2, '0');
+        const label = `${seq}_kind_${kind}_${v.suffix}_1280x800`;
+        const context = await browser.newContext({
+          viewport: { width: 1280, height: 800 },
+          deviceScaleFactor: 2,
+          reducedMotion: v.reducedMotion,
+        });
+        const page = await context.newPage();
+        page.on('pageerror', (err) => consoleErrors.push(`${label} pageerror: ${err.message}`));
+        await page.goto(
+          `${baseUrl}/__fixture/kinds/${kind}${v.fileSuffix}.html?theme=${v.theme}&skin=${v.skin}`,
+          { waitUntil: 'networkidle' },
+        );
+        await page.waitForTimeout(300);
+        const check = await verifyFn(page, v, join(opts.outDir, `${label}.png`));
+        results.push({
+          label,
+          present: true,
+          viewport: { width: 1280, height: 800 },
+          itemCount: check.itemCount,
+          canvases: [],
+          issues: check.issues,
+        });
+        await context.close();
+      }
+    }
+
+    await runKindCheck('notebook', 13, async (page, v, shotPath) => {
+      await page.screenshot({ path: shotPath });
+      return page.evaluate((expectRtl) => {
+        const issues = [];
+        const cells = document.querySelectorAll('section.dk-cell').length;
+        if (cells < 3) issues.push(`Notebook missing cells (got ${cells})`);
+        if (!document.querySelector('didactum-stepper button')) issues.push('Notebook stepper did not hydrate');
+        if (!document.querySelector('didactum-solve input')) issues.push('Notebook solve did not hydrate');
+        if (document.documentElement.scrollWidth > window.innerWidth + 2) {
+          issues.push(`Notebook horizontal overflow: ${document.documentElement.scrollWidth} > ${window.innerWidth}`);
+        }
+        if (expectRtl && document.documentElement.getAttribute('dir') !== 'rtl') {
+          issues.push('Arabic notebook missing dir="rtl"');
+        }
+        return { itemCount: cells, issues };
+      }, v.rtl);
+    });
+
+    await runKindCheck('test', 17, async (page, v, shotPath) => {
+      const preIssues = await page.evaluate((expectRtl) => {
+        const issues = [];
+        const exam = document.querySelector('didactum-test');
+        if (!exam) return ['didactum-test missing'];
+        if (exam.querySelector('.dk-right') || exam.querySelector('.dk-wrong')) {
+          issues.push('Test revealed correctness before submit');
+        }
+        if (!exam.querySelector('input[type="radio"]')) issues.push('Test choice radio missing');
+        if (document.documentElement.scrollWidth > window.innerWidth + 2) {
+          issues.push(`Test pre-submit overflow: ${document.documentElement.scrollWidth} > ${window.innerWidth}`);
+        }
+        if (expectRtl && document.documentElement.getAttribute('dir') !== 'rtl') {
+          issues.push('Arabic test missing dir="rtl"');
+        }
+        return issues;
+      }, v.rtl);
+
+      // Answer first question; capture pre-submit on light and reduced_motion, post-submit on dark and ar_rtl.
+      const firstRadio = page.locator('didactum-test input[type="radio"]').first();
+      if (await firstRadio.count()) await firstRadio.check();
+      const captureBefore = v.suffix === 'light' || v.suffix === 'reduced_motion';
+      if (captureBefore) {
+        await page.waitForTimeout(150);
+        await page.screenshot({ path: shotPath });
+      }
+      const submitBtn = page.locator('didactum-test .dk-test-foot > button').last();
+      await submitBtn.click();
+      await page.waitForTimeout(200);
+      if (!captureBefore) {
+        await page.screenshot({ path: shotPath });
+      }
+      const post = await page.evaluate(() => {
+        const issues = [];
+        const exam = document.querySelector('didactum-test');
+        const score = exam?.querySelector('.dk-test-score')?.textContent?.trim() || '';
+        const concepts = exam?.querySelectorAll('.dk-test-concepts li').length || 0;
+        if (!score) issues.push('Test score missing after submit');
+        if (concepts < 1) issues.push('Test concept breakdown missing after submit');
+        if (document.documentElement.scrollWidth > window.innerWidth + 2) {
+          issues.push(`Test post-submit overflow: ${document.documentElement.scrollWidth} > ${window.innerWidth}`);
+        }
+        return { itemCount: concepts, issues };
+      });
+      return { itemCount: post.itemCount, issues: [...preIssues, ...post.issues] };
+    });
+
+    await runKindCheck('cheatsheet', 21, async (page, v, shotPath) => {
+      await page.screenshot({ path: shotPath });
+      return page.evaluate((expectRtl) => {
+        const issues = [];
+        const sheet = document.querySelector('section.dk-sheet');
+        const sections = document.querySelectorAll('.dk-sheet-section').length;
+        if (!sheet || sections < 2) issues.push(`Cheatsheet missing sections (got ${sections})`);
+        if (sheet) {
+          const cols = getComputedStyle(sheet).gridTemplateColumns.split(' ').filter(Boolean).length;
+          if (cols < 2) issues.push(`Cheatsheet did not lay out in 2 columns (got ${cols})`);
+        }
+        if (document.querySelectorAll('.dk-trap').length < 1) issues.push('Cheatsheet trap callout missing');
+        if (document.documentElement.scrollWidth > window.innerWidth + 2) {
+          issues.push(`Cheatsheet horizontal overflow: ${document.documentElement.scrollWidth} > ${window.innerWidth}`);
+        }
+        if (expectRtl && document.documentElement.getAttribute('dir') !== 'rtl') {
+          issues.push('Arabic cheatsheet missing dir="rtl"');
+        }
+        return { itemCount: sections, issues };
+      }, v.rtl);
+    });
+
+    await runKindCheck('slideshow', 25, async (page, v, shotPath) => {
+      await page.screenshot({ path: shotPath });
+      return page.evaluate((expectRtl) => {
+        const issues = [];
+        const deck = document.querySelector('didactum-deck');
+        const active = deck?.querySelector('didactum-slide.is-active');
+        const hud = deck?.querySelector('.dk-hud');
+        if (!deck || !active || !hud) issues.push('Slideshow deck did not hydrate');
+        if (document.documentElement.scrollWidth > window.innerWidth + 2) {
+          issues.push(`Slideshow horizontal overflow: ${document.documentElement.scrollWidth} > ${window.innerWidth}`);
+        }
+        if (expectRtl && document.documentElement.getAttribute('dir') !== 'rtl') {
+          issues.push('Arabic slideshow missing dir="rtl"');
+        }
+        return { itemCount: deck?.querySelectorAll('didactum-slide').length || 0, issues };
+      }, v.rtl);
+    });
   } finally {
     await browser.close();
     await mock.stop();
