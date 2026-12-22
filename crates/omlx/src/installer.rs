@@ -149,7 +149,7 @@ fn app_cli(app: &Path) -> Option<PathBuf> {
 }
 
 /// `path` if it is an executable file whose name matches case-sensitively.
-fn executable(path: PathBuf) -> Option<PathBuf> {
+pub(crate) fn executable(path: PathBuf) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
 
     let metadata = std::fs::metadata(&path).ok()?;

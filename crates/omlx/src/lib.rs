@@ -5,10 +5,13 @@ pub mod bundle;
 pub mod catalog;
 pub mod discover;
 mod download;
+pub mod engine;
+mod engine_routing;
 pub mod error;
 pub mod hardware;
 pub mod http;
 pub mod installer;
+pub mod oxil_installer;
 mod process;
 pub mod remote;
 pub mod supervisor;
@@ -22,6 +25,7 @@ pub use discover::{
     is_loopback_url, local_api_keys, probe_candidates, probe_local_engines, probe_openai_models,
     DiscoveredServer, DiscoveryCandidate, LocalEngine, LocalEngineKind,
 };
+pub use engine::{EngineKind, OmlxEngine, OxilEngine};
 pub use error::{OmlxError, Result};
 pub use hardware::{classify_hardware, memory_pressure, probe_hardware, swap_used_mb};
 pub use http::{post_json, PostOutcome};
@@ -29,6 +33,7 @@ pub use installer::{
     compare_versions, detect_omlx_binary, detect_omlx_version, DetectedBinary, OmlxInstaller,
     ProgressSink,
 };
+pub use oxil_installer::OxilInstaller;
 pub use supervisor::{
     FaultObserver, LogRing, OmlxConfig, OmlxFault, OmlxSupervisor, EXTERNAL_KEY_REJECTED,
     LOG_RING_LINES,

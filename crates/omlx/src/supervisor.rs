@@ -6,7 +6,7 @@ use std::future::Future;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -26,6 +26,11 @@ use crate::discover::{
     self, discover_running_omlx, probe_candidates, DiscoveredServer, DiscoveryCandidate,
 };
 use crate::download::{self, download_in_progress, AdminOutcome};
+use crate::engine::{
+    engine_for_kind, parse_preference, EngineKind, HealthProbe, LaunchConfig, LocalEngine,
+    ENGINE_ENV,
+};
+use crate::engine_routing::{check_oxil_contract, Rejected, Routing};
 use crate::error::{OmlxError, Result};
 use crate::hardware::{free_disk_bytes, probe_hardware};
 use crate::http::{self, Server};
@@ -33,7 +38,7 @@ pub use crate::http::RetryPolicy;
 use crate::bundle::swap_bundle;
 use crate::installer::{
     cleanup_temp_app, compare_versions, detect_omlx_binary, detect_omlx_version,
-    detect_omlx_version_cached, emit, emit_error, extract_semver, DetectedBinary, OmlxInstaller,
+    detect_omlx_version_cached, emit, emit_error, DetectedBinary, OmlxInstaller,
     ProgressSink,
 };
 use crate::process::ManagedProcess;
@@ -418,6 +423,10 @@ impl std::fmt::Debug for OmlxConfig {
 #[derive(Default)]
 struct State {
     process: Option<ManagedProcess>,
+    /// The engine of `process`.
+    engine: Option<EngineKind>,
+    /// An `oxil-server` that would not serve, so routing passes it over.
+    rejected: Option<Rejected>,
     port: u16,
     api_key: Option<String>,
     /// External endpoint found via `try_rediscover`.
@@ -509,6 +518,7 @@ pub struct OmlxSupervisor {
     heal_policy: HealPolicy,
     probe_deadline: Duration,
     download_stall: Duration,
+    pub(crate) routing: Routing,
 }
 
 /// What a health probe was asked about; callers asking the same thing share one probe.
@@ -521,15 +531,6 @@ struct HealthKey {
 struct HealthFlight {
     key: HealthKey,
     status: OmlxStatus,
-}
-
-enum Health {
-    Ready {
-        default_model: Option<String>,
-        version: Option<String>,
-    },
-    Loading,
-    Down(String),
 }
 
 impl OmlxSupervisor {
@@ -568,6 +569,10 @@ impl OmlxSupervisor {
             download_retry: RetryPolicy::DOWNLOAD,
             metadata_retry: RetryPolicy::METADATA,
             heal_policy: HealPolicy::default(),
+            routing: Routing {
+                preference: parse_preference(std::env::var(ENGINE_ENV).ok().as_deref()),
+                oxil_override: None,
+            },
         }
     }
 
@@ -837,7 +842,29 @@ impl OmlxSupervisor {
         detect_omlx_version_cached(&binary.path).or_else(|| detect_omlx_version(&binary.path))
     }
 
-    fn binary(&self) -> Option<DetectedBinary> {
+    pub(crate) fn config(&self) -> &OmlxConfig {
+        &self.inner.config
+    }
+
+    pub(crate) fn is_rejected(&self, binary: &Rejected) -> bool {
+        self.state().rejected.as_ref() == Some(binary)
+    }
+
+    pub(crate) fn running_kind(&self) -> Option<EngineKind> {
+        let state = self.state();
+        state.process.as_ref().and(state.engine)
+    }
+
+    /// The parser for whatever is serving: external servers are read as oMLX.
+    fn serving_engine(&self) -> &'static dyn LocalEngine {
+        let kind = match self.external_url() {
+            Some(_) => None,
+            None => self.running_kind(),
+        };
+        engine_for_kind(kind.unwrap_or(EngineKind::Omlx))
+    }
+
+    pub(crate) fn binary(&self) -> Option<DetectedBinary> {
         match &self.inner.config.binary_override {
             Some(path) => path.is_file().then(|| DetectedBinary {
                 path: path.clone(),
@@ -852,7 +879,16 @@ impl OmlxSupervisor {
         self.reap();
         let configured_external = self.configured_external_url().is_some();
         let external = self.external_url().is_some();
-        let binary = if external { None } else { self.binary() };
+        let running_kind = self.running_kind();
+        let model = self.state().active_model.clone();
+        let (engine, binary) = match (external, running_kind) {
+            (true, _) => (None, None),
+            (false, Some(EngineKind::Omlx)) => (Some(EngineKind::Omlx), self.binary()),
+            _ => match self.select_engine(model.as_deref()) {
+                Some((engine, binary)) => (Some(engine.kind()), Some(binary)),
+                None => (None, None),
+            },
+        };
         let base_url = self.current_url();
         let mut hardware = self.inner.hardware.clone();
         let free = free_disk_bytes(&self.inner.config.models_dir);
@@ -865,6 +901,7 @@ impl OmlxSupervisor {
         } else {
             binary
                 .as_ref()
+                .filter(|_| engine == Some(EngineKind::Omlx))
                 .and_then(|b| detect_omlx_version_cached(&b.path))
         };
         let install_source = if configured_external {
@@ -993,16 +1030,49 @@ impl OmlxSupervisor {
         Ok(self.status())
     }
 
-    /// Spawn and wait for the port. The caller holds the lifecycle lock.
+    /// Spawn and wait for the port, falling back to oMLX when OXIL will not serve. The
+    /// caller holds the lifecycle lock.
     async fn launch(&self, generation: u64) -> Result<()> {
+        let mut oxil_failure = None;
+        loop {
+            let model = self.state().active_model.clone();
+            let Some((engine, binary)) = self.select_engine(model.as_deref()) else {
+                return Err(oxil_failure
+                    .unwrap_or_else(|| OmlxError::NotFound("oMLX is not installed".into())));
+            };
+            let path = binary.path.clone();
+            let error = match self.launch_engine(generation, engine, binary).await {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            if engine.kind() != EngineKind::Oxil || self.state().generation != generation {
+                return Err(error);
+            }
+            tracing::warn!(%error, "OXIL would not serve; falling back to oMLX");
+            self.state().rejected = Some(Rejected::new(&path));
+            let process = {
+                let mut state = self.state();
+                state.clear_server();
+                state.process.take()
+            };
+            if let Some(process) = process {
+                self.shut_down(process).await?;
+            }
+            oxil_failure = Some(error);
+        }
+    }
+
+    async fn launch_engine(
+        &self,
+        generation: u64,
+        engine: &'static dyn LocalEngine,
+        binary: DetectedBinary,
+    ) -> Result<()> {
         let config = &self.inner.config;
         let cancelled = || OmlxError::Conflict("oMLX start was cancelled".into());
         if self.state().generation != generation {
             return Err(cancelled());
         }
-        let binary = self
-            .binary()
-            .ok_or_else(|| OmlxError::NotFound("oMLX is not installed".into()))?;
         for dir in [&config.base_dir, &config.models_dir] {
             std::fs::create_dir_all(dir).map_err(OmlxError::io("create oMLX folders"))?;
         }
@@ -1011,53 +1081,30 @@ impl OmlxSupervisor {
 
         let port = choose_port(&config.host, config.port)?;
         let key = new_api_key();
-        let mut command = Command::new(&binary.path);
-        command
-            .args(["serve", "--headless", "--host", &config.host, "--port"])
-            .arg(port.to_string())
-            .arg("--base-path")
-            .arg(&config.base_dir)
-            .arg("--model-dir")
-            .arg(&config.models_dir)
-            .args(["--memory-guard", "balanced"])
-            .env("OMLX_API_KEY", &key)
-            .env("HF_HUB_DISABLE_XET", "1")
-            .env("PYTHONUNBUFFERED", "1");
-        // Inherited settings must not redirect the server.
-        for name in ["OMLX_HOST", "OMLX_PORT", "OMLX_MODEL_DIR", "OMLX_BASE_PATH"] {
-            command.env_remove(name);
-        }
-        let offline = self.state().offline_mode;
-        for name in ["HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"] {
-            if offline {
-                command.env(name, "1");
-            } else {
-                command.env_remove(name);
-            }
-        }
-        // Qwen4 ships custom modelling code. oMLX reads the consent from the
-        // environment; it has no command-line flag for it.
-        let trusts_remote_code = models_dir_has_qwen4(&config.models_dir);
-        if trusts_remote_code {
-            command.env("OMLX_TRUST_REMOTE_CODE", "1");
+        let omlx = engine.kind() == EngineKind::Omlx;
+        let trusts_remote_code = omlx && models_dir_has_qwen4(&config.models_dir);
+        let serve_help = if omlx {
+            // Up to 20 GB of dead shards: swept behind the launch, never in its way.
+            let cache_dir = config.base_dir.join("cache");
+            tokio::task::spawn_blocking(move || reclaim_legacy_safetensors_cache(&cache_dir));
+            serve_help(&binary.path, &config.base_dir.join(SERVE_HELP_CACHE)).await
         } else {
-            command.env_remove("OMLX_TRUST_REMOTE_CODE");
-        }
-        // Cache the Neural Engine compile of Qwen3.5-family vision towers across launches.
-        command.env("OMLX_QWEN35_ANE_COMPILE_CACHE", "1");
-        // Use the 16 KiB-aligned F_NOCACHE slab SSD cache backend (faster cold prefix
-        // restore and zero Unified Buffer Cache bloat on 16/24 GB MacBook Airs; ignored
-        // harmlessly by older oMLX builds).
-        command.env("OMLX_SSD_CACHE_BACKEND", "slab");
-        // Up to 20 GB of dead shards: swept behind the launch, never in its way.
-        let cache_dir = config.base_dir.join("cache");
-        tokio::task::spawn_blocking(move || reclaim_legacy_safetensors_cache(&cache_dir));
-        let help = serve_help(&binary.path, &config.base_dir.join(SERVE_HELP_CACHE)).await;
-        command.args(learner_cache_args(
-            &help,
-            &config.base_dir,
-            self.inner.hardware.total_ram_gb,
-        ));
+            String::new()
+        };
+        let command = engine
+            .launch_spec(&LaunchConfig {
+                binary: binary.path,
+                host: config.host.clone(),
+                port,
+                base_dir: config.base_dir.clone(),
+                models_dir: config.models_dir.clone(),
+                api_key: Some(key.clone()),
+                offline: self.state().offline_mode,
+                trust_remote_code: trusts_remote_code,
+                total_ram_gb: self.inner.hardware.total_ram_gb,
+                serve_help,
+            })
+            .command();
 
         let process = ManagedProcess::spawn(&command, &self.log_path(), self.stop_grace)?;
         let unwanted = {
@@ -1067,6 +1114,7 @@ impl OmlxSupervisor {
             } else {
                 state.clear_server();
                 state.process = Some(process);
+                state.engine = Some(engine.kind());
                 state.launched_at = Some(Instant::now());
                 state.port = port;
                 state.api_key = Some(key.clone());
@@ -1116,8 +1164,11 @@ impl OmlxSupervisor {
             }
             if let Some(server) = server {
                 let limit = tokio::time::Instant::now() + self.probe_deadline;
-                let health = probe(&server, limit).await;
-                if !matches!(health, Health::Down(_)) {
+                let health = probe(&server, engine, limit).await;
+                if !matches!(health, HealthProbe::Down(_)) {
+                    if engine.kind() == EngineKind::Oxil {
+                        check_oxil_contract(&server).await?;
+                    }
                     self.apply(generation, &server, health, limit).await;
                     return Ok(());
                 }
@@ -1139,11 +1190,11 @@ impl OmlxSupervisor {
         &self,
         generation: u64,
         server: &Server,
-        health: Health,
+        health: HealthProbe,
         deadline: tokio::time::Instant,
     ) {
         let listing = match health {
-            Health::Down(_) => None,
+            HealthProbe::Down(_) => None,
             _ => Some(get_by(server, "/v1/models/status", deadline).await),
         };
         let status_models = listing.as_ref().and_then(|res| match res {
@@ -1155,7 +1206,7 @@ impl OmlxSupervisor {
             _ => None,
         });
         let need_v1_models = match (&health, &listing, &status_models) {
-            (Health::Down(_), _, _) => false,
+            (HealthProbe::Down(_), _, _) => false,
             (_, Some(Ok((401 | 403, _))), _) => false,
             (_, _, Some(models)) if !models.is_empty() => false,
             _ => true,
@@ -1172,7 +1223,7 @@ impl OmlxSupervisor {
 
         let configured_external = self.configured_external_url().is_some();
         let external = self.external_url().is_some();
-        let local_version = if external {
+        let local_version = if external || self.running_kind() == Some(EngineKind::Oxil) {
             None
         } else {
             self.binary()
@@ -1191,7 +1242,7 @@ impl OmlxSupervisor {
         // Health clears `last_error` below; a rejection already reported stays reported.
         let previous_error = state.last_error.clone();
         match health {
-            Health::Ready {
+            HealthProbe::Ready {
                 default_model,
                 version,
             } => {
@@ -1221,12 +1272,12 @@ impl OmlxSupervisor {
                 state.connected = external;
                 state.last_error = None;
             }
-            Health::Loading => {
+            HealthProbe::Loading => {
                 state.loading = true;
                 state.connected = external;
                 state.last_error = None;
             }
-            Health::Down(why) => {
+            HealthProbe::Down(why) => {
                 state.connected = false;
                 // If a dynamically discovered server disappeared, clear it so a
                 // future refresh can rediscover or fall back to local launch.
@@ -1415,7 +1466,7 @@ impl OmlxSupervisor {
         }
         let generation = self.state().generation;
         if let Some(server) = self.server() {
-            let health = probe(&server, deadline).await;
+            let health = probe(&server, self.serving_engine(), deadline).await;
             self.apply(generation, &server, health, deadline).await;
         }
         self.status()
@@ -1650,7 +1701,12 @@ impl OmlxSupervisor {
         for attempt in 0..2 {
             // An external server is always asked: it may not have been probed yet.
             let external = self.external_url().is_some();
-            if !external && is_qwen4_model(model_id, &self.inner.config.models_dir) {
+            let target = match external {
+                true => None,
+                false => self.select_engine(Some(model_id)).map(|(e, _)| e.kind()),
+            };
+            let on_omlx = !external && target != Some(EngineKind::Oxil);
+            if on_omlx && is_qwen4_model(model_id, &self.inner.config.models_dir) {
                 if let Some(binary) = self.binary() {
                     let path = binary.path;
                     let ver = tokio::task::spawn_blocking(move || detect_omlx_version(&path))
@@ -1667,7 +1723,14 @@ impl OmlxSupervisor {
                     }
                 }
             }
-            if !external && is_qwen4_model(model_id, &self.inner.config.models_dir) {
+            // A model the running engine was not chosen for needs the other one.
+            if let Some(target) = target {
+                if self.running_kind().is_some_and(|running| running != target) {
+                    self.state().active_model = Some(model_id.to_string());
+                    self.restart_managed().await?;
+                }
+            }
+            if on_omlx && is_qwen4_model(model_id, &self.inner.config.models_dir) {
                 self.restart_to_trust_remote_code().await?;
             }
             if external && self.state().loaded_models.iter().any(|m| m == model_id) {
@@ -1678,7 +1741,7 @@ impl OmlxSupervisor {
                 return Ok(self.status());
             }
             // Auto-start managed oMLX if installed and currently stopped.
-            if !external && !self.status().running && self.binary().is_some() {
+            if !external && !self.status().running && target.is_some() {
                 self.state().active_model = Some(model_id.to_string());
                 self.start().await?;
             }
@@ -1777,7 +1840,10 @@ impl OmlxSupervisor {
                             // oMLX so models stored in Didactum's folder work without manual setup.
                             let auto_discovered = self.configured_external_url().is_none()
                                 && self.state().discovered.is_some();
-                            if attempt == 0 && auto_discovered && self.binary().is_some() {
+                            if attempt == 0
+                                && auto_discovered
+                                && self.select_engine(Some(model_id)).is_some()
+                            {
                                 tracing::info!(
                                     model_id,
                                     "auto-discovered external oMLX lacks Didactum-local model; switching to managed oMLX"
@@ -1861,7 +1927,9 @@ impl OmlxSupervisor {
         }
 
         let status = self.status();
-        if external || (status.running && !status.offline_mode) {
+        // OXIL does not download; Didactum fetches for it.
+        let oxil = self.running_kind() == Some(EngineKind::Oxil);
+        if external || (status.running && !status.offline_mode && !oxil) {
             let server = self
                 .server()
                 .ok_or_else(|| OmlxError::Unavailable("oMLX is not running".into()))?;
@@ -1933,12 +2001,17 @@ impl OmlxSupervisor {
 
     /// Restart a running managed oMLX process so it rescans `models_dir` on boot.
     async fn restart_to_rescan_models(&self) -> Result<bool> {
+        tracing::info!("restarting the managed server so it rescans newly downloaded models");
+        self.restart_managed().await
+    }
+
+    /// Restart the managed server, if one is running.
+    async fn restart_managed(&self) -> Result<bool> {
         let generation = self.state().generation;
         let _lifecycle = self.inner.lifecycle.lock().await;
         if self.state().process.is_none() {
             return Ok(false);
         }
-        tracing::info!("restarting managed oMLX so it rescans newly downloaded models");
         self.terminate().await?;
         if let Err(error) = self.launch(generation).await {
             let mut state = self.state();
@@ -2399,7 +2472,8 @@ impl OmlxSupervisor {
     }
 
     async fn warm(&self) -> Result<bool> {
-        if self.external_url().is_some() || self.binary().is_none() {
+        let model = self.state().active_model.clone();
+        if self.external_url().is_some() || self.select_engine(model.as_deref()).is_none() {
             return Ok(false);
         }
         {
@@ -2451,8 +2525,8 @@ impl OmlxSupervisor {
                 return false;
             };
             let limit = tokio::time::Instant::now() + self.probe_deadline;
-            match probe(&server, limit).await {
-                Health::Ready {
+            match probe(&server, self.serving_engine(), limit).await {
+                HealthProbe::Ready {
                     default_model,
                     version,
                 } => {
@@ -2462,7 +2536,7 @@ impl OmlxSupervisor {
                         state.loading || state.loaded_models.is_empty()
                     };
                     if stale {
-                        let health = Health::Ready {
+                        let health = HealthProbe::Ready {
                             default_model,
                             version,
                         };
@@ -2470,13 +2544,13 @@ impl OmlxSupervisor {
                     }
                     return true;
                 }
-                Health::Loading => unreachable_since = None,
+                HealthProbe::Loading => unreachable_since = None,
                 // It answers, just not on `/health`.
-                Health::Down(_) if server.call(Method::GET, "/health", None).await.is_ok() => {
+                HealthProbe::Down(_) if server.call(Method::GET, "/health", None).await.is_ok() => {
                     return true;
                 }
                 // A server of ours that is alive will listen. Anyone else's gets a short grace.
-                Health::Down(_) => {
+                HealthProbe::Down(_) => {
                     let since = *unreachable_since.get_or_insert_with(Instant::now);
                     if self.state().process.is_none() && since.elapsed() >= EXTERNAL_GRACE {
                         return false;
@@ -2595,29 +2669,18 @@ async fn get_by(
     server.call_within(Method::GET, path, None, limit).await
 }
 
-async fn probe(server: &Server, deadline: tokio::time::Instant) -> Health {
+async fn probe(
+    server: &Server,
+    engine: &dyn LocalEngine,
+    deadline: tokio::time::Instant,
+) -> HealthProbe {
     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
     match server
         .call_within(Method::GET, "/health", None, left.min(Duration::from_secs(5)))
         .await
     {
-        Ok((200, body)) => {
-            let default_model = body["default_model"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let version = body["version"]
-                .as_str()
-                .and_then(extract_semver);
-            Health::Ready {
-                default_model,
-                version,
-            }
-        }
-        Ok((503, body)) if body["status"] == "loading" => Health::Loading,
-        Ok((status, _)) => Health::Down(format!("oMLX health check answered HTTP {status}")),
-        Err(error) => Health::Down(error.to_string()),
+        Ok((status, body)) => engine.parse_health(status, body.to_string().as_bytes()),
+        Err(error) => HealthProbe::Down(error.to_string()),
     }
 }
 
