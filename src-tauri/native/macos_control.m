@@ -99,6 +99,24 @@ void didactum_control_set_selftest_probe(const char *probe_js) {
 @property(nonatomic, weak) DidactumControlState *state;
 @end
 
+static NSString *didactum_strip_fragment(NSString *url) {
+    if (url == nil) {
+        return @"";
+    }
+    NSRange hash = [url rangeOfString:@"#"];
+    if (hash.location == NSNotFound) {
+        return url;
+    }
+    return [url substringToIndex:hash.location];
+}
+
+static BOOL didactum_urls_match_without_fragment(NSString *a, NSString *b) {
+    if (a.length == 0 || b.length == 0) {
+        return NO;
+    }
+    return [didactum_strip_fragment(a) isEqualToString:didactum_strip_fragment(b)];
+}
+
 @implementation DidactumControlState
 - (instancetype)init {
     self = [super init];
@@ -112,7 +130,7 @@ void didactum_control_set_selftest_probe(const char *probe_js) {
     if (self.expectedStageSrc.length > 0) {
         for (NSInteger i = (NSInteger)self.frames.count - 1; i >= 0; i--) {
             DidactumControlFrameRecord *rec = self.frames[(NSUInteger)i];
-            if ([rec.href isEqualToString:self.expectedStageSrc]) {
+            if (didactum_urls_match_without_fragment(rec.href, self.expectedStageSrc)) {
                 self.lessonFrame = rec.frameInfo;
                 return rec.frameInfo;
             }
@@ -187,7 +205,8 @@ void didactum_control_set_selftest_probe(const char *probe_js) {
         [state.frames removeObjectAtIndex:0];
     }
 
-    if (state.expectedStageSrc.length > 0 && [href isEqualToString:state.expectedStageSrc]) {
+    if (state.expectedStageSrc.length > 0 &&
+        didactum_urls_match_without_fragment(href, state.expectedStageSrc)) {
         state.lessonFrame = fi;
     }
 }
@@ -810,6 +829,14 @@ static void *selftest_http_thread(void *arg) {
         "</script>"
         "</body></html>";
 
+    const char *deck_html =
+        "<!doctype html><html><head><meta charset='utf-8'></head><body>"
+        "<script>try{history.replaceState(null,'','#1');}catch(e){}</script>"
+        "<h1>Deck Slide One</h1>"
+        "<p id='deck-hash'></p>"
+        "<script>document.getElementById('deck-hash').textContent = location.hash || 'no-hash';</script>"
+        "</body></html>";
+
     const char *lesson_csp =
         "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'\r\n";
 
@@ -834,6 +861,8 @@ static void *selftest_http_thread(void *arg) {
             req[n] = '\0';
             if (strstr(req, "GET /lesson.html") != NULL) {
                 selftest_send_http(cfd, lesson_csp, lesson_html);
+            } else if (strstr(req, "GET /deck.html") != NULL) {
+                selftest_send_http(cfd, lesson_csp, deck_html);
             } else {
                 selftest_send_http(cfd, NULL, app_html);
             }
@@ -1283,6 +1312,111 @@ int32_t didactum_control_selftest(const char *filter) {
                 fprintf(stderr,
                         "FAIL test_stage_covered_detects_overlay: clearBefore=%d coveredOver=%d clearAfter=%d err=%s\n",
                         clearBefore, coveredOver, clearAfter, err ? err.UTF8String : "none");
+                failures++;
+            }
+        }
+
+        /* Check 7: test_deck_frame_matches_without_fragment */
+        if (should_run_check(filter, "test_deck_frame_matches_without_fragment")) {
+            ran++;
+            NSString *deckUrl = [NSString stringWithFormat:@"http://127.0.0.1:%u/deck.html?v=1",
+                                                           (unsigned)srv.port];
+            NSString *navJs = [NSString
+                stringWithFormat:@"document.querySelector('section.stage iframe').src = '%@'; true;",
+                                 deckUrl];
+            __block BOOL navDone = NO;
+            [wk evaluateJavaScript:navJs
+                 completionHandler:^(id _Nullable res, NSError * _Nullable e) {
+                     (void)res;
+                     (void)e;
+                     navDone = YES;
+                 }];
+            NSDate *nd = [NSDate dateWithTimeIntervalSinceNow:2.0];
+            while (!navDone && [nd timeIntervalSinceNow] > 0) pump_runloop_ms(10);
+
+            BOOL foundDeck = NO;
+            BOOL sawFragment = NO;
+            NSString *deckJoined = @"";
+            NSString *lastErr = nil;
+            NSDate *dl = [NSDate dateWithTimeIntervalSinceNow:5.0];
+            while ([dl timeIntervalSinceNow] > 0) {
+                pump_runloop_ms(30);
+                NSString *stErr = nil;
+                id st = selftest_eval_sync(wk, 0, "stage", "{}", &stErr);
+                if ([st isKindOfClass:[NSDictionary class]] &&
+                    [st[@"src"] isKindOfClass:[NSString class]] &&
+                    [(NSString *)st[@"src"] isEqualToString:deckUrl]) {
+                    NSString *oErr = nil;
+                    id out = selftest_eval_sync(wk, 1, "outline", "{}", &oErr);
+                    lastErr = oErr;
+                    if ([out isKindOfClass:[NSDictionary class]] &&
+                        [out[@"lines"] isKindOfClass:[NSArray class]]) {
+                        deckJoined = [out[@"lines"] componentsJoinedByString:@"\n"];
+                        if ([deckJoined containsString:@"Deck Slide One"] &&
+                            [deckJoined containsString:@"#1"]) {
+                            foundDeck = YES;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            DidactumControlState *st = didactum_state_for_webview(wk, NO);
+            for (DidactumControlFrameRecord *rec in st.frames) {
+                if ([rec.href isEqualToString:[deckUrl stringByAppendingString:@"#1"]]) {
+                    sawFragment = YES;
+                    break;
+                }
+            }
+
+            BOOL rejectsOtherPath = NO;
+            BOOL rejectsOtherQuery = NO;
+            BOOL rejectsOtherScheme = NO;
+            BOOL rejectsOtherHost = NO;
+            if (foundDeck && st != nil) {
+                NSString *origExpected = st.expectedStageSrc;
+
+                st.expectedStageSrc =
+                    [NSString stringWithFormat:@"http://127.0.0.1:%u/other.html?v=1",
+                                               (unsigned)srv.port];
+                st.lessonFrame = nil;
+                NSString *pathErr = nil;
+                id pathOut = selftest_eval_sync(wk, 1, "outline", "{}", &pathErr);
+                rejectsOtherPath = (pathOut == nil && pathErr != nil);
+
+                st.expectedStageSrc =
+                    [NSString stringWithFormat:@"http://127.0.0.1:%u/deck.html?v=2",
+                                               (unsigned)srv.port];
+                st.lessonFrame = nil;
+                NSString *queryErr = nil;
+                id queryOut = selftest_eval_sync(wk, 1, "outline", "{}", &queryErr);
+                rejectsOtherQuery = (queryOut == nil && queryErr != nil);
+
+                st.expectedStageSrc =
+                    [NSString stringWithFormat:@"https://127.0.0.1:%u/deck.html?v=1",
+                                               (unsigned)srv.port];
+                st.lessonFrame = nil;
+                rejectsOtherScheme = ([st resolveLessonFrame] == nil);
+
+                st.expectedStageSrc =
+                    [NSString stringWithFormat:@"http://localhost:%u/deck.html?v=1",
+                                               (unsigned)srv.port];
+                st.lessonFrame = nil;
+                rejectsOtherHost = ([st resolveLessonFrame] == nil);
+
+                st.expectedStageSrc = origExpected;
+                (void)[st resolveLessonFrame];
+            }
+
+            if (foundDeck && sawFragment && rejectsOtherPath && rejectsOtherQuery &&
+                rejectsOtherScheme && rejectsOtherHost) {
+                printf("ok test_deck_frame_matches_without_fragment\n");
+            } else {
+                fprintf(stderr,
+                        "FAIL test_deck_frame_matches_without_fragment: foundDeck=%d sawFragment=%d rejectsPath=%d rejectsQuery=%d rejectsScheme=%d rejectsHost=%d err=%s\noutline:\n%s\n",
+                        foundDeck, sawFragment, rejectsOtherPath, rejectsOtherQuery,
+                        rejectsOtherScheme, rejectsOtherHost,
+                        lastErr ? lastErr.UTF8String : "none", deckJoined.UTF8String);
                 failures++;
             }
         }
