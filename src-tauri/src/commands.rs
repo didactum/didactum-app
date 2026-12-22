@@ -68,6 +68,7 @@ pub async fn dispatch_command(
     if !is_status_poll(cmd) {
         state.touch_activity();
     }
+    state.control.on_command(cmd, &args)?;
     if matches!(cmd, "list_messages" | "send_chat_message") {
         if let Some(id) = args.get("conversationId").and_then(Value::as_str) {
             state.note_conversation(id);
