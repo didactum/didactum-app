@@ -41,6 +41,7 @@ import {
   tutorName as engineTutorName,
 } from './lib/engines';
 import { aiStatus } from './lib/format';
+import { type Arrival, decideHandover, type PaneFacts } from './lib/handover';
 import { applySkin, applyTheme, parseSkin, readPref, storedSkin, storedTheme, writePref } from './lib/prefs';
 import { setPendingSourceInk, type SourcePage } from './lib/stageFocus';
 import { stewardHint } from './lib/stewardHint';
@@ -217,7 +218,7 @@ function Studio(props: StudioProps) {
   const fromGraphRef = useRef(fromGraph);
   fromGraphRef.current = fromGraph;
   const graphMemory = useRef<GraphMemory | null>(null);
-  const [pendingReviewLesson, setPendingReviewLesson] = useState<{ idOrSlug: string; version?: number } | null>(null);
+  const [paneArrivals, setPaneArrivals] = useState<Arrival[]>([]);
   const [target, setTarget] = useState<StageTarget | null>(null);
   const [explainer, setExplainer] = useState<ExplainerDetail | null>(null);
   /** A learner's file on the Stage; never beside a lesson. */
@@ -273,8 +274,18 @@ function Studio(props: StudioProps) {
   const isStreaming = turnActive(chat.turn);
   const activeTurnRef = useRef(false);
   activeTurnRef.current = isStreaming;
-  const currentToolRef = useRef<string | null>(null);
-  const turnPrimaryOpenedRef = useRef(false);
+  const stageUsedRef = useRef(false);
+  const followedInTurnRef = useRef<string | null>(null);
+  const castRunningRef = useRef(false);
+  castRunningRef.current = cast?.running === true;
+  const showLivingSheetRef = useRef(false);
+  const viewingCastStageRef = useRef(false);
+  const draftViewRef = useRef(false);
+  useEffect(() => {
+    if (!isStreaming) {
+      followedInTurnRef.current = null;
+    }
+  }, [isStreaming]);
   /** The stored profile: a language change must not mark an unanswered profile configured. */
   const profileRef = useRef<LearnerProfile | null>(null);
 
@@ -359,7 +370,6 @@ function Studio(props: StudioProps) {
       if (modeRef.current === 'review' && reviewReturn.current === 'graph') {
         setFromGraph(true);
       }
-      setPendingReviewLesson(null);
       setMode('studio');
       modeRef.current = 'studio';
       setCastStageOpen(false);
@@ -376,35 +386,84 @@ function Studio(props: StudioProps) {
     [],
   );
 
+  const openArrival = useCallback(
+    (a: Arrival) => {
+      openExplainer(a.id, a.version);
+      setPaneArrivals((prev) => prev.filter((item) => item.id !== a.id));
+    },
+    [openExplainer],
+  );
+
+  useEffect(() => {
+    if (!target) return;
+    setPaneArrivals((prev) =>
+      prev.filter((a) => {
+        const matches = a.id === target.idOrSlug || (a.slug !== undefined && a.slug === target.idOrSlug);
+        if (!matches) return true;
+        return target.version !== undefined && a.version > target.version;
+      }),
+    );
+  }, [target]);
+
   const autoOpenExplainer = useCallback(
-    (idOrSlug: string, version?: number, slug?: string, fromTurn = false) => {
-      if (modeRef.current === 'review') {
-        if (fromTurn || activeTurnRef.current) {
-          setPendingReviewLesson({ idOrSlug, version });
-        }
-        return;
-      }
-      if (modeRef.current === 'graph') {
-        setFromGraph(true);
-      }
+    (a: Arrival) => {
       const currentTarget = targetRef.current;
       const loaded = explainerRef.current;
       const matchesCurrent =
         currentTarget !== null &&
-        (currentTarget.idOrSlug === idOrSlug ||
-          (slug !== undefined && currentTarget.idOrSlug === slug) ||
-          (loaded !== null && (loaded.id === idOrSlug || (slug !== undefined && loaded.slug === slug))));
-      if (matchesCurrent) {
-        // A lesson waiting under a file comes back to the front.
-        if (sourceRef.current) return openExplainer(currentTarget.idOrSlug, version ?? currentTarget.version);
+        (currentTarget.idOrSlug === a.id ||
+          (a.slug !== undefined && currentTarget.idOrSlug === a.slug) ||
+          (loaded !== null && (loaded.id === a.id || (a.slug !== undefined && loaded.slug === a.slug))));
+      if (matchesCurrent && modeRef.current === 'studio' && !sourceRef.current && !showLivingSheetRef.current) {
         const shownVersion = currentTarget.version ?? loaded?.currentVersion;
-        if (version === undefined || (shownVersion !== undefined && version <= shownVersion)) {
+        if (shownVersion !== undefined && a.version <= shownVersion) {
           return;
         }
-        openExplainer(currentTarget.idOrSlug, version);
+      }
+      const view: PaneFacts['view'] =
+        modeRef.current === 'review'
+          ? 'review'
+          : modeRef.current === 'graph'
+            ? 'graph'
+            : sourceRef.current !== null
+              ? 'source'
+              : showLivingSheetRef.current
+                ? 'sheet'
+                : currentTarget !== null
+                  ? 'stage'
+                  : viewingCastStageRef.current
+                    ? 'cast'
+                    : draftViewRef.current
+                      ? 'draft'
+                      : 'library';
+      const active = document.activeElement;
+      const typing =
+        active instanceof HTMLElement &&
+        Boolean(active.closest('.stage-col')) &&
+        active.matches('input, textarea, [contenteditable]:not([contenteditable="false"])');
+      const decision = decideHandover(
+        {
+          view,
+          openId: currentTarget ? (loaded?.id ?? currentTarget.idOrSlug) : null,
+          openSlug: currentTarget ? (loaded?.slug ?? currentTarget.idOrSlug) : null,
+          inUse: stageUsedRef.current,
+          casting: castRunningRef.current,
+          typing,
+          followedInTurn: followedInTurnRef.current,
+        },
+        a,
+      );
+      if (decision === 'follow') {
+        if (modeRef.current === 'graph') {
+          setFromGraph(true);
+        }
+        openExplainer(a.id, a.version);
+        if (a.fromTurn) {
+          followedInTurnRef.current = a.id;
+        }
         return;
       }
-      openExplainer(idOrSlug, version);
+      setPaneArrivals((prev) => [a, ...prev.filter((item) => item.id !== a.id)].slice(0, 6));
     },
     [openExplainer],
   );
@@ -756,9 +815,7 @@ function Studio(props: StudioProps) {
         tutorEvent: (raw) => {
           const event = handlers.current.tutor(raw);
           if (!event) return;
-          if (event.type === 'tool_started') {
-            currentToolRef.current = event.name;
-          } else if (event.type === 'tool_finished') {
+          if (event.type === 'tool_finished') {
             if (event.record.ok && event.record.name === 'log_mastery' && event.record.explainerId) {
               setLastMastery((prev) => ({
                 explainerId: event.record.explainerId!,
@@ -769,19 +826,9 @@ function Studio(props: StudioProps) {
             }
           } else if (event.type === 'explainer_updated') {
             scheduleLibraryReload();
-            const idOrSlug = event.explainerId || event.slug;
-            if (idOrSlug) {
-              const companionDeck = currentToolRef.current === 'create_flashcards' && turnPrimaryOpenedRef.current;
-              if (!companionDeck) {
-                autoOpenExplainer(idOrSlug, event.version, event.slug, true);
-                if (currentToolRef.current !== 'create_flashcards') turnPrimaryOpenedRef.current = true;
-              }
-            }
           } else if (event.type === 'library_changed') {
             scheduleLibraryReload();
           } else if (event.type === 'done' || event.type === 'error') {
-            currentToolRef.current = null;
-            turnPrimaryOpenedRef.current = false;
             scheduleLibraryReload();
           }
         },
@@ -795,13 +842,16 @@ function Studio(props: StudioProps) {
               { label: t('app.review'), run: () => startReview({ explainerId: idOrSlug }) },
             ]);
           }
-          if (idOrSlug && typeof payload?.version === 'number') {
-            const companionDeck = currentToolRef.current === 'create_flashcards' && turnPrimaryOpenedRef.current;
-            if (!companionDeck) {
-              autoOpenExplainer(idOrSlug, payload.version, payload.slug, activeTurnRef.current);
-              if (activeTurnRef.current && currentToolRef.current && currentToolRef.current !== 'create_flashcards') {
-                turnPrimaryOpenedRef.current = true;
-              }
+          if (payload && idOrSlug) {
+            if (payload.fresh) {
+              autoOpenExplainer({
+                id: payload.explainerId ?? idOrSlug,
+                slug: payload.slug,
+                version: payload.version ?? 1,
+                title: payload.title,
+                kind: payload.kind,
+                fromTurn: activeTurnRef.current,
+              });
             }
           }
         },
@@ -1424,6 +1474,11 @@ function Studio(props: StudioProps) {
     hasOpenTarget: mode === 'studio' && target !== null && source === null,
     targetTitle: onStage?.title,
   });
+  showLivingSheetRef.current = showLivingSheet;
+  viewingCastStageRef.current = viewingCastStage;
+  draftViewRef.current = Boolean(crafting && !craftingDismissed);
+  void paneArrivals;
+  void openArrival;
 
   useEffect(() => {
     if (viewingCastStage && unreadCoachNotes > 0) {
@@ -1465,7 +1520,6 @@ function Studio(props: StudioProps) {
   const endReview = () => {
     if (sideScope) setSideScope(null);
     else setReviewScope(null);
-    setPendingReviewLesson(null);
     setMode(reviewReturn.current);
     modeRef.current = reviewReturn.current;
     // Back where the learner was: only the review pseudo-views have nowhere to land.
@@ -1628,8 +1682,6 @@ function Studio(props: StudioProps) {
                 lastMastery={lastMastery}
                 onExit={endReview}
                 onOpenExplainer={openExplainer}
-                pendingLesson={pendingReviewLesson}
-                onOpenPendingLesson={(lesson) => openExplainer(lesson.idOrSlug, lesson.version)}
                 onAskTutor={askAboutCard}
                 onStartLesson={
                   (cliActive ? !offlineMode : aiStatus(status).state === 'ready')
