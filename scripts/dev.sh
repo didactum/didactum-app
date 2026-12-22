@@ -94,7 +94,7 @@ app() {
     let blocked = false;
     if (plat.tail.length === 0 && plat.stat) {
       // Platform data dir exists: compare by (dev, ino) across data_dir and all existing ancestors.
-      blocked = ancestorStats(data.base).some((st) => sameFile(st, plat.stat));
+      blocked = ancestorStats((fs.realpathSync.native || fs.realpathSync)(data.base)).some((st) => sameFile(st, plat.stat));
     } else if (plat.stat && data.stat && sameFile(data.stat, plat.stat)) {
       // Platform data dir does not exist yet under a real parent: check remaining segments under it.
       const norm = process.platform === "darwin" || process.platform === "win32"
