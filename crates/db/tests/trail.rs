@@ -1,9 +1,12 @@
 //! Guards for open explainer kinds (A1 + Ruling 1), conversation trails (A2-A5), and RANGE T10.
 
+use std::collections::HashSet;
 use std::path::Path;
 
-use db::DidactumDb;
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use db::{CreateExplainerInput, DidactumDb};
+use protocol::types::TrailOrigin;
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use serde_json::{json, Value};
 
 const MIGRATIONS_V13: [&str; 13] = [
     include_str!("../migrations/001_init.sql"),
@@ -34,16 +37,14 @@ fn build_v13_db(path: &Path) -> Connection {
 }
 
 #[test]
-fn a1_good_edit_and_broken_edits_undone_on_bundled_sqlite() {
+fn a_v13_library_gets_its_trail_and_open_kinds_with_nothing_lost() {
     let dir = tempfile::tempdir().expect("tempdir");
-
-    // 1. Good edit via DidactumDb::open on a v13 library
-    let good_path = dir.path().join("good.db");
+    let path = dir.path().join("didactum.db");
     {
-        let conn = build_v13_db(&good_path);
+        let conn = build_v13_db(&path);
         conn.execute_batch(
             "INSERT INTO explainers (id, slug, title, kind, tags_json, current_version, body_text, created_at, updated_at)
-                VALUES ('e1', 'waves', 'Waves', 'lesson', '[]', 2, 'waves body', 100, 200);
+                VALUES ('e1', 'waves', 'Waves', 'lesson', '[]', 2, 'v2 body', 100, 200);
              INSERT INTO explainers (id, slug, title, kind, tags_json, current_version, body_text, created_at, updated_at)
                 VALUES ('e-board', 'board1', 'Board 1', 'lesson', '[\"stage\"]', 1, 'board body', 100, 100);
              INSERT INTO explainers (id, slug, title, kind, tags_json, current_version, body_text, created_at, updated_at)
@@ -52,65 +53,81 @@ fn a1_good_edit_and_broken_edits_undone_on_bundled_sqlite() {
                 VALUES ('v1', 'e1', 1, 'v1', 'v1 body', 100),
                        ('v2', 'e1', 2, 'v2', 'v2 body', 200);
              INSERT INTO flashcards (id, explainer_id, front, back, due_at, created_at, updated_at)
-                VALUES ('f1', 'e1', 'Q', 'A', 100, 100, 100);",
+                VALUES ('f1', 'e1', 'What is diffraction?', 'Bending of waves', 100, 100, 100);
+             INSERT INTO conversations (id, title, active_explainer_id, created_at, updated_at)
+                VALUES ('c1', 'Waves chat', 'e1', 90, 210),
+                       ('c2', 'Open only', 'e1', 250, 250);
+             INSERT INTO messages (id, conversation_id, role, content, tool_calls_json, created_at)
+                VALUES ('m1', 'c1', 'assistant', 'Made it',
+                        '[{\"id\":\"t1\",\"name\":\"create_explainer\",\"summary\":\"Created\",\"explainerId\":\"e1\",\"ok\":true}]', 110),
+                       ('m-bad', 'c1', 'assistant', 'Bad json', 'not-json', 150),
+                       ('m2', 'c1', 'assistant', 'Patched it',
+                        '[{\"id\":\"t2\",\"name\":\"patch_explainer\",\"summary\":\"Updated\",\"explainerId\":\"e1\",\"ok\":true},{\"id\":\"t3\",\"name\":\"create_explainer\",\"summary\":\"Gone\",\"explainerId\":\"missing\",\"ok\":true}]', 210);",
         )
-        .expect("seed");
+        .expect("seed v13");
     }
 
-    let db = DidactumDb::open(&good_path).expect("open upgrades v13 -> v14");
+    // open_read_only on a v13 file never migrates and returns empty trail / no arc.
+    {
+        let ro = DidactumDb::open_read_only(&path).expect("open_read_only v13");
+        assert!(ro.list_trail("c1").expect("ro list_trail").is_empty());
+        assert!(!ro.trail_has("c1", "e1").expect("ro trail_has"));
+        assert_eq!(ro.get_conversation_arc("c1").expect("ro arc"), None);
+    }
+
+    let db = DidactumDb::open(&path).expect("upgrade v13 -> v15");
+    let t1 = db.list_trail("c1").expect("list c1");
+    assert_eq!(t1.len(), 2);
+    assert_eq!((t1[0].version, t1[0].origin, t1[0].message_id.as_deref()), (1, TrailOrigin::Made, Some("m1")));
+    assert_eq!((t1[1].version, t1[1].origin, t1[1].message_id.as_deref()), (2, TrailOrigin::Made, Some("m2")));
+
+    let t2 = db.list_trail("c2").expect("list c2");
+    assert_eq!(t2.len(), 1);
+    assert_eq!((t2[0].version, t2[0].origin, t2[0].message_id.as_deref()), (2, TrailOrigin::Opened, None));
     drop(db);
 
-    let conn = Connection::open(&good_path).expect("reopen raw");
+    let conn = Connection::open(&path).expect("raw reopen");
     conn.execute_batch("PRAGMA foreign_keys = ON;").expect("fk");
-    let uv: i64 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .expect("uv");
-    assert_eq!(uv, 14);
-    let board_kind: String = conn
-        .query_row("SELECT kind FROM explainers WHERE id = 'e-board'", [], |r| r.get(0))
-        .expect("board kind");
-    assert_eq!(board_kind, "board");
-    let deck_kind: String = conn
-        .query_row("SELECT kind FROM explainers WHERE id = 'e-deck'", [], |r| r.get(0))
-        .expect("deck kind");
-    assert_eq!(deck_kind, "slideshow");
-    // Raw insert of a new kind succeeds
+    let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("uv");
+    assert_eq!(uv, 15);
+    let versions: i64 = conn.query_row("SELECT COUNT(*) FROM explainer_versions WHERE explainer_id = 'e1'", [], |r| r.get(0)).expect("versions");
+    let cards: i64 = conn.query_row("SELECT COUNT(*) FROM flashcards WHERE explainer_id = 'e1'", [], |r| r.get(0)).expect("cards");
+    assert_eq!((versions, cards), (2, 1));
+
+    // T10 relabel: legacy stage-tagged lesson -> board, slideshow-tagged lesson -> slideshow.
+    let board_kind: String = conn.query_row("SELECT kind FROM explainers WHERE id = 'e-board'", [], |r| r.get(0)).expect("board kind");
+    let deck_kind: String = conn.query_row("SELECT kind FROM explainers WHERE id = 'e-deck'", [], |r| r.get(0)).expect("deck kind");
+    assert_eq!((board_kind.as_str(), deck_kind.as_str()), ("board", "slideshow"));
+
+    // Open kinds: raw insert with kind = 'board' succeeds; difficulty CHECK still holds.
     conn.execute(
         "INSERT INTO explainers (id, slug, title, kind, created_at, updated_at)
-         VALUES ('e-nb', 'nb1', 'NB', 'notebook', 300, 300)",
+         VALUES ('e-new', 'new-board', 'New Board', 'board', 300, 300)",
         [],
     )
-    .expect("new kind inserts");
-    // difficulty CHECK still holds
+    .expect("raw board insert");
     assert!(
         conn.execute(
             "INSERT INTO explainers (id, slug, title, kind, difficulty, created_at, updated_at)
-             VALUES ('e-bad', 'bad', 'Bad', 'notebook', 'bogus', 300, 300)",
+             VALUES ('e-bad', 'bad', 'Bad', 'board', 'bogus', 300, 300)",
             [],
         )
         .is_err(),
         "difficulty CHECK must still hold"
     );
-    let versions: i64 = conn
-        .query_row("SELECT COUNT(*) FROM explainer_versions", [], |r| r.get(0))
-        .expect("versions");
-    let cards: i64 = conn
-        .query_row("SELECT COUNT(*) FROM flashcards", [], |r| r.get(0))
-        .expect("cards");
-    assert_eq!((versions, cards), (2, 1));
-    let ic: String = conn
-        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-        .expect("ic");
-    assert_eq!(ic, "ok");
-    let fk: i64 = conn
-        .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))
-        .expect("fk");
-    assert_eq!(fk, 0);
 
-    // 2. Broken edits undone inside the migration transaction with schema & every row intact
-    let broken_path = dir.path().join("broken.db");
+    let ic: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).expect("ic");
+    assert_eq!(ic, "ok");
+    let fk: i64 = conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).expect("fk");
+    assert_eq!(fk, 0);
+}
+
+#[test]
+fn a_broken_schema_edit_is_undone_with_every_row_intact() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("broken.db");
     let original_sql: String = {
-        let conn = build_v13_db(&broken_path);
+        let conn = build_v13_db(&path);
         conn.execute_batch(
             "INSERT INTO explainers (id, slug, title, kind, current_version, body_text, created_at, updated_at)
                 VALUES ('e1', 'waves', 'Waves', 'lesson', 1, 'waves body', 100, 100);
@@ -119,7 +136,7 @@ fn a1_good_edit_and_broken_edits_undone_on_bundled_sqlite() {
              INSERT INTO flashcards (id, explainer_id, front, back, due_at, created_at, updated_at)
                 VALUES ('f1', 'e1', 'Q', 'A', 100, 100, 100);",
         )
-        .expect("seed broken");
+        .expect("seed");
         conn.query_row(
             "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'explainers'",
             [],
@@ -140,18 +157,18 @@ fn a1_good_edit_and_broken_edits_undone_on_bundled_sqlite() {
     ];
 
     for (label, bad_sql) in broken_edits {
-        let conn = Connection::open(&broken_path).expect("open broken");
+        let conn = Connection::open(&path).expect("open");
         conn.execute_batch("PRAGMA foreign_keys = ON;").expect("fk");
         {
             let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate).expect("tx");
-            let res = db::trail::apply_explainer_schema_edit(&tx, &bad_sql);
-            assert!(res.is_err(), "{label}: broken edit must fail");
-            // Drop tx without commit -> rolls back the whole migration transaction.
+            assert!(
+                db::trail::apply_explainer_schema_edit(&tx, &bad_sql).is_err(),
+                "{label}: broken edit must fail"
+            );
         }
         drop(conn);
 
-        // Reopen and verify schema and every row are completely intact.
-        let verify = Connection::open(&broken_path).expect("reopen verify");
+        let verify = Connection::open(&path).expect("verify");
         let sql_after: String = verify
             .query_row(
                 "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'explainers'",
@@ -160,23 +177,197 @@ fn a1_good_edit_and_broken_edits_undone_on_bundled_sqlite() {
             )
             .expect("sql after");
         assert_eq!(sql_after, original_sql, "{label}: schema must be unchanged");
-        let uv: i64 = verify
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .expect("uv");
+        let uv: i64 = verify.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("uv");
         assert_eq!(uv, 13, "{label}: user_version must stay 13");
-        let counts: (i64, i64, i64) = (
-            verify.query_row("SELECT COUNT(*) FROM explainers", [], |r| r.get(0)).expect("e"),
-            verify.query_row("SELECT COUNT(*) FROM explainer_versions", [], |r| r.get(0)).expect("v"),
-            verify.query_row("SELECT COUNT(*) FROM flashcards", [], |r| r.get(0)).expect("f"),
+        let counts = (
+            verify.query_row("SELECT COUNT(*) FROM explainers", [], |r| r.get::<_, i64>(0)).unwrap(),
+            verify.query_row("SELECT COUNT(*) FROM explainer_versions", [], |r| r.get::<_, i64>(0)).unwrap(),
+            verify.query_row("SELECT COUNT(*) FROM flashcards", [], |r| r.get::<_, i64>(0)).unwrap(),
         );
-        assert_eq!(counts, (1, 1, 1), "{label}: every row must remain intact");
-        let ic: String = verify
-            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-            .expect("ic");
+        assert_eq!(counts, (1, 1, 1), "{label}: every row intact");
+        let ic: String = verify.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
         assert_eq!(ic, "ok", "{label}: integrity_check");
-        let fk: i64 = verify
-            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))
-            .expect("fk");
+        let fk: i64 = verify.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).unwrap();
         assert_eq!(fk, 0, "{label}: foreign_key_check");
     }
+}
+
+#[test]
+fn recording() {
+    let db = DidactumDb::open_in_memory().expect("mem");
+    let conv = db.create_conversation("Lesson", None, None).expect("conv");
+    let exp = db
+        .create_explainer(CreateExplainerInput {
+            title: "Waves".into(),
+            html_body: "<p>v1</p>".into(),
+            ..Default::default()
+        })
+        .expect("exp");
+    let eid = exp.summary.id;
+
+    // Made twice on v1 -> one row; Opened after Made -> none.
+    let first = db.record_trail(&conv.id, &eid, Some(1), TrailOrigin::Made).expect("made 1");
+    assert!(first.is_some());
+    assert!(db.record_trail(&conv.id, &eid, Some(1), TrailOrigin::Made).expect("made dup").is_none());
+    assert!(db.record_trail(&conv.id, &eid, None, TrailOrigin::Opened).expect("opened after made").is_none());
+    assert!(db.trail_has(&conv.id, &eid).expect("trail_has"));
+
+    // v2 rises seq; attach_trail_to_message links unattached Made entries.
+    db.record_explainer_version(&eid, "<p>v2</p>", "v2", None, None).expect("v2");
+    let second = db.record_trail(&conv.id, &eid, Some(2), TrailOrigin::Made).expect("made 2").expect("some");
+    assert_eq!(second.seq, 2);
+    assert_eq!(db.attach_trail_to_message(&conv.id, "msg-1").expect("attach"), 2);
+    let entries = db.list_trail(&conv.id).expect("list");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].seq, 1);
+    assert_eq!(entries[1].seq, 2);
+    assert_eq!(entries[0].message_id.as_deref(), Some("msg-1"));
+    assert_eq!(entries[1].message_id.as_deref(), Some("msg-1"));
+
+    // RANGE T10 db functions: arc_json round-trip and conversation_for_artifact.
+    assert_eq!(db.get_conversation_arc(&conv.id).expect("arc none"), None);
+    let arc = r#"{"goal":"Understand waves","steps":[]}"#;
+    db.set_conversation_arc(&conv.id, Some(arc)).expect("set arc");
+    assert_eq!(db.get_conversation_arc(&conv.id).expect("arc some").as_deref(), Some(arc));
+    assert_eq!(db.conversation_for_artifact(&eid).expect("conv for art").as_deref(), Some(conv.id.as_str()));
+
+    // Soft-deleted explainer lists with deleted=true; purge removes its entries by cascade.
+    db.delete_explainer(&eid).expect("soft delete");
+    let after_del = db.list_trail(&conv.id).expect("list after del");
+    assert_eq!(after_del.len(), 2);
+    assert!(after_del.iter().all(|e| e.deleted));
+    db.purge_explainer(&eid).expect("purge");
+    assert!(db.list_trail(&conv.id).expect("list after purge").is_empty());
+}
+
+#[test]
+fn a_merge_keeps_each_trail_entry_on_its_page() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("local.db");
+    let db = DidactumDb::open(&path).expect("open");
+    let exp = db
+        .create_explainer(CreateExplainerInput {
+            title: "Waves".into(),
+            slug: Some("waves".into()),
+            html_body: "<p>Waves carry energy.</p>".into(),
+            ..Default::default()
+        })
+        .expect("exp");
+    let eid = exp.summary.id;
+    let conv = db.create_conversation("Chat", None, None).expect("conv");
+    drop(db);
+
+    // Pin the local v1 row id to 'zz-local' so 'aa-incoming' becomes canonical during merge.
+    {
+        let conn = Connection::open(&path).expect("raw");
+        conn.execute(
+            "UPDATE explainer_versions SET id = 'zz-local' WHERE explainer_id = ?1 AND version = 1",
+            params![eid],
+        )
+        .expect("pin zz-local");
+    }
+
+    let db = DidactumDb::open(&path).expect("reopen");
+    db.record_trail(&conv.id, &eid, Some(1), TrailOrigin::Made).expect("record").expect("some");
+    let mut incoming = db.export_archive("Maya", None).expect("export");
+    assert_eq!(incoming.version, 1, "legacy-only export must be archive version 1");
+    incoming.explainer_versions[0]["id"] = json!("aa-incoming");
+
+    db.merge_archive(&incoming, None, None).expect("merge");
+    let entries = db.list_trail(&conv.id).expect("list after merge");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].version, 1);
+
+    // Exporting a non-legacy kind bumps archive version to 2.
+    drop(db);
+    {
+        let conn = Connection::open(&path).expect("raw");
+        conn.execute("UPDATE explainers SET kind = 'board' WHERE id = ?1", params![eid])
+            .expect("set board");
+    }
+    let db = DidactumDb::open(&path).expect("reopen board");
+    let v2_archive = db.export_archive("Maya", None).expect("export v2");
+    assert_eq!(v2_archive.version, 2, "export with new kind must be archive version 2");
+}
+
+#[test]
+#[ignore]
+fn a_copy_of_a_real_library_migrates_with_every_row_kept() {
+    let copy_path = std::env::var("DIDACTUM_LIBRARY_COPY")
+        .expect("set DIDACTUM_LIBRARY_COPY to a copy of a real library");
+    let path = Path::new(&copy_path);
+
+    let tables = [
+        "explainers",
+        "explainer_versions",
+        "flashcards",
+        "quiz_attempts",
+        "conversations",
+        "messages",
+    ];
+    let write_tools = [
+        "create_explainer",
+        "patch_explainer",
+        "update_explainer",
+        "create_quiz",
+        "create_slideshow",
+        "create_flashcards",
+    ];
+
+    let (before_counts, expected_convs): (Vec<i64>, HashSet<String>) = {
+        let conn = Connection::open(path).expect("open raw copy");
+        let counts = tables
+            .iter()
+            .map(|t| conn.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0)).unwrap())
+            .collect();
+        let existing_explainers: HashSet<String> = {
+            let mut stmt = conn.prepare("SELECT id FROM explainers").unwrap();
+            stmt.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+        };
+        let mut expected = HashSet::new();
+        let mut stmt = conn
+            .prepare("SELECT conversation_id, tool_calls_json FROM messages WHERE role = 'assistant'")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap();
+        for row in rows {
+            let (cid, tc_json) = row.unwrap();
+            if let Ok(Value::Array(calls)) = serde_json::from_str::<Value>(&tc_json) {
+                for call in calls {
+                    let ok = call.get("ok").and_then(Value::as_bool) == Some(true);
+                    let name_ok = call
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|n| write_tools.contains(&n));
+                    let eid_ok = call
+                        .get("explainerId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| existing_explainers.contains(id));
+                    if ok && name_ok && eid_ok {
+                        expected.insert(cid.clone());
+                    }
+                }
+            }
+        }
+        (counts, expected)
+    };
+
+    let db = DidactumDb::open(path).expect("migrate real library copy");
+    for cid in &expected_convs {
+        assert!(
+            !db.list_trail(cid).expect("list_trail").is_empty(),
+            "conversation {cid} had a successful write call on a live explainer but got no trail entry"
+        );
+    }
+    drop(db);
+
+    let conn = Connection::open(path).expect("reopen raw copy");
+    let after_counts: Vec<i64> = tables
+        .iter()
+        .map(|t| conn.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0)).unwrap())
+        .collect();
+    assert_eq!(before_counts, after_counts, "row counts must be unchanged");
+    let ic: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(ic, "ok");
 }

@@ -306,10 +306,11 @@ pub(crate) fn backfill(tx: &Connection) -> Result<(), DbError> {
 }
 
 fn is_missing_schema_object(err: &rusqlite::Error, needle: &str) -> bool {
-    matches!(
-        err,
-        rusqlite::Error::SqliteFailure(_, Some(msg)) if msg.contains(needle)
-    )
+    match err {
+        rusqlite::Error::SqliteFailure(_, Some(msg)) => msg.contains(needle),
+        rusqlite::Error::SqlInputError { msg, .. } => msg.contains(needle),
+        _ => false,
+    }
 }
 
 impl DidactumDb {
