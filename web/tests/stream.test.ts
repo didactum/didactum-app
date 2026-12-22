@@ -142,4 +142,47 @@ describe('tutor stream', () => {
     expect(abandoned.draft).toBeNull();
     expect(abandoned.tools).toEqual([]);
   });
+
+  it('ignores drafts for read-only tools so reading never shows as unfinished work', () => {
+    let turn = newTurn();
+    for (const [idx, tool] of ['find', 'look', 'read', 'see', 'wait', 'search_library', 'get_explainer', 'load_skill'].entries()) {
+      turn = reduceTurn(
+        turn,
+        normalizeTutorEvent({
+          type: 'drafting',
+          conversation_id: 'c1',
+          draft_id: `ro-${idx}`,
+          tool,
+        })!,
+      );
+    }
+    expect(turn.tools).toEqual([]);
+    expect(turn.draft).toBeNull();
+
+    // A writing tool draft still appears, and a later read-only draft does not add a pill or clobber it.
+    turn = reduceTurn(
+      turn,
+      normalizeTutorEvent({
+        type: 'drafting',
+        conversation_id: 'c1',
+        draft_id: 'w1',
+        tool: 'make',
+        kind: 'lesson',
+        title: 'Wave Optics',
+      })!,
+    );
+    turn = reduceTurn(
+      turn,
+      normalizeTutorEvent({
+        type: 'drafting',
+        conversation_id: 'c1',
+        draft_id: 'ro-after',
+        tool: 'see',
+      })!,
+    );
+    expect(turn.tools).toEqual([
+      { id: 'draft:w1', name: 'make', kind: 'lesson', running: true, ok: true, summary: '', explainerId: null },
+    ]);
+    expect(turn.draft?.title).toBe('Wave Optics');
+  });
 });
