@@ -358,6 +358,7 @@ impl TutorHost for DeckHost {
                 version: 1,
                 subject_name: req.subject_name.clone(),
                 topic_name: req.topic_name.clone(),
+                rerouted: None,
             };
             state.lock().unwrap().created.push(req);
             Ok(res)
@@ -373,6 +374,7 @@ impl TutorHost for DeckHost {
                 version: 2,
                 subject_name: None,
                 topic_name: None,
+                rerouted: None,
             };
             state.lock().unwrap().patched.push(req);
             Ok(res)

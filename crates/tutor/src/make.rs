@@ -1146,6 +1146,7 @@ mod tests {
                     version: 1,
                     subject_name: None,
                     topic_name: None,
+                    rerouted: None,
                 })
             })
         }
@@ -1169,6 +1170,7 @@ mod tests {
                     version: 2,
                     subject_name: None,
                     topic_name: None,
+                    rerouted: None,
                 })
             })
         }
@@ -1190,6 +1192,7 @@ mod tests {
                     version: 1,
                     subject_name: None,
                     topic_name: None,
+                    rerouted: None,
                 })
             })
         }

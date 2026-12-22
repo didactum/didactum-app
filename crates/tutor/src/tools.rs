@@ -287,6 +287,17 @@ pub struct ExplainerWriteResult {
     pub version: i64,
     pub subject_name: Option<String>,
     pub topic_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerouted: Option<String>,
+}
+
+/// Server-side verdict on whether a `make` write should proceed as asked, save as a new artifact
+/// instead of overwriting an unrelated one, or update a twin already in this conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteCheckVerdict {
+    AsAsked,
+    SaveAsNew { instead_of_title: String },
+    SaveAsUpdate { explainer_id: String, title: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -542,6 +553,18 @@ pub trait TutorHost: Send + Sync {
     /// Persist the active conversation's lesson arc.
     fn save_arc(&self, _arc: &crate::arc::Arc) -> BoxFuture<'_, ()> {
         Box::pin(async {})
+    }
+
+    /// Server check on whether a `make` write should proceed as asked or be rerouted.
+    /// Default is `AsAsked` for hosts without a database.
+    fn judge_write(
+        &self,
+        _update_target: Option<&str>,
+        _kind: ExplainerKind,
+        _title: Option<&str>,
+        _html: &str,
+    ) -> BoxFuture<'_, WriteCheckVerdict> {
+        Box::pin(async { WriteCheckVerdict::AsAsked })
     }
 }
 

@@ -923,6 +923,7 @@ impl TutorHost for AppTutorHost {
                 version: detail.summary.current_version,
                 subject_name: detail.summary.subject_name,
                 topic_name: detail.summary.topic_name,
+                rerouted: None,
             })
         })
     }
@@ -972,6 +973,7 @@ impl TutorHost for AppTutorHost {
                 version: detail.summary.current_version,
                 subject_name: detail.summary.subject_name,
                 topic_name: detail.summary.topic_name,
+                rerouted: None,
             })
         })
     }
@@ -1050,6 +1052,7 @@ impl TutorHost for AppTutorHost {
                 version: detail.summary.current_version,
                 subject_name: detail.summary.subject_name,
                 topic_name: detail.summary.topic_name,
+                rerouted: None,
             })
         })
     }
@@ -1786,6 +1789,7 @@ impl TutorHost for AppTutorHost {
                 version: detail.summary.current_version,
                 subject_name: detail.summary.subject_name,
                 topic_name: detail.summary.topic_name,
+                rerouted: None,
             }))
         })
     }
