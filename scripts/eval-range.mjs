@@ -11,6 +11,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 const PROMPTS_PATH = path.join(__dirname, 'eval-range', 'prompts.json');
 const AGY_BIN = '/opt/homebrew/bin/agy';
+const USAGE = [
+  'Usage: node scripts/eval-range.mjs --bin <didactum_headless> --arm <name> --engine agy|claude|custom [--model <id>] [--custom-url <url>] [--reps <n>] [--only <id,id>] --out <dir>',
+  '  --out should be a durable folder outside /tmp so transcripts and baseline artifacts outlive temp cleanup.',
+].join('\n');
 
 function parseArgs(argv) {
   const opts = {
@@ -35,12 +39,13 @@ function parseArgs(argv) {
       opts.only = new Set(argv[++i].split(',').map((s) => s.trim()).filter(Boolean));
     } else if (a === '--out' && argv[i + 1]) opts.out = path.resolve(argv[++i]);
     else if (a === '--help' || a === '-h') {
-      console.log('Usage: node scripts/eval-range.mjs --bin <didactum_headless> --arm <name> --engine agy|claude|custom [--model <id>] [--custom-url <url>] [--reps <n>] [--only <id,id>] --out <dir>');
+      console.log(USAGE);
       process.exit(0);
     }
   }
   if (!opts.bin || !opts.arm || !opts.engine || !opts.out) {
     console.error('Missing required arguments: --bin, --arm, --engine, --out');
+    console.error(USAGE);
     process.exit(2);
   }
   if (!['agy', 'claude', 'custom'].includes(opts.engine)) {
@@ -312,7 +317,7 @@ async function sendTurnAndWait(baseUrl, sse, payload, timeoutMs = 240000) {
   return resultPromise;
 }
 
-async function runProbe(opts) {
+async function runProbe(opts, phase = 'pre') {
   const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eval-range-probe-'));
   const server = await spawnHeadless(opts.bin, probeDir);
   const sse = connectSse(server.baseUrl);
@@ -326,34 +331,45 @@ async function runProbe(opts) {
       content: 'Reply with the word OK.',
     }, 180000);
     if (turn.status === 'error') {
-      const kind = classifyFatalEngineError(turn.message);
+      const msg = String(turn.message || '').trim();
+      const kind = classifyFatalEngineError(msg);
       if (kind === 'dead') {
-        console.error(`ENGINE DEAD ${opts.engine}: not signed in`);
+        console.error(`ENGINE DEAD ${opts.engine}: not signed in\n${msg}`);
         process.exitCode = 3;
         return false;
       }
       if (kind === 'exhausted') {
-        console.error(`ENGINE EXHAUSTED ${opts.engine}`);
+        console.error(`ENGINE EXHAUSTED ${opts.engine}\n${msg}`);
         process.exitCode = 4;
         return false;
       }
-      throw new Error(`Probe failed for ${opts.engine}: ${turn.message}`);
+      console.error(`ENGINE PROBE FAILED ${opts.engine} (${phase}): ${msg || '<empty>'}`);
+      process.exitCode = 1;
+      return false;
     }
     const msgs = await cmdCall(server.baseUrl, 'list_messages', { conversationId: conv.id });
     const reply = [...msgs].reverse().find((m) => m.role === 'assistant');
-    if (!reply) throw new Error('Probe returned no assistant message');
-    if (!/^\s*OK\b/i.test(reply.content || '')) {
-      const kind = classifyFatalEngineError(reply.content);
+    if (!reply) {
+      console.error(`ENGINE PROBE FAILED ${opts.engine} (${phase}): returned no assistant message`);
+      process.exitCode = 1;
+      return false;
+    }
+    const replyText = String(reply.content || '').trim();
+    if (!/^\s*OK\b/i.test(replyText)) {
+      const kind = classifyFatalEngineError(replyText);
       if (kind === 'dead') {
-        console.error(`ENGINE DEAD ${opts.engine}: not signed in`);
+        console.error(`ENGINE DEAD ${opts.engine}: not signed in\n${replyText}`);
         process.exitCode = 3;
         return false;
       }
       if (kind === 'exhausted') {
-        console.error(`ENGINE EXHAUSTED ${opts.engine}`);
+        console.error(`ENGINE EXHAUSTED ${opts.engine}\n${replyText}`);
         process.exitCode = 4;
         return false;
       }
+      console.error(`ENGINE PROBE FAILED ${opts.engine} (${phase}): expected OK, got: ${replyText || '<empty>'}`);
+      process.exitCode = 1;
+      return false;
     }
     return true;
   } finally {
@@ -717,7 +733,7 @@ async function main() {
     process.exit(2);
   }
 
-  const probeOk = await runProbe(opts);
+  const probeOk = await runProbe(opts, 'pre');
   if (!probeOk) return;
 
   for (const prompt of selected) {
@@ -729,6 +745,9 @@ async function main() {
       }
     }
   }
+
+  const postProbeOk = await runProbe(opts, 'post');
+  if (!postProbeOk) return;
 }
 
 main().catch((err) => {
