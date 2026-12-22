@@ -2082,14 +2082,21 @@ async fn tutor_host_organize_library_full_lifecycle_emits_events_and_cleans_blob
     let host = AppTutorHost::new(Arc::clone(&state));
     let mut events_rx = state.event_tx.subscribe();
 
-    let drain_library_changed = |rx: &mut tokio::sync::broadcast::Receiver<AppEvent>| -> usize {
-        let mut count = 0;
+    let drain_library_events = |rx: &mut tokio::sync::broadcast::Receiver<AppEvent>| -> Vec<didactum_desktop_lib::state::LibraryChangedPayload> {
+        let mut out = Vec::new();
         while let Ok(ev) = rx.try_recv() {
-            if matches!(ev, AppEvent::LibraryChanged(_)) {
-                count += 1;
+            if let AppEvent::LibraryChanged(payload) = ev {
+                out.push(payload);
             }
         }
-        count
+        out
+    };
+    let drain_library_changed = |rx: &mut tokio::sync::broadcast::Receiver<AppEvent>| -> usize {
+        let events = drain_library_events(rx);
+        for ev in &events {
+            assert!(!ev.fresh, "organize_library event must have fresh == false: {ev:?}");
+        }
+        events.len()
     };
 
     // Seed an initial Explainer item (writes both SQLite row and index.html blob on disk).
@@ -2108,7 +2115,11 @@ async fn tutor_host_organize_library_full_lifecycle_emits_events_and_cleans_blob
         })
         .await
         .expect("seed explainer");
-    assert_eq!(drain_library_changed(&mut events_rx), 1);
+    let seed_events = drain_library_events(&mut events_rx);
+    assert_eq!(seed_events.len(), 1);
+    assert!(seed_events[0].fresh, "create_explainer must set fresh == true");
+    assert_eq!(seed_events[0].title.as_deref(), Some("Initial Draft"));
+    assert_eq!(seed_events[0].kind.as_deref(), Some("explainer"));
     assert!(state
         .blobs()
         .read_explainer_file(&created.explainer_id, 1, "index.html")
@@ -2386,6 +2397,27 @@ async fn tutor_host_organize_library_full_lifecycle_emits_events_and_cleans_blob
     // Final tree has neither Astrophysics nor Exoplanets.
     let remaining = state.db().list_subjects_tree().unwrap();
     assert!(!remaining.iter().any(|s| s.id == subject_id));
+
+    // A newly created lesson announces fresh == true with its title and kind.
+    host.create_explainer(CreateExplainerRequest {
+        title: "Orbital Mechanics".to_string(),
+        slug: "orbital-mechanics".to_string(),
+        kind: ExplainerKind::Lesson,
+        difficulty: Difficulty::Intermediate,
+        summary: "Kepler's laws.".to_string(),
+        subject_name: None,
+        topic_name: None,
+        tags: vec![],
+        html: "<!doctype html><html><body><h1>Orbital Mechanics</h1></body></html>".to_string(),
+        version_note: "v1".to_string(),
+    })
+    .await
+    .expect("create lesson");
+    let created_events = drain_library_events(&mut events_rx);
+    assert_eq!(created_events.len(), 1);
+    assert!(created_events[0].fresh);
+    assert_eq!(created_events[0].title.as_deref(), Some("Orbital Mechanics"));
+    assert_eq!(created_events[0].kind.as_deref(), Some("lesson"));
 
     state.shutdown().await;
 }
