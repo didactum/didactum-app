@@ -300,7 +300,10 @@ fn one_slide_is_patched_surgically_and_everything_else_stays_byte_identical() {
     let start = deck.find(r#"<didactum-slide data-slide-id="two-burns""#).unwrap();
     let end = deck[start..].find("</didactum-slide>").unwrap() + start + "</didactum-slide>".len();
     assert_eq!(&patched[..start], &deck[..start]);
-    assert_eq!(&patched[patched.len() - (deck.len() - end)..], &deck[end..]);
+    // Its embedded source still says what the old slide said, so it goes with the edit.
+    let (before, rest) = deck[end..].split_once(r#"<script type="application/json" id="dk-source">"#).expect("compiled source");
+    let after = rest.split_once("</script>").unwrap().1;
+    assert!(patched.ends_with(&format!("{before}{after}")));
     assert!(patched.contains(r#"<didactum-slide data-slide-id="two-burns" data-title="Two burns, drawn" data-layout="diagram">"#));
     assert!(!patched.contains("Burn 1 stretches the orbit"));
     assert!(sanitize_explainer_html(&patched).errors.is_empty());
@@ -548,7 +551,8 @@ async fn a_slideshow_turn_auto_loads_the_skill_compiles_the_deck_and_patches_one
     assert_eq!(patched.version_note, "Redraw the burns");
     assert!(patched.html.contains(r#"<didactum-slide data-slide-id="two-burns" data-title="Burns, drawn" data-layout="diagram">"#));
     let untouched = saved.find(r#"<didactum-slide data-slide-id="delta-v-budget""#).unwrap();
-    assert!(patched.html.ends_with(&saved[untouched..]), "later slides are byte-identical");
+    let deck_end = saved.find("</didactum-deck>").unwrap();
+    assert!(patched.html.contains(&saved[untouched..deck_end]), "later slides are byte-identical");
     let before = saved.find(r#"<didactum-slide data-slide-id="two-burns""#).unwrap();
     assert_eq!(&patched.html[..before], &saved[..before], "earlier slides are byte-identical");
 
