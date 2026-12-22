@@ -638,6 +638,34 @@ async function main() {
     assert.ok(detailAfterQuiz.recentQuizzes[0].score >= 0.99, 'Perfect quiz score should be persisted');
     console.log('[e2e] Sandboxed <didactum-quiz> -> MessageChannel v2 -> SQLite persistence verified! Mastery:', detailAfterQuiz.masteryScore);
 
+    // 5b. Conversation trail bar: click between artifacts, step with Meta+], and verify persistence across reload
+    const trailTitles = await waitFor('two trail items in conversation bar', () => cdp.eval(`(() => {
+      const items = [...document.querySelectorAll('.trail-item')];
+      return items.length >= 2 ? items.map((b) => b.getAttribute('title') || b.textContent?.trim() || '') : null;
+    })()`, sessionId));
+    assert.equal(trailTitles.length, 2, `Expected 2 trail items, got ${JSON.stringify(trailTitles)}`);
+    await cdp.eval(`document.querySelectorAll('.trail-item')[0].click()`, sessionId);
+    await waitFor('first trail artifact shown in frame', () => cdp.eval(`(() => {
+      const f = document.querySelector('iframe');
+      return f && f.title === ${JSON.stringify(trailTitles[0])} ? f.title : null;
+    })()`, sessionId));
+    await cdp.eval(`(() => {
+      const ev = new KeyboardEvent('keydown', { key: ']', metaKey: true, cancelable: true, bubbles: true });
+      document.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    })()`, sessionId);
+    await waitFor('second trail artifact shown after Meta+]', () => cdp.eval(`(() => {
+      const f = document.querySelector('iframe');
+      return f && f.title === ${JSON.stringify(trailTitles[1])} ? f.title : null;
+    })()`, sessionId));
+    await cdp.send('Page.reload', {}, sessionId);
+    const reloadedTrailTitles = await waitFor('same two trail items after reload', () => cdp.eval(`(() => {
+      const items = [...document.querySelectorAll('.trail-item')];
+      return items.length >= 2 ? items.map((b) => b.getAttribute('title') || b.textContent?.trim() || '') : null;
+    })()`, sessionId));
+    assert.deepEqual(reloadedTrailTitles, trailTitles, 'Trail items must persist across reload');
+    console.log('[e2e] Conversation trail bar click, Meta+] stepping, and reload persistence verified:', reloadedTrailTitles);
+
     // Optional visual screenshot for inspection
     if (process.env.E2E_SCREENSHOT) {
       const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
