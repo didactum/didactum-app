@@ -436,4 +436,52 @@ describe('App handover', () => {
     );
     expect(root.querySelector('.pane-line')).toBeNull();
   });
+
+  it('a held new version is reachable from the version stepper', async () => {
+    await act(() => void render(<App />, root));
+    await settle();
+    const card = [...root.querySelectorAll<HTMLButtonElement>('.card .card-open')].find((c) =>
+      c.textContent?.includes('Gravity'),
+    )!;
+    await act(() => void card.click());
+    await settle();
+    const frame = root.querySelector<HTMLIFrameElement>('iframe')!;
+    await act(() => {
+      frame.focus();
+      window.dispatchEvent(new Event('blur'));
+    });
+
+    explainersDb.set('exp-1', makeExplainer('exp-1', 'gravity', 'Gravity & Orbits', 2));
+    await emitLibraryChanged({
+      explainerId: 'exp-1',
+      slug: 'gravity',
+      version: 2,
+      fresh: true,
+      title: 'Gravity & Orbits',
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 200));
+    });
+    await settle();
+
+    expect(root.querySelector('.pane-line')?.textContent).toContain('New version of Gravity & Orbits');
+    await act(() => void root.querySelector<HTMLButtonElement>('.pane-line .icon-button')!.click());
+    await settle();
+    expect(root.querySelector('.pane-line')).toBeNull();
+
+    await act(() => void root.querySelector<HTMLButtonElement>('.organize-toggle')!.click());
+    await settle();
+    const forward = root.querySelectorAll<HTMLButtonElement>('.organize .version-stepper button')[1]!;
+    expect(root.querySelector('.organize .version-now')?.textContent).toBe('v1');
+    expect(forward.disabled).toBe(false);
+
+    await act(() => void forward.click());
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 100));
+    });
+    await settle();
+    expect(root.querySelector<HTMLIFrameElement>('iframe')?.src).toBe(
+      'http://127.0.0.1:4123/s/tok-exp-1-v2/v/2/',
+    );
+  });
 });

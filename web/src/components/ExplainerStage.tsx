@@ -1254,9 +1254,13 @@ export function ExplainerStage(props: ExplainerStageProps) {
                             shown={shownVersion ?? detail.currentVersion}
                             current={detail.currentVersion}
                             onPick={(chosen) => {
-                              pinnedByUserRef.current = true;
+                              pinnedByUserRef.current = chosen !== detail.currentVersion;
                               markUsed();
-                              setVersion(chosen === detail.currentVersion ? undefined : chosen);
+                              const nextVersion = chosen === detail.currentVersion ? undefined : chosen;
+                              if (nextVersion === undefined && version === undefined && frameVer !== chosen) {
+                                setReload((n) => n + 1);
+                              }
+                              setVersion(nextVersion);
                             }}
                           />
                         )}
