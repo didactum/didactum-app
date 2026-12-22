@@ -471,6 +471,47 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
   );
   sendRef.current = send;
 
+  const continueArc = useCallback(
+    async (conversationId: string, activeExplainerId?: string | null): Promise<boolean> => {
+      if (!conversationId || !aiReadyRef.current || turnActive(turnsRef.current[conversationId])) {
+        return false;
+      }
+      closedTurns.current.delete(conversationId);
+      try {
+        const reply = await call<{ continued?: boolean } | null>('send_chat_message', {
+          conversationId,
+          content: '',
+          continueArc: true,
+          activeExplainerId: activeExplainerId ?? undefined,
+        });
+        if (!mountedRef.current || reply?.continued === false) {
+          return false;
+        }
+        const existing = turnsRef.current[conversationId];
+        if (!closedTurns.current.has(conversationId) && !turnActive(existing)) {
+          if (existing && (existing.text || existing.tools.length)) {
+            setMessages((all) => ({
+              ...all,
+              [conversationId]: [
+                ...(all[conversationId] ?? []),
+                localMessage(conversationId, 'assistant', existing.text, {
+                  reasoning: existing.thinking || null,
+                  toolCalls: existing.tools,
+                }),
+              ],
+            }));
+          }
+          patchTurns((all) => (turnActive(all[conversationId]) ? all : { ...all, [conversationId]: newTurn() }));
+        }
+        return true;
+      } catch (error) {
+        notify(errorText(error), 'bad');
+        return false;
+      }
+    },
+    [patchTurns],
+  );
+
   /** Asks the last question again, with its attachments. */
   const retry = useCallback(
     (activeExplainerId?: string | null, sourcePage?: SourcePage) => {
@@ -666,6 +707,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
     clearRpcStageOps,
     select,
     send,
+    continueArc,
     retry,
     stop,
     remove,
@@ -681,6 +723,7 @@ export type Chat = Omit<
   | 'queued'
   | 'cancelQueued'
   | 'appendAttachment'
+  | 'continueArc'
   | 'revealBetGate'
   | 'heldBetMessageId'
   | 'liveStageOps'
@@ -691,6 +734,7 @@ export type Chat = Omit<
   queued?: QueuedFollowUp | null;
   cancelQueued?: () => void;
   appendAttachment?: (record: AttachmentRecord) => void;
+  continueArc?: (conversationId: string, activeExplainerId?: string | null) => Promise<boolean>;
   revealBetGate?: (conversationId?: string) => void;
   heldBetMessageId?: string | null;
   liveStageOps?: Record<string, unknown>[];

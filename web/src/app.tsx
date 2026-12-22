@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { call, errorText, exportSheetMp4, getCastStatus, setCastSight, startCast, stopCast, subscribeEvents } from './api';
-import { askedByClick, type Shortcut } from './channel';
+import { askedByClick, type Shortcut, type StageContext } from './channel';
 import { AirDropToast } from './components/AirDropToast';
 import { CastStage } from './components/CastStage';
 import { ChatPane } from './components/ChatPane';
@@ -76,6 +76,18 @@ const OFFLINE_LESSON_SLUGS = [LAB_STARTER_SLUG, GAME_STARTER_SLUG, DECK_STARTER_
 
 const CHAT_MIN = 300;
 const CHAT_MAX = 640;
+function formatStageEvidence(ctx?: StageContext): string {
+  const stage = ctx?.stage ?? '';
+  const huntMatch = /\bhunt\s+(found|revealed)=([^\s]+)/.exec(stage);
+  if (huntMatch) {
+    const base = `${huntMatch[1] === 'revealed' ? 'revealed' : 'found'} ${huntMatch[2]}`;
+    return ctx?.missedConcepts?.length ? `${base}, missed: ${ctx.missedConcepts.join(', ')}` : base;
+  }
+  const waitMatch = /\bwait:[^\s=]+=([^\s]+)/.exec(stage);
+  if (waitMatch) return `bet ${waitMatch[1]}`;
+  return 'gate passed';
+}
+
 const clampChat = (width: number) => Math.min(CHAT_MAX, Math.max(CHAT_MIN, Math.round(width)));
 
 const byOrderThenName = <T extends { sortOrder: number; name: string }>(a: T, b: T) =>
@@ -1244,6 +1256,41 @@ function Studio(props: StudioProps) {
     }
   };
 
+  const continueArc = useCallback(
+    (conversationId: string) => {
+      const busy = activeTurnRef.current;
+      const engineReady = customActive || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
+      const stageOpen =
+        modeRef.current === 'studio' &&
+        !sourceRef.current &&
+        !castStageOpenRef.current &&
+        (targetRef.current !== null || showLivingSheetRef.current);
+      if (busy || !engineReady || draftRef.current.trim() !== '' || chatIdRef.current !== conversationId || !stageOpen) {
+        return;
+      }
+      const openArtifactId = explainerRef.current?.id ?? targetRef.current?.idOrSlug ?? null;
+      void chat.continueArc?.(conversationId, openArtifactId);
+    },
+    [chat.continueArc, cliActive, customActive, offlineMode, status],
+  );
+  const continueArcRef = useRef(continueArc);
+  continueArcRef.current = continueArc;
+
+  const submitBoardEvidence = useCallback((summary: string) => {
+    const cid = chatIdRef.current;
+    if (!cid) return;
+    void call<{ arc?: { conversationId?: string; continue?: boolean } }>('arc_evidence', {
+      conversationId: cid,
+      summary,
+    })
+      .then((res) => {
+        if (res?.arc?.continue && res.arc.conversationId) {
+          continueArcRef.current(res.arc.conversationId);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
   const askAboutSource = (prompt: string, sourcePage: SourcePage, ink?: string) => {
     setFocus(false);
     const busy = turnActive(chat.turn);
@@ -1762,6 +1809,10 @@ function Studio(props: StudioProps) {
                   if (ev.commit || ev.betReveal) {
                     chat.revealBetGate?.();
                     void call('stage_pulse', { kind: ev.betReveal ? 'snap' : 'tick' }).catch(() => {});
+                    const summary = ev.betReveal
+                      ? `bet ${ev.betReveal.learnerValue}, truth ${ev.betReveal.truthValue}`
+                      : 'gate passed';
+                    submitBoardEvidence(summary);
                   }
                 }}
                 onToggleExpand={(next) => setFocus(next)}
@@ -1781,7 +1832,11 @@ function Studio(props: StudioProps) {
                 crafting={crafting}
                 liveStageOps={chat.liveStageOps}
                 liveStageSource={chat.liveStageSource}
-                onBetCommit={() => chat.revealBetGate?.()}
+                onBetCommit={(ctx) => {
+                  chat.revealBetGate?.();
+                  submitBoardEvidence(formatStageEvidence(ctx));
+                }}
+                onArcStepDone={continueArc}
                 onReturnToLivingSheet={hasLiveSheetOps ? () => setViewingLegacyOverLive(false) : undefined}
                 onToggleFocus={() => setFocus((f) => !f)}
                 onClose={closeExplainer}
