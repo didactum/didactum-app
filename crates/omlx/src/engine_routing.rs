@@ -71,6 +71,21 @@ impl OmlxSupervisor {
         (!self.is_rejected(&Rejected::new(&found.path))).then_some(found)
     }
 
+    /// OXIL when nothing else was picked, unless `DIDACTUM_ENGINE` asked for oMLX.
+    pub(crate) fn fallback_oxil(&self) -> Option<DetectedBinary> {
+        self.oxil_binary()
+            .filter(|_| self.routing.preference != Some(EngineKind::Omlx))
+    }
+
+    /// Whether local models can only come from OXIL here: no external server, no oMLX,
+    /// and oMLX not asked for. True before anything is installed too, since installing
+    /// the tutor installs OXIL alone.
+    pub fn is_oxil_only(&self) -> bool {
+        !self.is_external()
+            && self.routing.preference != Some(EngineKind::Omlx)
+            && self.binary().is_none()
+    }
+
     /// The engine and binary that would serve `model`.
     pub(crate) fn select_engine(
         &self,

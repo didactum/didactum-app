@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 use protocol::{HardwareProfile, ModelCatalogItem};
 
+use crate::engine::{LocalEngine, OxilEngine};
 use crate::error::{OmlxError, Result};
 use crate::hardware::{free_disk_bytes, TIER_BALANCED, TIER_COMPACT, TIER_HIGH, TIER_UNSUPPORTED};
 
@@ -215,6 +216,19 @@ pub fn model_catalog_with_pressure(
     swap_used_mb: Option<u64>,
     memory_pressure: Option<&str>,
 ) -> Vec<ModelCatalogItem> {
+    model_catalog_for_engine(hw, models_dir, swap_used_mb, memory_pressure, false)
+}
+
+/// [`model_catalog_with_pressure`] for the engine this host has. With `oxil_only` the one
+/// recommendation is always a model OXIL can run, and the catalog models it cannot run say
+/// they need oMLX.
+pub fn model_catalog_for_engine(
+    hw: &HardwareProfile,
+    models_dir: &Path,
+    swap_used_mb: Option<u64>,
+    memory_pressure: Option<&str>,
+    oxil_only: bool,
+) -> Vec<ModelCatalogItem> {
     let mut local = scan_models_dir(models_dir);
     let mut items = Vec::with_capacity(INKLING_CATALOG.len() + local.len());
     let compact_constrained = is_compact_memory_constrained(hw, swap_used_mb, memory_pressure);
@@ -222,7 +236,8 @@ pub fn model_catalog_with_pressure(
         m.id == "gemma-4-12B-it-MLX-4bit"
             || m.relative == "lmstudio-community/gemma-4-12B-it-MLX-4bit"
     });
-    let prefer_ultra_compact = compact_constrained && !gemma4_installed;
+    // An installed Gemma 4 keeps its place only where an engine can run it.
+    let prefer_ultra_compact = compact_constrained && (oxil_only || !gemma4_installed);
 
     for entry in INKLING_CATALOG {
         let name = entry.repo_id.rsplit('/').next().unwrap_or(entry.repo_id);
@@ -283,7 +298,63 @@ pub fn model_catalog_with_pressure(
         );
         items.push(item);
     }
+    if oxil_only && hw.tier != TIER_UNSUPPORTED {
+        restrict_to_oxil(hw, &mut items, swap_used_mb, memory_pressure);
+    }
     items
+}
+
+fn restrict_to_oxil(
+    hw: &HardwareProfile,
+    items: &mut [ModelCatalogItem],
+    swap_used_mb: Option<u64>,
+    memory_pressure: Option<&str>,
+) {
+    let runs = |item: &ModelCatalogItem| {
+        let dir = item.local_path.as_deref().map(Path::new);
+        OxilEngine.supports_model(&item.repo_id, dir)
+    };
+    let in_catalog =
+        |item: &ModelCatalogItem| INKLING_CATALOG.iter().any(|e| e.repo_id == item.repo_id);
+
+    let stranded = items.iter().any(|m| m.recommended_for_host && !runs(m));
+    if stranded {
+        let largest = items
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| in_catalog(m) && !m.short_of_ram && runs(m))
+            .max_by(|(_, a), (_, b)| a.size_gb.total_cmp(&b.size_gb))
+            .map(|(index, _)| index);
+        for (index, item) in items.iter_mut().enumerate() {
+            let recommended = Some(index) == largest;
+            if item.recommended_for_host != recommended {
+                item.recommended_for_host = recommended;
+                item.fit_label = fit_label(
+                    hw,
+                    item.size_gb,
+                    item.min_ram_gb,
+                    recommended,
+                    item.installed,
+                    swap_used_mb,
+                    memory_pressure,
+                );
+            }
+        }
+    }
+    for item in items.iter_mut() {
+        if !item.installed && !runs(item) {
+            item.fit_label = "Requires oMLX".to_string();
+        }
+    }
+}
+
+/// Whether `repo_id` is a catalog model OXIL cannot run, so fetching it without oMLX
+/// would only waste the download.
+pub(crate) fn is_omlx_only_entry(repo_id: &str) -> bool {
+    INKLING_CATALOG
+        .iter()
+        .any(|e| e.repo_id.eq_ignore_ascii_case(repo_id))
+        && !OxilEngine.supports_model(repo_id, None)
 }
 
 fn is_compact_memory_constrained(

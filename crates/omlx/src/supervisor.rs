@@ -18,17 +18,14 @@ use protocol::constants::omlx_defaults;
 use protocol::{HardwareProfile, OmlxStatus};
 use rand::RngCore;
 
-use crate::catalog::{
-    model_family, model_short_name, scan_models_dir, validate_model_dir, GEMMA4_FAMILY,
-    INKLING_FAMILY, QWEN4_FAMILY, QWEN_FAMILY,
-};
+use crate::catalog::{model_family, model_short_name, scan_models_dir, validate_model_dir, GEMMA4_FAMILY, INKLING_FAMILY, QWEN4_FAMILY, QWEN_FAMILY, is_omlx_only_entry};
 use crate::discover::{
     self, discover_running_omlx, probe_candidates, DiscoveredServer, DiscoveryCandidate,
 };
 use crate::download::{self, download_in_progress, AdminOutcome};
 use crate::engine::{
-    engine_for_kind, parse_preference, EngineKind, HealthProbe, LaunchConfig, LocalEngine,
-    ENGINE_ENV,
+    detect_oxil_version, engine_for_kind, parse_preference, EngineKind, HealthProbe, LaunchConfig,
+    LocalEngine, ENGINE_ENV, OXIL_SERVER,
 };
 use crate::engine_routing::{check_oxil_contract, Rejected, Routing};
 use crate::error::{OmlxError, Result};
@@ -41,6 +38,7 @@ use crate::installer::{
     detect_omlx_version_cached, emit, emit_error, DetectedBinary, OmlxInstaller,
     ProgressSink,
 };
+use crate::oxil_installer::OxilInstaller;
 use crate::process::ManagedProcess;
 
 /// A server fault, reported to the observer set with [`OmlxSupervisor::set_fault_observer`].
@@ -887,7 +885,11 @@ impl OmlxSupervisor {
             (false, Some(EngineKind::Oxil)) => (Some(EngineKind::Oxil), self.oxil_binary()),
             _ => match self.select_engine(model.as_deref()) {
                 Some((engine, binary)) => (Some(engine.kind()), Some(binary)),
-                None => (None, None),
+                // OXIL is installed even while the chosen model needs oMLX.
+                None => match self.fallback_oxil() {
+                    Some(binary) => (Some(EngineKind::Oxil), Some(binary)),
+                    None => (None, None),
+                },
             },
         };
         let base_url = self.current_url();
@@ -900,10 +902,10 @@ impl OmlxSupervisor {
         let omlx_version = if external {
             state.external_version.clone()
         } else {
-            binary
-                .as_ref()
-                .filter(|_| engine == Some(EngineKind::Omlx))
-                .and_then(|b| detect_omlx_version_cached(&b.path))
+            binary.as_ref().and_then(|b| match engine? {
+                EngineKind::Omlx => detect_omlx_version_cached(&b.path),
+                EngineKind::Oxil => detect_oxil_version(&b.path),
+            })
         };
         let install_source = if configured_external {
             Some(
@@ -921,7 +923,10 @@ impl OmlxSupervisor {
         let last_error = state.last_error.clone().or_else(|| {
             qwen4_version_hint(
                 external,
-                omlx_version.as_deref(),
+                // The minimum is oMLX's; OXIL numbers its own releases.
+                omlx_version
+                    .as_deref()
+                    .filter(|_| engine != Some(EngineKind::Oxil)),
                 state.active_model.as_deref(),
                 &state.loaded_models,
                 &self.inner.config.models_dir,
@@ -1038,8 +1043,10 @@ impl OmlxSupervisor {
         loop {
             let model = self.state().active_model.clone();
             let Some((engine, binary)) = self.select_engine(model.as_deref()) else {
-                return Err(oxil_failure
-                    .unwrap_or_else(|| OmlxError::NotFound("oMLX is not installed".into())));
+                return Err(oxil_failure.unwrap_or_else(|| match self.fallback_oxil() {
+                    Some(_) => needs_omlx(model.as_deref().unwrap_or_default()),
+                    None => OmlxError::NotFound("oMLX is not installed".into()),
+                }));
             };
             let path = binary.path.clone();
             let error = match self.launch_engine(generation, engine, binary).await {
@@ -1049,8 +1056,6 @@ impl OmlxSupervisor {
             if engine.kind() != EngineKind::Oxil || self.state().generation != generation {
                 return Err(error);
             }
-            tracing::warn!(%error, "OXIL would not serve; falling back to oMLX");
-            self.state().rejected = Some(Rejected::new(&path));
             let process = {
                 let mut state = self.state();
                 state.clear_server();
@@ -1059,6 +1064,12 @@ impl OmlxSupervisor {
             if let Some(process) = process {
                 self.shut_down(process).await?;
             }
+            // With nothing to fall back to, the next start tries OXIL again.
+            if self.binary().is_none() {
+                return Err(error);
+            }
+            tracing::warn!(%error, "OXIL would not serve; falling back to oMLX");
+            self.state().rejected = Some(Rejected::new(&path));
             oxil_failure = Some(error);
         }
     }
@@ -1572,21 +1583,85 @@ impl OmlxSupervisor {
 
         // 5. Restart if it had been running and re-select the previous model if present.
         if was_running {
-            self.start().await?;
-            if let Some(model) = prev_model {
-                let current = self.probe_health().await;
-                let present = current.loaded_models.iter().any(|m| m == &model)
-                    || scan_models_dir(&self.inner.config.models_dir)
-                        .iter()
-                        .any(|m| m.id == model || m.relative == model);
-                if present {
-                    if let Err(err) = self.set_active_model(&model).await {
-                        tracing::warn!(%err, %model, "could not re-select previous model after oMLX update");
-                    }
-                }
-            }
+            self.resume(prev_model).await?;
         }
 
+        Ok(self.probe_health().await)
+    }
+
+    /// Start the server again after an update and re-select `model` if it is still there.
+    async fn resume(&self, model: Option<String>) -> Result<()> {
+        self.start().await?;
+        let Some(model) = model else {
+            return Ok(());
+        };
+        let current = self.probe_health().await;
+        let present = current.loaded_models.iter().any(|m| m == &model)
+            || scan_models_dir(&self.inner.config.models_dir)
+                .iter()
+                .any(|m| m.id == model || m.relative == model);
+        if present {
+            if let Err(err) = self.set_active_model(&model).await {
+                tracing::warn!(%err, %model, "could not re-select previous model after an engine update");
+            }
+        }
+        Ok(())
+    }
+
+    /// Update a Didactum-managed `oxil-server`: download, verify and `--check-mlx` while the
+    /// old one still serves, then stop, swap with rollback, restart and re-select the model.
+    pub async fn update_oxil(
+        &self,
+        installer: &OxilInstaller,
+        progress: ProgressSink,
+    ) -> Result<OmlxStatus> {
+        let result = self.perform_update_oxil(installer, &progress).await;
+        match &result {
+            Ok(_) => emit(&progress, "done", "OXIL is updated", None),
+            Err(error) => emit_error(&progress, error),
+        }
+        result
+    }
+
+    async fn perform_update_oxil(
+        &self,
+        installer: &OxilInstaller,
+        progress: &ProgressSink,
+    ) -> Result<OmlxStatus> {
+        if self.external_url().is_some() {
+            return Err(OmlxError::Conflict(
+                "cannot update an external server; update it on its host".into(),
+            ));
+        }
+        if !installer.base_dir.join("bin").join(OXIL_SERVER).is_file() {
+            return Err(OmlxError::Conflict(
+                "OXIL is not installed inside Didactum's data directory".into(),
+            ));
+        }
+        let staged = installer.stage(progress).await?;
+
+        // An oMLX server that is running stays up: the swap does not touch it.
+        let was_running = self.running_kind() == Some(EngineKind::Oxil);
+        let prev_model = self.state().active_model.clone();
+        if was_running {
+            self.stop().await?;
+        }
+        emit(progress, "swapping", "Activating the new OXIL", None);
+        let swapped = installer.activate(staged);
+        // A failed swap left the old server in place; bring it back either way.
+        if was_running {
+            if let Err(error) = self.resume(prev_model).await {
+                // The swap error is the cause; do not let the restart hide it.
+                return match swapped {
+                    Ok(_) => Err(error),
+                    Err(swap) => {
+                        tracing::error!(%error, "could not restart OXIL after a failed update");
+                        Err(swap)
+                    }
+                };
+            }
+        }
+        swapped?;
         Ok(self.probe_health().await)
     }
 
@@ -1723,6 +1798,14 @@ impl OmlxSupervisor {
                         return Err(OmlxError::Unavailable(hint));
                     }
                 }
+            }
+            // Refused before anything is unloaded from the server that is working.
+            if !external
+                && target.is_none()
+                && self.routing.preference != Some(EngineKind::Omlx)
+                && self.oxil_binary().is_some()
+            {
+                return Err(needs_omlx(model_id));
             }
             // A model the running engine was not chosen for needs the other one.
             if let Some(target) = target {
@@ -1925,6 +2008,9 @@ impl OmlxSupervisor {
         let local = self.inner.config.models_dir.join(owner).join(name);
         if !external && validate_model_dir(&local).is_ok() && !download_in_progress(&local) {
             return Ok(());
+        }
+        if is_omlx_only_entry(repo_id) && self.is_oxil_only() {
+            return Err(needs_omlx(name));
         }
 
         let status = self.status();
@@ -2737,6 +2823,13 @@ fn extract_status_models(value: &serde_json::Value) -> Vec<String> {
         .filter(|m| m["is_helper"] != true)
         .filter_map(|m| m["id"].as_str().map(str::to_string))
         .collect()
+}
+
+fn needs_omlx(model_id: &str) -> OmlxError {
+    OmlxError::Unavailable(format!(
+        "OXIL cannot run {} yet; choose another model or install oMLX",
+        model_short_name(model_id)
+    ))
 }
 
 fn qwen4_version_hint(

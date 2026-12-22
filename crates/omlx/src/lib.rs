@@ -17,8 +17,8 @@ pub mod remote;
 pub mod supervisor;
 
 pub use catalog::{
-    family_label, import_local_model_dir, model_catalog, model_catalog_with_pressure, model_family,
-    model_short_name,
+    family_label, import_local_model_dir, model_catalog, model_catalog_for_engine,
+    model_catalog_with_pressure, model_family, model_short_name,
 };
 pub use discover::{
     api_keys_in_home, discover_local_engines, discover_running_omlx, env_configured_server,
@@ -33,7 +33,7 @@ pub use installer::{
     compare_versions, detect_omlx_binary, detect_omlx_version, DetectedBinary, OmlxInstaller,
     ProgressSink,
 };
-pub use oxil_installer::OxilInstaller;
+pub use oxil_installer::{OxilInstaller, StagedOxil};
 pub use supervisor::{
     FaultObserver, LogRing, OmlxConfig, OmlxFault, OmlxSupervisor, EXTERNAL_KEY_REJECTED,
     LOG_RING_LINES,

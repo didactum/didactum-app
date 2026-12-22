@@ -95,17 +95,26 @@ fn oxil_serves_its_families_and_leaves_the_rest_to_omlx() {
         "Llama-3.1-8B",
         "gemma-3-12b",
         "gemma2-9b",
+        "mlx-community/Qwen3.5-4B-MLX-4bit",
+        "mlx-community/Qwen3.5-9B-MLX-4bit",
+        "Qwen3-5-4B",
+        "Qwen35-4B",
+        "Qwen 3 5 4B",
+        "qwen3_5",
+        "qwen3_5_text",
+        "qwen3_vl",
+        "Qwen3-VL-8B",
+        "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
     ] {
         assert!(OxilEngine.supports_model(id, None), "{id}");
     }
     for id in [
         "google/gemma-4-12b",
+        "lmstudio-community/gemma-4-12B-it-MLX-4bit",
         "thinkingmachines/Inkling-Small",
-        "mlx-community/Qwen3.5-4B-MLX-4bit",
+        "mlx-community/Inkling-2-Mini-oQ4e-mtp",
         "Qwen3_8-27B",
-        "Qwen3-5-4B",
-        "Qwen35-4B",
-        "Qwen 3 5 4B",
+        "Qwen3.8-27B-oQ4e-mtp",
         "some/other-model",
     ] {
         assert!(!OxilEngine.supports_model(id, None), "{id}");
@@ -125,7 +134,18 @@ fn config_json_outranks_the_name() {
         r#"{"text_config":{"model_type":"gemma3_text"}}"#,
         "renamed"
     ));
-    assert!(!check(r#"{"model_type":"qwen3_5_moe"}"#, "Qwen3-fine-tune"));
+    for kind in ["qwen3_5", "qwen3_5_text", "qwen3_vl", "qwen3_vl_text"] {
+        assert!(
+            check(&format!(r#"{{"model_type":"{kind}"}}"#), "renamed"),
+            "{kind}"
+        );
+    }
+    for kind in ["qwen3_5_moe", "gemma4", "inkling_mm_model"] {
+        assert!(
+            !check(&format!(r#"{{"model_type":"{kind}"}}"#), "Qwen3.5-4B"),
+            "{kind}"
+        );
+    }
     assert!(!check(
         r#"{"model_type":"qwen3","dflash_config":{}}"#,
         "Qwen3-DFlash"
