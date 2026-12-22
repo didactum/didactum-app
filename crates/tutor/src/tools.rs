@@ -561,8 +561,7 @@ pub const TOOL_PATCH_EXPLAINER: &str = "patch_explainer";
 pub const TOOL_SAVE_LEARNER_PROFILE: &str = "save_learner_profile";
 pub const TOOL_SEARCH_LIBRARY: &str = "search_library";
 
-/// The tag every compiled slideshow carries, so library filters and search find decks without a
-/// new `ExplainerKind` (and without a database migration).
+/// The tag every compiled slideshow carries alongside `ExplainerKind::Slideshow`.
 pub const SLIDESHOW_TAG: &str = "slideshow";
 /// The most slides one `create_slideshow` call compiles.
 pub const MAX_SLIDES: usize = 40;
@@ -1494,7 +1493,7 @@ pub fn parse_create_slideshow_args_tallied(
     let html = compile_slideshow_html(&title, theme.as_deref(), &slides, locale);
     let sanitized = sanitize_explainer_html(&html);
     *tally = Some(SanitizerTally {
-        kind: ExplainerKind::Lesson,
+        kind: ExplainerKind::Slideshow,
         stripped: stripped + sanitized.total_stripped(),
         rejected: !sanitized.errors.is_empty(),
     });
@@ -1511,7 +1510,7 @@ pub fn parse_create_slideshow_args_tallied(
         request: CreateExplainerRequest {
             slug: normalize_slug(optional_str(args, "slug"), &title),
             title,
-            kind: ExplainerKind::Lesson,
+            kind: ExplainerKind::Slideshow,
             difficulty: optional_str(args, "difficulty").map(Difficulty::parse).unwrap_or(Difficulty::Intermediate),
             summary,
             subject_name: str_alias(args, &["subject", "subject_name"]).map(String::from),

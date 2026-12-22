@@ -177,7 +177,7 @@ fn load_skill_lists_skills_and_returns_a_full_guide() {
 fn create_slideshow_compiles_json_into_a_verified_deck() {
     let build = parse_create_slideshow_args(&orbit_deck_args(), DEFAULT_LOCALE).unwrap();
     let req = &build.request;
-    assert_eq!(req.kind, ExplainerKind::Lesson, "no new ExplainerKind: DB- and filter-compatible");
+    assert_eq!(req.kind, ExplainerKind::Slideshow);
     assert_eq!(req.tags, ["slideshow", "orbits"], "tagged once, first");
     assert_eq!((req.subject_name.as_deref(), req.topic_name.as_deref()), (Some("Physics"), Some("Orbital Mechanics")));
     assert_eq!(build.slide_ids, ["why-orbits", "two-burns", "delta-v-budget", "check"]);
