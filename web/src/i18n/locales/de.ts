@@ -117,6 +117,8 @@ export const de: Messages = {
   'chat.tool.log_mastery': 'Dein Fortschritt wird notiert …',
   'chat.tool.create_slideshow': 'Folien werden erstellt …',
   'chat.tool.save_learner_profile': 'Lernprofil wird gespeichert …',
+  'chat.tool.express': 'Zeichnet an der Tafel…',
+  'chat.tool.record': 'Speichert in deiner Bibliothek…',
   'chat.mic': 'Mikrofon',
   'chat.micStop': 'Mikrofon aus',
   'chat.micUnavailable': 'Spracheingabe ist in diesem Browser nicht verfügbar.',

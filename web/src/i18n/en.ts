@@ -118,6 +118,8 @@ export const en = {
   'chat.tool.get_explainer': 'Reading a lesson…',
   'chat.tool.log_mastery': 'Noting your progress…',
   'chat.tool.save_learner_profile': 'Saving your learning profile…',
+  'chat.tool.express': 'Drawing on the board…',
+  'chat.tool.record': 'Saving to your library…',
   'chat.toolRunning': 'Working…',
   'chat.mic': 'Mic',
   'chat.micStop': 'Stop Mic',

@@ -458,6 +458,31 @@ describe('live work progress', () => {
     expect(root.querySelector('.pane-line')?.textContent).toContain(t('chat.tool.create_quiz'));
     expect(root.querySelector('.pane-line')?.textContent).toContain(t('live.count.questions', { n: 3 }));
 
+    // Claude's allowlisted MCP tools `express` and `record` carry localized labels without needing `kind`.
+    await emitTutor({
+      type: 'drafting',
+      conversation_id: conversation.id,
+      draft_id: 'cl-1',
+      tool: 'express',
+      title: 'لوحة التداخل',
+      outline: [],
+      items: 0,
+    });
+    expect(root.querySelector('.pane-line')?.textContent).toContain(t('chat.tool.express'));
+    expect(root.querySelector('.pane-line')?.textContent).toContain('لوحة التداخل');
+
+    await emitTutor({
+      type: 'drafting',
+      conversation_id: conversation.id,
+      draft_id: 'cl-2',
+      tool: 'record',
+      title: 'ملخص الموجات',
+      outline: [],
+      items: 0,
+    });
+    expect(root.querySelector('.pane-line')?.textContent).toContain(t('chat.tool.record'));
+    expect(root.querySelector('.pane-line')?.textContent).toContain('ملخص الموجات');
+
     await emitTutor({
       type: 'done',
       conversation_id: conversation.id,

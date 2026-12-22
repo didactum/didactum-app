@@ -131,6 +131,8 @@ const TOOLS = new Set([
   'get_explainer',
   'log_mastery',
   'save_learner_profile',
+  'express',
+  'record',
 ]);
 
 export const runningLabel = (name: string): string =>

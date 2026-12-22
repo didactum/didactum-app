@@ -117,6 +117,8 @@ export const ko: Messages = {
   'chat.tool.log_mastery': '진도를 기록하는 중…',
   'chat.tool.create_slideshow': '슬라이드 덱을 만드는 중…',
   'chat.tool.save_learner_profile': '학습 프로필을 저장하는 중…',
+  'chat.tool.express': '보드에 그리는 중…',
+  'chat.tool.record': '라이브러리에 저장하는 중…',
   'chat.mic': '마이크',
   'chat.micStop': '마이크 중지',
   'chat.micUnavailable': '이 브라우저에서는 음성 입력을 사용할 수 없습니다.',

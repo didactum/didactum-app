@@ -119,6 +119,8 @@ export const ru: Messages = {
   'chat.tool.log_mastery': 'Отмечаю ваш прогресс…',
   'chat.tool.create_slideshow': 'Собираю слайды…',
   'chat.tool.save_learner_profile': 'Сохраняю ваш профиль обучения…',
+  'chat.tool.express': 'Рисует на доске…',
+  'chat.tool.record': 'Сохраняет в библиотеку…',
   'chat.mic': 'Микрофон',
   'chat.micStop': 'Стоп',
   'chat.micUnavailable': 'Голосовой ввод недоступен в этом браузере.',

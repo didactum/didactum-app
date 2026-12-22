@@ -117,6 +117,8 @@ export const zhHans: Messages = {
   'chat.tool.log_mastery': '正在记录你的进度…',
   'chat.tool.create_slideshow': '正在制作幻灯片…',
   'chat.tool.save_learner_profile': '正在保存你的学习档案…',
+  'chat.tool.express': '正在白板上绘制…',
+  'chat.tool.record': '正在保存到资料库…',
   'chat.mic': '麦克风',
   'chat.micStop': '停止收音',
   'chat.micUnavailable': '当前浏览器不支持语音输入。',
