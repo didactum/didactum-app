@@ -1421,6 +1421,30 @@ int32_t didactum_control_selftest(const char *filter) {
             }
         }
 
+        /* Check 8: test_settle_completes_without_hitting_cap */
+        if (should_run_check(filter, "test_settle_completes_without_hitting_cap")) {
+            ran++;
+            NSString *err0 = nil;
+            double t0 = [NSProcessInfo processInfo].systemUptime;
+            id r0 = selftest_eval_sync(wk, 0, "settle", "{\"quiet_ms\":150,\"cap_ms\":2000}", &err0);
+            double ms0 = ([NSProcessInfo processInfo].systemUptime - t0) * 1000.0;
+
+            NSString *err1 = nil;
+            double t1 = [NSProcessInfo processInfo].systemUptime;
+            id r1 = selftest_eval_sync(wk, 1, "settle", "{\"quiet_ms\":150,\"cap_ms\":2000}", &err1);
+            double ms1 = ([NSProcessInfo processInfo].systemUptime - t1) * 1000.0;
+
+            if (r0 != nil && err0 == nil && r1 != nil && err1 == nil && ms0 < 600.0 && ms1 < 600.0) {
+                printf("ok test_settle_completes_without_hitting_cap (main=%.1fms frame=%.1fms)\n",
+                       ms0, ms1);
+            } else {
+                fprintf(stderr,
+                        "FAIL test_settle_completes_without_hitting_cap: ms0=%.1f err0=%s ms1=%.1f err1=%s\n",
+                        ms0, err0 ? err0.UTF8String : "none", ms1, err1 ? err1.UTF8String : "none");
+                failures++;
+            }
+        }
+
         [win orderOut:nil];
         [win setContentView:nil];
         [win close];

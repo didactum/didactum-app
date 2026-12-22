@@ -1372,20 +1372,20 @@ async fn exec_control_act(
     }
 
     if let Some(app) = ctx.desktop_handle.as_ref() {
-        let _ = crate::control::native::eval(
-            app,
-            0,
-            "settle",
-            json!({ "quiet_ms": 150, "cap_ms": 2000 }),
-        )
-        .await;
-        let _ = crate::control::native::eval(
-            app,
-            1,
-            "settle",
-            json!({ "quiet_ms": 150, "cap_ms": 2000 }),
-        )
-        .await;
+        let (_, _) = tokio::join!(
+            crate::control::native::eval(
+                app,
+                0,
+                "settle",
+                json!({ "quiet_ms": 150, "cap_ms": 2000 }),
+            ),
+            crate::control::native::eval(
+                app,
+                1,
+                "settle",
+                json!({ "quiet_ms": 150, "cap_ms": 2000 }),
+            ),
+        );
     }
 
     let mut payload = exec_control_see(ctx, level, Some("window"), false).await?;
@@ -1912,20 +1912,20 @@ async fn dispatch_control_sock_rpc(
             };
             if args.r#for.trim() == "idle" {
                 if let Some(app) = ctx.desktop_handle.as_ref() {
-                    let _ = crate::control::native::eval(
-                        app,
-                        0,
-                        "settle",
-                        json!({ "quiet_ms": 150, "cap_ms": 2000 }),
-                    )
-                    .await;
-                    let _ = crate::control::native::eval(
-                        app,
-                        1,
-                        "settle",
-                        json!({ "quiet_ms": 150, "cap_ms": 2000 }),
-                    )
-                    .await;
+                    let (_, _) = tokio::join!(
+                        crate::control::native::eval(
+                            app,
+                            0,
+                            "settle",
+                            json!({ "quiet_ms": 150, "cap_ms": 2000 }),
+                        ),
+                        crate::control::native::eval(
+                            app,
+                            1,
+                            "settle",
+                            json!({ "quiet_ms": 150, "cap_ms": 2000 }),
+                        ),
+                    );
                 }
             }
             let state_line = format_state_line(&ctx.state, level);

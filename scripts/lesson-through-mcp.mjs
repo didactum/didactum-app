@@ -595,7 +595,7 @@ async function pollSee(client, args, predicate, timeoutMs = 20_000, label = 'see
   }
   const detail = lastErr
     ? String(lastErr)
-    : `isError=${last?.isError} state=${last?.data?.state} text=${String(last?.text || '').slice(0, 800)}`;
+    : `isError=${last?.isError} state=${last?.data?.state} text=${String(last?.text || '').slice(-2500)}`;
   throw new Error(`Timed out waiting for ${label}: ${detail}`);
 }
 
@@ -948,11 +948,11 @@ async function main() {
     const rateSee = await pollSee(
       fullClient,
       { of: 'window', image: false },
-      (r) => Boolean(findRef(r.text, 'button', /\bGood\b/i, 'm')),
+      (r) => Boolean(findRef(r.text, 'button', /Good\b/i, 'm')),
       5_000,
       'flashcard rating buttons visible',
     );
-    const goodRef = findRef(rateSee.text, 'button', /\bGood\b/i, 'm');
+    const goodRef = findRef(rateSee.text, 'button', /Good\b/i, 'm');
     assert.ok(goodRef, `Good rating button not found:\n${rateSee.text}`);
     const ratedRes = await timedAct(fullClient, { on: goodRef, do: 'click' });
     assert.equal(ratedRes.isError, false, `flashcard rating failed: ${ratedRes.text}`);
