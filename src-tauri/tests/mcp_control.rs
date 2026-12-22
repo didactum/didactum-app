@@ -583,6 +583,27 @@ async fn dispatch_command_enforces_control_held_and_kiosk_clears_grant() {
     assert!(dispatch_command(&state, "control_decide", json!({ "id": "x", "allow": true })).await.is_err());
     assert!(dispatch_command(&state, "control_stop", json!({})).await.is_err());
 
+    // Another learner never inherits the grant, however the profile changes.
+    dispatch_command(&state, "profiles_create", json!({ "name": "Ada", "switchTo": true }))
+        .await
+        .expect("create and switch");
+    assert!(state.control.active_grant_labels().is_empty());
+    let state_req = Arc::clone(&state);
+    let req_task = tokio::spawn(async move {
+        state_req
+            .control
+            .request(peer, self_pid, "Claude Desktop".to_string(), false)
+            .await
+    });
+    let req_id = loop {
+        match rx.recv().await.expect("receive control event") {
+            AppEvent::Control(ControlEvent::Request { id, .. }) => break id,
+            _ => continue,
+        }
+    };
+    assert!(state.control.decide(&req_id, true, false));
+    req_task.await.expect("join").expect("allowed again");
+
     // `kiosk_enable` through `dispatch_command` is never held and MUST clear the click-grant.
     dispatch_command(&state, "kiosk_enable", json!({}))
         .await

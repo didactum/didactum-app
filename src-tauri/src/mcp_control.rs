@@ -733,13 +733,14 @@ fn nest_lesson_outline(
     out.join("\n")
 }
 
-async fn eval_stage_info(app: &tauri::AppHandle) -> Result<StageInfo, String> {
-    match crate::control::native::eval(app, 0, "stage", json!({})).await {
+async fn eval_stage_info(app: &tauri::AppHandle, level: Level) -> Result<StageInfo, String> {
+    let args = json!({ "source": level == Level::Full });
+    match crate::control::native::eval(app, 0, "stage", args.clone()).await {
         Ok(val) => Ok(parse_stage_info(&val)),
         Err(err) if err.contains("probe not installed") => {
             let _ = crate::control::native::install(app);
             tokio::time::sleep(Duration::from_millis(50)).await;
-            let val = crate::control::native::eval(app, 0, "stage", json!({})).await?;
+            let val = crate::control::native::eval(app, 0, "stage", args).await?;
             Ok(parse_stage_info(&val))
         }
         Err(err) => Err(err),
@@ -775,7 +776,7 @@ async fn exec_control_see(
         }));
     };
 
-    let stage = match eval_stage_info(app).await {
+    let stage = match eval_stage_info(app, level).await {
         Ok(info) => info,
         Err(err) if err.contains("no window") || err.contains("no webview") => {
             let text = format!("{state_line}\nimage: none (no window)");
@@ -1185,7 +1186,7 @@ async fn exec_control_act(
                 .desktop_handle
                 .as_ref()
                 .ok_or_else(|| "no window".to_string())?;
-            let stage = eval_stage_info(app).await?;
+            let stage = eval_stage_info(app, level).await?;
 
             match verb.as_str() {
                 "click" | "double" | "hover" => {

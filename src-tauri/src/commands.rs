@@ -6904,7 +6904,11 @@ pub async fn didactum_invoke(
             }
             Ok(result)
         }
-        "share_app_via_airdrop" => share_app_via_airdrop_native(&app, &state).await,
+        "share_app_via_airdrop" => {
+            // The one arm that reaches the system without passing `dispatch_command`'s hold.
+            state.control.on_command(&cmd, &args)?;
+            share_app_via_airdrop_native(&app, &state).await
+        }
         _ => dispatch_command(&state, &cmd, args).await,
     }
 }

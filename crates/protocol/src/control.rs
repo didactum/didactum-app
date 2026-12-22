@@ -17,8 +17,9 @@ fn non_empty_os(val: Option<&OsStr>) -> Option<&OsStr> {
     val.filter(|v| !v.is_empty())
 }
 
+/// `<home>/Library/Application Support/didactum`, for a caller that knows the home folder.
 #[cfg(any(target_os = "macos", test))]
-fn macos_data_dir(home: Option<&OsStr>) -> Option<PathBuf> {
+pub fn macos_data_dir(home: Option<&OsStr>) -> Option<PathBuf> {
     let home = non_empty_os(home)?;
     Some(
         PathBuf::from(home)

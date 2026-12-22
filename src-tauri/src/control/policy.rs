@@ -80,8 +80,47 @@ pub fn authorize(verb: Verb, granted: bool, kiosk_active: bool) -> Result<Level,
     }
 }
 
-pub fn env_full_allowed(env: Option<&str>, data_dir: &Path, default_library: &Path) -> bool {
-    env == Some("full") && !same_dir(data_dir, default_library)
+/// `DIDACTUM_CONTROL=full` is for throwaway libraries: refused for a data folder that is, holds or
+/// sits inside any of `libraries`.
+pub fn env_full_allowed(env: Option<&str>, data_dir: &Path, libraries: &[PathBuf]) -> bool {
+    env == Some("full") && !libraries.iter().any(|library| overlaps(data_dir, library))
+}
+
+/// Every folder that may be the learner's real library: the `$HOME` default and, on macOS, the one
+/// under the account's own home, which a rewritten `$HOME` does not move.
+pub fn real_libraries(home_default: PathBuf) -> Vec<PathBuf> {
+    #[allow(unused_mut)]
+    let mut libraries = vec![home_default];
+    #[cfg(target_os = "macos")]
+    libraries.extend(passwd_home().and_then(|home| {
+        protocol::control::macos_data_dir(Some(home.as_os_str()))
+    }));
+    libraries
+}
+
+/// The home folder `getpwuid` records for this user.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn passwd_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: every pointer is valid for the call, and `entry` is read only once `found` is set.
+    unsafe {
+        let rc = libc::getpwuid_r(
+            libc::getuid(),
+            entry.as_mut_ptr(),
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut found,
+        );
+        if rc != 0 || found.is_null() || (*found).pw_dir.is_null() {
+            return None;
+        }
+        let dir = std::ffi::CStr::from_ptr((*found).pw_dir);
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
+    }
 }
 
 pub fn refuses(any_click_grant: bool, cmd: &str, args: &Value) -> bool {
@@ -133,8 +172,33 @@ fn canonical_or_literal(path: &Path) -> PathBuf {
     normalized
 }
 
-pub fn same_dir(a: &Path, b: &Path) -> bool {
-    canonical_or_literal(a) == canonical_or_literal(b)
+/// True if either folder is the other or holds it.
+pub fn overlaps(a: &Path, b: &Path) -> bool {
+    let (a, b) = (canonical_or_literal(a), canonical_or_literal(b));
+    holds(&a, &b) || holds(&b, &a)
+}
+
+fn holds(outer: &Path, inner: &Path) -> bool {
+    inner
+        .ancestors()
+        .any(|dir| dir == outer || same_file(dir, outer))
+}
+
+/// Device and inode, so letter case and firmlinks cannot make one folder look like two.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!(
+            (std::fs::metadata(a), std::fs::metadata(b)),
+            (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
 }
 
 pub fn is_held(cmd: &str, args: &Value) -> bool {
@@ -172,11 +236,20 @@ pub fn is_held(cmd: &str, args: &Value) -> bool {
         | "share_app_via_airdrop"
         | "voice_dictation_start"
         | "open_privacy_settings" => true,
-        "update_settings" => args
-            .as_object()
-            .is_some_and(|obj| obj.contains_key("offlineMode") || obj.contains_key("updateUrl")),
+        // These change what leaves this Mac, or who it answers to.
+        "update_settings" => has_any(
+            args,
+            &["offlineMode", "updateUrl", "kioskAllowAirdrop", "telemetryEnabled"],
+        ),
+        // Choosing a model stays free; pointing the tutor at another server does not.
+        "set_inference_selection" => has_any(args, &["customUrl", "customApiKey"]),
         _ => false,
     }
+}
+
+fn has_any(args: &Value, keys: &[&str]) -> bool {
+    args.as_object()
+        .is_some_and(|obj| keys.iter().any(|key| obj.contains_key(*key)))
 }
 
 #[cfg(test)]
@@ -214,12 +287,30 @@ mod tests {
         std::fs::create_dir_all(&default_lib).expect("create default dir");
         std::fs::create_dir_all(&throwaway_lib).expect("create throwaway dir");
 
-        assert!(!env_full_allowed(Some("full"), &default_lib, &default_lib));
-        assert!(env_full_allowed(Some("full"), &throwaway_lib, &default_lib));
-        assert!(!env_full_allowed(None, &throwaway_lib, &default_lib));
-        assert!(!env_full_allowed(Some("tutor"), &throwaway_lib, &default_lib));
+        let libraries = [default_lib.clone()];
+        assert!(!env_full_allowed(Some("full"), &default_lib, &libraries));
+        assert!(env_full_allowed(Some("full"), &throwaway_lib, &libraries));
+        assert!(!env_full_allowed(None, &throwaway_lib, &libraries));
+        assert!(!env_full_allowed(Some("tutor"), &throwaway_lib, &libraries));
+        // A folder holding the library, or inside it, reaches it just the same.
+        assert!(!env_full_allowed(Some("full"), &base, &libraries));
+        assert!(!env_full_allowed(Some("full"), &default_lib.join("new"), &libraries));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_throwaway_home_does_not_unlock_the_real_library() {
+        let home = std::env::temp_dir().join("didactum-policy-throwaway-home");
+        let library = |home: &Path| {
+            protocol::control::macos_data_dir(Some(home.as_os_str())).expect("library path")
+        };
+        // What the app sees as its default with `$HOME` pointed at a throwaway folder.
+        let libraries = real_libraries(library(&home));
+        let real = library(&passwd_home().expect("passwd home"));
+        assert!(!env_full_allowed(Some("full"), &real, &libraries));
+        assert!(env_full_allowed(Some("full"), &home.join("data"), &libraries));
     }
 
     #[test]
@@ -271,20 +362,29 @@ mod tests {
             );
         }
 
-        // update_settings is held only when offlineMode or updateUrl is present.
-        assert!(refuses(true, "update_settings", &json!({ "offlineMode": false })));
-        assert!(refuses(true, "update_settings", &json!({ "updateUrl": "https://example.com" })));
-        assert!(!refuses(true, "update_settings", &json!({ "theme": "dark" })));
-        assert!(!refuses(false, "update_settings", &json!({ "offlineMode": false })));
+        // Settings and model choice are held only for the keys that reach outside this Mac.
+        for (cmd, args, held) in [
+            ("update_settings", json!({ "offlineMode": false }), true),
+            ("update_settings", json!({ "updateUrl": "https://example.com" }), true),
+            ("update_settings", json!({ "kioskAllowAirdrop": true }), true),
+            ("update_settings", json!({ "telemetryEnabled": true }), true),
+            ("update_settings", json!({ "theme": "dark" }), false),
+            ("set_inference_selection", json!({ "provider": "custom", "customUrl": "http://x" }), true),
+            ("set_inference_selection", json!({ "provider": "custom", "customApiKey": null }), true),
+            ("set_inference_selection", json!({ "provider": "claude", "claudeModel": "m" }), false),
+        ] {
+            assert_eq!(refuses(true, cmd, &args), held, "{cmd} {args}");
+            assert!(!refuses(false, cmd, &args), "{cmd} is free with no click-grant");
+        }
 
         // kiosk_enable is never held (S5).
         assert!(!refuses(true, "kiosk_enable", &json!({})));
     }
 
     #[test]
-    fn test_same_dir_resolves_symlinks_and_parent_segments() {
+    fn test_overlaps_resolves_symlinks_and_parent_segments() {
         let base = std::env::temp_dir().join(format!(
-            "didactum-samedir-test-{}",
+            "didactum-overlaps-test-{}",
             uuid::Uuid::new_v4().simple()
         ));
         let standin_real = base.join("standin-library");
@@ -297,11 +397,11 @@ mod tests {
         // `..` path resolving back to the stand-in real library.
         let dotdot_path = sibling.join("..").join("standin-library");
         assert!(
-            same_dir(&dotdot_path, &standin_real),
+            overlaps(&dotdot_path, &standin_real),
             "parent-segment path must equal stand-in real library"
         );
         assert!(
-            !env_full_allowed(Some("full"), &dotdot_path, &standin_real),
+            !env_full_allowed(Some("full"), &dotdot_path, std::slice::from_ref(&standin_real)),
             "DIDACTUM_CONTROL=full must be ignored through a '..' path to the real library"
         );
 
@@ -311,18 +411,18 @@ mod tests {
             let link_path = base.join("alias-library");
             std::os::unix::fs::symlink(&standin_real, &link_path).expect("create symlink");
             assert!(
-                same_dir(&link_path, &standin_real),
+                overlaps(&link_path, &standin_real),
                 "symlink to real library must equal stand-in real library"
             );
             assert!(
-                !env_full_allowed(Some("full"), &link_path, &standin_real),
+                !env_full_allowed(Some("full"), &link_path, std::slice::from_ref(&standin_real)),
                 "DIDACTUM_CONTROL=full must be ignored through a symlink to the real library"
             );
         }
 
         // A genuinely separate throwaway folder is distinct and allowed.
-        assert!(!same_dir(&other, &standin_real));
-        assert!(env_full_allowed(Some("full"), &other, &standin_real));
+        assert!(!overlaps(&other, &standin_real));
+        assert!(env_full_allowed(Some("full"), &other, std::slice::from_ref(&standin_real)));
 
         let _ = std::fs::remove_dir_all(&base);
     }

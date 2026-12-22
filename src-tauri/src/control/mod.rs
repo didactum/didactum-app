@@ -288,7 +288,7 @@ impl ControlHub {
         let env_full = env_full_allowed(
             std::env::var("DIDACTUM_CONTROL").ok().as_deref(),
             data_dir,
-            &default,
+            &policy::real_libraries(default),
         );
         Self::with_env_full_and_events(env_full, event_tx)
     }
@@ -1032,7 +1032,8 @@ impl ControlHub {
 
         if let Some(point_raw) = req.point.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let app = app.ok_or_else(|| "no window".to_string())?;
-            let stage_val = native::eval(app, 0, "stage", serde_json::json!({})).await?;
+            let source = serde_json::json!({ "source": level == Level::Full });
+            let stage_val = native::eval(app, 0, "stage", source).await?;
             let iframe_offset = stage_val
                 .get("iframe")
                 .or(Some(&stage_val))
@@ -1056,7 +1057,7 @@ impl ControlHub {
                 .await
                 {
                     Ok(v) => (1, v),
-                    Err(_) if point_raw.starts_with('#') => {
+                    Err(_) if point_raw.starts_with('#') && level == Level::Full => {
                         let v = native::eval(
                             app,
                             0,
@@ -1312,6 +1313,11 @@ impl ControlHub {
         self.clear_click_grants_and_pending("stopped", Refusal::Declined);
     }
 
+    /// A grant was given by the learner who was there, so it does not outlive them (S4).
+    pub fn end_for_profile_switch(&self) {
+        self.clear_click_grants_and_pending("profile_switch", Refusal::Declined);
+    }
+
     fn clear_click_grants_and_pending(&self, reason: &str, pending_refusal: Refusal) {
         let removed_grants: Vec<String> = {
             let mut grants = self
@@ -1418,14 +1424,8 @@ impl ControlHub {
         if refuses(any_click_grant, cmd, args) {
             return Err(ApiError::bad_request("control_held"));
         }
-        match cmd {
-            "kiosk_enable" => {
-                self.clear_click_grants_and_pending("kiosk", Refusal::Kiosk);
-            }
-            "profiles_switch" => {
-                self.clear_click_grants_and_pending("profile_switch", Refusal::Declined);
-            }
-            _ => {}
+        if cmd == "kiosk_enable" {
+            self.clear_click_grants_and_pending("kiosk", Refusal::Kiosk);
         }
 
         self.tap_command_activity(cmd, args);
@@ -2061,12 +2061,6 @@ mod tests {
             hub.level(&peer, Verb::Act, false, None),
             Err(Refusal::NeedsAllow)
         );
-
-        // profiles_switch also clears click grants.
-        hub.insert_click_grant(peer, "Claude Code");
-        hub.on_command("profiles_switch", &json!({}))
-            .expect("profiles_switch must succeed and clear click grants");
-        assert!(hub.active_grant_labels().is_empty());
     }
 
     #[test]

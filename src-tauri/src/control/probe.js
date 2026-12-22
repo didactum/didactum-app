@@ -112,33 +112,15 @@
     return true;
   }
 
+  // Only this app's own pages are internal, and anything unreadable counts as leaving.
+  // Not `origin`: a custom scheme can report "null".
   function isExternalHref(href) {
     if (!href) return false;
     try {
       const u = new URL(href, location.href);
-      if (
-        u.protocol === "about:" ||
-        u.protocol === "blob:" ||
-        u.protocol === "data:" ||
-        u.protocol === "tauri:" ||
-        u.protocol === "didactum-hot:"
-      ) {
-        return false;
-      }
-      if (location.origin && location.origin !== "null" && u.origin === location.origin) {
-        return false;
-      }
-      if (u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "[::1]") {
-        return false;
-      }
-      return (
-        u.protocol === "http:" ||
-        u.protocol === "https:" ||
-        u.protocol === "mailto:" ||
-        u.protocol === "tel:"
-      );
+      return u.protocol !== location.protocol || u.host !== location.host;
     } catch (_) {
-      return false;
+      return true;
     }
   }
 
@@ -599,8 +581,9 @@
     return false;
   }
 
-  function cmdStage() {
-    const stage = document.querySelector("section.stage");
+  function cmdStage(args) {
+    // A source view is a stage too; only Full control may see where it is or what it holds.
+    const stage = document.querySelector(args.source ? "section.stage" : "section.stage:not(.source)");
     if (!stage) {
       return { x: 0, y: 0, w: 0, h: 0, src: null, iframe: null, hasStage: false, covered: false };
     }
@@ -657,7 +640,7 @@
         case "settle":
           return cmdSettle(args || {});
         case "stage":
-          return cmdStage();
+          return cmdStage(args || {});
         case "scroll":
           return cmdScroll(args || {});
         default:
