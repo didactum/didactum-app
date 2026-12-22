@@ -9,37 +9,12 @@
   :root { color-scheme: dark light; }
   .dk-page { max-width: 46rem; margin: 0 auto; }
   .dk-hero {
-    position: relative;
-    overflow: hidden;
     margin-bottom: 1.4rem;
     padding: 1.5rem 1.6rem;
     border: 1px solid var(--dk-line, #3a4f46);
     border-radius: 18px;
     background: linear-gradient(135deg, var(--dk-surface, #1d312a), var(--dk-bg, #15251f));
     color: var(--dk-fg, #f5f1e8);
-  }
-  .dk-hero::after {
-    content: '';
-    position: absolute;
-    right: -12%;
-    bottom: -70%;
-    width: 55%;
-    aspect-ratio: 1;
-    border-radius: 50%;
-    background: radial-gradient(closest-side, var(--dk-accent, #f7d16c), transparent);
-    opacity: 0.16;
-    pointer-events: none;
-  }
-  .dk-badge {
-    display: inline-block;
-    margin-bottom: 0.6rem;
-    padding: 0.15rem 0.7rem;
-    border: 1px solid var(--dk-accent, #f7d16c);
-    border-radius: 99px;
-    color: var(--dk-accent, #f7d16c);
-    font-size: 0.75rem;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
   }
   .dk-hero h1 { margin: 0 0 0.3rem; font-size: 1.7rem; color: var(--dk-fg, #f5f1e8); }
   .dk-hero p { margin: 0; color: var(--dk-muted, #bcc7bd); }
@@ -103,7 +78,6 @@
     body { padding: 0; font-size: 9pt; line-height: 1.32; background: #ffffff; color: #111111; }
     .dk-page { max-width: none; }
     .dk-hero { margin-block-end: 0.65rem; padding-block: 0.55rem; padding-inline: 0.75rem; border-radius: 6px; background: #ffffff; }
-    .dk-hero::after { display: none; }
     .dk-hero h1 { font-size: 13pt; }
     .dk-sheet { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.55rem; }
     .dk-sheet-section { padding-block: 0.5rem; padding-inline: 0.65rem; border-radius: 6px; break-inside: avoid; }
@@ -111,7 +85,6 @@
   }
 </style>
 <header class="dk-hero">
-<span class="dk-badge">ورقة مرجعية</span>
 <h1>مرجع التفاضل والتكامل</h1>
 <p>ملخص في صفحة واحدة لأهم القواعد والأخطاء الشائعة.</p>
 </header>

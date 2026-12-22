@@ -278,6 +278,36 @@ impl SaveLearnerProfileRequest {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowRequest {
+    #[serde(default)]
+    pub artifact: Option<String>,
+    #[serde(default)]
+    pub slide: Option<u32>,
+    #[serde(default)]
+    pub view: Option<String>,
+    #[serde(default)]
+    pub point: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowResult {
+    pub state: String,
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderReceipt {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault: Option<String>,
+    pub clipped: u32,
+    pub first_text: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExplainerWriteResult {
@@ -289,6 +319,8 @@ pub struct ExplainerWriteResult {
     pub topic_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerouted: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered: Option<RenderReceipt>,
 }
 
 /// Server-side verdict on whether a `make` write should proceed as asked, save as a new artifact
@@ -566,6 +598,11 @@ pub trait TutorHost: Send + Sync {
     ) -> BoxFuture<'_, WriteCheckVerdict> {
         Box::pin(async { WriteCheckVerdict::AsAsked })
     }
+
+    /// Put an artifact, slide, view, or pointer highlight in front of the learner at Tutor reach.
+    fn show(&self, _req: ShowRequest) -> BoxFuture<'_, Result<ShowResult, String>> {
+        Box::pin(async { Err("not available".to_string()) })
+    }
 }
 
 /// Request to persist a live `<stage>` turn into a single-file `explainers/<id>/v<n>/index.html`.
@@ -590,6 +627,7 @@ pub const TOOL_ORGANIZE_LIBRARY: &str = "organize_library";
 pub const TOOL_PLAN: &str = "plan";
 pub const TOOL_SAVE_LEARNER_PROFILE: &str = "save_learner_profile";
 pub const TOOL_SEARCH_LIBRARY: &str = "search_library";
+pub const TOOL_SHOW: &str = "show";
 
 /// The tag every compiled slideshow carries alongside `ExplainerKind::Slideshow`.
 pub const SLIDESHOW_TAG: &str = "slideshow";
@@ -892,6 +930,24 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                 }
             }),
         ),
+        ToolDefinition::function(
+            TOOL_SHOW,
+            "Put something in front of the learner: reopen an artifact, go to a slide, switch view, or point at a word on the page.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": [],
+                "properties": {
+                    "artifact": { "type": "string" },
+                    "point": { "type": "string" },
+                    "slide": { "type": "integer", "minimum": 1 },
+                    "view": {
+                        "type": "string",
+                        "enum": ["studio", "review", "graph"]
+                    }
+                }
+            }),
+        ),
     ];
 
     defs.sort_by(|a, b| a.function.name.cmp(&b.function.name));
@@ -906,37 +962,12 @@ const KIT_PAGE_CSS: &str = r#"
   :root { color-scheme: dark light; }
   .dk-page { max-width: 46rem; margin: 0 auto; }
   .dk-hero {
-    position: relative;
-    overflow: hidden;
     margin-bottom: 1.4rem;
     padding: 1.5rem 1.6rem;
     border: 1px solid var(--dk-line, #3a4f46);
     border-radius: 18px;
     background: linear-gradient(135deg, var(--dk-surface, #1d312a), var(--dk-bg, #15251f));
     color: var(--dk-fg, #f5f1e8);
-  }
-  .dk-hero::after {
-    content: '';
-    position: absolute;
-    right: -12%;
-    bottom: -70%;
-    width: 55%;
-    aspect-ratio: 1;
-    border-radius: 50%;
-    background: radial-gradient(closest-side, var(--dk-accent, #f7d16c), transparent);
-    opacity: 0.16;
-    pointer-events: none;
-  }
-  .dk-badge {
-    display: inline-block;
-    margin-bottom: 0.6rem;
-    padding: 0.15rem 0.7rem;
-    border: 1px solid var(--dk-accent, #f7d16c);
-    border-radius: 99px;
-    color: var(--dk-accent, #f7d16c);
-    font-size: 0.75rem;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
   }
   .dk-hero h1 { margin: 0 0 0.3rem; font-size: 1.7rem; color: var(--dk-fg, #f5f1e8); }
   .dk-hero p { margin: 0; color: var(--dk-muted, #bcc7bd); }
@@ -945,44 +976,40 @@ const KIT_PAGE_CSS: &str = r#"
 
 /// The words a compiled quiz, deck, notebook, test or cheatsheet page says around its elements.
 struct KitPageText {
-    quiz: &'static str,
-    cards: &'static str, // {n}
+    cards: &'static str,   // {n}
+    minutes: &'static str, // {n}
+    step: &'static str,    // {n}
     flip: &'static str,
     keys: &'static str,
     levels: [&'static str; 3], // introductory, intermediate, advanced
-    notebook: &'static str,
-    test: &'static str,
-    cheatsheet: &'static str,
     worked_example: &'static str,
     your_turn: &'static str,
 }
 
 fn kit_page_text(locale: Locale) -> KitPageText {
-    let t = |quiz, cards, flip, keys, levels, notebook, test, cheatsheet, worked_example, your_turn| KitPageText {
-        quiz,
+    let t = |cards, minutes, step, flip, keys, levels, worked_example, your_turn| KitPageText {
         cards,
+        minutes,
+        step,
         flip,
         keys,
         levels,
-        notebook,
-        test,
-        cheatsheet,
         worked_example,
         your_turn,
     };
     match locale.code {
-        "es" => t("Cuestionario", "{n} tarjetas", "Voltea cada tarjeta y valora qué tan bien la sabías.", "Espacio voltea la tarjeta · 1 Otra vez · 2 Difícil · 3 Bien · 4 Fácil", ["introductorio", "intermedio", "avanzado"], "Cuaderno", "Examen", "Hoja de referencia", "Ejemplo resuelto", "Tu turno"),
-        "zh-Hans" => t("测验", "{n} 张卡片", "翻开每张卡片，然后评价你掌握得如何。", "空格键翻卡 · 1 重来 · 2 困难 · 3 良好 · 4 简单", ["入门", "中级", "高级"], "笔记本", "测验卷", "速查表", "例题解析", "轮到你了"),
-        "hi" => t("क्विज़", "{n} कार्ड", "हर कार्ड पलटें, फिर बताएँ कि आप उसे कितनी अच्छी तरह जानते थे।", "स्पेस से कार्ड पलटें · 1 फिर से · 2 कठिन · 3 अच्छा · 4 आसान", ["प्रारंभिक", "मध्यम", "उन्नत"], "नोटबुक", "परीक्षा", "चीटशीट", "हल किया उदाहरण", "आपकी बारी"),
-        "ar" => t("اختبار", "عدد البطاقات: {n}", "اقلب كل بطاقة، ثم قيّم مدى معرفتك بها.", "مفتاح المسافة يقلب البطاقة · 1 مرة أخرى · 2 صعب · 3 جيد · 4 سهل", ["تمهيدي", "متوسط", "متقدم"], "دفتر ملاحظات", "اختبار شامل", "ورقة مرجعية", "مثال محلول", "دورك الآن"),
-        "fr" => t("Quiz", "{n} cartes", "Retournez chaque carte, puis évaluez à quel point vous la connaissiez.", "Espace retourne la carte · 1 À revoir · 2 Difficile · 3 Bien · 4 Facile", ["introductif", "intermédiaire", "avancé"], "Cahier", "Contrôle", "Fiche mémo", "Exemple guidé", "À vous"),
-        "pt" => t("Quiz", "{n} cartões", "Vire cada cartão e avalie o quanto você sabia.", "Espaço vira o cartão · 1 De novo · 2 Difícil · 3 Bom · 4 Fácil", ["introdutório", "intermediário", "avançado"], "Caderno", "Prova", "Folha de resumo", "Exemplo resolvido", "Sua vez"),
-        "de" => t("Quiz", "{n} Karten", "Dreh jede Karte um und bewerte, wie gut du sie wusstest.", "Leertaste dreht die Karte · 1 Nochmal · 2 Schwer · 3 Gut · 4 Leicht", ["Einstieg", "Mittelstufe", "Fortgeschritten"], "Arbeitsheft", "Prüfung", "Spickzettel", "Beispiel", "Du bist dran"),
-        "ja" => t("クイズ", "カード {n} 枚", "カードをめくって、どれだけ覚えていたかを評価しましょう。", "スペースキーでめくる · 1 もう一度 · 2 難しい · 3 普通 · 4 簡単", ["入門", "中級", "上級"], "ノートブック", "テスト", "チートシート", "例題", "やってみよう"),
-        "ko" => t("퀴즈", "카드 {n}장", "카드를 뒤집어 보고 얼마나 잘 알았는지 평가하세요.", "스페이스로 카드 뒤집기 · 1 다시 · 2 어려움 · 3 보통 · 4 쉬움", ["입문", "중급", "고급"], "노트북", "시험", "요약 시트", "풀이 예제", "직접 해보기"),
-        "ru" => t("Тест", "Карточек: {n}", "Переверните каждую карточку и оцените, насколько хорошо вы её знали.", "Пробел переворачивает карточку · 1 Снова · 2 Трудно · 3 Хорошо · 4 Легко", ["вводный", "средний", "продвинутый"], "Тетрадь", "Контрольная", "Шпаргалка", "Разобранный пример", "Твоя очередь"),
-        "id" => t("Kuis", "{n} kartu", "Balik setiap kartu, lalu nilai seberapa baik Anda mengingatnya.", "Spasi membalik kartu · 1 Ulang · 2 Sulit · 3 Baik · 4 Mudah", ["pengantar", "menengah", "lanjutan"], "Buku catatan", "Ujian", "Ringkasan", "Contoh soal", "Giliran Anda"),
-        _ => t("Quiz", "{n} cards", "Flip each card, then rate how well you knew it.", "Space flips the card · 1 Again · 2 Hard · 3 Good · 4 Easy", ["introductory", "intermediate", "advanced"], "Notebook", "Test", "Cheatsheet", "Worked example", "Your turn"),
+        "es" => t("{n} tarjetas", "{n} min", "Paso {n}", "Voltea cada tarjeta y valora qué tan bien la sabías.", "Espacio voltea la tarjeta · 1 Otra vez · 2 Difícil · 3 Bien · 4 Fácil", ["Introductorio", "Intermedio", "Avanzado"], "Ejemplo resuelto", "Tu turno"),
+        "zh-Hans" => t("{n} 张卡片", "{n} 分钟", "第 {n} 步", "翻开每张卡片，然后评价你掌握得如何。", "空格键翻卡 · 1 重来 · 2 困难 · 3 良好 · 4 简单", ["入门", "中级", "高级"], "例题解析", "轮到你了"),
+        "hi" => t("{n} कार्ड", "{n} मिनट", "चरण {n}", "हर कार्ड पलटें, फिर बताएँ कि आप उसे कितनी अच्छी तरह जानते थे।", "स्पेस से कार्ड पलटें · 1 फिर से · 2 कठिन · 3 अच्छा · 4 आसान", ["प्रारंभिक", "मध्यम", "उन्नत"], "हल किया उदाहरण", "आपकी बारी"),
+        "ar" => t("عدد البطاقات: {n}", "{n} دقيقة", "الخطوة {n}", "اقلب كل بطاقة، ثم قيّم مدى معرفتك بها.", "مفتاح المسافة يقلب البطاقة · 1 مرة أخرى · 2 صعب · 3 جيد · 4 سهل", ["تمهيدي", "متوسط", "متقدم"], "مثال محلول", "دورك الآن"),
+        "fr" => t("{n} cartes", "{n} min", "Étape {n}", "Retournez chaque carte, puis évaluez à quel point vous la connaissiez.", "Espace retourne la carte · 1 À revoir · 2 Difficile · 3 Bien · 4 Facile", ["Introductif", "Intermédiaire", "Avancé"], "Exemple guidé", "À vous"),
+        "pt" => t("{n} cartões", "{n} min", "Passo {n}", "Vire cada cartão e avalie o quanto você sabia.", "Espaço vira o cartão · 1 De novo · 2 Difícil · 3 Bom · 4 Fácil", ["Introdutório", "Intermediário", "Avançado"], "Exemplo resolvido", "Sua vez"),
+        "de" => t("{n} Karten", "{n} Min.", "Schritt {n}", "Dreh jede Karte um und bewerte, wie gut du sie wusstest.", "Leertaste dreht die Karte · 1 Nochmal · 2 Schwer · 3 Gut · 4 Leicht", ["Einstieg", "Mittelstufe", "Fortgeschritten"], "Beispiel", "Du bist dran"),
+        "ja" => t("カード {n} 枚", "{n} 分", "ステップ {n}", "カードをめくって、どれだけ覚えていたかを評価しましょう。", "スペースキーでめくる · 1 もう一度 · 2 難しい · 3 普通 · 4 簡単", ["入門", "中級", "上級"], "例題", "やってみよう"),
+        "ko" => t("카드 {n}장", "{n}분", "{n}단계", "카드를 뒤집어 보고 얼마나 잘 알았는지 평가하세요.", "스페이스로 카드 뒤집기 · 1 다시 · 2 어려움 · 3 보통 · 4 쉬움", ["입문", "중급", "고급"], "풀이 예제", "직접 해보기"),
+        "ru" => t("Карточек: {n}", "{n} мин", "Шаг {n}", "Переверните каждую карточку и оцените, насколько хорошо вы её знали.", "Пробел переворачивает карточку · 1 Снова · 2 Трудно · 3 Хорошо · 4 Легко", ["Вводный", "Средний", "Продвинутый"], "Разобранный пример", "Твоя очередь"),
+        "id" => t("{n} kartu", "{n} mnt", "Langkah {n}", "Balik setiap kartu, lalu nilai seberapa baik Anda mengingatnya.", "Spasi membalik kartu · 1 Ulang · 2 Sulit · 3 Baik · 4 Mudah", ["Pengantar", "Menengah", "Lanjutan"], "Contoh soal", "Giliran Anda"),
+        _ => t("{n} cards", "{n} min", "Step {n}", "Flip each card, then rate how well you knew it.", "Space flips the card · 1 Again · 2 Hard · 3 Good · 4 Easy", ["Introductory", "Intermediate", "Advanced"], "Worked example", "Your turn"),
     }
 }
 
@@ -1134,7 +1161,6 @@ const CHEATSHEET_PAGE_CSS: &str = r#"
     body { padding: 0; font-size: 9pt; line-height: 1.32; background: #ffffff; color: #111111; }
     .dk-page { max-width: none; }
     .dk-hero { margin-block-end: 0.65rem; padding-block: 0.55rem; padding-inline: 0.75rem; border-radius: 6px; background: #ffffff; }
-    .dk-hero::after { display: none; }
     .dk-hero h1 { font-size: 13pt; }
     .dk-sheet { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.55rem; }
     .dk-sheet-section { padding-block: 0.5rem; padding-inline: 0.65rem; border-radius: 6px; break-inside: avoid; }
@@ -1154,8 +1180,7 @@ pub fn compile_notebook_html(
     let esc_title = escape_html(title);
     let esc_summary = escape_html(summary);
     let mut body = format!(
-        "<style>{NOTEBOOK_PAGE_CSS}</style>\n<header class=\"dk-hero\">\n<span class=\"dk-badge\">{}</span>\n<h1>{esc_title}</h1>\n",
-        escape_html(labels.notebook)
+        "<style>{NOTEBOOK_PAGE_CSS}</style>\n<header class=\"dk-hero\">\n<h1>{esc_title}</h1>\n"
     );
     if !summary.trim().is_empty() {
         body.push_str(&format!("<p>{esc_summary}</p>\n"));
@@ -1184,9 +1209,10 @@ pub fn compile_notebook_html(
                 if !cell.steps.is_empty() {
                     body.push_str("<didactum-stepper>\n");
                     for (s_idx, step) in cell.steps.iter().enumerate() {
+                        let step_title = labels.step.replace("{n}", &(s_idx + 1).to_string());
                         body.push_str(&format!(
                             "<section data-title=\"{}\"><p>{}</p></section>\n",
-                            escape_html(&format!("{} {}", labels.worked_example, s_idx + 1)),
+                            escape_html(&step_title),
                             escape_html(step)
                         ));
                     }
@@ -1331,9 +1357,14 @@ pub fn compile_test_html(
         .filter(|m| *m > 0)
         .map(|m| format!(" data-minutes=\"{m}\""))
         .unwrap_or_default();
-    let badge = match minutes.filter(|m| *m > 0) {
-        Some(m) => format!("{} · {m} min", escape_html(labels.test)),
-        None => escape_html(labels.test),
+    let minutes_label = minutes
+        .filter(|m| *m > 0)
+        .map(|m| escape_html(&labels.minutes.replace("{n}", &m.to_string())));
+    let subline = match (minutes_label, summary.trim().is_empty()) {
+        (Some(m), false) => Some(format!("{m} · {esc_summary}")),
+        (Some(m), true) => Some(m),
+        (None, false) => Some(esc_summary),
+        (None, true) => None,
     };
     let q_items: Vec<Value> = questions
         .iter()
@@ -1377,15 +1408,13 @@ pub fn compile_test_html(
             Value::Object(obj)
         })
         .collect();
-    let mut body = format!(
-        "<header class=\"dk-hero\">\n<span class=\"dk-badge\">{badge}</span>\n<h1>{esc_title}</h1>\n"
-    );
-    if !summary.trim().is_empty() {
-        body.push_str(&format!("<p>{esc_summary}</p>\n"));
+    let mut body = format!("<header class=\"dk-hero\">\n<h1>{esc_title}</h1>\n");
+    if let Some(line) = subline {
+        body.push_str(&format!("<p>{line}</p>\n"));
     }
     body.push_str("</header>\n");
     body.push_str(&format!(
-        "<didactum-test data-title=\"{esc_title}\"{minutes_attr}>\n{}\n</didactum-test>\n",
+        "<didactum-test{minutes_attr}>\n{}\n</didactum-test>\n",
         quiz::json_script(&q_items)
     ));
     body.push_str(&source_json_script(&json!({
@@ -1404,12 +1433,10 @@ pub fn compile_cheatsheet_html(
     sections: &[CheatSection],
     locale: Locale,
 ) -> String {
-    let labels = kit_page_text(locale);
     let esc_title = escape_html(title);
     let esc_summary = escape_html(summary);
     let mut body = format!(
-        "<style>{CHEATSHEET_PAGE_CSS}</style>\n<header class=\"dk-hero\">\n<span class=\"dk-badge\">{}</span>\n<h1>{esc_title}</h1>\n",
-        escape_html(labels.cheatsheet)
+        "<style>{CHEATSHEET_PAGE_CSS}</style>\n<header class=\"dk-hero\">\n<h1>{esc_title}</h1>\n"
     );
     if !summary.trim().is_empty() {
         body.push_str(&format!("<p>{esc_summary}</p>\n"));
@@ -1476,10 +1503,15 @@ pub fn compile_quiz_html(
         Difficulty::Intermediate => text.levels[1],
         Difficulty::Advanced => text.levels[2],
     };
-    let (quiz, esc_level) = (text.quiz, escape_html(level));
+    let esc_level = escape_html(level);
     let esc_diff = escape_html(difficulty.as_str());
+    let subline = if summary.trim().is_empty() {
+        esc_level
+    } else {
+        format!("{esc_level} · {esc_summary}")
+    };
     let body = format!(
-        "<header class=\"dk-hero\">\n<span class=\"dk-badge\">{quiz} · {esc_level}</span>\n<h1>{esc_title}</h1>\n<p>{esc_summary}</p>\n</header>\n<didactum-quiz data-title=\"{esc_title}\" data-difficulty=\"{esc_diff}\">\n{}\n</didactum-quiz>",
+        "<header class=\"dk-hero\">\n<h1>{esc_title}</h1>\n<p>{subline}</p>\n</header>\n<didactum-quiz data-title=\"{esc_title}\" data-difficulty=\"{esc_diff}\">\n{}\n</didactum-quiz>",
         quiz::quiz_json_script(&items)
     );
     kit_page(title, &body, locale)
@@ -1500,7 +1532,7 @@ pub fn compile_flashcards_html(title: &str, cards: &[FlashcardInput], locale: Lo
     let count = text.cards.replace("{n}", &cards.len().to_string());
     let (flip, keys) = (text.flip, text.keys);
     let body = format!(
-        "<header class=\"dk-hero\">\n<span class=\"dk-badge\">{count}</span>\n<h1>{esc_title}</h1>\n<p>{flip}</p>\n</header>\n<didactum-flashcards data-title=\"{esc_title}\">\n{}\n</didactum-flashcards>\n<p class=\"dk-tip\">{keys}</p>",
+        "<header class=\"dk-hero\">\n<h1>{esc_title}</h1>\n<p>{count} · {flip}</p>\n</header>\n<didactum-flashcards data-title=\"{esc_title}\">\n{}\n</didactum-flashcards>\n<p class=\"dk-tip\">{keys}</p>",
         quiz::json_script(&items)
     );
     kit_page(title, &body, locale)
@@ -2477,6 +2509,43 @@ pub fn parse_get_explainer_args(args: &Value) -> Result<String, String> {
         .to_string())
 }
 
+pub fn parse_show_args(args: &Value) -> Result<ShowRequest, String> {
+    let artifact = optional_trimmed_alias(args, &["artifact", "explainer_id", "explainerId", "id"]);
+    let slide = match args.get("slide").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let n = parse_u64_lenient(Some(v))
+                .ok_or_else(|| "field 'slide' must be a positive integer".to_string())?;
+            if n == 0 || n > u32::MAX as u64 {
+                return Err("field 'slide' must be >= 1".to_string());
+            }
+            Some(n as u32)
+        }
+    };
+    let view = match optional_trimmed(args, "view") {
+        None => None,
+        Some(raw) => {
+            let lower = raw.to_ascii_lowercase();
+            if !matches!(lower.as_str(), "studio" | "review" | "graph") {
+                return Err(format!(
+                    "unknown view '{raw}' (expected studio, review, or graph)"
+                ));
+            }
+            Some(lower)
+        }
+    };
+    let point = optional_trimmed(args, "point");
+    if artifact.is_none() && slide.is_none() && view.is_none() && point.is_none() {
+        return Err("show requires at least one of artifact, slide, view, or point".to_string());
+    }
+    Ok(ShowRequest {
+        artifact,
+        slide,
+        view,
+        point,
+    })
+}
+
 /// Largest slice of an attachment one `inspect_attachment` call returns.
 const INSPECT_ATTACHMENT_MAX_CHARS: usize = 6000;
 
@@ -3099,7 +3168,7 @@ mod tests {
     #[test]
     fn tool_schemas_are_sorted_and_byte_stable() {
         let defs = tutor_tool_definitions();
-        assert_eq!(defs.len(), 10);
+        assert_eq!(defs.len(), 11);
         let names: Vec<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
         assert_eq!(
             names,
@@ -3114,6 +3183,7 @@ mod tests {
                 "plan",
                 "save_learner_profile",
                 "search_library",
+                "show",
             ]
         );
         // Byte-identical across calls: the tool block is part of the cached request prefix.
@@ -3200,7 +3270,7 @@ mod tests {
         };
         let japanese = compile_quiz_html("算数", "", Difficulty::Advanced, &[question], resolve_locale("ja"));
         assert!(japanese.contains("<html lang=\"ja\" dir=\"ltr\">"));
-        assert!(japanese.contains("クイズ · 上級"), "{japanese}");
+        assert!(japanese.contains("上級"), "{japanese}");
     }
 
     #[test]

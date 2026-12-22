@@ -648,7 +648,7 @@ function createMockServer() {
         store: {},
       });
       const bodyMarkup = isQuiz
-        ? `<header class="dk-hero"><span class="dk-badge">Quiz · Intermediate</span><h1>Quadratic Roots Check</h1><p>Check your grasp of roots and the discriminant.</p></header>
+        ? `<header class="dk-hero"><h1>Quadratic Roots Check</h1><p>Intermediate · Check your grasp of roots and the discriminant.</p></header>
 <didactum-quiz data-title="Quadratic Roots Check"><script type="application/json">${JSON.stringify([
             {
               concept: 'roots',
@@ -665,7 +665,7 @@ function createMockServer() {
               explanation: 'A negative discriminant leaves no real square root.',
             },
           ])}</script></didactum-quiz>`
-        : `<header class="dk-hero"><span class="dk-badge">2 cards</span><h1>Quadratic Formulas</h1><p>Tap a card to flip.</p></header>
+        : `<header class="dk-hero"><h1>Quadratic Formulas</h1><p>2 cards · Tap a card to flip.</p></header>
 <didactum-flashcards data-title="Quadratic Formulas"><script type="application/json">${JSON.stringify([
             { front: 'Discriminant formula', back: 'Δ = b² − 4ac', hint: 'Under the square root' },
             { front: 'When Δ < 0', back: 'Zero real roots (two complex conjugates)', hint: 'Think about √Δ' },
@@ -1553,9 +1553,19 @@ async function main() {
       const openedIssues = await page.evaluate(() => {
         const issues = [];
         if (document.querySelector('.pane-line')) issues.push('PaneLine remained visible after clicking Open');
-        const heading = document.querySelector('.stage-title h1')?.textContent?.trim() || '';
+        const headingEl = document.querySelector('.stage-title h1');
+        const heading = headingEl?.textContent?.trim() || '';
         if (!heading.includes('Quadratic Formulas')) {
           issues.push(`Expected Quadratic Formulas on Stage after Open, got "${heading}"`);
+        }
+        if (headingEl) {
+          const range = document.createRange();
+          range.selectNodeContents(headingEl);
+          const textW = range.getBoundingClientRect().width;
+          const boxW = headingEl.getBoundingClientRect().width;
+          if (textW > boxW + 1 || headingEl.scrollWidth > headingEl.clientWidth + 1) {
+            issues.push(`Stage title "${heading}" truncated (text=${Math.round(textW)}, box=${Math.round(boxW)}, scroll=${headingEl.scrollWidth}, client=${headingEl.clientWidth})`);
+          }
         }
         if (document.documentElement.scrollWidth > window.innerWidth + 2) {
           issues.push(`arc-handover opened overflow: ${document.documentElement.scrollWidth} > ${window.innerWidth}`);

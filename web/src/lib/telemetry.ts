@@ -54,8 +54,17 @@ export function explainerTelemetryArgs(
 }
 
 /** Fire and forget: diagnostics must never disturb studying. */
-export function reportExplainer(explainerKind: string, measured: { renderMs?: number; fault?: string }): void {
-  call('telemetry_record_explainer', { ...explainerTelemetryArgs(explainerKind, measured) }).catch(() => {});
+export function reportExplainer(
+  explainerKind: string,
+  measured: { renderMs?: number; fault?: string },
+  page?: { explainerId?: string; version?: number },
+): void {
+  const args: Record<string, unknown> = { ...explainerTelemetryArgs(explainerKind, measured) };
+  if (page?.explainerId) args.explainerId = page.explainerId;
+  if (page?.version !== undefined && Number.isFinite(page.version)) {
+    args.version = Math.trunc(page.version);
+  }
+  call('telemetry_record_explainer', args).catch(() => {});
 }
 
 /* ---------------- frontend errors ---------------- */

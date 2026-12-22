@@ -216,8 +216,8 @@ function ToolPill({
   );
 }
 
-/** Internal skill loading and lesson planning are never surfaced in chat, even while running. */
-const HIDDEN_TOOLS = new Set(['load_skill', 'plan']);
+/** Internal skill loading, lesson planning, and stage navigation are never surfaced as chat pills. */
+const HIDDEN_TOOLS = new Set(['load_skill', 'plan', 'show']);
 
 /** Lookups and bookkeeping the learner never asked to see: only their running state shows. */
 const PLUMBING = new Set(['search_library', 'get_explainer', 'log_mastery', 'save_learner_profile', 'inspect_attachment', 'create_subject']);

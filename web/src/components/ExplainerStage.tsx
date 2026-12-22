@@ -710,6 +710,8 @@ export function ExplainerStage(props: ExplainerStageProps) {
     if (!showing) return;
     const explainer = { ...showing.explainer };
     const kind = showing.explainer.kind;
+    const renderedVersion = versionRef.current ?? showing.explainer.currentVersion;
+    const pageMeta = { explainerId: explainer.id, version: renderedVersion };
     const openedAt = performance.now();
     let rendered = false;
     const created = createExplainerHost({
@@ -748,7 +750,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
       },
       onFault: (message) => {
         setFault(message);
-        reportExplainer(kind, { fault: message });
+        reportExplainer(kind, { fault: message }, pageMeta);
       },
       onOpen: setLink,
       onShortcut: (shortcut) => latest.current.onShortcut(shortcut),
@@ -804,7 +806,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
       onReady: () => {
         if (!rendered) {
           rendered = true;
-          reportExplainer(kind, { renderMs: performance.now() - openedAt });
+          reportExplainer(kind, { renderMs: performance.now() - openedAt }, pageMeta);
         }
         const pending = latest.current.liveStageSource === 'rpc' ? [] : (latest.current.liveStageOps ?? []);
         sentStageOpsOriginRef.current = { source: latest.current.liveStageSource, head: pending[0] };
@@ -1305,24 +1307,28 @@ export function ExplainerStage(props: ExplainerStageProps) {
               <Icon name="chevron" size={12} />
             </>
           )}
-          {detail?.subjectId && (
-            <>
-              <button type="button" onClick={() => props.onFilter(detail.subjectId!)}>
-                {detail.subjectName}
-              </button>
-              <Icon name="chevron" size={12} />
-            </>
-          )}
-          {detail?.topicId && (
-            <>
-              <button type="button" onClick={() => props.onFilter(detail.subjectId!, detail.topicId!)}>
-                {detail.topicName}
-              </button>
-              <Icon name="chevron" size={12} />
-            </>
+          {(detail?.subjectId || detail?.topicId) && (
+            <span class="crumbs-path">
+              {detail.subjectId && (
+                <>
+                  <button type="button" title={detail.subjectName ?? undefined} onClick={() => props.onFilter(detail.subjectId!)}>
+                    {detail.subjectName}
+                  </button>
+                  <Icon name="chevron" size={12} />
+                </>
+              )}
+              {detail.topicId && (
+                <>
+                  <button type="button" title={detail.topicName ?? undefined} onClick={() => props.onFilter(detail.subjectId!, detail.topicId!)}>
+                    {detail.topicName}
+                  </button>
+                  <Icon name="chevron" size={12} />
+                </>
+              )}
+            </span>
           )}
           <span class="stage-title">
-            <h1 class="ellipsis" dir="auto">{detail?.title ?? t('stage.opening')}</h1>
+            <h1 class="ellipsis" dir="auto" title={detail?.title ?? undefined}>{detail?.title ?? t('stage.opening')}</h1>
             {detail && <MasteryRing score={detail.masteryScore} size={26} />}
           </span>
         </div>

@@ -359,6 +359,7 @@ impl TutorHost for DeckHost {
                 subject_name: req.subject_name.clone(),
                 topic_name: req.topic_name.clone(),
                 rerouted: None,
+                rendered: None,
             };
             state.lock().unwrap().created.push(req);
             Ok(res)
@@ -375,6 +376,7 @@ impl TutorHost for DeckHost {
                 subject_name: None,
                 topic_name: None,
                 rerouted: None,
+                rendered: None,
             };
             state.lock().unwrap().patched.push(req);
             Ok(res)
@@ -546,7 +548,7 @@ async fn a_slideshow_turn_auto_loads_the_skill_compiles_the_deck_and_patches_one
     for body in bodies.iter() {
         assert_eq!(body["messages"][0], bodies[0]["messages"][0]);
         assert_eq!(body["tools"], bodies[0]["tools"]);
-        assert_eq!(body["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 11);
     }
     let tool_results: Vec<Value> = bodies[1]["messages"]
         .as_array()

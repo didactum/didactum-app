@@ -176,4 +176,24 @@ describe('didactum-test exam conditions, persistence, timer, and concept breakdo
     expect(asked).toHaveLength(1);
     expect(asked[0].context).toMatchObject({ missedConcepts: ['integrals'], source: 'test' });
   });
+
+  it('shows the test title once when a page hero already displays it or data-title is omitted', () => {
+    document.body.innerHTML = `
+      <header class="dk-hero"><h1>Calculus Check</h1></header>
+      <didactum-test data-title="Calculus Check" data-minutes="10">
+        <script type="application/json">${sampleQuestions}</script>
+      </didactum-test>
+    `;
+    const withMatchingH1 = document.body.querySelector('didactum-test')!;
+    expect(withMatchingH1.querySelector('.dk-test-head h2')).toBeNull();
+
+    document.body.innerHTML = `
+      <header class="dk-hero"><h1>Calculus Check</h1></header>
+      <didactum-test data-minutes="10">
+        <script type="application/json">${sampleQuestions}</script>
+      </didactum-test>
+    `;
+    const withoutAttr = document.body.querySelector('didactum-test')!;
+    expect(withoutAttr.querySelector('.dk-test-head h2')).toBeNull();
+  });
 });
