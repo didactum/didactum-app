@@ -2545,4 +2545,39 @@ mod tests {
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn app_tutor_host_show_forwards_to_control_hub_at_tutor_reach() {
+        let (dir, state) = init_trail_test_state("didactum-tutor-show").await;
+        let mut rx = state.control.subscribe_events();
+        let reply_state = Arc::clone(&state);
+        let responder = tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                if let AppEvent::Control(crate::control::ControlEvent::Show { id, level, op }) = ev
+                {
+                    assert_eq!(level, "tutor");
+                    assert_eq!(op["view"], serde_json::json!("review"));
+                    assert!(reply_state
+                        .control
+                        .reply_show(&id, true, Some("opened".to_string()), None));
+                    break;
+                }
+            }
+        });
+
+        let host = AppTutorHost::new(Arc::clone(&state));
+        let res = host
+            .show(tutor::ShowRequest {
+                view: Some("review".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("show succeeds");
+        responder.await.expect("responder joined");
+        assert_eq!(res.outcome, "opened");
+        assert!(res.state.contains("you: tutor reach"), "state={}", res.state);
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
