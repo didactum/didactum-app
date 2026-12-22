@@ -3561,6 +3561,7 @@ mod tests {
                 user_text: "Teach me about waves".into(),
                 attachments: Vec::new(),
                 active_explainer: None,
+                trail: Vec::new(),
                 cancel: CancelToken::new(),
             },
             &Quiet,

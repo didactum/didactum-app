@@ -389,6 +389,8 @@ body,
   padding-block: 8px 0;
   padding-inline: 8px 12px;
   min-width: 0;
+  /* The arrival pill's height, so the page does not move when it appears. */
+  min-block-size: 42px;
 }
 
 .trail-bar {
