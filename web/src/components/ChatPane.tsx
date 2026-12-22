@@ -1151,6 +1151,7 @@ export function ChatPane(props: ChatPaneProps) {
           )}
           <textarea
             ref={input}
+            data-control="chat-input"
             aria-controls={slash.length > 0 ? 'slash-menu' : undefined}
             rows={1}
             value={chat.draft}
@@ -1340,7 +1341,7 @@ export function ChatPane(props: ChatPaneProps) {
                     {t('chat.stop')}
                   </button>
                 )}
-                <button type="submit" class="button primary" disabled={!canSend}>
+                <button type="submit" class="button primary" data-control="chat-send" disabled={!canSend}>
                   <Icon name="send" size={14} />
                   {t('chat.send')}
                 </button>

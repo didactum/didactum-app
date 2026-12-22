@@ -164,7 +164,7 @@ mod macos {
         if let Err(e) = dispatch_res {
             return Err(format!("run_on_main_thread failed: {e}"));
         }
-        rx.await.map_err(|_| "eval channel closed".to_string())?
+        super::await_eval_result(rx, command, super::eval_timeout(command, &args)).await
     }
 
     pub async fn mouse(app: &tauri::AppHandle, x: f64, y: f64, kind: i32) -> Result<(), String> {
@@ -331,6 +331,31 @@ pub async fn eval(
     macos::eval(app, frame, command, args).await
 }
 
+pub(crate) fn eval_timeout(command: &str, args: &Value) -> std::time::Duration {
+    if command == "settle" {
+        let cap_ms = args
+            .get("cap_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(2000)
+            .clamp(50, 10_000);
+        std::time::Duration::from_millis(cap_ms + 500)
+    } else {
+        std::time::Duration::from_secs(5)
+    }
+}
+
+pub(crate) async fn await_eval_result(
+    rx: tokio::sync::oneshot::Receiver<Result<Value, String>>,
+    command: &str,
+    limit: std::time::Duration,
+) -> Result<Value, String> {
+    match tokio::time::timeout(limit, rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err("eval channel closed".to_string()),
+        Err(_) => Err(format!("eval '{command}' timed out")),
+    }
+}
+
 pub async fn mouse(app: &tauri::AppHandle, x: f64, y: f64, kind: i32) -> Result<(), String> {
     macos::mouse(app, x, y, kind).await
 }
@@ -349,4 +374,26 @@ pub fn real_input_age() -> f64 {
 
 pub fn selftest(filter: Option<&str>) -> i32 {
     macos::selftest(filter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn eval_timeout_returns_error_instead_of_hanging() {
+        assert_eq!(
+            eval_timeout("settle", &json!({ "cap_ms": 2000 })),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(eval_timeout("outline", &json!({})), Duration::from_secs(5));
+
+        let (_tx, rx) = tokio::sync::oneshot::channel::<Result<Value, String>>();
+        let err = await_eval_result(rx, "settle", Duration::from_millis(20))
+            .await
+            .expect_err("stalled eval must time out with an error");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+    }
 }
