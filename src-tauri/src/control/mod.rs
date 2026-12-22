@@ -31,6 +31,7 @@ const MAX_LABEL_CHARS: usize = 40;
 const ACTIVITY_RING_CAP: usize = 256;
 const RENDER_TELEMETRY_CAP: usize = 32;
 const RENDER_TELEMETRY_MAX_AGE: Duration = Duration::from_secs(5);
+const RENDER_FAULT_GRACE: Duration = Duration::from_millis(300);
 const RENDER_OUTLINE_TIMEOUT: Duration = Duration::from_millis(500);
 const RENDER_FIRST_TEXT_MAX_CHARS: usize = 400;
 const AGENT_SHOW_GRACE: Duration = Duration::from_millis(800);
@@ -431,7 +432,10 @@ impl ControlHub {
             .ring
             .iter()
             .rev()
-            .find(|e| !e.by_agent && !matches!(e.kind.as_str(), "turn_started" | "turn_done"))
+            .find(|e| {
+                !e.by_agent
+                    && !matches!(e.kind.as_str(), "turn_started" | "turn_done" | "said")
+            })
             .cloned()
     }
 
@@ -494,6 +498,11 @@ impl ControlHub {
     /// Waits up to `within` for `telemetry_record_explainer` (`renderMs` or `kitFaultKind`) for
     /// the newly announced artifact, and when a desktop window exists reads the lesson-frame
     /// outline for `clipped` count and the first 400 chars of visible text.
+    ///
+    /// Because the web stage emits `renderMs` at the `onReady` handshake and flushes buffered
+    /// load-time faults over the newly opened MessagePort right afterwards, seeing `renderMs`
+    /// alone opens a short grace window (`RENDER_FAULT_GRACE`, bounded by `within`) so any
+    /// immediately following `kitFaultKind` is caught instead of returning a false `ok: true`.
     pub async fn await_render(
         &self,
         explainer_id: &str,
@@ -501,19 +510,37 @@ impl ControlHub {
         within: Duration,
     ) -> Option<tutor::RenderReceipt> {
         let deadline = tokio::time::Instant::now() + within;
-        let entry = loop {
+        let mut saw_render = false;
+        let mut fault_deadline: Option<tokio::time::Instant> = None;
+        let mut fault: Option<String> = None;
+
+        loop {
             let notified = self.inner.render_notify.notified();
-            if let Some(found) = self.take_matching_render_telemetry(explainer_id, version) {
-                break found;
+            while let Some(found) = self.take_matching_render_telemetry(explainer_id, version) {
+                saw_render = true;
+                if let Some(kind) = found.fault {
+                    fault = Some(kind);
+                    break;
+                }
+                if fault_deadline.is_none() {
+                    let grace_end = tokio::time::Instant::now() + RENDER_FAULT_GRACE;
+                    fault_deadline = Some(grace_end.min(deadline));
+                }
             }
-            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if fault.is_some() {
+                break;
+            }
+            let wait_until = fault_deadline.unwrap_or(deadline);
+            let rem = wait_until.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
-                return None;
+                if !saw_render {
+                    return None;
+                }
+                break;
             }
             let _ = tokio::time::timeout(rem, notified).await;
-        };
+        }
 
-        let ok = entry.fault.is_none();
         let (clipped, first_text) = if let Some(app) = self.app_handle() {
             match tokio::time::timeout(
                 RENDER_OUTLINE_TIMEOUT,
@@ -528,9 +555,18 @@ impl ControlHub {
             (0, String::new())
         };
 
+        if fault.is_none() {
+            while let Some(late) = self.take_matching_render_telemetry(explainer_id, version) {
+                if let Some(kind) = late.fault {
+                    fault = Some(kind);
+                    break;
+                }
+            }
+        }
+
         Some(tutor::RenderReceipt {
-            ok,
-            fault: entry.fault,
+            ok: fault.is_none(),
+            fault,
             clipped,
             first_text,
         })
@@ -1412,8 +1448,14 @@ impl ControlHub {
                 }
             }
             "send_chat_message" => {
-                self.inner
-                    .record_activity("said", explicit_agent, "sent a message");
+                let auto_continue = args
+                    .get("continueArc")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !auto_continue {
+                    self.inner
+                        .record_activity("said", explicit_agent, "sent a message");
+                }
             }
             "submit_subject_exam" => {
                 self.inner
@@ -2047,24 +2089,55 @@ mod tests {
     async fn test_render_receipt() {
         let hub = Arc::new(ControlHub::with_env_full(false));
 
-        // 1. A recorded kit fault yields ok=false with its fault kind.
+        // 1. Real web handshake order: `renderMs` arrives at onReady, then buffered load-time
+        //    `kitFaultKind` arrives shortly after over the MessagePort. Must report ok=false.
+        let hub_web = Arc::clone(&hub);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = hub_web.on_command(
+                "telemetry_record_explainer",
+                &json!({
+                    "explainerKind": "lesson",
+                    "renderMs": 28,
+                }),
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = hub_web.on_command(
+                "telemetry_record_explainer",
+                &json!({
+                    "explainerKind": "lesson",
+                    "kitFaultKind": "type_error",
+                }),
+            );
+        });
+        let web_order_receipt = hub
+            .await_render("exp-1", 1, Duration::from_millis(600))
+            .await
+            .expect("web-order fault receipt must resolve");
+        assert!(
+            !web_order_receipt.ok,
+            "load-time fault arriving after renderMs must not report ok=true"
+        );
+        assert_eq!(web_order_receipt.fault.as_deref(), Some("type_error"));
+        assert_eq!(web_order_receipt.clipped, 0);
+
+        // 2. A fault arriving alone also yields ok=false immediately.
         hub.on_command(
             "telemetry_record_explainer",
             &json!({
                 "explainerKind": "lesson",
-                "kitFaultKind": "type_error",
+                "kitFaultKind": "reference_error",
             }),
         )
         .expect("record fault telemetry");
         let fault_receipt = hub
-            .await_render("exp-1", 1, Duration::from_millis(100))
+            .await_render("exp-1", 2, Duration::from_millis(100))
             .await
             .expect("fault receipt must resolve");
         assert!(!fault_receipt.ok);
-        assert_eq!(fault_receipt.fault.as_deref(), Some("type_error"));
-        assert_eq!(fault_receipt.clipped, 0);
+        assert_eq!(fault_receipt.fault.as_deref(), Some("reference_error"));
 
-        // 2. A clean render telemetry arriving concurrently resolves ok=true.
+        // 3. A clean render telemetry with no following fault resolves ok=true.
         let hub_bg = Arc::clone(&hub);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(15)).await;
@@ -2077,19 +2150,19 @@ mod tests {
             );
         });
         let ok_receipt = hub
-            .await_render("exp-1", 2, Duration::from_millis(200))
+            .await_render("exp-1", 3, Duration::from_millis(600))
             .await
             .expect("ok receipt must resolve");
         assert!(ok_receipt.ok);
         assert_eq!(ok_receipt.fault, None);
 
-        // 3. Nothing recorded within the window yields None.
+        // 4. Nothing recorded within the window yields None.
         let none_receipt = hub
             .await_render("exp-2", 1, Duration::from_millis(40))
             .await;
         assert_eq!(none_receipt, None);
 
-        // 4. Outline helper counts clipped lines and caps first_text at 400 chars.
+        // 5. Outline helper counts clipped lines and caps first_text at 400 chars.
         let (clipped, first_text) = summarize_outline_for_receipt(&json!({
             "lines": [
                 "s1 heading \"Photosynthesis\"",
