@@ -948,11 +948,11 @@ async function main() {
     const rateSee = await pollSee(
       fullClient,
       { of: 'window', image: false },
-      (r) => Boolean(findRef(r.text, 'button', /^Good\b/i, 'm')),
+      (r) => Boolean(findRef(r.text, 'button', /\bGood\b/i, 'm')),
       5_000,
       'flashcard rating buttons visible',
     );
-    const goodRef = findRef(rateSee.text, 'button', /^Good\b/i, 'm');
+    const goodRef = findRef(rateSee.text, 'button', /\bGood\b/i, 'm');
     assert.ok(goodRef, `Good rating button not found:\n${rateSee.text}`);
     const ratedRes = await timedAct(fullClient, { on: goodRef, do: 'click' });
     assert.equal(ratedRes.isError, false, `flashcard rating failed: ${ratedRes.text}`);
