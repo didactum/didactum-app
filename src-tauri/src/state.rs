@@ -1601,6 +1601,40 @@ impl AppState {
         Ok(detail)
     }
 
+    /// Brings back an earlier version by appending its stored HTML as the newest version.
+    /// State and store are left untouched; earlier versions remain intact.
+    pub fn bring_back_version(
+        &self,
+        db: &DidactumDb,
+        blobs: &BlobStore,
+        id: &str,
+        version: i64,
+        note: &str,
+    ) -> Result<ExplainerDetail, String> {
+        let current = db.get_explainer(id).map_err(|e| e.to_string())?;
+        if version == current.summary.current_version {
+            return Ok(current);
+        }
+        let blob = blobs
+            .read_explainer_file(&current.summary.id, version, "index.html")
+            .map_err(|e| e.to_string())?;
+        let html = String::from_utf8(blob.bytes)
+            .map_err(|e| format!("failed to read earlier page: {e}"))?;
+        let title = extract_html_title(&html);
+        self.persist_lesson_version(
+            db,
+            blobs,
+            id,
+            &html,
+            LessonVersionMeta {
+                note,
+                title: title.as_deref(),
+                summary: None,
+                what: "earlier page",
+            },
+        )
+    }
+
     /// Tells open Library views a lesson was written.
     pub fn announce_lesson(&self, detail: &ExplainerDetail) {
         self.emit(AppEvent::arrived(detail));
@@ -1755,6 +1789,40 @@ fn write_lesson_page(
         )
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+fn extract_html_title(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    let content_start = loop {
+        let rel = lower[search_from..].find("<title")?;
+        let tag_start = search_from + rel;
+        let after_name = tag_start + "<title".len();
+        let next = lower.as_bytes().get(after_name).copied()?;
+        if next == b'>' {
+            break after_name + 1;
+        }
+        if next.is_ascii_whitespace() {
+            let close_gt = lower[after_name..].find('>')?;
+            break after_name + close_gt + 1;
+        }
+        search_from = after_name;
+    };
+    let close_rel = lower[content_start..].find("</title>")?;
+    let raw = &html[content_start..content_start + close_rel];
+    let unescaped = raw
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
+    let trimmed = unescaped.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clipped: String = trimmed.chars().take(200).collect();
+    let final_title = clipped.trim_end();
+    (!final_title.is_empty()).then(|| final_title.to_string())
 }
 
 #[cfg(test)]
