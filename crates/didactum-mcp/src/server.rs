@@ -25,7 +25,7 @@ use stage::Senses;
 
 use crate::argstream::parse_argstream_preview;
 use crate::backend::{ExpressOutcome, InMemoryBackend, LookOutcome, SheetHostBackend};
-use crate::control_surface::SeeArgs;
+use crate::control_surface::{ActArgs, SeeArgs};
 use crate::pedagogy::UNIFIED_INSTRUCTIONS;
 use crate::playbooks::find_unified;
 use crate::primitives::{
@@ -113,6 +113,7 @@ impl DidactumMcpServer {
             "read" => self.handle_read(arguments).await?,
             "record" => self.handle_record(arguments).await?,
             "see" => self.handle_see(arguments).await?,
+            "act" => self.handle_act(arguments).await?,
             other => {
                 return Err(McpError::invalid_params(
                     format!("unknown tool '{other}'"),
@@ -324,6 +325,44 @@ impl DidactumMcpServer {
                 Ok(res)
             }
             Err(err) => Ok(tool_error("CONTROL_SEE_FAILED", err)),
+        }
+    }
+
+    async fn handle_act(&self, arguments: Value) -> Result<CallToolResult, McpError> {
+        let args: ActArgs = match serde_json::from_value(arguments) {
+            Ok(a) => a,
+            Err(e) => {
+                return Ok(tool_error(
+                    "INVALID_ACT_ARGS",
+                    format!(
+                        "Repair: invalid `act` arguments ({e}). Expected `do` (click|double|hover|type|key|scroll|drag|drop) and `on` (ref or 'x,y')."
+                    ),
+                ));
+            }
+        };
+        if args.r#do.trim().is_empty() {
+            return Ok(tool_error(
+                "INVALID_ACT_ARGS",
+                "Repair: `act` requires non-empty `do` (click|double|hover|type|key|scroll|drag|drop).",
+            ));
+        }
+        let payload_args = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
+        match self.backend.control("act", payload_args).await {
+            Ok(payload) => {
+                let text = payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| payload.get("state").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        serde_json::to_string_pretty(&payload)
+                            .unwrap_or_else(|_| payload.to_string())
+                    });
+                let mut res = CallToolResult::success(vec![ContentBlock::text(text)]);
+                res.structured_content = Some(payload);
+                Ok(res)
+            }
+            Err(err) => Ok(tool_error("CONTROL_ACT_FAILED", err)),
         }
     }
 

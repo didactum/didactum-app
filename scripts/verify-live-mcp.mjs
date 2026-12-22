@@ -24,7 +24,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
 
 /** Exact tool surface exposed by unified `didactum-mcp`. */
-const EXPECTED_TOOLS = ['express', 'find', 'look', 'read', 'record', 'see'];
+const EXPECTED_TOOLS = ['express', 'find', 'look', 'read', 'record', 'see', 'act'];
 
 function printHelp() {
   console.log(
@@ -36,8 +36,9 @@ function printHelp() {
       '  --attach                  Attach to a running Didactum instance via control.sock',
       '  --socket <path>           Explicit Unix-domain control.sock path',
       '  --mcp-bin <path>          Explicit path to the unified `didactum-mcp` binary',
-      '  --app-bin <path>          Explicit path to the `didactum-desktop` binary (for --see)',
+      '  --app-bin <path>          Explicit path to the `didactum-desktop` binary (for --see/--act)',
       '  --see                     Launch a throwaway desktop app and prove `see` (state, s-ref, PNG)',
+      '  --act                     Launch a throwaway desktop app and prove `act` (full click + NeedsAllow)',
       '  -h, --help                Show this help message',
     ].join('\n'),
   );
@@ -48,6 +49,7 @@ function parseArgs(argv) {
     standalone: false,
     attach: false,
     see: false,
+    act: false,
     socketPath: null,
     mcpBin: null,
     appBin: null,
@@ -60,6 +62,8 @@ function parseArgs(argv) {
       opts.attach = true;
     } else if (arg === '--see') {
       opts.see = true;
+    } else if (arg === '--act') {
+      opts.act = true;
     } else if (arg === '--socket') {
       opts.socketPath = argv[++i] || null;
       if (!opts.socketPath) throw new Error('--socket requires a path');
@@ -338,6 +342,111 @@ async function runSeeMode(opts) {
   }
 }
 
+function findFirstButtonRef(outlineText) {
+  const lines = String(outlineText || '').split(/\r?\n/);
+  let firstAny = null;
+  for (const line of lines) {
+    const m = /^\s*([ms]\d+)\s+button\b/.exec(line);
+    if (!m) continue;
+    if (!firstAny) firstAny = m[1];
+    if (m[1].startsWith('s')) return m[1];
+  }
+  return firstAny;
+}
+
+async function runActMode(opts) {
+  const bins = ensureDesktopBinaries(opts);
+
+  // Phase 1: throwaway library with DIDACTUM_CONTROL=full -> click first button ref, assert state line.
+  let tempDirFull = null;
+  let desktopFull = null;
+  let clientFull = null;
+  try {
+    tempDirFull = mkdtempSync(join(tmpdir(), 'da-act-full-'));
+    desktopFull = await spawnDesktopApp(bins.appBin, tempDirFull, { DIDACTUM_CONTROL: 'full' });
+    console.log(`[verify-mcp] spawned didactum-desktop with DIDACTUM_CONTROL=full (${desktopFull.socketPath})`);
+
+    clientFull = new McpStdioClient(bins.mcpBin, ['--socket', desktopFull.socketPath], {});
+    await initializeClient(clientFull, 'verify-live-mcp-act-full');
+
+    const seeRes = await pollSee(
+      clientFull,
+      { of: 'window', image: false },
+      (r) =>
+        /^Didactum .+ · profile ".+" · kiosk off · you: full control$/.test(
+          String(r.data?.state || ''),
+        ) &&
+        /\bs\d+\b/.test(r.text) &&
+        findFirstButtonRef(r.text) !== null,
+    );
+
+    const buttonRef = findFirstButtonRef(seeRes.text);
+    assert.ok(buttonRef, `Expected at least one button ref in outline:\n${seeRes.text}`);
+    console.log(`[verify-mcp] clicking button ref ${buttonRef}`);
+
+    const actRes = await clientFull.callTool('act', { on: buttonRef, do: 'click' });
+    assert.equal(actRes.isError, false, `act click failed: ${actRes.text}`);
+    assert.match(
+      String(actRes.data?.state || ''),
+      /^Didactum .+ · profile ".+" · kiosk off · you: full control$/,
+    );
+    assert.match(actRes.text, /^Didactum .+ · profile ".+" · kiosk off · you: full control/m);
+    assert.equal(typeof actRes.data?.changed, 'string', 'act reply must include changed field');
+    console.log(`[verify-mcp] PASS: act(click ${buttonRef}) succeeded and returned state line`);
+
+    await clientFull.close();
+    clientFull = null;
+  } finally {
+    if (clientFull) await clientFull.close();
+    if (desktopFull) await stopChild(desktopFull.proc, 'didactum-desktop(full)');
+    if (tempDirFull) {
+      try {
+        rmSync(tempDirFull, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+
+  // Phase 2: relaunch WITHOUT DIDACTUM_CONTROL -> act must be refused with NeedsAllow.
+  let tempDirTutor = null;
+  let desktopTutor = null;
+  let clientTutor = null;
+  try {
+    tempDirTutor = mkdtempSync(join(tmpdir(), 'da-act-tutor-'));
+    desktopTutor = await spawnDesktopApp(bins.appBin, tempDirTutor);
+    console.log(`[verify-mcp] relaunched didactum-desktop without DIDACTUM_CONTROL (${desktopTutor.socketPath})`);
+
+    clientTutor = new McpStdioClient(bins.mcpBin, ['--socket', desktopTutor.socketPath], {});
+    await initializeClient(clientTutor, 'verify-live-mcp-act-tutor');
+
+    const seeTutor = await pollSee(
+      clientTutor,
+      { image: false },
+      (r) =>
+        /^Didactum .+ · profile ".+" · kiosk off · you: tutor reach$/.test(
+          String(r.data?.state || ''),
+        ),
+    );
+    assert.equal(seeTutor.data?.level, 'tutor');
+
+    const denied = await clientTutor.callTool('act', { on: 'm1', do: 'click' });
+    assert.equal(denied.isError, true, `act without grant must fail, got: ${denied.text}`);
+    assert.match(denied.text, /NeedsAllow/, `expected NeedsAllow refusal, got: ${denied.text}`);
+    console.log('[verify-mcp] PASS: act without grant refused with NeedsAllow');
+
+    await clientTutor.close();
+    clientTutor = null;
+    console.log('[verify-mcp] --act ALL CHECKS PASSED');
+  } finally {
+    if (clientTutor) await clientTutor.close();
+    if (desktopTutor) await stopChild(desktopTutor.proc, 'didactum-desktop(tutor)');
+    if (tempDirTutor) {
+      try {
+        rmSync(tempDirTutor, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+}
+
 async function waitForPath(targetPath, timeoutMs = 15_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -606,6 +715,10 @@ async function main() {
     await runSeeMode(opts);
     return;
   }
+  if (opts.act) {
+    await runActMode(opts);
+    return;
+  }
   const mcpBin = findMcpBinary(opts.mcpBin);
 
   let tempDataDir = null;
@@ -659,7 +772,7 @@ async function main() {
       await initializeClient(client, 'verify-live-mcp');
     });
 
-    await step('tools/list exposes exact tool surface (express, find, look, read, record, see)', async () => {
+    await step('tools/list exposes exact tool surface (express, find, look, read, record, see, act)', async () => {
       const list = await client.request('tools/list');
       const names = (list.tools || []).map((tool) => tool.name).sort();
       console.log(`[verify-mcp] tools: ${names.join(', ')}`);

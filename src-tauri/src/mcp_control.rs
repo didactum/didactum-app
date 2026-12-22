@@ -913,6 +913,382 @@ async fn exec_control_see(
     Ok(payload)
 }
 
+fn parse_xy_pair(raw: &str) -> Option<(f64, f64)> {
+    let mut parts = raw.split(',');
+    let x = parts.next()?.trim().parse::<f64>().ok()?;
+    let y = parts.next()?.trim().parse::<f64>().ok()?;
+    if parts.next().is_some() || !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    Some((x, y))
+}
+
+fn parse_scroll_delta(to: Option<&str>) -> (f64, f64) {
+    let Some(raw) = to.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (0.0, 300.0);
+    };
+    if let Some((dx, dy)) = parse_xy_pair(raw) {
+        return (dx, dy);
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "up" => (0.0, -300.0),
+        "down" => (0.0, 300.0),
+        "left" => (-300.0, 0.0),
+        "right" => (300.0, 0.0),
+        _ => (0.0, 300.0),
+    }
+}
+
+fn parse_key_spec(raw: &str) -> Result<(String, u32), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("act(do='key') requires non-empty `key`".to_string());
+    }
+    if trimmed == "+" {
+        return Ok(("+".to_string(), 0));
+    }
+    let parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+    if parts.len() == 1 {
+        return Ok((parts[0].to_string(), 0));
+    }
+    let mut mods: u32 = 0;
+    for part in &parts[..parts.len() - 1] {
+        match part.to_ascii_lowercase().as_str() {
+            "shift" => mods |= 1,
+            "ctrl" | "control" => mods |= 2,
+            "alt" | "opt" | "option" => mods |= 4,
+            "cmd" | "command" | "meta" | "super" => mods |= 8,
+            other => return Err(format!("unknown key modifier '{other}'")),
+        }
+    }
+    let key_name = parts[parts.len() - 1];
+    if key_name.is_empty() {
+        return Err(format!("missing key name in '{trimmed}'"));
+    }
+    Ok((key_name.to_string(), mods))
+}
+
+async fn resolve_target_point(
+    app: &tauri::AppHandle,
+    target: &str,
+    stage: &StageInfo,
+    reveal: bool,
+) -> Result<(f64, f64, i32), String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("target `on` is required".to_string());
+    }
+    if let Some((x, y)) = parse_xy_pair(trimmed) {
+        return Ok((x, y, 0));
+    }
+
+    let (frame, loc_val) = if is_lesson_ref(trimmed) {
+        let val = crate::control::native::eval(
+            app,
+            1,
+            "locate",
+            json!({ "ref": trimmed, "reveal": reveal }),
+        )
+        .await?;
+        (1, val)
+    } else {
+        match crate::control::native::eval(
+            app,
+            0,
+            "locate",
+            json!({ "ref": trimmed, "reveal": reveal }),
+        )
+        .await
+        {
+            Ok(val) => (0, val),
+            Err(err) if trimmed.starts_with('#') && stage.src.is_some() => {
+                let val = crate::control::native::eval(
+                    app,
+                    1,
+                    "locate",
+                    json!({ "ref": trimmed, "reveal": reveal }),
+                )
+                .await
+                .map_err(|_| err)?;
+                (1, val)
+            }
+            Err(err) => return Err(err),
+        }
+    };
+
+    let rect = parse_css_rect(&loc_val)
+        .ok_or_else(|| format!("target '{trimmed}' has zero or invalid bounds"))?;
+    let mut cx = rect.x + rect.w * 0.5;
+    let mut cy = rect.y + rect.h * 0.5;
+    if frame == 1 {
+        let offset = stage
+            .iframe_rect
+            .or(stage.stage_rect)
+            .ok_or_else(|| "lesson iframe offset unavailable".to_string())?;
+        cx += offset.x;
+        cy += offset.y;
+    }
+    Ok((cx, cy, frame))
+}
+
+async fn check_point_guard(
+    app: &tauri::AppHandle,
+    x: f64,
+    y: f64,
+    stage: &StageInfo,
+) -> Result<(), String> {
+    let g = crate::control::native::eval(app, 0, "guard", json!({ "x": x, "y": y })).await?;
+    if g.get("chrome").and_then(Value::as_bool) == Some(true) {
+        return Err("that control belongs to the learner".to_string());
+    }
+    if g.get("external").and_then(Value::as_bool) == Some(true) {
+        return Err("links out of Didactum are the learner's".to_string());
+    }
+    if stage.src.is_some() {
+        if let Some(ir) = stage.iframe_rect {
+            if x >= ir.x && x <= ir.x + ir.w && y >= ir.y && y <= ir.y + ir.h {
+                if let Ok(lg) = crate::control::native::eval(
+                    app,
+                    1,
+                    "guard",
+                    json!({ "x": x - ir.x, "y": y - ir.y }),
+                )
+                .await
+                {
+                    if lg.get("chrome").and_then(Value::as_bool) == Some(true) {
+                        return Err("that control belongs to the learner".to_string());
+                    }
+                    if lg.get("external").and_then(Value::as_bool) == Some(true) {
+                        return Err("links out of Didactum are the learner's".to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn check_active_element_guard(app: &tauri::AppHandle) -> Result<(), String> {
+    let g = crate::control::native::eval(app, 0, "guard", json!({})).await?;
+    if g.get("chrome").and_then(Value::as_bool) == Some(true) {
+        return Err("that control belongs to the learner".to_string());
+    }
+    Ok(())
+}
+
+fn diff_state_lines(before: &str, after: &str) -> String {
+    if before == after {
+        return "none".to_string();
+    }
+    let before_parts: Vec<&str> = before.split(" · ").collect();
+    let after_parts: Vec<&str> = after.split(" · ").collect();
+    let mut diffs = Vec::new();
+    for part in &after_parts {
+        if !before_parts.contains(part) {
+            diffs.push(*part);
+        }
+    }
+    if diffs.is_empty() {
+        after.to_string()
+    } else {
+        diffs.join(" · ")
+    }
+}
+
+async fn exec_control_act(
+    ctx: &ControlSockContext,
+    level: Level,
+    args: didactum_mcp::control_surface::ActArgs,
+) -> Result<Value, String> {
+    let before_state = format_state_line(&ctx.state, level);
+    let verb = args.r#do.trim().to_ascii_lowercase();
+
+    match verb.as_str() {
+        "drop" => {
+            let raw_path = args
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "act(do='drop') requires non-empty `path`".to_string())?;
+            let path = PathBuf::from(raw_path);
+            let inbox = Arc::clone(&ctx.state.airdrop);
+            let received = tokio::task::spawn_blocking(move || inbox.register_opened(&path))
+                .await
+                .map_err(|e| format!("register drop file failed: {e}"))??;
+            ctx.state.emit(received.event());
+            commands::dispatch_command(
+                &ctx.state,
+                "ingest_airdrop_file",
+                json!({ "path": received.path.to_string_lossy() }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        "click" | "double" | "hover" | "type" | "key" | "scroll" | "drag" => {
+            let app = ctx
+                .desktop_handle
+                .as_ref()
+                .ok_or_else(|| "no window".to_string())?;
+            let stage = eval_stage_info(app).await?;
+
+            match verb.as_str() {
+                "click" | "double" | "hover" => {
+                    let (cx, cy, _) = resolve_target_point(app, &args.on, &stage, true).await?;
+                    check_point_guard(app, cx, cy, &stage).await?;
+                    let kind = match verb.as_str() {
+                        "click" => 0,
+                        "double" => 1,
+                        _ => 2,
+                    };
+                    crate::control::native::mouse(app, cx, cy, kind).await?;
+                }
+                "type" => {
+                    let text = args
+                        .text
+                        .as_deref()
+                        .ok_or_else(|| "act(do='type') requires `text`".to_string())?;
+                    let (cx, cy, _) = resolve_target_point(app, &args.on, &stage, true).await?;
+                    check_point_guard(app, cx, cy, &stage).await?;
+                    crate::control::native::mouse(app, cx, cy, 0).await?;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    check_active_element_guard(app).await?;
+                    crate::control::native::text(app, text).await?;
+                    if args.submit == Some(true) {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        crate::control::native::key(app, "Enter", 0).await?;
+                    }
+                }
+                "key" => {
+                    let key_raw = args
+                        .key
+                        .as_deref()
+                        .ok_or_else(|| "act(do='key') requires `key`".to_string())?;
+                    let (key_name, modifiers) = parse_key_spec(key_raw)?;
+                    if !args.on.trim().is_empty() {
+                        let (cx, cy, _) =
+                            resolve_target_point(app, &args.on, &stage, true).await?;
+                        check_point_guard(app, cx, cy, &stage).await?;
+                        crate::control::native::mouse(app, cx, cy, 0).await?;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    check_active_element_guard(app).await?;
+                    crate::control::native::key(app, &key_name, modifiers).await?;
+                }
+                "scroll" => {
+                    let (dx, dy) = parse_scroll_delta(args.to.as_deref());
+                    let target = args.on.trim();
+                    if target.is_empty() || target == "window" {
+                        crate::control::native::eval(
+                            app,
+                            0,
+                            "scroll",
+                            json!({ "dx": dx, "dy": dy }),
+                        )
+                        .await?;
+                    } else if target == "stage" {
+                        crate::control::native::eval(
+                            app,
+                            1,
+                            "scroll",
+                            json!({ "dx": dx, "dy": dy }),
+                        )
+                        .await?;
+                    } else if is_lesson_ref(target) {
+                        crate::control::native::eval(
+                            app,
+                            1,
+                            "scroll",
+                            json!({ "ref": target, "dx": dx, "dy": dy }),
+                        )
+                        .await?;
+                    } else {
+                        match crate::control::native::eval(
+                            app,
+                            0,
+                            "scroll",
+                            json!({ "ref": target, "dx": dx, "dy": dy }),
+                        )
+                        .await
+                        {
+                            Ok(_) => {}
+                            Err(err) if target.starts_with('#') && stage.src.is_some() => {
+                                crate::control::native::eval(
+                                    app,
+                                    1,
+                                    "scroll",
+                                    json!({ "ref": target, "dx": dx, "dy": dy }),
+                                )
+                                .await
+                                .map_err(|_| err)?;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+                "drag" => {
+                    let to = args
+                        .to
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "act(do='drag') requires `to`".to_string())?;
+                    let (sx, sy, _) = resolve_target_point(app, &args.on, &stage, true).await?;
+                    check_point_guard(app, sx, sy, &stage).await?;
+                    let (tx, ty, _) = resolve_target_point(app, to, &stage, true).await?;
+                    check_point_guard(app, tx, ty, &stage).await?;
+                    crate::control::native::mouse(app, sx, sy, 3).await?;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    crate::control::native::mouse(app, tx, ty, 4).await?;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    crate::control::native::mouse(app, tx, ty, 5).await?;
+                }
+                _ => unreachable!(),
+            }
+        }
+        other => {
+            return Err(format!(
+                "unknown act verb '{other}' (expected click|double|hover|type|key|scroll|drag|drop)"
+            ));
+        }
+    }
+
+    if let Some(app) = ctx.desktop_handle.as_ref() {
+        let _ = crate::control::native::eval(
+            app,
+            0,
+            "settle",
+            json!({ "quiet_ms": 150, "cap_ms": 2000 }),
+        )
+        .await;
+        let _ = crate::control::native::eval(
+            app,
+            1,
+            "settle",
+            json!({ "quiet_ms": 150, "cap_ms": 2000 }),
+        )
+        .await;
+    }
+
+    let mut payload = exec_control_see(ctx, level, Some("window"), false).await?;
+    let after_state = payload
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let changed = diff_state_lines(&before_state, &after_state);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("changed".to_string(), Value::String(changed.clone()));
+        if let Some(text) = obj.get("text").and_then(Value::as_str).map(str::to_string) {
+            obj.insert(
+                "text".to_string(),
+                Value::String(format!("{text}\nchanged: {changed}")),
+            );
+        }
+    }
+    Ok(payload)
+}
+
 fn parse_reach_cap(reach: Option<&str>) -> Option<Level> {
     match reach.map(str::trim) {
         Some("tutor") => Some(Level::Tutor),
@@ -1316,14 +1692,28 @@ async fn dispatch_control_sock_rpc(
                     .or_else(|| req.params.get("reach").and_then(Value::as_str)),
             );
             let kiosk_active = ctx.state.kiosk.is_active();
-            match ctx.state.control.level(
+            let level = match ctx.state.control.level(
                 &peer.audit_token,
                 Verb::Act,
                 kiosk_active,
                 reach_cap,
             ) {
-                Ok(_) => ControlRpcResponse::err("control_act is not yet enabled in this build"),
-                Err(refusal) => refusal_response(refusal),
+                Ok(level) => level,
+                Err(refusal) => return refusal_response(refusal),
+            };
+            if crate::control::native::real_input_age() < 1.5 {
+                return refusal_response(Refusal::LearnerActive);
+            }
+            let args: didactum_mcp::control_surface::ActArgs =
+                match serde_json::from_value(req.params) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        return ControlRpcResponse::err(format!("invalid act params: {e}"));
+                    }
+                };
+            match exec_control_act(ctx, level, args).await {
+                Ok(payload) => ControlRpcResponse::ok(payload),
+                Err(err) => ControlRpcResponse::err(err),
             }
         }
         other => ControlRpcResponse::err(format!("unknown control.sock method '{other}'")),

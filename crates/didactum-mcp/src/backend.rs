@@ -1445,9 +1445,21 @@ impl SheetHostBackend for ControlSockBackend {
 
     fn control(&self, method: &str, args: Value) -> BoxFuture<'_, Result<Value, String>> {
         let rpc_method = format!("control_{method}");
+        let rpc_timeout = match method {
+            "act" => std::time::Duration::from_secs(75),
+            "wait" => {
+                let timeout_s = args
+                    .get("timeout_s")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(30)
+                    .min(120);
+                std::time::Duration::from_secs(timeout_s + 5)
+            }
+            _ => self.client.timeout(),
+        };
         Box::pin(async move {
             self.client
-                .call(&rpc_method, args)
+                .call_with_timeout(&rpc_method, args, rpc_timeout)
                 .await
                 .map_err(|e| e.to_string())
         })
