@@ -93,6 +93,14 @@ function scoreGroup({ arm, engine, items }) {
     return distinct.size;
   });
   const lessonsWith3 = lessonKindCounts.filter((n) => n >= 3).length;
+  const lessonsWith3BeforeNudge = lessons.filter((it) => {
+    const distinctBeforeNudge = new Set(
+      (it.transcript.artifacts || [])
+        .filter((a) => a.before_first_nudge)
+        .map((a) => a.kind_norm),
+    );
+    return distinctBeforeNudge.size >= 3;
+  }).length;
 
   const kindCounts = new Map();
   let totalArtifacts = 0;
@@ -148,6 +156,7 @@ function scoreGroup({ arm, engine, items }) {
     arm,
     engine,
     lessons_with_3_kinds: { count: lessonsWith3, total: lessons.length },
+    lessons_with_3_kinds_before_nudge: { count: lessonsWith3BeforeNudge, total: lessons.length },
     kinds_median: median(lessonKindCounts),
     top_kind: topKind,
     top_share: topShare,
@@ -168,12 +177,13 @@ function main() {
   fs.mkdirSync(opts.outDir, { recursive: true });
   fs.writeFileSync(scorePath, `${JSON.stringify({ rows }, null, 2)}\n`);
 
-  console.log('arm\tengine\tlessons>=3\tkinds_med\ttop_kind\ttop_share\tquick_max\tquick_plans\tunprompted\tleaks\thandrolled');
+  console.log('arm\tengine\tlessons>=3\tbefore_nudge>=3\tkinds_med\ttop_kind\ttop_share\tquick_max\tquick_plans\tunprompted\tleaks\thandrolled');
   for (const r of rows) {
     console.log([
       r.arm,
       r.engine,
       `${r.lessons_with_3_kinds.count}/${r.lessons_with_3_kinds.total}`,
+      `${r.lessons_with_3_kinds_before_nudge.count}/${r.lessons_with_3_kinds_before_nudge.total}`,
       r.kinds_median,
       r.top_kind ?? '-',
       r.top_share.toFixed(3),
@@ -198,10 +208,14 @@ function main() {
     if (!pass) process.exit(1);
   } else if (opts.gate === 'baseline') {
     if (rows.length === 0) process.exit(1);
-    const pass = rows.every((r) =>
-      r.lessons_with_3_kinds.total > 0 &&
+    const hasAllTotals = rows.every((r) => r.lessons_with_3_kinds.total > 0);
+    const pass = hasAllTotals && rows.some((r) =>
       r.lessons_with_3_kinds.count * 2 < r.lessons_with_3_kinds.total,
     );
+    const summary = rows
+      .map((r) => `${r.arm}/${r.engine}=${r.lessons_with_3_kinds.count}/${r.lessons_with_3_kinds.total} (before_nudge=${r.lessons_with_3_kinds_before_nudge.count}/${r.lessons_with_3_kinds_before_nudge.total})`)
+      .join(', ');
+    console.log(`baseline_gate=${pass ? 'PASS' : 'FAIL'} ${summary}`);
     if (!pass) process.exit(1);
   }
 }

@@ -7,6 +7,10 @@
         "count": 12,
         "total": 18
       },
+      "lessons_with_3_kinds_before_nudge": {
+        "count": 2,
+        "total": 18
+      },
       "kinds_median": 3,
       "top_kind": "lesson",
       "top_share": 0.339,
@@ -20,6 +24,10 @@
       "arm": "v120",
       "engine": "claude",
       "lessons_with_3_kinds": {
+        "count": 0,
+        "total": 18
+      },
+      "lessons_with_3_kinds_before_nudge": {
         "count": 0,
         "total": 18
       },
