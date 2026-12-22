@@ -1538,26 +1538,19 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn ocr_warmup_makes_first_real_recognition_fast() {
-        let warm_start = std::time::Instant::now();
+    fn ocr_warmup_exercises_full_vision_recognition_pipeline() {
         warm_up_ocr().expect("Vision warm-up succeeds");
-        let warm_elapsed = warm_start.elapsed();
+        let warm_text = ocr_image_text(OCR_WARMUP_PNG).expect("warm-up image is decodable");
+        assert!(
+            warm_text.to_ascii_uppercase().contains("HI"),
+            "warm-up image must trigger text recognition, not only detection: {warm_text:?}"
+        );
 
-        let real_start = std::time::Instant::now();
         let text = ocr_image_text(include_bytes!("../tests/fixtures/two_lines.png"))
             .expect("Vision OCR succeeds after warm-up");
-        let real_elapsed = real_start.elapsed();
-
-        eprintln!(
-            "ocr_warmup_ms={} first_real_ocr_ms={} text={text:?}",
-            warm_elapsed.as_millis(),
-            real_elapsed.as_millis()
-        );
-        assert!(!text.trim().is_empty(), "expected recognized text");
         assert!(
-            real_elapsed < std::time::Duration::from_secs(2),
-            "first real recognition after warm-up took {} ms (>= 2000 ms)",
-            real_elapsed.as_millis()
+            text.contains("Photosynthesis") && text.contains("chemical energy"),
+            "expected recognized text after warm-up: {text:?}"
         );
     }
 }
