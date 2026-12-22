@@ -114,7 +114,9 @@ describe('conversation trail', () => {
       return <TrailBar items={trail.items} currentId="e1" rtl={true} onOpen={onOpen} />;
     }
 
-    render(<Harness />, root);
+    await act(() => {
+      render(<Harness />, root);
+    });
     await flush();
 
     const buttons = [...root.querySelectorAll<HTMLButtonElement>('.trail-bar .trail-item')];

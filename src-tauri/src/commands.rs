@@ -3188,18 +3188,47 @@ fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, Api
                 })
                 .unwrap_or_default();
 
+            let source = payload
+                .get("source")
+                .or_else(|| payload.get("sessionKind"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let by_concept = payload
+                .get("byConcept")
+                .or_else(|| payload.get("by_concept"))
+                .filter(|v| v.is_object() || v.is_array())
+                .cloned();
+
             let attempt = state.db().record_quiz_attempt(
                 explainer_id,
                 correct_count,
                 total_count,
                 missed_concepts,
             )?;
+            if source.is_some() || by_concept.is_some() {
+                let mut meta = serde_json::Map::new();
+                meta.insert("attemptId".to_string(), json!(attempt.id));
+                if let Some(ref src) = source {
+                    meta.insert("source".to_string(), json!(src));
+                }
+                if let Some(ref bc) = by_concept {
+                    meta.insert("byConcept".to_string(), bc.clone());
+                }
+                if let Ok(encoded) = serde_json::to_string(&Value::Object(meta)) {
+                    if encoded.len() <= protocol::constants::limits::STORE_VALUE_BYTES {
+                        let _ = state.db().patch_explainer_store(
+                            &attempt.explainer_id,
+                            &[(format!("quiz_attempt:{}", attempt.id), Some(encoded))],
+                        );
+                    }
+                }
+            }
             let recorded_traps = record_payload_traps(state, &attempt.explainer_id, &payload)?;
             let detail = state.db().get_explainer(&attempt.explainer_id)?;
-            let is_lab = payload
-                .get("source")
-                .or_else(|| payload.get("sessionKind"))
-                .and_then(Value::as_str)
+            let is_lab = source
+                .as_deref()
                 .is_some_and(|s| matches!(s, "lab" | "lab_fix"));
             state.db().record_study_session(db::RecordStudySessionInput {
                 kind: if is_lab {
@@ -3232,6 +3261,12 @@ fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, Api
                 "attempt": attempt,
                 "masteryScore": detail.summary.mastery_score,
             });
+            if let Some(src) = source {
+                result["source"] = json!(src);
+            }
+            if let Some(bc) = by_concept {
+                result["byConcept"] = bc;
+            }
             if !recorded_traps.is_empty() {
                 result["recordedTraps"] = to_json(recorded_traps)?;
             }

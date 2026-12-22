@@ -5,6 +5,7 @@ pub const PROTOCOL_VERSION: u32 = 2;
 pub const LAZY_ELEMENTS: &[(&str, &str)] = &[
     ("didactum-solve", "solve"),
     ("didactum-scratchpad", "solve"),
+    ("didactum-test", "solve"),
     ("didactum-lab", "labs"),
 ];
 

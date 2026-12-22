@@ -417,6 +417,17 @@ describe('App handover', () => {
       fresh: true,
       title: 'Gravity & Orbits',
     });
+    await emitTutor({
+      type: 'tool_finished',
+      conversation_id: 'conv-1',
+      record: {
+        id: 't-create',
+        name: 'create_explainer',
+        summary: 'Built Gravity & Orbits',
+        explainerId: 'exp-1',
+        ok: true,
+      },
+    });
 
     // The page in use stays; the new one is announced in .pane-line and the status region.
     expect(root.querySelector<HTMLIFrameElement>('iframe')?.src).toBe(
@@ -493,7 +504,7 @@ describe('App handover', () => {
     );
   });
 
-  it('places the arrival announcement inline in the trail bar row when the trail bar is visible', async () => {
+  it('places arrivals and live work inline in the trail bar row when the trail bar is visible', async () => {
     const nowSec = Math.floor(Date.now() / 1000);
     trailDb.set('conv-1', [
       {
@@ -550,6 +561,22 @@ describe('App handover', () => {
       window.dispatchEvent(new Event('blur'));
     });
 
+    // Live work streams inline in the same .stage-bar row as .trail-bar.
+    await emitTutor({
+      type: 'drafting',
+      conversation_id: 'conv-1',
+      draft_id: 'd-live-1',
+      tool: 'create_explainer',
+      title: 'Orbital Mechanics',
+      outline: ['Kepler laws'],
+      items: 0,
+    });
+    const stageBar = root.querySelector('.stage-bar');
+    expect(stageBar).not.toBeNull();
+    expect(stageBar!.querySelector('.trail-bar')).not.toBeNull();
+    expect(stageBar!.querySelector('.pane-line-wrap.inline:not(.empty) .pane-line-work')).not.toBeNull();
+
+    // A held arrival also stays inline in the same .stage-bar row.
     await emitLibraryChanged({
       explainerId: 'exp-1',
       slug: 'gravity',
@@ -557,10 +584,81 @@ describe('App handover', () => {
       fresh: true,
       title: 'Gravity & Orbits',
     });
+    expect(stageBar!.querySelector('.pane-line-wrap.inline:not(.empty) .pane-line')).not.toBeNull();
+  });
 
-    const stageBar = root.querySelector('.stage-bar');
-    expect(stageBar).not.toBeNull();
-    expect(stageBar!.querySelector('.trail-bar')).not.toBeNull();
-    expect(stageBar!.querySelector('.pane-line-wrap.inline .pane-line')).not.toBeNull();
+  it('clears a held arrival when the frame reaches that version and re-announces identical arrival text', async () => {
+    await act(() => void render(<App />, root));
+    await settle();
+    const card = [...root.querySelectorAll<HTMLButtonElement>('.card .card-open')].find((c) =>
+      c.textContent?.includes('Gravity'),
+    )!;
+    await act(() => void card.click());
+    await settle();
+    const frame = root.querySelector<HTMLIFrameElement>('iframe')!;
+    await act(() => {
+      frame.focus();
+      window.dispatchEvent(new Event('blur'));
+    });
+
+    explainersDb.set('exp-1', makeExplainer('exp-1', 'gravity', 'Gravity & Orbits', 2));
+    await emitLibraryChanged({
+      explainerId: 'exp-1',
+      slug: 'gravity',
+      version: 2,
+      fresh: true,
+      title: 'Gravity & Orbits',
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 150));
+    });
+    await settle();
+
+    const status = root.querySelector('.pane-line-wrap [role="status"]')!;
+    expect(status.textContent).toBe('New version of Gravity & Orbits');
+    const firstNode = status.firstElementChild;
+    expect(firstNode).not.toBeNull();
+
+    // A second arrival with identical text (v3 of the same lesson) clears and re-announces.
+    explainersDb.set('exp-1', makeExplainer('exp-1', 'gravity', 'Gravity & Orbits', 3));
+    await emitLibraryChanged({
+      explainerId: 'exp-1',
+      slug: 'gravity',
+      version: 3,
+      fresh: true,
+      title: 'Gravity & Orbits',
+    });
+    // Wait a frame for the clear -> re-insert cycle to complete.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 150));
+    });
+    await settle();
+
+    expect(status.textContent).toBe('New version of Gravity & Orbits');
+    expect(status.firstElementChild).not.toBe(firstNode);
+    expect(root.querySelector('.pane-line')?.textContent).toContain('New version of Gravity & Orbits');
+
+    // Step the frame itself forward to v2 via the timeline (still < v3: line stays), then to v3 (line clears).
+    const slider = () => root.querySelector<HTMLInputElement>('.timeline input[type="range"]')!;
+    expect(slider()).not.toBeNull();
+    await act(() => {
+      slider().value = '1';
+      slider().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await settle();
+    expect(root.querySelector<HTMLIFrameElement>('iframe')?.src).toBe(
+      'http://127.0.0.1:4123/s/tok-exp-1-v2/v/2/',
+    );
+    expect(root.querySelector('.pane-line')).not.toBeNull();
+
+    await act(() => {
+      slider().value = '2';
+      slider().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await settle();
+    expect(root.querySelector<HTMLIFrameElement>('iframe')?.src).toBe(
+      'http://127.0.0.1:4123/s/tok-exp-1-v3/v/3/',
+    );
+    expect(root.querySelector('.pane-line')).toBeNull();
   });
 });

@@ -10,6 +10,7 @@ pub mod pptx;
 pub mod prompt;
 pub mod reply_json;
 pub mod sanitizer;
+pub mod sketch;
 pub mod skills;
 pub mod steward;
 pub mod tools;
@@ -43,7 +44,7 @@ pub use pptx::{
 };
 pub use media::{
     classify_attachment, data_uri, pdf_page_slots, sniff_file_kind, extract_pdf, frame_luma_grid, is_docx, is_pptx, normalize_image_to_jpeg, ocr_image_lines,
-    ocr_image_text, process_attachment, process_attachment_pages, render_pdf_page, PDF_EXTRACTIONS, speak, speech_recognition_available, stop_speaking, dictation_poll, dictation_start, dictation_stop, DictationSnapshot, transcribe_pcm,
+    ocr_image_text, process_attachment, process_attachment_pages, render_pdf_page, warm_up_ocr, PDF_EXTRACTIONS, speak, speech_recognition_available, stop_speaking, dictation_poll, dictation_start, dictation_stop, DictationSnapshot, transcribe_pcm,
     voice_count, AttachmentKind, OcrLineBox, PdfExtraction, PdfPage, ProcessedAttachment,
     DOCX_MIME, PPTX_MIME,
 };
@@ -61,8 +62,9 @@ pub use skills::{
     MAX_HOT_SKILL_INSTRUCTIONS_CHARS,
 };
 pub use tools::{
-    ActiveMisconception, MisconceptionNote,
-    compile_flashcards_html, compile_quiz_html, compile_slideshow_html, execute_load_skill,
+    ActiveMisconception, CheatItem, CheatSection, MisconceptionNote, NotebookCell, TestQuestion,
+    compile_cheatsheet_html, compile_flashcards_html, compile_notebook_html, compile_quiz_html,
+    compile_slideshow_html, compile_test_html, execute_load_skill,
     execute_load_skill_with_registry,
     parse_create_slideshow_args, resolve_slide_patch, slide_patch_target, tutor_tool_definitions,
     BoxFuture, CreateExplainerRequest, CreateFlashcardsRequest, CreateQuizRequest, ExplainerReadResult,

@@ -22,6 +22,11 @@ export interface TrapMiss {
   correction: string;
 }
 
+export interface ConceptScore {
+  right: number;
+  total: number;
+}
+
 export type ProgressReport =
   | {
       kind: 'quiz_submit';
@@ -30,6 +35,8 @@ export type ProgressReport =
       totalCount: number;
       missedConcepts: string[];
       traps?: TrapMiss[];
+      source?: string;
+      byConcept?: Record<string, ConceptScore>;
     }
   | { kind: 'flashcard_rate'; cardId: string; front: string; rating: 'again' | 'hard' | 'good' | 'easy' }
   | { kind: 'step_complete'; step: number; total: number };

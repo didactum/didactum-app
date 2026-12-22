@@ -1,5 +1,5 @@
 use std::future::Future;
-use protocol::escape::escape_html;
+use protocol::escape::{escape_html, escape_script_json};
 use protocol::quiz;
 use protocol::text::{collapse_whitespace, is_unspaced_script, reading_len, sentences, truncate_chars};
 use std::pin::Pin;
@@ -561,8 +561,7 @@ pub const TOOL_PATCH_EXPLAINER: &str = "patch_explainer";
 pub const TOOL_SAVE_LEARNER_PROFILE: &str = "save_learner_profile";
 pub const TOOL_SEARCH_LIBRARY: &str = "search_library";
 
-/// The tag every compiled slideshow carries, so library filters and search find decks without a
-/// new `ExplainerKind` (and without a database migration).
+/// The tag every compiled slideshow carries alongside `ExplainerKind::Slideshow`.
 pub const SLIDESHOW_TAG: &str = "slideshow";
 /// The most slides one `create_slideshow` call compiles.
 pub const MAX_SLIDES: usize = 40;
@@ -1184,31 +1183,499 @@ const KIT_PAGE_CSS: &str = r#"
   .dk-tip { margin: 1rem 0 0; text-align: center; color: var(--dk-muted, #bcc7bd); font-size: 0.9rem; }
 "#;
 
-/// The words a compiled quiz or deck page says around its Study Kit element.
+/// The words a compiled quiz, deck, notebook, test or cheatsheet page says around its elements.
 struct KitPageText {
     quiz: &'static str,
     cards: &'static str, // {n}
     flip: &'static str,
     keys: &'static str,
     levels: [&'static str; 3], // introductory, intermediate, advanced
+    notebook: &'static str,
+    test: &'static str,
+    cheatsheet: &'static str,
+    worked_example: &'static str,
+    your_turn: &'static str,
 }
 
 fn kit_page_text(locale: Locale) -> KitPageText {
-    let t = |quiz, cards, flip, keys, levels| KitPageText { quiz, cards, flip, keys, levels };
+    let t = |quiz, cards, flip, keys, levels, notebook, test, cheatsheet, worked_example, your_turn| KitPageText {
+        quiz,
+        cards,
+        flip,
+        keys,
+        levels,
+        notebook,
+        test,
+        cheatsheet,
+        worked_example,
+        your_turn,
+    };
     match locale.code {
-        "es" => t("Cuestionario", "{n} tarjetas", "Voltea cada tarjeta y valora qué tan bien la sabías.", "Espacio voltea la tarjeta · 1 Otra vez · 2 Difícil · 3 Bien · 4 Fácil", ["introductorio", "intermedio", "avanzado"]),
-        "zh-Hans" => t("测验", "{n} 张卡片", "翻开每张卡片，然后评价你掌握得如何。", "空格键翻卡 · 1 重来 · 2 困难 · 3 良好 · 4 简单", ["入门", "中级", "高级"]),
-        "hi" => t("क्विज़", "{n} कार्ड", "हर कार्ड पलटें, फिर बताएँ कि आप उसे कितनी अच्छी तरह जानते थे।", "स्पेस से कार्ड पलटें · 1 फिर से · 2 कठिन · 3 अच्छा · 4 आसान", ["प्रारंभिक", "मध्यम", "उन्नत"]),
-        "ar" => t("اختبار", "عدد البطاقات: {n}", "اقلب كل بطاقة، ثم قيّم مدى معرفتك بها.", "مفتاح المسافة يقلب البطاقة · 1 مرة أخرى · 2 صعب · 3 جيد · 4 سهل", ["تمهيدي", "متوسط", "متقدم"]),
-        "fr" => t("Quiz", "{n} cartes", "Retournez chaque carte, puis évaluez à quel point vous la connaissiez.", "Espace retourne la carte · 1 À revoir · 2 Difficile · 3 Bien · 4 Facile", ["introductif", "intermédiaire", "avancé"]),
-        "pt" => t("Quiz", "{n} cartões", "Vire cada cartão e avalie o quanto você sabia.", "Espaço vira o cartão · 1 De novo · 2 Difícil · 3 Bom · 4 Fácil", ["introdutório", "intermediário", "avançado"]),
-        "de" => t("Quiz", "{n} Karten", "Dreh jede Karte um und bewerte, wie gut du sie wusstest.", "Leertaste dreht die Karte · 1 Nochmal · 2 Schwer · 3 Gut · 4 Leicht", ["Einstieg", "Mittelstufe", "Fortgeschritten"]),
-        "ja" => t("クイズ", "カード {n} 枚", "カードをめくって、どれだけ覚えていたかを評価しましょう。", "スペースキーでめくる · 1 もう一度 · 2 難しい · 3 普通 · 4 簡単", ["入門", "中級", "上級"]),
-        "ko" => t("퀴즈", "카드 {n}장", "카드를 뒤집어 보고 얼마나 잘 알았는지 평가하세요.", "스페이스로 카드 뒤집기 · 1 다시 · 2 어려움 · 3 보통 · 4 쉬움", ["입문", "중급", "고급"]),
-        "ru" => t("Тест", "Карточек: {n}", "Переверните каждую карточку и оцените, насколько хорошо вы её знали.", "Пробел переворачивает карточку · 1 Снова · 2 Трудно · 3 Хорошо · 4 Легко", ["вводный", "средний", "продвинутый"]),
-        "id" => t("Kuis", "{n} kartu", "Balik setiap kartu, lalu nilai seberapa baik Anda mengingatnya.", "Spasi membalik kartu · 1 Ulang · 2 Sulit · 3 Baik · 4 Mudah", ["pengantar", "menengah", "lanjutan"]),
-        _ => t("Quiz", "{n} cards", "Flip each card, then rate how well you knew it.", "Space flips the card · 1 Again · 2 Hard · 3 Good · 4 Easy", ["introductory", "intermediate", "advanced"]),
+        "es" => t("Cuestionario", "{n} tarjetas", "Voltea cada tarjeta y valora qué tan bien la sabías.", "Espacio voltea la tarjeta · 1 Otra vez · 2 Difícil · 3 Bien · 4 Fácil", ["introductorio", "intermedio", "avanzado"], "Cuaderno", "Examen", "Hoja de referencia", "Ejemplo resuelto", "Tu turno"),
+        "zh-Hans" => t("测验", "{n} 张卡片", "翻开每张卡片，然后评价你掌握得如何。", "空格键翻卡 · 1 重来 · 2 困难 · 3 良好 · 4 简单", ["入门", "中级", "高级"], "笔记本", "测验卷", "速查表", "例题解析", "轮到你了"),
+        "hi" => t("क्विज़", "{n} कार्ड", "हर कार्ड पलटें, फिर बताएँ कि आप उसे कितनी अच्छी तरह जानते थे।", "स्पेस से कार्ड पलटें · 1 फिर से · 2 कठिन · 3 अच्छा · 4 आसान", ["प्रारंभिक", "मध्यम", "उन्नत"], "नोटबुक", "परीक्षा", "चीटशीट", "हल किया उदाहरण", "आपकी बारी"),
+        "ar" => t("اختبار", "عدد البطاقات: {n}", "اقلب كل بطاقة، ثم قيّم مدى معرفتك بها.", "مفتاح المسافة يقلب البطاقة · 1 مرة أخرى · 2 صعب · 3 جيد · 4 سهل", ["تمهيدي", "متوسط", "متقدم"], "دفتر ملاحظات", "اختبار شامل", "ورقة مرجعية", "مثال محلول", "دورك الآن"),
+        "fr" => t("Quiz", "{n} cartes", "Retournez chaque carte, puis évaluez à quel point vous la connaissiez.", "Espace retourne la carte · 1 À revoir · 2 Difficile · 3 Bien · 4 Facile", ["introductif", "intermédiaire", "avancé"], "Cahier", "Contrôle", "Fiche mémo", "Exemple guidé", "À vous"),
+        "pt" => t("Quiz", "{n} cartões", "Vire cada cartão e avalie o quanto você sabia.", "Espaço vira o cartão · 1 De novo · 2 Difícil · 3 Bom · 4 Fácil", ["introdutório", "intermediário", "avançado"], "Caderno", "Prova", "Folha de resumo", "Exemplo resolvido", "Sua vez"),
+        "de" => t("Quiz", "{n} Karten", "Dreh jede Karte um und bewerte, wie gut du sie wusstest.", "Leertaste dreht die Karte · 1 Nochmal · 2 Schwer · 3 Gut · 4 Leicht", ["Einstieg", "Mittelstufe", "Fortgeschritten"], "Arbeitsheft", "Prüfung", "Spickzettel", "Beispiel", "Du bist dran"),
+        "ja" => t("クイズ", "カード {n} 枚", "カードをめくって、どれだけ覚えていたかを評価しましょう。", "スペースキーでめくる · 1 もう一度 · 2 難しい · 3 普通 · 4 簡単", ["入門", "中級", "上級"], "ノートブック", "テスト", "チートシート", "例題", "やってみよう"),
+        "ko" => t("퀴즈", "카드 {n}장", "카드를 뒤집어 보고 얼마나 잘 알았는지 평가하세요.", "스페이스로 카드 뒤집기 · 1 다시 · 2 어려움 · 3 보통 · 4 쉬움", ["입문", "중급", "고급"], "노트북", "시험", "요약 시트", "풀이 예제", "직접 해보기"),
+        "ru" => t("Тест", "Карточек: {n}", "Переверните каждую карточку и оцените, насколько хорошо вы её знали.", "Пробел переворачивает карточку · 1 Снова · 2 Трудно · 3 Хорошо · 4 Легко", ["вводный", "средний", "продвинутый"], "Тетрадь", "Контрольная", "Шпаргалка", "Разобранный пример", "Твоя очередь"),
+        "id" => t("Kuis", "{n} kartu", "Balik setiap kartu, lalu nilai seberapa baik Anda mengingatnya.", "Spasi membalik kartu · 1 Ulang · 2 Sulit · 3 Baik · 4 Mudah", ["pengantar", "menengah", "lanjutan"], "Buku catatan", "Ujian", "Ringkasan", "Contoh soal", "Giliran Anda"),
+        _ => t("Quiz", "{n} cards", "Flip each card, then rate how well you knew it.", "Space flips the card · 1 Again · 2 Hard · 3 Good · 4 Easy", ["introductory", "intermediate", "advanced"], "Notebook", "Test", "Cheatsheet", "Worked example", "Your turn"),
     }
+}
+
+fn source_json_script<T: Serialize>(value: &T) -> String {
+    let raw = serde_json::to_string(value).unwrap_or_else(|_| "[]".to_string());
+    format!(
+        "<script type=\"application/json\" id=\"dk-source\">{}</script>",
+        escape_script_json(&raw)
+    )
+}
+
+/// One cell of a compiled notebook (`text`, `worked`, `try`, `plot`, `check`, `code`, `explain`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookCell {
+    #[serde(default)]
+    pub id: String,
+    #[serde(rename = "type", alias = "kind", default)]
+    pub cell_type: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub answer: Option<String>,
+    #[serde(default)]
+    pub tolerance: Option<f64>,
+    #[serde(default)]
+    pub hint: Option<String>,
+    #[serde(default)]
+    pub choices: Vec<String>,
+    #[serde(default)]
+    pub why: Option<String>,
+    #[serde(rename = "fn", alias = "formula", default)]
+    pub expr: Option<String>,
+    #[serde(default)]
+    pub params: Option<Value>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub lang: Option<String>,
+}
+
+/// One question of a compiled exam test (`choice`, `multi`, `numeric`, `short`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TestQuestion {
+    #[serde(rename = "type", alias = "kind", default)]
+    pub question_type: Option<String>,
+    #[serde(default)]
+    pub concept: Option<String>,
+    #[serde(alias = "q", alias = "question", default)]
+    pub prompt: String,
+    #[serde(alias = "options", default)]
+    pub choices: Vec<String>,
+    #[serde(alias = "correctIndex", alias = "answerIndex", default)]
+    pub correct_index: Option<usize>,
+    #[serde(alias = "correctIndices", default)]
+    pub correct_indices: Vec<usize>,
+    #[serde(default)]
+    pub answer: Option<String>,
+    #[serde(default)]
+    pub tolerance: Option<f64>,
+    #[serde(default)]
+    pub explanation: Option<String>,
+    #[serde(default)]
+    pub points: Option<u32>,
+}
+
+/// One term/rule entry in a compiled cheatsheet section.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CheatItem {
+    #[serde(default)]
+    pub term: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub trap: Option<String>,
+}
+
+/// One themed section of a compiled one-page cheatsheet.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CheatSection {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub items: Vec<CheatItem>,
+}
+
+const NOTEBOOK_PAGE_CSS: &str = r#"
+  .dk-cell { margin-block: 1.25rem; }
+  .dk-cell h2 { margin-block: 0 0.5rem; font-size: 1.2rem; }
+  .dk-cell-label { margin-block: 0 0.35rem; font-size: 0.78rem; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--dk-accent, #f7d16c); }
+  .dk-code-notes { margin-block: 0.65rem 0; padding-inline-start: 1.35rem; color: var(--dk-muted, #bcc7bd); }
+  .dk-code-notes li { margin-block: 0.25rem; }
+"#;
+
+const CHEATSHEET_PAGE_CSS: &str = r#"
+  .dk-sheet {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1rem;
+    align-items: start;
+  }
+  .dk-sheet-section {
+    padding-block: 0.9rem;
+    padding-inline: 1rem;
+    border: 1px solid var(--dk-line, #3a4f46);
+    border-radius: var(--dk-radius, 12px);
+    background: var(--dk-surface, #1d312a);
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .dk-sheet-section h2 {
+    margin-block: 0 0.6rem;
+    padding-block-end: 0.35rem;
+    border-block-end: 1px solid var(--dk-line, #3a4f46);
+    font-size: 1.05rem;
+  }
+  .dk-sheet-section dl { margin: 0; }
+  .dk-sheet-item {
+    margin-block: 0.55rem 0;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .dk-sheet-item:first-child { margin-block-start: 0; }
+  .dk-sheet-item dt { font-weight: 700; color: var(--dk-fg, #f5f1e8); }
+  .dk-sheet-item dd { margin-inline-start: 0; margin-block: 0.15rem 0; color: var(--dk-muted, #bcc7bd); }
+  .dk-sheet-item dd.dk-trap {
+    margin-block-start: 0.3rem;
+    padding-inline-start: 0.55rem;
+    border-inline-start: 3px solid var(--dk-bad, #f7b3a2);
+    color: var(--dk-bad, #f7b3a2);
+    font-size: 0.92em;
+  }
+  @media (max-width: 640px) {
+    .dk-sheet { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media print {
+    @page { size: auto; margin: 10mm; }
+    :root, :root[data-theme='dark'], :root[data-theme='light'] {
+      --dk-bg: #ffffff;
+      --dk-surface: #ffffff;
+      --dk-fg: #111111;
+      --dk-muted: #333333;
+      --dk-accent: #111111;
+      --dk-line: #cccccc;
+      --dk-bad: #7f1d1d;
+    }
+    body { padding: 0; font-size: 9pt; line-height: 1.32; background: #ffffff; color: #111111; }
+    .dk-page { max-width: none; }
+    .dk-hero { margin-block-end: 0.65rem; padding-block: 0.55rem; padding-inline: 0.75rem; border-radius: 6px; background: #ffffff; }
+    .dk-hero::after { display: none; }
+    .dk-hero h1 { font-size: 13pt; }
+    .dk-sheet { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.55rem; }
+    .dk-sheet-section { padding-block: 0.5rem; padding-inline: 0.65rem; border-radius: 6px; break-inside: avoid; }
+    .dk-sheet-item { break-inside: avoid; }
+  }
+"#;
+
+/// Compile a structured notebook (worked examples, faded tries, plots, checks, code, scratchpads)
+/// into a themed offline page built strictly from Study Kit elements.
+pub fn compile_notebook_html(
+    title: &str,
+    summary: &str,
+    cells: &[NotebookCell],
+    locale: Locale,
+) -> String {
+    let labels = kit_page_text(locale);
+    let esc_title = escape_html(title);
+    let esc_summary = escape_html(summary);
+    let mut body = format!(
+        "<style>{NOTEBOOK_PAGE_CSS}</style>\n<header class=\"dk-hero\">\n<span class=\"dk-badge\">{}</span>\n<h1>{esc_title}</h1>\n",
+        escape_html(labels.notebook)
+    );
+    if !summary.trim().is_empty() {
+        body.push_str(&format!("<p>{esc_summary}</p>\n"));
+    }
+    body.push_str("</header>\n");
+
+    for (idx, cell) in cells.iter().enumerate() {
+        let cell_id = if cell.id.trim().is_empty() {
+            format!("cell-{}", idx + 1)
+        } else {
+            cell.id.trim().to_string()
+        };
+        body.push_str(&format!("<section class=\"dk-cell\" id=\"{}\">\n", escape_html(&cell_id)));
+        match cell.cell_type.trim().to_ascii_lowercase().as_str() {
+            "worked" => {
+                let heading = if cell.text.trim().is_empty() {
+                    labels.worked_example
+                } else {
+                    cell.text.trim()
+                };
+                body.push_str(&format!(
+                    "<p class=\"dk-cell-label\">{}</p>\n<h2>{}</h2>\n",
+                    escape_html(labels.worked_example),
+                    escape_html(heading)
+                ));
+                if !cell.steps.is_empty() {
+                    body.push_str("<didactum-stepper>\n");
+                    for (s_idx, step) in cell.steps.iter().enumerate() {
+                        body.push_str(&format!(
+                            "<section data-title=\"{}\"><p>{}</p></section>\n",
+                            escape_html(&format!("{} {}", labels.worked_example, s_idx + 1)),
+                            escape_html(step)
+                        ));
+                    }
+                    body.push_str("</didactum-stepper>\n");
+                }
+            }
+            "try" => {
+                body.push_str(&format!(
+                    "<p class=\"dk-cell-label\">{}</p>\n",
+                    escape_html(labels.your_turn)
+                ));
+                let mut attrs = format!(
+                    " data-answer=\"{}\"",
+                    escape_html(cell.answer.as_deref().unwrap_or(""))
+                );
+                if let Some(tol) = cell.tolerance.filter(|t| t.is_finite() && *t >= 0.0) {
+                    attrs.push_str(&format!(" data-tolerance=\"{tol}\""));
+                }
+                if let Some(hint) = cell.hint.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+                    attrs.push_str(&format!(" data-hint=\"{}\"", escape_html(hint)));
+                }
+                if let Some(why) = cell.why.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+                    attrs.push_str(&format!(" data-explanation=\"{}\"", escape_html(why)));
+                }
+                body.push_str(&format!(
+                    "<didactum-solve{attrs}><p>{}</p></didactum-solve>\n",
+                    escape_html(&cell.text)
+                ));
+            }
+            "plot" => {
+                if !cell.text.trim().is_empty() {
+                    body.push_str(&format!("<p>{}</p>\n", escape_html(cell.text.trim())));
+                }
+                let mut attrs = format!(
+                    " data-fn=\"{}\"",
+                    escape_html(cell.expr.as_deref().unwrap_or("x"))
+                );
+                if let Some(params) = &cell.params {
+                    if let Ok(raw) = serde_json::to_string(params) {
+                        attrs.push_str(&format!(" data-params=\"{}\"", escape_html(&raw)));
+                    }
+                }
+                body.push_str(&format!("<didactum-plot{attrs}></didactum-plot>\n"));
+            }
+            "check" => {
+                let choices = if cell.choices.len() >= 2 {
+                    cell.choices.clone()
+                } else {
+                    vec!["Yes".to_string(), "No".to_string()]
+                };
+                let parsed_idx = cell
+                    .answer
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(0)
+                    .min(choices.len() - 1);
+                let q = quiz::QuizQuestion {
+                    q: cell.text.clone(),
+                    options: choices,
+                    answer: parsed_idx,
+                    explanation: cell.why.clone().unwrap_or_default(),
+                    concept: String::new(),
+                };
+                body.push_str(&format!(
+                    "<didactum-quiz>\n{}\n</didactum-quiz>\n",
+                    quiz::quiz_json_script(&[q])
+                ));
+            }
+            "code" => {
+                if !cell.text.trim().is_empty() {
+                    body.push_str(&format!("<h2>{}</h2>\n", escape_html(cell.text.trim())));
+                }
+                let lang_attr = cell
+                    .lang
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(|l| format!(" data-lang=\"{}\"", escape_html(l)))
+                    .unwrap_or_default();
+                body.push_str(&format!(
+                    "<pre><code{lang_attr}>{}</code></pre>\n",
+                    escape_html(cell.code.as_deref().unwrap_or(""))
+                ));
+                if !cell.steps.is_empty() {
+                    body.push_str("<ol class=\"dk-code-notes\">\n");
+                    for note in &cell.steps {
+                        body.push_str(&format!("<li>{}</li>\n", escape_html(note)));
+                    }
+                    body.push_str("</ol>\n");
+                }
+            }
+            "explain" => {
+                if !cell.text.trim().is_empty() {
+                    body.push_str(&format!("<p>{}</p>\n", escape_html(cell.text.trim())));
+                }
+                body.push_str(&format!(
+                    "<didactum-scratchpad data-prompt=\"{}\"></didactum-scratchpad>\n",
+                    escape_html(&cell.text)
+                ));
+            }
+            _ => {
+                let text = sanitize_fragment(&cell.text).html;
+                for para in text.split("\n\n").map(str::trim).filter(|p| !p.is_empty()) {
+                    let lc = para.to_ascii_lowercase();
+                    if lc.starts_with("<p")
+                        || lc.starts_with("<ul")
+                        || lc.starts_with("<ol")
+                        || lc.starts_with("<blockquote")
+                        || lc.starts_with("<h")
+                    {
+                        body.push_str(para);
+                        body.push('\n');
+                    } else {
+                        body.push_str(&format!("<p>{para}</p>\n"));
+                    }
+                }
+            }
+        }
+        body.push_str("</section>\n");
+    }
+
+    body.push_str(&source_json_script(&json!({
+        "title": title,
+        "summary": summary,
+        "cells": cells,
+    })));
+    kit_page(title, &body, locale)
+}
+
+/// Compile an exam-condition test into a themed offline page holding `<didactum-test>`.
+pub fn compile_test_html(
+    title: &str,
+    summary: &str,
+    minutes: Option<u32>,
+    questions: &[TestQuestion],
+    locale: Locale,
+) -> String {
+    let labels = kit_page_text(locale);
+    let esc_title = escape_html(title);
+    let esc_summary = escape_html(summary);
+    let minutes_attr = minutes
+        .filter(|m| *m > 0)
+        .map(|m| format!(" data-minutes=\"{m}\""))
+        .unwrap_or_default();
+    let badge = match minutes.filter(|m| *m > 0) {
+        Some(m) => format!("{} · {m} min", escape_html(labels.test)),
+        None => escape_html(labels.test),
+    };
+    let q_items: Vec<Value> = questions
+        .iter()
+        .map(|q| {
+            let mut obj = serde_json::Map::new();
+            let qtype = q
+                .question_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("choice");
+            obj.insert("type".to_string(), Value::String(qtype.to_string()));
+            if let Some(concept) = q.concept.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("concept".to_string(), Value::String(concept.to_string()));
+            }
+            obj.insert("prompt".to_string(), Value::String(q.prompt.clone()));
+            if !q.choices.is_empty() {
+                obj.insert(
+                    "choices".to_string(),
+                    Value::Array(q.choices.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            if let Some(idx) = q.correct_index {
+                obj.insert("correct_index".to_string(), json!(idx));
+            }
+            if !q.correct_indices.is_empty() {
+                obj.insert("correct_indices".to_string(), json!(q.correct_indices));
+            }
+            if let Some(ans) = q.answer.as_deref() {
+                obj.insert("answer".to_string(), Value::String(ans.to_string()));
+            }
+            if let Some(tol) = q.tolerance.filter(|t| t.is_finite() && *t >= 0.0) {
+                obj.insert("tolerance".to_string(), json!(tol));
+            }
+            if let Some(exp) = q.explanation.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("explanation".to_string(), Value::String(exp.to_string()));
+            }
+            if let Some(pts) = q.points.filter(|p| *p > 0) {
+                obj.insert("points".to_string(), json!(pts));
+            }
+            Value::Object(obj)
+        })
+        .collect();
+    let mut body = format!(
+        "<header class=\"dk-hero\">\n<span class=\"dk-badge\">{badge}</span>\n<h1>{esc_title}</h1>\n"
+    );
+    if !summary.trim().is_empty() {
+        body.push_str(&format!("<p>{esc_summary}</p>\n"));
+    }
+    body.push_str("</header>\n");
+    body.push_str(&format!(
+        "<didactum-test data-title=\"{esc_title}\"{minutes_attr}>\n{}\n</didactum-test>\n",
+        quiz::json_script(&q_items)
+    ));
+    body.push_str(&source_json_script(&json!({
+        "title": title,
+        "summary": summary,
+        "minutes": minutes,
+        "questions": questions,
+    })));
+    kit_page(title, &body, locale)
+}
+
+/// Compile a one-page printable two-column cheatsheet into a themed offline page.
+pub fn compile_cheatsheet_html(
+    title: &str,
+    summary: &str,
+    sections: &[CheatSection],
+    locale: Locale,
+) -> String {
+    let labels = kit_page_text(locale);
+    let esc_title = escape_html(title);
+    let esc_summary = escape_html(summary);
+    let mut body = format!(
+        "<style>{CHEATSHEET_PAGE_CSS}</style>\n<header class=\"dk-hero\">\n<span class=\"dk-badge\">{}</span>\n<h1>{esc_title}</h1>\n",
+        escape_html(labels.cheatsheet)
+    );
+    if !summary.trim().is_empty() {
+        body.push_str(&format!("<p>{esc_summary}</p>\n"));
+    }
+    body.push_str("</header>\n<section class=\"dk-sheet\">\n");
+    for section in sections {
+        body.push_str("<article class=\"dk-sheet-section\">\n");
+        body.push_str(&format!("<h2>{}</h2>\n<dl>\n", escape_html(&section.title)));
+        for item in &section.items {
+            body.push_str("<div class=\"dk-sheet-item\">\n");
+            body.push_str(&format!("<dt>{}</dt>\n", escape_html(&item.term)));
+            body.push_str(&format!("<dd>{}</dd>\n", escape_html(&item.text)));
+            if let Some(trap) = item.trap.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                body.push_str(&format!("<dd class=\"dk-trap\">{}</dd>\n", escape_html(trap)));
+            }
+            body.push_str("</div>\n");
+        }
+        body.push_str("</dl>\n</article>\n");
+    }
+    body.push_str("</section>\n");
+    body.push_str(&source_json_script(&json!({
+        "title": title,
+        "summary": summary,
+        "sections": sections,
+    })));
+    kit_page(title, &body, locale)
 }
 
 /// The canonical question of an input, for the shared serializer.
@@ -1378,9 +1845,14 @@ pub fn compile_slideshow_html(title: &str, theme: Option<&str>, slides: &[SlideI
     }
     deck.push_str("</didactum-deck>");
 
+    let source = source_json_script(&json!({
+        "title": title,
+        "theme": theme,
+        "slides": slides,
+    }));
     let (lang, dir) = (locale.code, locale.dir());
     format!(
-        "<!doctype html>\n<html lang=\"{lang}\" dir=\"{dir}\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"color-scheme\" content=\"dark light\">\n<title>{}</title>\n<style>{SLIDESHOW_PAGE_CSS}</style>\n</head>\n<body>\n{deck}\n</body>\n</html>\n",
+        "<!doctype html>\n<html lang=\"{lang}\" dir=\"{dir}\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"color-scheme\" content=\"dark light\">\n<title>{}</title>\n<style>{SLIDESHOW_PAGE_CSS}</style>\n</head>\n<body>\n{deck}\n{source}\n</body>\n</html>\n",
         escape_html(title)
     )
 }
@@ -1494,7 +1966,7 @@ pub fn parse_create_slideshow_args_tallied(
     let html = compile_slideshow_html(&title, theme.as_deref(), &slides, locale);
     let sanitized = sanitize_explainer_html(&html);
     *tally = Some(SanitizerTally {
-        kind: ExplainerKind::Lesson,
+        kind: ExplainerKind::Slideshow,
         stripped: stripped + sanitized.total_stripped(),
         rejected: !sanitized.errors.is_empty(),
     });
@@ -1511,7 +1983,7 @@ pub fn parse_create_slideshow_args_tallied(
         request: CreateExplainerRequest {
             slug: normalize_slug(optional_str(args, "slug"), &title),
             title,
-            kind: ExplainerKind::Lesson,
+            kind: ExplainerKind::Slideshow,
             difficulty: optional_str(args, "difficulty").map(Difficulty::parse).unwrap_or(Difficulty::Intermediate),
             summary,
             subject_name: str_alias(args, &["subject", "subject_name"]).map(String::from),
@@ -1786,6 +2258,7 @@ fn infer_create_explainer_kind(
         Some(ExplainerKind::Quiz) => ExplainerKind::Quiz,
         Some(ExplainerKind::Flashcards) => ExplainerKind::Flashcards,
         Some(ExplainerKind::Cheatsheet) => ExplainerKind::Cheatsheet,
+        Some(other @ (ExplainerKind::Board | ExplainerKind::Slideshow | ExplainerKind::Notebook | ExplainerKind::Test)) => other,
         Some(ExplainerKind::Explainer) => {
             let title_lc = title.to_lowercase();
             let title_says_explainer = contains_whole_phrase(&title_lc, "explainer");
@@ -3621,5 +4094,182 @@ mod tests {
         let props = prof.function.parameters["properties"].as_object().unwrap();
         assert!(!props.contains_key("risk"), "dead `risk` field must be removed");
         assert!(!props.contains_key("sources"), "dead `sources` field must be removed");
+    }
+
+    #[test]
+    fn test_compiled_kinds_escape_model_text_and_use_only_kit_elements() {
+        use protocol::locale::DEFAULT_LOCALE;
+        use protocol::markup::{attr_value, find_tag_end, parse_attrs, parse_start_tag, raw_element_bounds};
+
+        let xss = r#"Intro <script>alert("xss")</script><img src=x onerror="alert(1)"> end"#;
+        let notebook = compile_notebook_html(
+            "Derivatives <script>bad()</script>",
+            "Practice <img src=x onerror=alert(1)>",
+            &[
+                NotebookCell {
+                    id: "intro".into(),
+                    cell_type: "text".into(),
+                    text: xss.into(),
+                    ..Default::default()
+                },
+                NotebookCell {
+                    id: "worked-1".into(),
+                    cell_type: "worked".into(),
+                    text: "Power rule <script>x</script>".into(),
+                    steps: vec!["Bring down n <img onerror=alert(1)>".into()],
+                    ..Default::default()
+                },
+                NotebookCell {
+                    id: "try-1".into(),
+                    cell_type: "try".into(),
+                    text: "d/dx of x^3? <script>x</script>".into(),
+                    answer: Some("3*x^2".into()),
+                    tolerance: Some(0.01),
+                    hint: Some("Multiply by 3 <img onerror=1>".into()),
+                    why: Some("Power rule <script>x</script>".into()),
+                    ..Default::default()
+                },
+                NotebookCell {
+                    id: "plot-1".into(),
+                    cell_type: "plot".into(),
+                    expr: Some("a*x^2".into()),
+                    params: Some(json!({"a": {"min": 1, "max": 5, "value": 2}})),
+                    ..Default::default()
+                },
+                NotebookCell {
+                    id: "check-1".into(),
+                    cell_type: "check".into(),
+                    text: "Derivative of x^2?".into(),
+                    choices: vec!["2x".into(), "x".into()],
+                    answer: Some("0".into()),
+                    why: Some("2 * x^(2-1)".into()),
+                    ..Default::default()
+                },
+                NotebookCell {
+                    id: "code-1".into(),
+                    cell_type: "code".into(),
+                    text: "Python <script>x</script>".into(),
+                    code: Some("def f(x): return 2*x # </script>".into()),
+                    lang: Some("python".into()),
+                    steps: vec!["Returns slope <img onerror=1>".into()],
+                    ..Default::default()
+                },
+                NotebookCell {
+                    id: "explain-1".into(),
+                    cell_type: "explain".into(),
+                    text: "Show your steps <img onerror=1>".into(),
+                    ..Default::default()
+                },
+            ],
+            DEFAULT_LOCALE,
+        );
+
+        let test_page = compile_test_html(
+            "Calculus Check <script>bad()</script>",
+            "Cold check <img onerror=1>",
+            Some(15),
+            &[TestQuestion {
+                question_type: Some("choice".into()),
+                concept: Some("power rule".into()),
+                prompt: format!("Compute d/dx(x^2): {xss}"),
+                choices: vec!["2x".into(), "x^2".into()],
+                correct_index: Some(0),
+                explanation: Some(format!("Why: {xss}")),
+                points: Some(1),
+                ..Default::default()
+            }],
+            DEFAULT_LOCALE,
+        );
+
+        let sheet = compile_cheatsheet_html(
+            "Calculus Reference <script>bad()</script>",
+            "One page <img onerror=1>",
+            &[CheatSection {
+                title: format!("Rules {xss}"),
+                items: vec![CheatItem {
+                    term: format!("Power rule {xss}"),
+                    text: format!("d/dx x^n = n x^(n-1) {xss}"),
+                    trap: Some(format!("Forgetting -1 {xss}")),
+                }],
+            }],
+            DEFAULT_LOCALE,
+        );
+
+        assert!(notebook.contains("<didactum-stepper>"));
+        assert!(notebook.contains("<didactum-solve "));
+        assert!(notebook.contains("<didactum-plot "));
+        assert!(notebook.contains("<didactum-quiz>"));
+        assert!(notebook.contains("<didactum-scratchpad "));
+        assert!(test_page.contains("<didactum-test "));
+        assert!(test_page.contains("data-minutes=\"15\""));
+        assert!(sheet.contains("<section class=\"dk-sheet\">"));
+        assert!(sheet.contains("<dd class=\"dk-trap\">"));
+
+        let allowed_custom = [
+            "didactum-stepper",
+            "didactum-solve",
+            "didactum-plot",
+            "didactum-quiz",
+            "didactum-scratchpad",
+            "didactum-test",
+        ];
+
+        for (label, page) in [("notebook", &notebook), ("test", &test_page), ("cheatsheet", &sheet)] {
+            assert!(
+                page.contains("<script type=\"application/json\" id=\"dk-source\">"),
+                "{label}: missing dk-source"
+            );
+            let bytes = page.as_bytes();
+            let len = bytes.len();
+            let mut i = 0usize;
+            while i < len {
+                if bytes[i] != b'<' {
+                    i += 1;
+                    continue;
+                }
+                let tag_end = find_tag_end(page, i);
+                let tag = &page[i..tag_end];
+                if let Some((name, attrs_str, self_closing)) = parse_start_tag(tag) {
+                    let lower = name.to_ascii_lowercase();
+                    let attrs = parse_attrs(attrs_str);
+                    for attr in &attrs {
+                        assert!(
+                            !attr.name.to_ascii_lowercase().starts_with("on"),
+                            "{label}: unsafe event attribute {} on <{lower}>",
+                            attr.name
+                        );
+                    }
+                    if lower.contains('-') {
+                        assert!(
+                            allowed_custom.contains(&lower.as_str()),
+                            "{label}: unexpected custom element <{lower}>"
+                        );
+                    }
+                    if lower == "script" {
+                        let script_type = attr_value(&attrs, &["type"]).unwrap_or("");
+                        assert_eq!(
+                            script_type.to_ascii_lowercase(),
+                            "application/json",
+                            "{label}: non-JSON <script> found: {tag}"
+                        );
+                        i = if self_closing {
+                            tag_end
+                        } else {
+                            raw_element_bounds(page, tag_end, "script").1
+                        };
+                        continue;
+                    }
+                    if lower == "style" {
+                        i = if self_closing {
+                            tag_end
+                        } else {
+                            raw_element_bounds(page, tag_end, "style").1
+                        };
+                        continue;
+                    }
+                }
+                i = tag_end;
+            }
+        }
     }
 }

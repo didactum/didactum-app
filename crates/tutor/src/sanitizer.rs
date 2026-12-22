@@ -831,9 +831,21 @@ fn rewrite_deck(mut attrs: Vec<Attr>, inner: &str, notes: &mut Vec<String>, erro
     format!("<{DECK}{}>{out}</{DECK}>", emit_attrs(&attrs))
 }
 
+/// `document` without its embedded `dk-source` script (its content is escaped, so the first
+/// closing tag is its own).
+fn without_source(document: &str) -> String {
+    const OPEN: &str = "<script type=\"application/json\" id=\"dk-source\">";
+    const CLOSE: &str = "</script>";
+    let Some(start) = document.find(OPEN) else { return document.to_string() };
+    let Some(len) = document[start..].find(CLOSE) else { return document.to_string() };
+    format!("{}{}", &document[..start], &document[start + len + CLOSE.len()..])
+}
+
 /// Replace the `<didactum-slide>` whose `data-slide-id` is `slide_id` with `replacement` (one
 /// complete `<didactum-slide>` element), leaving every other byte of `document` untouched. The
 /// slide keeps its id: a replacement without one gets it, one with a different id is refused.
+/// The deck's embedded source goes: it still describes the old slide, and a later update that
+/// recompiled from it would undo this edit.
 pub fn replace_slide(document: &str, slide_id: &str, replacement: &str) -> Result<String, String> {
     let wanted = slide_id.trim();
     let fix = format!(
@@ -879,7 +891,7 @@ pub fn replace_slide(document: &str, slide_id: &str, replacement: &str) -> Resul
     };
     let (_, close_end) = find_closing_raw_tag_positions(document, open_end, SLIDE)
         .ok_or_else(|| format!("The slide \"{wanted}\" is never closed in the saved deck; resend the whole deck as html."))?;
-    Ok(format!("{}{new_slide}{}", &document[..start], &document[close_end..]))
+    Ok(without_source(&format!("{}{new_slide}{}", &document[..start], &document[close_end..])))
 }
 
 // ---------------------------------------------------------------------------------------------

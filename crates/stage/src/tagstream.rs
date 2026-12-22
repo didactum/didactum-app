@@ -112,6 +112,13 @@ impl<K: Copy + 'static> TagRouter<K> {
         self.inside.as_ref().map(|(at, _, _)| self.routes[*at].key)
     }
 
+    /// Key and accumulated body of an open held (`stream: false`) block.
+    pub fn open_body(&self) -> Option<(K, &str)> {
+        let (at, _, body) = self.inside.as_ref()?;
+        let route = &self.routes[*at];
+        (!route.stream).then_some((route.key, body.as_str()))
+    }
+
     pub fn push(&mut self, chunk: &str, out: &mut Vec<Piece<K>>) {
         let mut buf = std::mem::take(&mut self.held);
         buf.push_str(chunk);

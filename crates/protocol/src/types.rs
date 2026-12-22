@@ -9,6 +9,10 @@ pub enum ExplainerKind {
     Flashcards,
     Explainer,
     Cheatsheet,
+    Board,
+    Slideshow,
+    Notebook,
+    Test,
 }
 
 impl ExplainerKind {
@@ -19,6 +23,10 @@ impl ExplainerKind {
             Self::Flashcards => "flashcards",
             Self::Explainer => "explainer",
             Self::Cheatsheet => "cheatsheet",
+            Self::Board => "board",
+            Self::Slideshow => "slideshow",
+            Self::Notebook => "notebook",
+            Self::Test => "test",
         }
     }
 
@@ -27,8 +35,12 @@ impl ExplainerKind {
             "lesson" => Some(Self::Lesson),
             "quiz" => Some(Self::Quiz),
             "flashcards" | "flashcard" | "cards" | "deck" => Some(Self::Flashcards),
-            "explainer" | "interactive" | "slideshow" => Some(Self::Explainer),
+            "explainer" | "interactive" => Some(Self::Explainer),
             "cheatsheet" | "cheat_sheet" | "summary" | "reference" => Some(Self::Cheatsheet),
+            "board" => Some(Self::Board),
+            "slideshow" => Some(Self::Slideshow),
+            "notebook" => Some(Self::Notebook),
+            "test" => Some(Self::Test),
             _ => None,
         }
     }
@@ -632,6 +644,20 @@ pub enum TutorStreamEvent {
     ToolFinished {
         conversation_id: String,
         record: ToolCallRecord,
+    },
+    /// What is known so far of a tool call being written; every event carries the whole state.
+    Drafting {
+        conversation_id: String,
+        draft_id: String,
+        tool: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        outline: Vec<String>,
+        #[serde(default)]
+        items: u32,
     },
     StageOps {
         conversation_id: String,

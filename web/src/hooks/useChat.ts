@@ -356,7 +356,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
       const current = turnsRef.current[id];
       const ending = event.type === 'done' || event.type === 'error';
       // Only new content opens a turn: a late notice after `done` must not look like a reply in progress.
-      const opens = event.type === 'tool_started' || event.type === 'stage_ops';
+      const opens = event.type === 'tool_started' || event.type === 'stage_ops' || event.type === 'drafting';
       if (!current && !opens) return event;
       if (opens) closedTurns.current.delete(id);
       if (event.type === 'stage_ops') setRpcStageOps([]);
