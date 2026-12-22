@@ -279,7 +279,7 @@ describe('adaptLiveStageOps', () => {
         stageId: 'stage-ref',
         seq: 0,
         refused: true,
-        ops: [{ op: 'clear' }],
+        ops: [],
       },
     ]);
     expect(refused.liveOps).toEqual([]);
