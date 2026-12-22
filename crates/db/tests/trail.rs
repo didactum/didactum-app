@@ -63,6 +63,7 @@ fn a_v13_library_gets_its_trail_and_open_kinds_with_nothing_lost() {
                 VALUES ('m1', 'c1', 'assistant', 'Made it',
                         '[{\"id\":\"t1\",\"name\":\"create_explainer\",\"summary\":\"Created\",\"explainerId\":\"e1\",\"ok\":true}]', 110),
                        ('m-bad', 'c1', 'assistant', 'Bad json', 'not-json', 150),
+                       ('m-nonutf8', 'c1', 'assistant', 'Bad utf8', CAST(x'5bff5d' AS TEXT), 160),
                        ('m2', 'c1', 'assistant', 'Patched it',
                         '[{\"id\":\"t2\",\"name\":\"patch_explainer\",\"summary\":\"Updated\",\"explainerId\":\"e1\",\"ok\":true},{\"id\":\"t3\",\"name\":\"create_explainer\",\"summary\":\"Gone\",\"explainerId\":\"missing\",\"ok\":true}]', 210);",
         )
@@ -156,6 +157,25 @@ fn a_v13_library_gets_its_trail_and_open_kinds_with_nothing_lost() {
     assert_eq!(ic, "ok");
     let fk: i64 = conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).expect("fk");
     assert_eq!(fk, 0);
+
+    // Non-UTF-8 bytes in stored TEXT columns (tags_json, tool_calls_json) must not panic or stop migration 14/15.
+    let nonutf8_path = dir.path().join("nonutf8.db");
+    {
+        let raw = build_v13_db(&nonutf8_path);
+        raw.execute_batch(
+            "INSERT INTO explainers (id, slug, title, kind, tags_json, created_at, updated_at)
+                VALUES ('e-raw', 'e-raw', 'E', 'lesson', CAST(x'5b22ff225d' AS TEXT), 1, 1);
+             INSERT INTO conversations (id, title, created_at, updated_at) VALUES ('c-raw', 'C', 1, 1);
+             INSERT INTO messages (id, conversation_id, role, content, tool_calls_json, created_at)
+                VALUES ('m-raw', 'c-raw', 'assistant', 'x', CAST(x'5bff5d' AS TEXT), 2);",
+        )
+        .expect("seed non-utf8");
+    }
+    let _upgraded = DidactumDb::open(&nonutf8_path).expect("upgrade v13 -> v15 with non-utf8 text");
+    let raw = Connection::open(&nonutf8_path).expect("reopen non-utf8");
+    let nonutf8_kind: String = raw.query_row("SELECT kind FROM explainers WHERE id = 'e-raw'", [], |r| r.get(0)).expect("kind");
+    let nonutf8_uv: i64 = raw.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("uv");
+    assert_eq!((nonutf8_kind.as_str(), nonutf8_uv), ("lesson", 15));
 }
 
 #[test]
