@@ -4,6 +4,8 @@ import type { StageTarget } from '../components/ExplainerStage';
 import { t } from '../i18n';
 import { setActiveControlAgent } from '../lib/controlState';
 import type { Arrival } from '../lib/handover';
+import { getStageFocus, stageFocusLine, useStageFocus } from '../lib/stageFocus';
+import type { ExplainerDetail } from '../types';
 
 export type ControlMode = 'studio' | 'review' | 'graph';
 
@@ -31,6 +33,10 @@ export interface UseControlOptions {
   autoOpenExplainer: (arrival: Arrival) => void;
   openChat: (conversationId: string, explainerId?: string | null, lessonToo?: boolean) => void;
   openSource: (attachmentId: string, page?: number) => void;
+  conversationId?: string | null;
+  conversationTitle?: string | null;
+  explainer?: ExplainerDetail | null;
+  busy?: boolean;
 }
 
 export interface ControlState {
@@ -54,6 +60,9 @@ export function useControl(options: UseControlOptions): ControlState {
 
   const pointerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pointerKeyRef = useRef(0);
+  const lastAgentShowAtRef = useRef(0);
+  const lastSentViewRef = useRef('');
+  const stageFocus = useStageFocus();
 
   const clearPointer = useCallback(() => {
     if (pointerTimerRef.current) {
@@ -69,6 +78,55 @@ export function useControl(options: UseControlOptions): ControlState {
     setActiveControlAgent(null);
     setStatus((prev) => (prev.kind === 'idle' ? prev : { kind: 'idle' }));
   }, [options.locked]);
+
+  // Push view state to the control hub on change, debounced 150 ms.
+  useEffect(() => {
+    const liveFocus = stageFocus ?? getStageFocus();
+    const focusText = liveFocus ? stageFocusLine(liveFocus).slice(0, 600) : null;
+    const explainerId = options.target ? (options.explainer?.id ?? options.target.idOrSlug) : null;
+    const slug = options.target ? (options.explainer?.slug ?? options.target.idOrSlug) : null;
+    const title = options.target ? (options.explainer?.title ?? liveFocus?.title ?? null) : null;
+    const version = options.target ? (options.target.version ?? options.explainer?.currentVersion ?? null) : null;
+    const payload: Record<string, unknown> = {
+      mode: options.mode,
+      conversationId: options.conversationId ?? null,
+      conversationTitle: options.conversationTitle ?? null,
+      explainerId,
+      slug,
+      title,
+      version,
+      slide: liveFocus?.slide ?? null,
+      slideCount: liveFocus?.slideCount ?? null,
+      source: options.source?.attachmentId ?? null,
+      busy: Boolean(options.busy),
+      focus: focusText,
+    };
+    const serialized = JSON.stringify(payload);
+    if (serialized === lastSentViewRef.current) return;
+    const timer = setTimeout(() => {
+      if (serialized === lastSentViewRef.current) return;
+      lastSentViewRef.current = serialized;
+      const body =
+        Date.now() - lastAgentShowAtRef.current < 800
+          ? { ...payload, by: 'agent' }
+          : payload;
+      void Promise.resolve(call('control_view', body)).catch(() => {});
+    }, 150);
+    return () => clearTimeout(timer);
+  }, [
+    options.mode,
+    options.conversationId,
+    options.conversationTitle,
+    options.target?.idOrSlug,
+    options.target?.version,
+    options.explainer?.id,
+    options.explainer?.slug,
+    options.explainer?.title,
+    options.explainer?.currentVersion,
+    options.source?.attachmentId,
+    options.busy,
+    stageFocus,
+  ]);
 
   // Dismiss a `point` highlight on the learner's next real pointer or key input.
   useEffect(() => {
@@ -117,6 +175,7 @@ export function useControl(options: UseControlOptions): ControlState {
           setPointer((cur) => (cur?.key === key ? null : cur));
         }, duration);
       } else if (ev.kind === 'show') {
+        lastAgentShowAtRef.current = Date.now();
         const reply = (ok: boolean, outcome?: string, error?: string) => {
           void call('control_reply', {
             id: ev.id,

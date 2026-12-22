@@ -25,7 +25,7 @@ use stage::Senses;
 
 use crate::argstream::parse_argstream_preview;
 use crate::backend::{ExpressOutcome, InMemoryBackend, LookOutcome, SheetHostBackend};
-use crate::control_surface::{ActArgs, SeeArgs, ShowArgs};
+use crate::control_surface::{ActArgs, SeeArgs, ShowArgs, WaitArgs};
 use crate::pedagogy::UNIFIED_INSTRUCTIONS;
 use crate::playbooks::find_unified;
 use crate::primitives::{
@@ -114,6 +114,7 @@ impl DidactumMcpServer {
             "record" => self.handle_record(arguments).await?,
             "see" => self.handle_see(arguments).await?,
             "show" => self.handle_show(arguments).await?,
+            "wait" => self.handle_wait(arguments).await?,
             "act" => self.handle_act(arguments).await?,
             other => {
                 return Err(McpError::invalid_params(
@@ -362,6 +363,43 @@ impl DidactumMcpServer {
                 Ok(res)
             }
             Err(err) => Ok(tool_error("CONTROL_SHOW_FAILED", err)),
+        }
+    }
+
+    async fn handle_wait(&self, arguments: Value) -> Result<CallToolResult, McpError> {
+        let args: WaitArgs = match serde_json::from_value(arguments) {
+            Ok(a) => a,
+            Err(e) => {
+                return Ok(tool_error(
+                    "INVALID_WAIT_ARGS",
+                    format!(
+                        "Repair: invalid `wait` arguments ({e}). Expected `for` ('learner'|'turn'|'idle') plus optional `since` and `timeout_s` (<= 120)."
+                    ),
+                ));
+            }
+        };
+        if !matches!(args.r#for.trim(), "learner" | "turn" | "idle") {
+            return Ok(tool_error(
+                "INVALID_WAIT_ARGS",
+                "Repair: `wait` requires `for` to be 'learner', 'turn', or 'idle'.",
+            ));
+        }
+        let payload_args = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
+        match self.backend.control("wait", payload_args).await {
+            Ok(payload) => {
+                let text = payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        serde_json::to_string_pretty(&payload)
+                            .unwrap_or_else(|_| payload.to_string())
+                    });
+                let mut res = CallToolResult::success(vec![ContentBlock::text(text)]);
+                res.structured_content = Some(payload);
+                Ok(res)
+            }
+            Err(err) => Ok(tool_error("CONTROL_WAIT_FAILED", err)),
         }
     }
 

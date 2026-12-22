@@ -368,6 +368,13 @@ pub async fn dispatch_command(
             let matched = state.control.reply_show(id, ok, outcome, error);
             Ok(json!({ "ok": matched }))
         }
+        "control_view" => {
+            let by_agent = opt_str(&args, "by") == Some("agent");
+            let view: crate::control::ControlView = serde_json::from_value(args)
+                .map_err(|e| ApiError::bad_request(format!("invalid control_view: {e}")))?;
+            state.control.update_view(view, by_agent);
+            Ok(json!({ "ok": true }))
+        }
 
         unknown => Err(ApiError::not_found(format!("unknown command '{unknown}'"))),
     }
@@ -380,6 +387,7 @@ fn is_status_poll(cmd: &str) -> bool {
         "get_app_info"
             | "get_settings"
             | "control_reply"
+            | "control_view"
             | "omlx_status"
             | "omlx_models"
             | "agy_status"

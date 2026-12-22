@@ -285,7 +285,7 @@ pub(crate) fn exec_sheet_express(
                 audit_findings: truth_errors,
                 forms_used: Vec::new(),
                 waiting_gate: None,
-                learner_atoms: Vec::new(),
+                learner_atoms: Default::default(),
                 deltas: Vec::new(),
             });
         }
@@ -353,7 +353,7 @@ pub(crate) fn exec_sheet_express(
         } else {
             None
         },
-        learner_atoms: Vec::new(),
+        learner_atoms: Default::default(),
         deltas: host.deltas,
     })
 }
@@ -569,15 +569,49 @@ fn format_state_line(state: &AppState, level: Level) -> String {
         format!("Didactum {}", env!("CARGO_PKG_VERSION")),
         format!("profile \"{profile_name}\""),
     ];
+    let view = state.control.current_view();
     let deck = state.cast.deck_state().filter(|d| d.slide_count > 0);
-    if let Some(showing) = state.control.current_showing() {
-        let mut seg = format!("showing \"{}\" v{}", showing.title, showing.version);
-        if let Some(d) = deck {
-            seg.push_str(&format!(" slide {}/{}", d.slide_index + 1, d.slide_count));
+    if let Some(ref v) = view {
+        parts.push(crate::control::format_mode_label(&v.mode).to_string());
+        if let Some(conv_title) = v
+            .conversation_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("conversation \"{conv_title}\""));
+        }
+    }
+    let showing_title = view
+        .as_ref()
+        .and_then(|v| v.title.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_string)
+        .or_else(|| state.control.current_showing().map(|s| s.title));
+    let showing_version = view
+        .as_ref()
+        .and_then(|v| v.version)
+        .or_else(|| state.control.current_showing().map(|s| s.version));
+    let slide_pair = deck
+        .map(|d| (d.slide_index + 1, d.slide_count))
+        .or_else(|| {
+            view.as_ref().and_then(|v| match (v.slide, v.slide_count) {
+                (Some(s), Some(c)) if c > 0 => Some((s as usize, c as usize)),
+                _ => None,
+            })
+        });
+
+    if let Some(title) = showing_title {
+        let mut seg = format!("showing \"{title}\" v{}", showing_version.unwrap_or(1));
+        if let Some((s, c)) = slide_pair {
+            seg.push_str(&format!(" slide {s}/{c}"));
         }
         parts.push(seg);
-    } else if let Some(d) = deck {
-        parts.push(format!("slide {}/{}", d.slide_index + 1, d.slide_count));
+    } else if let Some((s, c)) = slide_pair {
+        parts.push(format!("slide {s}/{c}"));
+    }
+    if let Some(ref v) = view {
+        let tutor_busy = v.busy || state.control.turn_running();
+        parts.push(format!("tutor {}", if tutor_busy { "working" } else { "idle" }));
     }
     parts.push(format!("kiosk {}", if kiosk_active { "on" } else { "off" }));
     parts.push(format!("you: {}", level.state_label()));
@@ -1337,8 +1371,9 @@ async fn dispatch_control_sock_rpc(
                 Ok(a) => a,
                 Err(e) => return ControlRpcResponse::err(format!("invalid express params: {e}")),
             };
+            let since_seq = ctx.state.control.current_seq();
             match exec_sheet_express(&ctx.state, args) {
-                Ok(outcome) => {
+                Ok(mut outcome) => {
                     if outcome.ok && !outcome.sheet_id.is_empty() {
                         let mut sheets = ctx
                             .known_sheets
@@ -1353,6 +1388,24 @@ async fn dispatch_control_sock_rpc(
                             .unwrap_or_else(PoisonError::into_inner);
                         for f in &outcome.forms_used {
                             forms.record(f);
+                        }
+                    }
+                    if outcome.ok && outcome.waiting_gate.is_some() {
+                        if let Ok(waited) = ctx
+                            .state
+                            .control
+                            .wait("learner", Some(since_seq), Duration::from_secs(30))
+                            .await
+                        {
+                            outcome.learner_atoms = waited
+                                .events
+                                .into_iter()
+                                .map(|ev| didactum_mcp::backend::LearnerAtom {
+                                    kind: ev.kind,
+                                    summary: ev.sentence,
+                                    interaction: None,
+                                })
+                                .collect();
                         }
                     }
                     match serde_json::to_value(outcome) {
@@ -1765,6 +1818,76 @@ async fn dispatch_control_sock_rpc(
                 }
                 Err(err) => ControlRpcResponse::err(err),
             }
+        }
+        "control_wait" => {
+            let reach_cap = parse_reach_cap(
+                req.reach
+                    .as_deref()
+                    .or_else(|| req.params.get("reach").and_then(Value::as_str)),
+            );
+            let kiosk_active = ctx.state.kiosk.is_active();
+            let level = match ctx.state.control.level(
+                &peer.audit_token,
+                Verb::Wait,
+                kiosk_active,
+                reach_cap,
+            ) {
+                Ok(level) => level,
+                Err(refusal) => return refusal_response(refusal),
+            };
+            let args: didactum_mcp::control_surface::WaitArgs =
+                match serde_json::from_value(req.params) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        return ControlRpcResponse::err(format!("invalid wait params: {e}"));
+                    }
+                };
+            let timeout_s = args.timeout_s.unwrap_or(30).clamp(1, 120);
+            let waited = match ctx
+                .state
+                .control
+                .wait(&args.r#for, args.since, Duration::from_secs(timeout_s))
+                .await
+            {
+                Ok(w) => w,
+                Err(err) => return ControlRpcResponse::err(err),
+            };
+            if args.r#for.trim() == "idle" {
+                if let Some(app) = ctx.desktop_handle.as_ref() {
+                    let _ = crate::control::native::eval(
+                        app,
+                        0,
+                        "settle",
+                        json!({ "quiet_ms": 150, "cap_ms": 2000 }),
+                    )
+                    .await;
+                    let _ = crate::control::native::eval(
+                        app,
+                        1,
+                        "settle",
+                        json!({ "quiet_ms": 150, "cap_ms": 2000 }),
+                    )
+                    .await;
+                }
+            }
+            let state_line = format_state_line(&ctx.state, level);
+            let sentences: Vec<String> = waited.events.into_iter().map(|e| e.sentence).collect();
+            let mut text = state_line.clone();
+            if sentences.is_empty() {
+                text.push_str(&format!("\nidle {} s (no new events)", waited.idle_s));
+            } else {
+                for s in &sentences {
+                    text.push('\n');
+                    text.push_str(s);
+                }
+            }
+            ControlRpcResponse::ok(json!({
+                "events": sentences,
+                "seq": waited.seq,
+                "idle_s": waited.idle_s,
+                "state": state_line,
+                "text": text,
+            }))
         }
         "control_act" => {
             let reach_cap = parse_reach_cap(

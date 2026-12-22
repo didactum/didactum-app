@@ -3,16 +3,16 @@
 pub mod native;
 pub mod policy;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use protocol::ApiError;
+use protocol::{ApiError, TutorStreamEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, Notify};
 
 use crate::state::AppEvent;
 
@@ -28,6 +28,100 @@ const REAPER_TICK: Duration = Duration::from_secs(2);
 const SHOW_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SLIDE_STEPS: usize = 40;
 const MAX_LABEL_CHARS: usize = 40;
+const ACTIVITY_RING_CAP: usize = 256;
+const AGENT_SHOW_GRACE: Duration = Duration::from_millis(800);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlView {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub conversation_title: Option<String>,
+    #[serde(default)]
+    pub explainer_id: Option<String>,
+    #[serde(default)]
+    pub slug: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub version: Option<i64>,
+    #[serde(default)]
+    pub slide: Option<u32>,
+    #[serde(default)]
+    pub slide_count: Option<u32>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub busy: bool,
+    #[serde(default)]
+    pub focus: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActivityEntry {
+    pub seq: u64,
+    pub at: Instant,
+    pub kind: String,
+    pub by_agent: bool,
+    pub sentence: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct WaitEvent {
+    pub kind: String,
+    pub sentence: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct WaitResult {
+    pub events: Vec<WaitEvent>,
+    pub seq: u64,
+    pub idle_s: u64,
+}
+
+struct ActivityState {
+    next_seq: u64,
+    ring: VecDeque<ActivityEntry>,
+    last_learner_at: Instant,
+    last_deck_slide: Option<usize>,
+    last_quiz_picks: HashMap<String, Vec<Vec<usize>>>,
+}
+
+impl ActivityState {
+    fn new() -> Self {
+        Self {
+            next_seq: 0,
+            ring: VecDeque::with_capacity(ACTIVITY_RING_CAP),
+            last_learner_at: Instant::now(),
+            last_deck_slide: None,
+            last_quiz_picks: HashMap::new(),
+        }
+    }
+
+    fn push(&mut self, kind: impl Into<String>, by_agent: bool, sentence: impl Into<String>) -> u64 {
+        let now = Instant::now();
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        let kind_str = kind.into();
+        if !by_agent && !matches!(kind_str.as_str(), "turn_started" | "turn_done") {
+            self.last_learner_at = now;
+        }
+        if self.ring.len() >= ACTIVITY_RING_CAP {
+            self.ring.pop_front();
+        }
+        self.ring.push_back(ActivityEntry {
+            seq,
+            at: now,
+            kind: kind_str,
+            by_agent,
+            sentence: sentence.into(),
+        });
+        seq
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ShowRequest {
@@ -117,6 +211,11 @@ struct HubInner {
     pending: Mutex<HashMap<String, PendingRequest>>,
     show_waiters: Mutex<HashMap<String, oneshot::Sender<ControlReply>>>,
     showing: Mutex<Option<ShowingSummary>>,
+    view: Mutex<Option<ControlView>>,
+    activity: Mutex<ActivityState>,
+    activity_notify: Arc<Notify>,
+    turn_running: AtomicBool,
+    agent_show_until: Mutex<Option<Instant>>,
     event_tx: broadcast::Sender<AppEvent>,
     env_full: bool,
     idle_timeout: Duration,
@@ -136,18 +235,25 @@ impl ControlHub {
             data_dir,
             &default,
         );
-        Self {
+        let hub = Self {
             inner: Arc::new(HubInner {
                 grants: Mutex::new(HashMap::new()),
                 pending: Mutex::new(HashMap::new()),
                 show_waiters: Mutex::new(HashMap::new()),
                 showing: Mutex::new(None),
+                view: Mutex::new(None),
+                activity: Mutex::new(ActivityState::new()),
+                activity_notify: Arc::new(Notify::new()),
+                turn_running: AtomicBool::new(false),
+                agent_show_until: Mutex::new(None),
                 event_tx,
                 env_full,
                 idle_timeout: GRANT_IDLE_TIMEOUT,
                 reaper_running: AtomicBool::new(false),
             }),
-        }
+        };
+        hub.spawn_tutor_event_tap();
+        hub
     }
 
     pub fn with_env_full(env_full: bool) -> Self {
@@ -159,18 +265,57 @@ impl ControlHub {
         env_full: bool,
         event_tx: broadcast::Sender<AppEvent>,
     ) -> Self {
-        Self {
+        let hub = Self {
             inner: Arc::new(HubInner {
                 grants: Mutex::new(HashMap::new()),
                 pending: Mutex::new(HashMap::new()),
                 show_waiters: Mutex::new(HashMap::new()),
                 showing: Mutex::new(None),
+                view: Mutex::new(None),
+                activity: Mutex::new(ActivityState::new()),
+                activity_notify: Arc::new(Notify::new()),
+                turn_running: AtomicBool::new(false),
+                agent_show_until: Mutex::new(None),
                 event_tx,
                 env_full,
                 idle_timeout: GRANT_IDLE_TIMEOUT,
                 reaper_running: AtomicBool::new(false),
             }),
-        }
+        };
+        hub.spawn_tutor_event_tap();
+        hub
+    }
+
+    fn spawn_tutor_event_tap(&self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let inner = Arc::clone(&self.inner);
+        let mut rx = self.inner.event_tx.subscribe();
+        handle.spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(AppEvent::TutorEvent(ev)) => match ev {
+                        TutorStreamEvent::ThinkingDelta { .. }
+                        | TutorStreamEvent::TextDelta { .. }
+                        | TutorStreamEvent::ToolStarted { .. }
+                        | TutorStreamEvent::StageOps { .. } => {
+                            if !inner.turn_running.swap(true, Ordering::SeqCst) {
+                                inner.record_activity("turn_started", true, "tutor turn started");
+                            }
+                        }
+                        TutorStreamEvent::Done { .. } | TutorStreamEvent::Error { .. } => {
+                            inner.turn_running.store(false, Ordering::SeqCst);
+                            inner.record_activity("turn_done", true, "tutor turn finished");
+                        }
+                        _ => {}
+                    },
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
     }
 
     pub fn env_full(&self) -> bool {
@@ -215,6 +360,211 @@ impl ControlHub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    pub fn current_view(&self) -> Option<ControlView> {
+        self.inner
+            .view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn current_seq(&self) -> u64 {
+        self.inner
+            .activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next_seq
+    }
+
+    pub fn turn_running(&self) -> bool {
+        self.inner.turn_running.load(Ordering::SeqCst)
+    }
+
+    fn mark_agent_show_window(&self, duration: Duration) {
+        let until = Instant::now() + duration;
+        let mut slot = self
+            .inner
+            .agent_show_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(until);
+    }
+
+    fn is_agent_show_active(&self) -> bool {
+        let slot = self
+            .inner
+            .agent_show_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        slot.is_some_and(|until| Instant::now() <= until)
+    }
+
+    pub fn update_view(&self, mut view: ControlView, by_agent: bool) {
+        if let Some(focus) = view.focus.as_mut() {
+            if focus.chars().count() > 600 {
+                *focus = focus.chars().take(600).collect();
+            }
+        }
+        let prev = {
+            let mut slot = self
+                .inner
+                .view
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            slot.replace(view.clone())
+        };
+
+        if let (Some(id), Some(title)) = (view.explainer_id.as_deref(), view.title.as_deref()) {
+            self.record_showing(
+                id,
+                view.slug.as_deref().unwrap_or(id),
+                title,
+                view.version.unwrap_or(1),
+            );
+        } else if view.explainer_id.is_none() {
+            *self
+                .inner
+                .showing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+        }
+
+        let agent = by_agent || self.is_agent_show_active();
+        if let Some(prev) = prev {
+            let mode_changed = prev.mode != view.mode;
+            let artifact_changed = prev.explainer_id != view.explainer_id;
+            let slide_changed = prev.slide != view.slide && view.slide.is_some();
+            if mode_changed || artifact_changed || slide_changed {
+                let sentence = if slide_changed {
+                    format!("moved to slide {}", view.slide.unwrap_or(1))
+                } else if artifact_changed {
+                    match view.title.as_deref().or(view.explainer_id.as_deref()) {
+                        Some(name) => format!("opened \"{name}\""),
+                        None => "returned to Library".to_string(),
+                    }
+                } else {
+                    format!("moved to {}", format_mode_label(&view.mode))
+                };
+                self.inner.record_activity("moved", agent, sentence);
+            }
+        }
+    }
+
+    pub async fn wait(
+        &self,
+        wait_for: &str,
+        since: Option<u64>,
+        timeout: Duration,
+    ) -> Result<WaitResult, String> {
+        let mode = wait_for.trim();
+        if !matches!(mode, "learner" | "turn" | "idle") {
+            return Err(format!(
+                "unknown wait target '{mode}' (expected learner|turn|idle)"
+            ));
+        }
+
+        let cursor = since.unwrap_or_else(|| self.current_seq());
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        if mode == "idle" {
+            loop {
+                let notified = self.inner.activity_notify.notified();
+                if !self.turn_running() {
+                    let (events, seq, idle_s) = self.collect_matching(cursor, |e| {
+                        matches!(e.kind.as_str(), "turn_started" | "turn_done")
+                    });
+                    return Ok(WaitResult {
+                        events,
+                        seq,
+                        idle_s,
+                    });
+                }
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    let (events, seq, idle_s) = self.collect_matching(cursor, |e| {
+                        matches!(e.kind.as_str(), "turn_started" | "turn_done")
+                    });
+                    return Ok(WaitResult {
+                        events,
+                        seq,
+                        idle_s,
+                    });
+                }
+                let _ = tokio::time::timeout(rem, notified).await;
+            }
+        }
+
+        loop {
+            let notified = self.inner.activity_notify.notified();
+            let ready = match mode {
+                "learner" => {
+                    let (events, seq, idle_s) = self.collect_matching(cursor, |e| {
+                        !e.by_agent && !matches!(e.kind.as_str(), "turn_started" | "turn_done")
+                    });
+                    if !events.is_empty() {
+                        Some(WaitResult {
+                            events,
+                            seq,
+                            idle_s,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                "turn" => {
+                    let (events, seq, idle_s) = self.collect_matching(cursor, |e| {
+                        matches!(e.kind.as_str(), "turn_started" | "turn_done")
+                    });
+                    if events.iter().any(|e| e.kind == "turn_done") {
+                        Some(WaitResult {
+                            events,
+                            seq,
+                            idle_s,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(res) = ready {
+                return Ok(res);
+            }
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                let (_, seq, idle_s) = self.collect_matching(cursor, |_| false);
+                return Ok(WaitResult {
+                    events: Vec::new(),
+                    seq,
+                    idle_s,
+                });
+            }
+            let _ = tokio::time::timeout(rem, notified).await;
+        }
+    }
+
+    fn collect_matching<F>(&self, cursor: u64, pred: F) -> (Vec<WaitEvent>, u64, u64)
+    where
+        F: Fn(&ActivityEntry) -> bool,
+    {
+        let guard = self
+            .inner
+            .activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let events = guard
+            .ring
+            .iter()
+            .filter(|e| e.seq > cursor && pred(e))
+            .map(|e| WaitEvent {
+                kind: e.kind.clone(),
+                sentence: e.sentence.clone(),
+            })
+            .collect();
+        let idle_s = guard.last_learner_at.elapsed().as_secs();
+        (events, guard.next_seq, idle_s)
     }
 
     pub fn reply_show(
@@ -279,6 +629,7 @@ impl ControlHub {
             || req.source.is_some();
 
         if has_ui_op {
+            self.mark_agent_show_window(Duration::from_secs(6));
             let mut op = serde_json::Map::new();
             if let Some(art) = req.artifact.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 let detail = state
@@ -348,9 +699,11 @@ impl ControlHub {
             if let Some(out) = reply.outcome {
                 outcome = out;
             }
+            self.mark_agent_show_window(AGENT_SHOW_GRACE);
         }
 
         if let Some(target_slide) = req.slide {
+            self.mark_agent_show_window(Duration::from_secs(6));
             if target_slide == 0 {
                 return Err("slide must be >= 1".to_string());
             }
@@ -420,6 +773,7 @@ impl ControlHub {
                     outcome = "opened".to_string();
                 }
             }
+            self.mark_agent_show_window(AGENT_SHOW_GRACE);
         }
 
         if let Some(point_raw) = req.point.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -818,7 +1172,155 @@ impl ControlHub {
             }
             _ => {}
         }
+
+        self.tap_command_activity(cmd, args);
         Ok(())
+    }
+
+    fn tap_command_activity(&self, cmd: &str, args: &Value) {
+        let explicit_agent = args.get("by").and_then(Value::as_str) == Some("agent");
+        let agent_show = explicit_agent || self.is_agent_show_active();
+        match cmd {
+            "open_explainer_showing" => {
+                let target = args
+                    .get("idOrSlug")
+                    .and_then(Value::as_str)
+                    .unwrap_or("lesson");
+                self.inner
+                    .record_activity("opened", agent_show, format!("opened \"{target}\""));
+            }
+            "explainer_action" => {
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("action");
+                let mut payload = args.get("payload").cloned().unwrap_or(Value::Null);
+                db::spoilers::strip_spoilers_value(&mut payload);
+                let sentence = format_explainer_action_sentence(name, &payload);
+                self.inner.record_activity("did", explicit_agent, sentence);
+            }
+            "explainer_store_patch" => {
+                if let Some(sentence) = self.detect_quiz_store_answer(args) {
+                    self.inner.record_activity("did", explicit_agent, sentence);
+                }
+            }
+            "rate_flashcard" => {
+                let rating = args
+                    .get("rating")
+                    .and_then(Value::as_str)
+                    .unwrap_or("good");
+                self.inner
+                    .record_activity("rated", explicit_agent, format!("rated card {rating}"));
+            }
+            "cast_update_deck_state" => {
+                if let Some(ds) = args.get("deckState").and_then(Value::as_object) {
+                    let slide_index = ds
+                        .get("slideIndex")
+                        .or_else(|| ds.get("slide_index"))
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize);
+                    let slide_count = ds
+                        .get("slideCount")
+                        .or_else(|| ds.get("slide_count"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    if let Some(idx) = slide_index {
+                        if slide_count > 0 {
+                            let changed = {
+                                let mut act = self
+                                    .inner
+                                    .activity
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                let prev = act.last_deck_slide.replace(idx);
+                                prev.is_some() && prev != Some(idx)
+                            };
+                            if changed {
+                                self.inner.record_activity(
+                                    "slide",
+                                    agent_show,
+                                    format!("moved to slide {}", idx + 1),
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    let mut act = self
+                        .inner
+                        .activity
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    act.last_deck_slide = None;
+                }
+            }
+            "send_chat_message" => {
+                self.inner
+                    .record_activity("said", explicit_agent, "sent a message");
+            }
+            "submit_subject_exam" => {
+                self.inner
+                    .record_activity("submitted", explicit_agent, "submitted exam");
+            }
+            _ => {}
+        }
+    }
+
+    fn detect_quiz_store_answer(&self, args: &Value) -> Option<String> {
+        let explainer_id = args.get("explainerId").and_then(Value::as_str).unwrap_or("");
+        let changes = args.get("changes").and_then(Value::as_array)?;
+        for entry in changes {
+            let pair = entry.as_array()?;
+            if pair.len() != 2 {
+                continue;
+            }
+            let key = pair[0].as_str()?;
+            if !key.starts_with("quiz-") {
+                continue;
+            }
+            let raw_val = if let Some(arr) = pair[1].as_array() {
+                Value::Array(arr.clone())
+            } else if let Some(s) = pair[1].as_str() {
+                serde_json::from_str::<Value>(s).ok()?
+            } else {
+                continue;
+            };
+            let rows = raw_val.as_array()?;
+            let parsed: Vec<Vec<usize>> = rows
+                .iter()
+                .map(|r| {
+                    r.as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_u64().map(|n| n as usize))
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default()
+                })
+                .collect();
+
+            let cache_key = format!("{explainer_id}:{key}");
+            let mut act = self
+                .inner
+                .activity
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let prev = act.last_quiz_picks.get(&cache_key).cloned().unwrap_or_default();
+            let mut chosen: Option<(usize, usize)> = None;
+            for (q_idx, row) in parsed.iter().enumerate() {
+                let prev_len = prev.get(q_idx).map_or(0, Vec::len);
+                if row.len() > prev_len {
+                    if let Some(&choice_idx) = row.last() {
+                        chosen = Some((q_idx, choice_idx));
+                    }
+                }
+            }
+            act.last_quiz_picks.insert(cache_key, parsed);
+            if let Some((q_idx, choice_idx)) = chosen {
+                let letter = choice_label(choice_idx);
+                return Some(format!("answered question {} with {letter}", q_idx + 1));
+            }
+        }
+        None
     }
 
     #[cfg(test)]
@@ -863,6 +1365,23 @@ impl ControlHub {
 }
 
 impl HubInner {
+    fn record_activity(
+        &self,
+        kind: impl Into<String>,
+        by_agent: bool,
+        sentence: impl Into<String>,
+    ) -> u64 {
+        let seq = {
+            let mut act = self
+                .activity
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            act.push(kind, by_agent, sentence)
+        };
+        self.activity_notify.notify_waiters();
+        seq
+    }
+
     fn prune_grants_with<F: Fn(i32) -> bool>(&self, pid_alive: F) -> usize {
         let now = Instant::now();
         let mut ended: Vec<(String, &'static str)> = Vec::new();
@@ -888,6 +1407,68 @@ impl HubInner {
             }));
         }
         count
+    }
+}
+
+pub fn format_mode_label(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "review" => "Review",
+        "graph" => "Graph",
+        _ => "Studio",
+    }
+}
+
+fn choice_label(index: usize) -> String {
+    if index < 26 {
+        ((b'A' + index as u8) as char).to_string()
+    } else {
+        (index + 1).to_string()
+    }
+}
+
+fn format_explainer_action_sentence(name: &str, payload: &Value) -> String {
+    match name {
+        "quiz_submit" => {
+            let correct = payload
+                .get("correctCount")
+                .or_else(|| payload.get("correct_count"))
+                .and_then(Value::as_i64);
+            let total = payload
+                .get("totalCount")
+                .or_else(|| payload.get("total_count"))
+                .and_then(Value::as_i64);
+            match (correct, total) {
+                (Some(c), Some(t)) => format!("answered quiz ({c}/{t})"),
+                _ => "answered quiz".to_string(),
+            }
+        }
+        "flashcard_rate" => {
+            let rating = payload
+                .get("rating")
+                .and_then(Value::as_str)
+                .unwrap_or("good");
+            format!("rated card {rating}")
+        }
+        "flashcard_flip" => {
+            let card = payload
+                .get("index")
+                .or_else(|| payload.get("card"))
+                .and_then(Value::as_u64)
+                .map(|n| n + 1);
+            match card {
+                Some(n) => format!("flipped card {n}"),
+                None => "flipped card".to_string(),
+            }
+        }
+        "step_complete" => {
+            if let Some(step) = payload.get("step").and_then(Value::as_i64) {
+                format!("completed step {step}")
+            } else {
+                "completed step".to_string()
+            }
+        }
+        "ask_tutor" => "asked the tutor".to_string(),
+        other => format!("did {other}"),
     }
 }
 

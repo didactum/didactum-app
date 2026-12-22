@@ -184,7 +184,7 @@ async fn control_sock_peer_auth_tutor_live_scope_kiosk_tutoring_and_unified_dida
     let backend = Arc::new(didactum_mcp::backend::ControlSockBackend::new(client.clone()));
     let mcp_server = didactum_mcp::DidactumMcpServer::new(backend);
 
-    // Exact 8 tools visible: the 5 T5 tools plus `see`, `show`, and `act`.
+    // Exact 9 tools visible: the 5 T5 tools plus `see`, `show`, `wait`, and `act`.
     let tool_names: Vec<String> = mcp_server
         .visible_tools()
         .into_iter()
@@ -192,7 +192,7 @@ async fn control_sock_peer_auth_tutor_live_scope_kiosk_tutoring_and_unified_dida
         .collect();
     assert_eq!(
         tool_names,
-        vec!["express", "find", "look", "read", "record", "see", "show", "act"]
+        vec!["express", "find", "look", "read", "record", "see", "show", "wait", "act"]
     );
 
     // `act` through the MCP tool layer is also refused with Kiosk while Kiosk Mode is active.
@@ -361,7 +361,7 @@ async fn control_sock_peer_auth_tutor_live_scope_kiosk_tutoring_and_unified_dida
                 .collect();
             assert_eq!(
                 names,
-                vec!["express", "find", "look", "read", "record", "see", "show", "act"]
+                vec!["express", "find", "look", "read", "record", "see", "show", "wait", "act"]
             );
 
             let call = send_recv(

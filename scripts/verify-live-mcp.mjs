@@ -24,7 +24,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
 
 /** Exact tool surface exposed by unified `didactum-mcp`. */
-const EXPECTED_TOOLS = ['express', 'find', 'look', 'read', 'record', 'see', 'show', 'act'];
+const EXPECTED_TOOLS = ['express', 'find', 'look', 'read', 'record', 'see', 'show', 'wait', 'act'];
 
 function printHelp() {
   console.log(
@@ -40,6 +40,7 @@ function printHelp() {
       '  --see                     Launch a throwaway desktop app and prove `see` (state, s-ref, PNG)',
       '  --act                     Launch a throwaway desktop app and prove `act` (full click + NeedsAllow)',
       '  --show                    Launch a throwaway desktop app and prove `show` (open slideshow + slide 3)',
+      '  --wait                    Launch a throwaway desktop app and prove `wait` (learner answer event)',
       '  -h, --help                Show this help message',
     ].join('\n'),
   );
@@ -52,6 +53,7 @@ function parseArgs(argv) {
     see: false,
     act: false,
     show: false,
+    wait: false,
     socketPath: null,
     mcpBin: null,
     appBin: null,
@@ -68,6 +70,8 @@ function parseArgs(argv) {
       opts.act = true;
     } else if (arg === '--show') {
       opts.show = true;
+    } else if (arg === '--wait') {
+      opts.wait = true;
     } else if (arg === '--socket') {
       opts.socketPath = argv[++i] || null;
       if (!opts.socketPath) throw new Error('--socket requires a path');
@@ -531,6 +535,113 @@ async function runShowMode(opts) {
   }
 }
 
+async function runWaitMode(opts) {
+  const bins = ensureDesktopBinaries(opts);
+  let tempDir = null;
+  let desktop = null;
+  let tutorClient = null;
+  let fullClient = null;
+  try {
+    tempDir = mkdtempSync(join(tmpdir(), 'da-wait-'));
+    desktop = await spawnDesktopApp(bins.appBin, tempDir, { DIDACTUM_CONTROL: 'full' });
+    console.log(`[verify-mcp] spawned didactum-desktop for --wait (${desktop.socketPath})`);
+
+    tutorClient = new McpStdioClient(
+      bins.mcpBin,
+      ['--reach', 'tutor', '--socket', desktop.socketPath],
+      {},
+    );
+    fullClient = new McpStdioClient(bins.mcpBin, ['--socket', desktop.socketPath], {});
+    await initializeClient(tutorClient, 'verify-live-mcp-wait-tutor');
+    await initializeClient(fullClient, 'verify-live-mcp-wait-full');
+
+    await pollSee(
+      fullClient,
+      { image: false },
+      (r) => /^Didactum .+ · profile ".+"/.test(String(r.data?.state || '')),
+    );
+
+    const quizTitle = 'Wait Proof Quiz';
+    const quizHtml = `<!doctype html>
+<html>
+<body>
+  <didactum-quiz>
+    <script type="application/json">
+      {
+        "questions": [
+          {
+            "q": "Which particle carries a negative electric charge?",
+            "options": ["Proton", "Electron", "Neutron"],
+            "answer": 1,
+            "explanation": "Electrons carry a unit negative charge."
+          }
+        ]
+      }
+    </script>
+  </didactum-quiz>
+</body>
+</html>`;
+
+    const seeded = await fullClient.callTool('record', {
+      kind: 'explainer',
+      title: quizTitle,
+      summary: 'One-question quiz for wait(for=learner) verification.',
+      content: quizHtml,
+    });
+    assert.equal(seeded.isError, false, `seed quiz failed: ${seeded.text}`);
+    const artifactId = seeded.data?.id || seeded.data?.explainer_id || seeded.data?.slug;
+    assert.ok(artifactId, `expected seeded quiz id, got: ${JSON.stringify(seeded.data)}`);
+
+    const opened = await fullClient.callTool('show', { artifact: artifactId });
+    assert.equal(opened.isError, false, `show(quiz) failed: ${opened.text}`);
+
+    const seeQuiz = await pollSee(
+      fullClient,
+      { of: 'stage', image: false },
+      (r) => /Electron/.test(r.text) && /^\s*s\d+\s+button\b.*Electron/m.test(r.text),
+    );
+    const match = /^\s*(s\d+)\s+button\b.*Electron/m.exec(seeQuiz.text);
+    assert.ok(match, `expected Electron option button ref in outline:\n${seeQuiz.text}`);
+    const optionRef = match[1];
+    console.log(`[verify-mcp] quiz ready; option button ref=${optionRef}`);
+
+    // Start `wait { for: "learner", timeout_s: 10 }` on the tutor client.
+    const waitPromise = tutorClient.callTool('wait', { for: 'learner', timeout_s: 10 }, 20_000);
+    await new Promise((r) => setTimeout(r, 250));
+
+    // Drive one answer through the second full-control client.
+    const actRes = await fullClient.callTool('act', { on: optionRef, do: 'click' });
+    assert.equal(actRes.isError, false, `act(click ${optionRef}) failed: ${actRes.text}`);
+
+    const waitRes = await waitPromise;
+    assert.equal(waitRes.isError, false, `wait(learner) failed: ${waitRes.text}`);
+    const events = Array.isArray(waitRes.data?.events) ? waitRes.data.events : [];
+    console.log(`[verify-mcp] wait(learner) events=${JSON.stringify(events)} state="${waitRes.data?.state}"`);
+    assert.ok(
+      events.some((line) => typeof line === 'string' && /^answered\b/i.test(line)),
+      `expected a sentence starting "answered", got: ${JSON.stringify(events)}`,
+    );
+    assert.equal(typeof waitRes.data?.seq, 'number', 'wait reply must include numeric seq');
+    assert.equal(typeof waitRes.data?.idle_s, 'number', 'wait reply must include numeric idle_s');
+    assert.match(String(waitRes.data?.state || ''), /^Didactum .+ · profile ".+"/);
+
+    await fullClient.close();
+    fullClient = null;
+    await tutorClient.close();
+    tutorClient = null;
+    console.log('[verify-mcp] --wait ALL CHECKS PASSED');
+  } finally {
+    if (fullClient) await fullClient.close();
+    if (tutorClient) await tutorClient.close();
+    if (desktop) await stopChild(desktop.proc, 'didactum-desktop(wait)');
+    if (tempDir) {
+      try {
+        rmSync(tempDir, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+}
+
 async function waitForPath(targetPath, timeoutMs = 15_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -807,6 +918,10 @@ async function main() {
     await runShowMode(opts);
     return;
   }
+  if (opts.wait) {
+    await runWaitMode(opts);
+    return;
+  }
   const mcpBin = findMcpBinary(opts.mcpBin);
 
   let tempDataDir = null;
@@ -860,7 +975,7 @@ async function main() {
       await initializeClient(client, 'verify-live-mcp');
     });
 
-    await step('tools/list exposes exact tool surface (express, find, look, read, record, see, show, act)', async () => {
+    await step('tools/list exposes exact tool surface (express, find, look, read, record, see, show, wait, act)', async () => {
       const list = await client.request('tools/list');
       const names = (list.tools || []).map((tool) => tool.name).sort();
       console.log(`[verify-mcp] tools: ${names.join(', ')}`);

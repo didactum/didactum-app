@@ -1077,6 +1077,10 @@ function Studio(props: StudioProps) {
     autoOpenExplainer,
     openChat: (id, explainerId, lessonToo) => openChat(id, explainerId, lessonToo),
     openSource,
+    conversationId: chat.activeId,
+    conversationTitle: chat.conversations.find((c) => c.id === chat.activeId)?.title ?? null,
+    explainer,
+    busy: isStreaming,
   });
 
   /** Shortcuts typed inside a lesson's frame arrive here; the window's own keys are handled below. */
