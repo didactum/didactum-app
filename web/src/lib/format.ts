@@ -1,7 +1,17 @@
 import { getLocale, t, tn } from '../i18n';
 import type { Difficulty, ExplainerKind, ExplainerSummary, OmlxStatus, SearchQuery } from '../types';
 
-export const EXPLAINER_KINDS: readonly ExplainerKind[] = ['lesson', 'quiz', 'flashcards', 'explainer', 'cheatsheet'];
+export const EXPLAINER_KINDS: readonly ExplainerKind[] = [
+  'lesson',
+  'board',
+  'notebook',
+  'slideshow',
+  'quiz',
+  'test',
+  'flashcards',
+  'explainer',
+  'cheatsheet',
+];
 export const DIFFICULTIES: readonly Difficulty[] = ['introductory', 'intermediate', 'advanced'];
 
 export const kindLabel = (kind: ExplainerKind): string => t(`kind.${kind}`);
