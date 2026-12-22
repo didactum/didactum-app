@@ -234,7 +234,14 @@ const ALLOWED_SVG_ATTRS = new Set([
   'display',
 ]);
 
-const SAFE_LOCAL_URL_RE = /^url\(\s*#[a-zA-Z0-9_-]+\s*\)$/;
+const SAFE_LOCAL_URL_RE = /^url\(\s*#[a-zA-Z0-9_-]+\s*\)$/i;
+
+function hasUnsafeSvgRef(val: string): boolean {
+  if (val.includes('\\') || val.includes('/*')) return true;
+  if (/image-set|src\s*\(|expression\s*\(|javascript\s*:|@import/i.test(val)) return true;
+  if (/url\s*\(/i.test(val) && !SAFE_LOCAL_URL_RE.test(val)) return true;
+  return false;
+}
 
 const ALLOWED_SVG_STYLE_PROPS = new Set([
   'color',
@@ -272,7 +279,7 @@ function sanitizeSvgStyle(raw: string): string {
     const prop = part.slice(0, colon).trim().toLowerCase();
     const val = part.slice(colon + 1).trim();
     if (!ALLOWED_SVG_STYLE_PROPS.has(prop) || !val) continue;
-    if (/url\s*\(|expression\s*\(|javascript\s*:|@import|\\(?=[0-9a-f])/i.test(val)) continue;
+    if (hasUnsafeSvgRef(val)) continue;
     kept.push(`${prop}:${val}`);
   }
   return kept.join('; ');
@@ -306,7 +313,11 @@ function parseSafeSvgElement(rawSvg: string, label: string, fallbackW: number, f
         node.removeAttribute(attr.name);
         continue;
       }
-      if (/url\s*\(/i.test(val) && !SAFE_LOCAL_URL_RE.test(val)) {
+      if (name === 'xmlns' && val !== SVG_NS) {
+        node.removeAttribute(attr.name);
+        continue;
+      }
+      if (hasUnsafeSvgRef(val)) {
         node.removeAttribute(attr.name);
       }
     }

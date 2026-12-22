@@ -1418,4 +1418,46 @@ describe('<didactum-stage>', () => {
     stage.destroy();
     host.remove();
   });
+
+  it('refuses SVG attributes and styles holding backslashes, image-set, src(), or non-local url() while keeping local #id refs', () => {
+    const stage = new DidactumStage({ muted: true });
+    document.body.append(stage);
+    stage.applyDelta({
+      stageId: 'svg-remote-ref-guard',
+      seq: 1,
+      ir: 1,
+      frame: 'svg',
+      ops: [
+        {
+          op: 'svg',
+          id: 'svg.guard',
+          label: 'Guard',
+          width: 200,
+          height: 120,
+          svg: [
+            '<svg viewBox="0 0 200 120" xmlns="http://www.w3.org/2000/svg">',
+            '<defs><linearGradient id="g1"><stop offset="0%" stop-color="#38bdf8"/></linearGradient></defs>',
+            '<rect id="r1" x="0" y="0" width="20" height="20" fill="url(#g1)" style="stroke:url(#g1); stroke-width:2px"/>',
+            '<rect id="r2" x="20" y="0" width="20" height="20" fill="u\\rl(http://127.0.0.1:9999/a)" style="fill:u\\rl(http://127.0.0.1:9999/b)"/>',
+            '<rect id="r3" x="40" y="0" width="20" height="20" fill="image-set(\'http://127.0.0.1:9999/c\' 1x)" style="fill:-webkit-image-set(\'http://127.0.0.1:9999/d\' 1x)"/>',
+            '<rect id="r4" x="60" y="0" width="20" height="20" fill="src(\'http://127.0.0.1:9999/e\')" style="fill:src(\'http://127.0.0.1:9999/f\')"/>',
+            '<rect id="r5" x="80" y="0" width="20" height="20" clip-path="url(http://127.0.0.1:9999/g#c)" mask="url(#g1) url(http://127.0.0.1:9999/h)" style="fill:u/**/rl(http://127.0.0.1:9999/i); stroke:\\75 rl(http://127.0.0.1:9999/j)"/>',
+            '</svg>',
+          ].join(''),
+        },
+      ],
+    });
+
+    const svg = stage.querySelector('.ds-svgs svg')!;
+    expect(svg.querySelector('#r1')?.getAttribute('fill')).toBe('url(#g1)');
+    expect(svg.querySelector('#r1')?.getAttribute('style')).toBe('stroke:url(#g1); stroke-width:2px');
+    for (const id of ['#r2', '#r3', '#r4', '#r5']) {
+      const el = svg.querySelector(id)!;
+      expect(el.hasAttribute('fill')).toBe(false);
+      expect(el.hasAttribute('style')).toBe(false);
+      expect(el.hasAttribute('clip-path')).toBe(false);
+      expect(el.hasAttribute('mask')).toBe(false);
+    }
+    stage.destroy();
+  });
 });
