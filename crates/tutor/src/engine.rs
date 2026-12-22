@@ -2154,16 +2154,19 @@ pub fn verify_stage_truth(source: &str) -> Vec<stage::Finding> {
             continue;
         }
 
-        if truth::classify_line(raw) != truth::TruthClass::ClassB {
-            normalized_lines.push(String::new());
-            continue;
-        }
-
         let verb = trimmed
             .split_whitespace()
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
+        if truth::classify_line(raw) != truth::TruthClass::ClassB {
+            if has_lie_directive && matches!(verb.as_str(), "write" | "step" | "put") {
+                normalized_lines.push(raw.to_string());
+            } else {
+                normalized_lines.push(String::new());
+            }
+            continue;
+        }
         let should_verify = match verb.as_str() {
             "write" | "step" | "mark" => has_lie_directive,
             "eq" | "assert" | "verify" | "check" | "chem" | "rxn" | "reaction" | "balance"
@@ -4152,5 +4155,40 @@ mark s2 lie why:\"bad\"";
                 "Claude system prompt must name live MCP tool `{name}`"
             );
         }
+    }
+
+    #[test]
+    fn verify_stage_truth_allows_non_math_lie_boards_and_still_catches_math_lies() {
+        let bio_board = r#"scene "Photosynthesis claims"
+write s1 "Plants take in CO2 through stomata"
+write s2 "Chlorophyll absorbs mainly green light" below s1
+write s3 "Light reactions split water and release O2" below s2
+mark s2 lie why:"Chlorophyll reflects green light and absorbs red and blue."
+beat wait:lie"#;
+        let bio_errs = verify_stage_truth(bio_board);
+        assert!(
+            bio_errs.is_empty(),
+            "non-math biology lie board must stand, got errors: {bio_errs:?}"
+        );
+
+        let physics_put_board = r#"scene "Falling objects"
+put c1 "A 10 kg bowling ball falls faster than a feather in vacuum"
+put c2 "Air resistance slows the feather on Earth" below c1
+mark c1 lie why:"In vacuum all objects accelerate at g."
+beat wait:lie"#;
+        let phys_errs = verify_stage_truth(physics_put_board);
+        assert!(
+            phys_errs.is_empty(),
+            "non-math put lie board must stand, got errors: {phys_errs:?}"
+        );
+
+        let bad_math_board = r#"scene "Broken math lie"
+write s1 "$2x = 10$"
+write s2 "$x = 5$" below s1
+mark s2 lie why:"Actually valid!""#;
+        assert!(
+            !verify_stage_truth(bad_math_board).is_empty(),
+            "marking a valid math step as a lie must still be refuted"
+        );
     }
 }

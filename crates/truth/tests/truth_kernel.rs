@@ -751,3 +751,75 @@ fn edge_cases_normal_derivation_unicode_units_and_serde_roundtrip() {
     let back: truth::BatchReport = serde_json::from_str(&json).expect("deserialize BatchReport");
     assert_eq!(back, rep);
 }
+
+#[test]
+fn verify_math_lie_leaves_non_math_and_undecidable_claims_unverified() {
+    // Biology prose claims: not math -> Unverified, never Refuted.
+    let bio = [
+        "Plants take in CO2 through stomata",
+        "Chlorophyll absorbs mainly green light",
+        "Light reactions split water to release O2",
+    ];
+    let bio_v = verify_math_lie(&bio, 1);
+    assert!(
+        bio_v.is_unverified(),
+        "non-math biology lie hunt must be Unverified, got {bio_v:?}"
+    );
+
+    // Python code claims (contains `==` and `:`): not algebraic math -> Unverified.
+    let code = [
+        "def fact(n):",
+        "if n == 0: return 0",
+        "return n * fact(n - 1)",
+    ];
+    let code_v = verify_math_lie(&code, 1);
+    assert!(
+        code_v.is_unverified(),
+        "Python code lie hunt must be Unverified, got {code_v:?}"
+    );
+
+    // History claims (Spanish): not math -> Unverified.
+    let history = [
+        "1914: Asesinato del archiduque Francisco Fernando",
+        "EE.UU. entra en la guerra en 1914",
+        "Alemania invade Bélgica en agosto de 1914",
+    ];
+    let hist_v = verify_math_lie(&history, 1);
+    assert!(
+        hist_v.is_unverified(),
+        "history lie hunt must be Unverified, got {hist_v:?}"
+    );
+
+    // Full board batch with non-math write/put lines + mark lie must not be refuted.
+    let board_write = [
+        "scene \"Photosynthesis claims\"",
+        "write s1 \"Plants take in CO2 through stomata\"",
+        "write s2 \"Chlorophyll absorbs mainly green light\" below s1",
+        "write s3 \"Light reactions release O2\" below s2",
+        "mark s2 lie why:\"Chlorophyll reflects green light\"",
+    ];
+    let r_write = verify_batch(&board_write);
+    assert!(
+        r_write.refutations.is_empty(),
+        "non-math write board with mark lie must not be refuted: {:?}",
+        r_write.refutations
+    );
+
+    let board_put = [
+        "scene \"Falling objects\"",
+        "put p1 \"A 10 kg ball falls faster in vacuum than a 1 kg ball\"",
+        "put p2 \"Air drag slows a feather more than a bowling ball\" below p1",
+        "mark p1 lie why:\"In vacuum both accelerate at g\"",
+    ];
+    let r_put = verify_batch(&board_put);
+    assert!(
+        r_put.refutations.is_empty(),
+        "non-math put board with mark lie must not be refuted: {:?}",
+        r_put.refutations
+    );
+
+    // Real mathematical lies are still strictly checked.
+    let math_wrong_flag = ["a = b", "a^2 = a*b", "a^2 - b^2 = a*b - b^2", "a + b = b"];
+    assert!(verify_math_lie(&math_wrong_flag, 2).is_refuted());
+    assert!(verify_math_lie(&math_wrong_flag, 3).is_verified());
+}

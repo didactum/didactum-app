@@ -1219,14 +1219,86 @@ fn extract_simple_premise(step: &str) -> Option<(String, String)> {
     None
 }
 
+/// Returns `true` if `s` contains two adjacent alphabetic words separated only by whitespace
+/// (not a math function like `sin x`), indicating natural-language prose or source code.
+fn has_adjacent_prose_words(s: &str) -> bool {
+    const MATH_FUNCS: &[&str] = &[
+        "sin", "cos", "tan", "sec", "csc", "cot", "asin", "acos", "atan",
+        "sinh", "cosh", "tanh", "log", "ln", "exp", "sqrt", "abs", "lim",
+    ];
+    let bytes = s.as_bytes();
+    let mut prev_word: Option<&str> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &s[start..i];
+            if let Some(prev) = prev_word {
+                if !MATH_FUNCS.contains(&prev.to_ascii_lowercase().as_str()) {
+                    return true;
+                }
+            }
+            prev_word = Some(word);
+        } else {
+            prev_word = None;
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `step` looks like a mathematical equation or algebraic expression
+/// that the CAS can decide, as opposed to prose claims, history facts, or source code.
+fn is_decidable_math_step(step: &str) -> bool {
+    let trimmed = step.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, ':' | ';' | '?' | '!' | ',' | '"' | '\''))
+    {
+        return false;
+    }
+    if trimmed.chars().any(|c| {
+        c.is_alphabetic()
+            && !c.is_ascii_alphabetic()
+            && !matches!(c, 'π' | 'τ' | 'θ' | 'φ' | 'α' | 'β' | 'γ' | 'Δ' | 'Ω')
+    }) {
+        return false;
+    }
+    if has_adjacent_prose_words(trimmed) {
+        return false;
+    }
+    if let Some((lhs, rhs)) = split_equation(trimmed) {
+        guard_expr_syntax(lhs).is_ok() && guard_expr_syntax(rhs).is_ok()
+    } else {
+        guard_expr_syntax(trimmed).is_ok()
+            && trimmed
+                .chars()
+                .any(|c| matches!(c, '+' | '-' | '*' | '/' | '^' | '(' | ')' | '|' | '0'..='9' | '√'))
+    }
+}
+
 /// Verify a "spot the lie" math proof (`hunt_sqrt_lie` killer!).
 ///
 /// Asserts BOTH:
 /// 1. The step at `lie_index` (0-based) IS genuinely mathematically invalid, AND
 /// 2. Every other step (`j != lie_index`) IS mathematically valid!
 ///
-/// Returns `TruthVerdict::Refuted` with an exact 1-indexed line number and actionable `fix_hint`
-/// if a valid step was mistakenly flagged as the lie OR if an unflagged step is broken.
+/// Returns `TruthVerdict::Unverified` when the steps are not a decidable mathematical derivation
+/// (for example prose claims in biology, history, physics, or source code) or when the marked
+/// step cannot be decided by the kernel. Returns `TruthVerdict::Refuted` with an exact 1-indexed
+/// line number and actionable `fix_hint` if a valid mathematical step was mistakenly flagged as
+/// the lie OR if an unflagged mathematical step is broken.
 pub fn verify_math_lie(steps: &[&str], lie_index: usize) -> TruthVerdict {
     if steps.len() < 2 {
         return TruthVerdict::Refuted {
@@ -1247,6 +1319,13 @@ pub fn verify_math_lie(steps: &[&str], lie_index: usize) -> TruthVerdict {
             expected: format!("0..{}", steps.len()),
             got: format!("{lie_index}"),
             fix_hint: format!("Select a step index between 0 and {}.", steps.len() - 1),
+        };
+    }
+
+    if !steps.iter().all(|s| is_decidable_math_step(s)) {
+        return TruthVerdict::Unverified {
+            reason: "lie-hunt steps are not a decidable mathematical derivation; leaving undecided"
+                .into(),
         };
     }
 
@@ -1282,6 +1361,16 @@ pub fn verify_math_lie(steps: &[&str], lie_index: usize) -> TruthVerdict {
         let v = verify_derivation_step_with_assumptions(steps[i - 1], steps[i], &assumptions)
             .with_line(i + 1);
         step_verdicts.push(v);
+    }
+
+    if step_verdicts[lie_index].is_unverified() {
+        return TruthVerdict::Unverified {
+            reason: format!(
+                "could not mathematically decide marked lie step {} (`{}`)",
+                lie_index + 1,
+                steps[lie_index]
+            ),
+        };
     }
 
     let invalid_indices: Vec<usize> = step_verdicts

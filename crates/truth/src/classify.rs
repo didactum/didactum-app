@@ -286,6 +286,7 @@ pub fn verify_batch(lines: &[&str]) -> BatchReport {
     });
 
     let mut recorded_steps: Vec<RecordedStep> = Vec::new();
+    let mut non_math_nodes: Vec<String> = Vec::new();
     let mut results: Vec<LineCheck> = Vec::with_capacity(lines.len());
     let mut held_back_lines: Vec<usize> = Vec::new();
     let mut refutations: Vec<TruthVerdict> = Vec::new();
@@ -294,6 +295,19 @@ pub fn verify_batch(lines: &[&str]) -> BatchReport {
         let line_no = idx + 1;
         let class = classify_line(raw);
         if class == TruthClass::ClassA {
+            if has_lie_directive {
+                let clean = strip_cue_anchor(raw);
+                let toks = tokenize_dsl(clean);
+                if let Some(verb) = toks.first() {
+                    if matches!(
+                        verb.to_ascii_lowercase().as_str(),
+                        "write" | "step" | "put"
+                    ) && toks.len() >= 2
+                    {
+                        non_math_nodes.push(toks[1].clone());
+                    }
+                }
+            }
             results.push(LineCheck {
                 line: line_no,
                 raw: raw.to_string(),
@@ -362,31 +376,45 @@ pub fn verify_batch(lines: &[&str]) -> BatchReport {
                 match target_id {
                     Some(tid) => {
                         if let Some(pos) = recorded_steps.iter().position(|s| s.id == tid) {
-                            let step_refs: Vec<&str> =
-                                recorded_steps.iter().map(|s| s.expr.as_str()).collect();
-                            let raw_v = cas::verify_math_lie(&step_refs, pos);
-                            // Map step index line back to actual batch line number
-                            match raw_v {
-                                TruthVerdict::Refuted {
-                                    line: step_1idx,
-                                    reason,
-                                    expected,
-                                    got,
-                                    fix_hint,
-                                } => {
-                                    let mapped_line = step_1idx
-                                        .checked_sub(1)
-                                        .and_then(|i| recorded_steps.get(i))
-                                        .map_or(line_no, |s| s.line);
+                            if !non_math_nodes.is_empty() && recorded_steps.len() < 2 {
+                                TruthVerdict::Unverified {
+                                    reason: format!(
+                                        "`mark {tid} lie` is part of a non-mathematical board; leaving undecided"
+                                    ),
+                                }
+                            } else {
+                                let step_refs: Vec<&str> =
+                                    recorded_steps.iter().map(|s| s.expr.as_str()).collect();
+                                let raw_v = cas::verify_math_lie(&step_refs, pos);
+                                // Map step index line back to actual batch line number
+                                match raw_v {
                                     TruthVerdict::Refuted {
-                                        line: mapped_line,
+                                        line: step_1idx,
                                         reason,
                                         expected,
                                         got,
                                         fix_hint,
+                                    } => {
+                                        let mapped_line = step_1idx
+                                            .checked_sub(1)
+                                            .and_then(|i| recorded_steps.get(i))
+                                            .map_or(line_no, |s| s.line);
+                                        TruthVerdict::Refuted {
+                                            line: mapped_line,
+                                            reason,
+                                            expected,
+                                            got,
+                                            fix_hint,
+                                        }
                                     }
+                                    other => other,
                                 }
-                                other => other,
+                            }
+                        } else if non_math_nodes.iter().any(|id| id == &tid) {
+                            TruthVerdict::Unverified {
+                                reason: format!(
+                                    "`mark {tid} lie` targets a non-mathematical claim; leaving undecided"
+                                ),
                             }
                         } else {
                             TruthVerdict::Refuted {

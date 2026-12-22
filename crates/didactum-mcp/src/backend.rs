@@ -174,16 +174,19 @@ pub fn verify_stage_source_truth(source: &str) -> Vec<Finding> {
             continue;
         }
 
-        if truth::classify_line(raw) != truth::TruthClass::ClassB {
-            normalized_lines.push(String::new());
-            continue;
-        }
-
         let verb = trimmed
             .split_whitespace()
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
+        if truth::classify_line(raw) != truth::TruthClass::ClassB {
+            if has_lie_directive && matches!(verb.as_str(), "write" | "step" | "put") {
+                normalized_lines.push(raw.to_string());
+            } else {
+                normalized_lines.push(String::new());
+            }
+            continue;
+        }
         let should_verify = match verb.as_str() {
             "write" | "step" | "mark" => has_lie_directive,
             "eq" | "assert" | "verify" | "check" | "chem" | "rxn" | "reaction" | "balance"
