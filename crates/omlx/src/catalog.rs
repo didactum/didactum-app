@@ -38,7 +38,7 @@ fn has_versioned(lower: &str, base: &str, tail: &str) -> bool {
 }
 
 /// `qwen3.5` in any spelling (`Qwen3_5`, `qwen-3.5`, `Qwen35`).
-fn is_qwen_3_5(lower: &str) -> bool {
+pub(crate) fn is_qwen_3_5(lower: &str) -> bool {
     lower.match_indices("qwen").any(|(at, _)| {
         let rest = &lower[at + 4..];
         let rest = rest.strip_prefix('-').unwrap_or(rest);
