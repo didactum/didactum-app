@@ -406,8 +406,12 @@ function mountSolve(host: HTMLElement): void {
   };
 
   const row = el('div', { class: 'dk-row' });
+  const setNote = (text: string) => {
+    note.replaceChildren();
+    if (text) appendRichText(note, text);
+  };
   const hintButton = btn(kitText('showHint'), 'dk-button dk-quiet', () => {
-    note.textContent = current().hint;
+    setNote(current().hint);
   });
   const askButton = btn(kitText('ask'), 'dk-button dk-ask', () => {
     const step = current();
@@ -431,7 +435,7 @@ function mountSolve(host: HTMLElement): void {
     input.disabled = check.disabled = true;
     verdict.textContent = kitText('correct');
     verdict.className = 'dk-feedback dk-right';
-    if (explanation) note.textContent = explanation;
+    if (explanation) setNote(explanation);
   };
 
   const syncStepView = () => {
@@ -510,7 +514,7 @@ function mountSolve(host: HTMLElement): void {
     if (hitTrap) {
       trapHits[hitTrap.wrongBelief] = (trapHits[hitTrap.wrongBelief] ?? 0) + 1;
       lastTrapBelief = hitTrap.wrongBelief;
-      note.textContent = hitTrap.hint;
+      setNote(hitTrap.hint);
       const trapConcept = concept || step.promptText.slice(0, 80) || leadText.slice(0, 80) || 'problem-solving';
       traps = [{ concept: trapConcept, wrongBelief: hitTrap.wrongBelief, correction: hitTrap.correction }];
     } else {
@@ -611,7 +615,13 @@ function mountScratchpad(host: HTMLElement): void {
     if (image.length < 200_000) context.ink = image;
     sdk()?.askTutor?.(host.getAttribute('data-prompt') ?? 'Where does my working go wrong?', context)?.catch?.(() => {});
   });
-  host.replaceChildren(canvas, el('div', { class: 'dk-row' }, undo, clear, ask));
+  const promptText = host.getAttribute('data-prompt')?.trim() ?? '';
+  const prevText = host.previousElementSibling?.textContent?.trim() ?? '';
+  const promptNodes: Node[] = [];
+  if (promptText && prevText !== promptText) {
+    promptNodes.push(richEl('p', { class: 'dk-prompt' }, promptText));
+  }
+  host.replaceChildren(...promptNodes, canvas, el('div', { class: 'dk-row' }, undo, clear, ask));
   paint();
   new MutationObserver(paint).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-skin'] });
 }

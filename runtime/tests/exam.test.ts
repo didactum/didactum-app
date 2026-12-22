@@ -224,4 +224,33 @@ describe('didactum-test exam conditions, persistence, timer, and concept breakdo
     expect(visibleText).not.toContain('\\dfrac');
     expect(visibleText).toContain('μ');
   });
+
+  it('renders fenced code blocks in test prompts and visible data-prompt on standalone scratchpads', () => {
+    const codeQuestions = JSON.stringify([
+      {
+        type: 'choice',
+        concept: 'recursion',
+        prompt: 'What does `f(3)` print?\n\n```python\ndef f(n):\n    if n == 0:\n        return\n    print(n)\n    f(n - 1)\n```',
+        choices: ['3 2 1', '1 2 3'],
+        correct_index: 0,
+        explanation: 'Prints before recursing.',
+      },
+    ]);
+    document.body.innerHTML = `
+      <didactum-test>
+        <script type="application/json">${codeQuestions}</script>
+      </didactum-test>
+      <didactum-scratchpad data-prompt="Explain why $\\alpha$ matters."></didactum-scratchpad>
+    `;
+    const exam = document.body.querySelector('didactum-test')!;
+    const pre = exam.querySelector('pre code');
+    expect(pre).not.toBeNull();
+    expect(pre?.textContent).toContain('def f(n):\n    if n == 0:');
+    expect(exam.textContent).not.toContain('```');
+
+    const pad = document.body.querySelector('didactum-scratchpad')!;
+    const promptEl = pad.querySelector('.dk-prompt');
+    expect(promptEl).not.toBeNull();
+    expect(promptEl?.textContent).toContain('Explain why α matters.');
+  });
 });

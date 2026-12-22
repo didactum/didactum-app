@@ -1335,10 +1335,10 @@ pub fn compile_notebook_html(
     locale: Locale,
 ) -> String {
     let labels = kit_page_text(locale);
-    let esc_title = escape_html(title);
+    let rich_title = rich_text_html(title);
     let rich_summary = rich_text_html(summary);
     let mut body = format!(
-        "<style>{NOTEBOOK_PAGE_CSS}</style>\n<header class=\"dk-hero\">\n<h1>{esc_title}</h1>\n"
+        "<style>{NOTEBOOK_PAGE_CSS}</style>\n<header class=\"dk-hero\">\n<h1>{rich_title}</h1>\n"
     );
     if !summary.trim().is_empty() {
         body.push_str(&format!("<p>{rich_summary}</p>\n"));
@@ -1509,8 +1509,8 @@ pub fn compile_test_html(
     locale: Locale,
 ) -> String {
     let labels = kit_page_text(locale);
-    let esc_title = escape_html(title);
-    let esc_summary = escape_html(summary);
+    let rich_title = rich_text_html(title);
+    let rich_summary = rich_text_html(summary);
     let minutes_attr = minutes
         .filter(|m| *m > 0)
         .map(|m| format!(" data-minutes=\"{m}\""))
@@ -1519,9 +1519,9 @@ pub fn compile_test_html(
         .filter(|m| *m > 0)
         .map(|m| escape_html(&labels.minutes.replace("{n}", &m.to_string())));
     let subline = match (minutes_label, summary.trim().is_empty()) {
-        (Some(m), false) => Some(format!("{m} · {esc_summary}")),
+        (Some(m), false) => Some(format!("{m} · {rich_summary}")),
         (Some(m), true) => Some(m),
-        (None, false) => Some(esc_summary),
+        (None, false) => Some(rich_summary),
         (None, true) => None,
     };
     let q_items: Vec<Value> = questions
@@ -1566,7 +1566,7 @@ pub fn compile_test_html(
             Value::Object(obj)
         })
         .collect();
-    let mut body = format!("<header class=\"dk-hero\">\n<h1>{esc_title}</h1>\n");
+    let mut body = format!("<header class=\"dk-hero\">\n<h1>{rich_title}</h1>\n");
     if let Some(line) = subline {
         body.push_str(&format!("<p>{line}</p>\n"));
     }
@@ -1591,10 +1591,10 @@ pub fn compile_cheatsheet_html(
     sections: &[CheatSection],
     locale: Locale,
 ) -> String {
-    let esc_title = escape_html(title);
+    let rich_title = rich_text_html(title);
     let rich_summary = rich_text_html(summary);
     let mut body = format!(
-        "<style>{CHEATSHEET_PAGE_CSS}</style>\n<header class=\"dk-hero\">\n<h1>{esc_title}</h1>\n"
+        "<style>{CHEATSHEET_PAGE_CSS}</style>\n<header class=\"dk-hero\">\n<h1>{rich_title}</h1>\n"
     );
     if !summary.trim().is_empty() {
         body.push_str(&format!("<p>{rich_summary}</p>\n"));
@@ -4149,6 +4149,20 @@ mod tests {
             }],
             DEFAULT_LOCALE,
         );
+        let test_html = compile_test_html(
+            "Check $H_0$ vs $H_1$",
+            "Timed check on **$\\alpha = 0.05$**",
+            Some(10),
+            &[TestQuestion {
+                question_type: Some("choice".into()),
+                concept: Some("hypotheses".into()),
+                prompt: "Which is $H_0$?".into(),
+                choices: vec!["$\\mu = 0$".into(), "$\\mu \\neq 0$".into()],
+                correct_index: Some(0),
+                ..Default::default()
+            }],
+            DEFAULT_LOCALE,
+        );
 
         assert!(notebook.contains("<span class=\"math\">\\left(\\frac{b}{2}\\right)^2</span>"));
         assert!(notebook.contains("<strong>half squared</strong>"));
@@ -4168,5 +4182,7 @@ mod tests {
         assert!(quiz_html.contains("<h1>Check <span class=\"math\">H_0</span></h1>"));
         assert!(quiz_html.contains("<strong><span class=\"math\">p</span>-values</strong>"));
         assert!(cards_html.contains("<h1>Keep <span class=\"math\">\\mu</span> and <span class=\"math\">\\sigma</span></h1>"));
+        assert!(test_html.contains("<h1>Check <span class=\"math\">H_0</span> vs <span class=\"math\">H_1</span></h1>"));
+        assert!(test_html.contains("<strong><span class=\"math\">\\alpha = 0.05</span></strong>"));
     }
 }

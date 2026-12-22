@@ -1199,4 +1199,42 @@ describe('<didactum-stage>', () => {
     expect(handleInput?.value).toBe('37');
     stage.destroy();
   });
+
+  it('renders Op::Svg graphics from @svg/@mermaid/@plot/@math safely and localizes hunt controls', () => {
+    document.documentElement.setAttribute('lang', 'es');
+    const stage = new DidactumStage({ muted: true });
+    document.body.append(stage);
+    stage.applyDelta({
+      stageId: 'svg-and-es',
+      seq: 1,
+      ir: 1,
+      frame: 'svg',
+      ops: [
+        { op: 'scene', title: 'Completa el cuadrado' },
+        {
+          op: 'svg',
+          id: 'svg.graphic',
+          label: 'SVG (320x260)',
+          width: 320,
+          height: 260,
+          svg: '<svg viewBox="0 0 320 260" xmlns="http://www.w3.org/2000/svg"><rect x="10" y="10" width="100" height="100" onclick="evil()"/><text x="60" y="60">x²</text><script>alert(1)</script></svg>',
+        },
+        { op: 'text', id: 's1', text: 'Paso 1' },
+        { op: 'mark', target: 's1', mark: 'lie', why: 'Falso' },
+      ],
+    });
+
+    const renderedSvg = stage.querySelector('.ds-svgs svg');
+    expect(renderedSvg).not.toBeNull();
+    expect(renderedSvg?.querySelector('rect')).not.toBeNull();
+    expect(renderedSvg?.querySelector('rect')?.hasAttribute('onclick')).toBe(false);
+    expect(renderedSvg?.querySelector('script')).toBeNull();
+    expect(renderedSvg?.textContent).toContain('x²');
+
+    const huntText = stage.querySelector('.ds-hunt')?.textContent ?? '';
+    expect(huntText).not.toContain('Spot the lie');
+    expect(huntText).not.toContain('Reveal');
+    stage.destroy();
+    document.documentElement.removeAttribute('lang');
+  });
 });

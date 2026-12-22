@@ -7,6 +7,7 @@
  */
 
 import { AudioMasterClock, type AudioContextLike } from './living-sheet/audio_clock.js';
+import { pageLocale, type Locale } from './i18n.js';
 import {
   hasKineticAudio,
   mountKinetic,
@@ -105,6 +106,64 @@ function formatInlineMath(raw: string): string {
   return s;
 }
 
+const STAGE_UI: Record<
+  Locale,
+  { spotLie: string; reveal: string; cont: string; play: string; pause: string; step: string }
+> = {
+  en: { spotLie: 'Spot the lie on the board.', reveal: 'Reveal', cont: 'Continue', play: 'Play', pause: 'Pause', step: 'Step' },
+  es: { spotLie: 'Encuentra la afirmación falsa en el tablero.', reveal: 'Mostrar', cont: 'Continuar', play: 'Reproducir', pause: 'Pausar', step: 'Paso' },
+  'zh-Hans': { spotLie: '在画板上找出错误的那一项。', reveal: '显示答案', cont: '继续', play: '播放', pause: '暂停', step: '第' },
+  hi: { spotLie: 'बोर्ड पर गलत कथन पहचानें।', reveal: 'दिखाएँ', cont: 'आगे बढ़ें', play: 'चलाएँ', pause: 'रोकें', step: 'चरण' },
+  ar: { spotLie: 'حدّد العبارة الخاطئة على اللوح.', reveal: 'إظهار', cont: 'متابعة', play: 'تشغيل', pause: 'إيقاف مؤقت', step: 'الخطوة' },
+  fr: { spotLie: 'Repérez l’affirmation fausse sur le tableau.', reveal: 'Révéler', cont: 'Continuer', play: 'Lire', pause: 'Pause', step: 'Étape' },
+  pt: { spotLie: 'Encontre a afirmação falsa no quadro.', reveal: 'Revelar', cont: 'Continuar', play: 'Reproduzir', pause: 'Pausar', step: 'Passo' },
+  de: { spotLie: 'Finde die falsche Aussage auf der Tafel.', reveal: 'Aufdecken', cont: 'Weiter', play: 'Abspielen', pause: 'Pause', step: 'Schritt' },
+  ja: { spotLie: 'ボード上の誤りをタップしてください。', reveal: '答えを見る', cont: '続ける', play: '再生', pause: '一時停止', step: 'ステップ' },
+  ko: { spotLie: '보드에서 틀린 내용을 찾아보세요.', reveal: '정답 보기', cont: '계속', play: '재생', pause: '일시정지', step: '단계' },
+  ru: { spotLie: 'Найдите ошибку на доске.', reveal: 'Показать', cont: 'Продолжить', play: 'Играть', pause: 'Пауза', step: 'Шаг' },
+  id: { spotLie: 'Temukan pernyataan yang salah di papan.', reveal: 'Tampilkan', cont: 'Lanjut', play: 'Putar', pause: 'Jeda', step: 'Langkah' },
+};
+
+function stageUi() {
+  return STAGE_UI[pageLocale()] ?? STAGE_UI.en;
+}
+
+const UNSAFE_SVG_TAGS = new Set(['script', 'foreignobject', 'iframe', 'object', 'embed', 'audio', 'video', 'link']);
+
+function parseSafeSvgElement(rawSvg: string, label: string): SVGSVGElement | null {
+  if (typeof DOMParser !== 'function') return null;
+  const doc = new DOMParser().parseFromString(rawSvg, 'image/svg+xml');
+  const root = doc.documentElement;
+  if (!root || root.localName.toLowerCase() !== 'svg' || doc.querySelector('parsererror')) {
+    return null;
+  }
+  const sanitizeNode = (node: Element) => {
+    for (const child of [...node.children]) {
+      if (UNSAFE_SVG_TAGS.has(child.localName.toLowerCase())) {
+        child.remove();
+      } else {
+        sanitizeNode(child);
+      }
+    }
+    for (const attr of [...node.attributes]) {
+      const name = attr.name.toLowerCase();
+      const val = attr.value.trim().toLowerCase();
+      if (
+        name.startsWith('on') ||
+        ((name === 'href' || name === 'xlink:href' || name === 'src') &&
+          (val.startsWith('javascript:') || val.startsWith('data:text/html') || /^https?:|^\/\//.test(val)))
+      ) {
+        node.removeAttribute(attr.name);
+      }
+    }
+  };
+  sanitizeNode(root);
+  const imported = document.importNode(root, true) as unknown as SVGSVGElement;
+  if (!imported.getAttribute('role')) imported.setAttribute('role', 'img');
+  if (!imported.getAttribute('aria-label') && label) imported.setAttribute('aria-label', label);
+  return imported;
+}
+
 const SAFE_PATH_RE = /^[MmLlHhVvCcSsQqTtAaZz0-9.,+\-\sEe]*$/;
 const SAFE_BIND_ATTRS = new Set([
   'opacity',
@@ -176,6 +235,7 @@ export type WireOp =
   | { op: 'put'; id: string; label: string; glyph?: string; place?: PlaceSpec; feel?: SemanticFeel | 'detent'; at?: string }
   | { op: 'link'; id: string; from: string; to: string; label?: string; at?: string }
   | { op: 'text'; id: string; text: string; place?: PlaceSpec; at?: string }
+  | { op: 'svg'; id: string; label?: string; svg: string; width?: number; height?: number; place?: PlaceSpec; at?: string }
   | { op: 'mark'; target: string; mark: string; why?: string; hidden?: boolean; at?: string; feel?: SemanticFeel | 'detent' }
   | {
       op: 'handle';
@@ -306,6 +366,15 @@ export interface StageEmbed {
   json: unknown;
 }
 
+export interface StageSvg {
+  id: string;
+  frame: string;
+  label: string;
+  svg: string;
+  width: number;
+  height: number;
+}
+
 export interface StageField {
   id: string;
   frame: string;
@@ -345,6 +414,7 @@ export interface StageSceneState {
   nodes: Map<string, StageNode>;
   links: Map<string, StageLink>;
   handles: Map<string, StageHandle>;
+  svgs: Map<string, StageSvg>;
   embeds: Map<string, StageEmbed>;
   fields: Map<string, StageField>;
   notes: Map<string, StageNote>;
@@ -921,6 +991,7 @@ export function createEmptyState(stageId = ''): StageSceneState {
     nodes: new Map(),
     links: new Map(),
     handles: new Map(),
+    svgs: new Map(),
     embeds: new Map(),
     fields: new Map(),
     notes: new Map(),
@@ -1052,6 +1123,7 @@ export function applyDeltaToState(state: StageSceneState, delta: StageDelta): Ap
         for (const [id, node] of state.nodes) if (node.frame === frame) state.nodes.delete(id);
         for (const [id, link] of state.links) if (link.frame === frame) state.links.delete(id);
         for (const [id, h] of state.handles) if (h.frame === frame) state.handles.delete(id);
+        for (const [id, s] of state.svgs) if (s.frame === frame) state.svgs.delete(id);
         for (const [id, em] of state.embeds) if (em.frame === frame) state.embeds.delete(id);
         for (const [id, f] of state.fields) if (f.frame === frame) state.fields.delete(id);
         for (const [id, note] of state.notes) if (note.frame === frame) state.notes.delete(id);
@@ -1062,6 +1134,7 @@ export function applyDeltaToState(state: StageSceneState, delta: StageDelta): Ap
         state.nodes.delete(id);
         state.links.delete(id);
         state.handles.delete(id);
+        state.svgs.delete(id);
         state.embeds.delete(id);
         state.fields.delete(id);
         state.notes.delete(id);
@@ -1135,6 +1208,16 @@ export function applyDeltaToState(state: StageSceneState, delta: StageDelta): Ap
             order,
           });
         }
+        break;
+      }
+      case 'svg': {
+        const id = String(op.id ?? '');
+        const svg = typeof op.svg === 'string' ? op.svg.trim() : '';
+        if (!id || !svg) break;
+        const width = fin(Number(op.width)) && Number(op.width) > 0 ? Number(op.width) : 320;
+        const height = fin(Number(op.height)) && Number(op.height) > 0 ? Number(op.height) : 200;
+        const label = typeof op.label === 'string' ? op.label : '';
+        state.svgs.set(id, { id, frame, label, svg, width, height });
         break;
       }
       case 'link': {
@@ -1377,6 +1460,9 @@ export function computeSceneHash(state: StageSceneState): string {
     handles: [...state.handles.values()]
       .sort((a, b) => a.id.localeCompare(b.id))
       .map((h) => [h.id, h.param, h.min, h.max, round2(h.value), h.feel ?? '', h.detent ?? null]),
+    svgs: [...state.svgs.values()]
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((s) => [s.id, s.frame, s.label, fnv1a(s.svg)]),
     waits: [...state.waits.values()]
       .sort((a, b) => a.id.localeCompare(b.id))
       .map((w) => [w.id, w.beat, w.prompt, w.options]),
@@ -1513,6 +1599,7 @@ export class DidactumStage extends BASE_ELEMENT {
   private _statusEl!: HTMLElement;
   private _canvasWrapEl!: HTMLElement;
   private _svg!: SVGSVGElement;
+  private _svgsEl!: HTMLElement;
   private _defsEl!: SVGDefsElement;
   private _linkLayer!: SVGGElement;
   private _nodeLayer!: SVGGElement;
@@ -1532,6 +1619,7 @@ export class DidactumStage extends BASE_ELEMENT {
   private _linkEls = new Map<string, SVGGElement>();
   private _glyphEls = new Map<string, SVGSymbolElement>();
   private _handleEls = new Map<string, HTMLElement>();
+  private _svgEls = new Map<string, { el: HTMLElement; raw: string }>();
   private _embedEls = new Map<string, HTMLElement>();
   private _fieldEls = new Map<string, HTMLElement>();
   private _kineticMounts = new Map<string, KineticController>();
@@ -1633,7 +1721,8 @@ export class DidactumStage extends BASE_ELEMENT {
 
   private _syncPlayButton(playing: boolean): void {
     if (!this._playBtn) return;
-    this._playBtn.textContent = playing ? 'Pause' : 'Play';
+    const ui = stageUi();
+    this._playBtn.textContent = playing ? ui.pause : ui.play;
     this._playBtn.setAttribute('aria-pressed', String(playing));
   }
 
@@ -2122,7 +2211,8 @@ export class DidactumStage extends BASE_ELEMENT {
     this._linkLayer = svgEl('g', { class: 'ds-links' });
     this._nodeLayer = svgEl('g', { class: 'ds-nodes' });
     this._svg.append(this._defsEl, this._linkLayer, this._nodeLayer);
-    canvasWrap.append(this._svg);
+    this._svgsEl = htmlEl('div', { class: 'ds-svgs', hidden: '' });
+    canvasWrap.append(this._svg, this._svgsEl);
 
     this._handlesEl = htmlEl('div', { class: 'ds-handles', hidden: '' });
     this._fieldsEl = htmlEl('div', { class: 'ds-fields', hidden: '' });
@@ -2132,7 +2222,7 @@ export class DidactumStage extends BASE_ELEMENT {
     this._waitEl = htmlEl('div', { class: 'ds-wait', role: 'region', 'aria-label': 'Check point', hidden: '' });
 
     this._barEl = htmlEl('div', { class: 'ds-bar', hidden: '' });
-    this._playBtn = htmlEl('button', { type: 'button', class: 'ds-btn', 'aria-label': 'Play or pause', 'aria-pressed': 'false' }, 'Play');
+    this._playBtn = htmlEl('button', { type: 'button', class: 'ds-btn', 'aria-label': 'Play or pause', 'aria-pressed': 'false' }, stageUi().play);
     this._playBtn.addEventListener('click', () => {
       if (this._beatTimer !== null || this.clock.playing) {
         this._stopBeatPlayback();
@@ -2269,7 +2359,7 @@ export class DidactumStage extends BASE_ELEMENT {
     this._titleEl.textContent = state.title;
     this._svg.setAttribute('aria-label', state.title || 'Didactum Stage');
     if (isReplay && state.maxBeat > 0) {
-      this._statusEl.textContent = `Step ${state.beat}/${state.maxBeat}`;
+      this._statusEl.textContent = `${stageUi().step} ${state.beat}/${state.maxBeat}`;
       this._statusEl.removeAttribute('hidden');
     } else {
       this._statusEl.textContent = '';
@@ -2449,6 +2539,7 @@ export class DidactumStage extends BASE_ELEMENT {
       this._svg.setAttribute('viewBox', '0 0 1000 560');
     }
 
+    this._renderSvgs(state);
     this._renderHandles(state);
     this._renderFields(state);
     this._renderEmbeds(state);
@@ -2609,7 +2700,7 @@ export class DidactumStage extends BASE_ELEMENT {
 
     // Full-bleed viewport when a sheet is a pure kinetic or 2.5D stack visual (ignoring text-only callouts).
     const hasBoardDiagrams =
-      [...state.nodes.values()].some((n) => n.kind !== 'text') || state.links.size > 0;
+      [...state.nodes.values()].some((n) => n.kind !== 'text') || state.links.size > 0 || state.svgs.size > 0;
     const fullBleed = hasCanvasEmbed && !hasBoardDiagrams;
     this._canvasWrapEl.toggleAttribute('hidden', fullBleed);
     this._embedsEl.classList.toggle('is-full-bleed', fullBleed);
@@ -2738,6 +2829,28 @@ export class DidactumStage extends BASE_ELEMENT {
     }
   }
 
+  private _renderSvgs(state: StageSceneState): void {
+    for (const [id, rec] of this._svgEls) {
+      if (!state.svgs.has(id)) {
+        rec.el.remove();
+        this._svgEls.delete(id);
+      }
+    }
+    for (const [id, item] of state.svgs) {
+      const prev = this._svgEls.get(id);
+      if (prev && prev.raw === item.svg) continue;
+      const parsed = parseSafeSvgElement(item.svg, item.label);
+      if (!parsed) continue;
+      const card = prev?.el ?? htmlEl('div', { class: 'ds-svg-card', 'data-id': id });
+      card.replaceChildren(parsed);
+      if (!prev) this._svgsEl.append(card);
+      this._svgEls.set(id, { el: card, raw: item.svg });
+    }
+    const hasSvgs = this._svgEls.size > 0;
+    this._svgsEl.toggleAttribute('hidden', !hasSvgs);
+    this._svg.toggleAttribute('hidden', hasSvgs && state.nodes.size === 0 && state.links.size === 0);
+  }
+
   private _renderHuntBar(state: StageSceneState): void {
     this._huntEl.textContent = '';
     const lies = [...state.lies.values()];
@@ -2749,8 +2862,9 @@ export class DidactumStage extends BASE_ELEMENT {
     const unrevealed = lies.filter((l) => !l.revealed);
     if (unrevealed.length > 0) {
       // Zero leakage: NEVER mention target id or `why` text here!
-      const prompt = htmlEl('span', { class: 'ds-hunt-prompt' }, 'Spot the lie on the board.');
-      const revealBtn = htmlEl('button', { type: 'button', class: 'ds-btn ds-btn-quiet' }, 'Reveal');
+      const ui = stageUi();
+      const prompt = htmlEl('span', { class: 'ds-hunt-prompt' }, ui.spotLie);
+      const revealBtn = htmlEl('button', { type: 'button', class: 'ds-btn ds-btn-quiet' }, ui.reveal);
       revealBtn.addEventListener('click', () => this.revealLies());
       this._huntEl.append(prompt, revealBtn);
       return;
@@ -2781,7 +2895,7 @@ export class DidactumStage extends BASE_ELEMENT {
         actions.append(btn);
       }
     } else {
-      const btn = htmlEl('button', { type: 'button', class: 'ds-btn' }, 'Continue');
+      const btn = htmlEl('button', { type: 'button', class: 'ds-btn' }, stageUi().cont);
       btn.addEventListener('click', () => this.resolveWait(pending.id, 'continue'));
       actions.append(btn);
     }

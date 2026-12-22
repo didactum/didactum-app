@@ -145,22 +145,26 @@ export function renderMath(target: Element): void {
   target.replaceChildren(mathNodes(source));
 }
 
-/** Appends prose in which `$…$` spans are formulas and `**bold**` / `` `code` `` render cleanly. */
+/** Appends prose in which `$…$` spans are formulas and `**bold**` / `` `code` `` / fenced code render cleanly. */
 export function appendRichText(target: Element, text: string): void {
   const str = String(text);
   let i = 0;
-  for (const m of str.matchAll(/\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)|\*\*(?!\s)([^*\n]+?)(?<!\s)\*\*|`([^`\n]+?)`/g)) {
+  for (const m of str.matchAll(/```[a-zA-Z0-9_-]*\n([\s\S]*?)```|\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)|\*\*(?!\s)([^*\n]+?)(?<!\s)\*\*|`([^`\n]+?)`|\n/g)) {
     if (m.index! > i) target.append(str.slice(i, m.index));
-    if (m[1]) {
-      const node = el('span', '', m[1]);
+    if (m[1] !== undefined) {
+      target.append(el('pre', '', el('code', '', m[1].replace(/\n$/, ''))));
+    } else if (m[2]) {
+      const node = el('span', '', m[2]);
       renderMath(node);
       target.append(node);
-    } else if (m[2]) {
+    } else if (m[3]) {
       const node = el('strong', '');
-      appendRichText(node, m[2]);
+      appendRichText(node, m[3]);
       target.append(node);
+    } else if (m[4]) {
+      target.append(el('code', '', m[4]));
     } else {
-      target.append(el('code', '', m[3]));
+      target.append(document.createElement('br'));
     }
     i = m.index! + m[0].length;
   }
