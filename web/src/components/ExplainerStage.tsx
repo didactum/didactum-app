@@ -264,6 +264,8 @@ export interface ExplainerStageProps {
   onBetCommit?: () => void;
   /** Optional non-destructive jump back to the live Living Sheet while live ops are active. */
   onReturnToLivingSheet?: () => void;
+  /** Reports whether the learner has interacted with the currently loaded lesson. */
+  onUse?: (used: boolean) => void;
 }
 
 function isBetCommitContext(stage?: string): boolean {
@@ -548,6 +550,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
   const [detail, setDetail] = useState<ExplainerDetail | null>(null);
   const [sources, setSources] = useState<ExplainerSourceLink[]>([]);
   const [version, setVersion] = useState(props.target.version);
+  const [frameVer, setFrameVer] = useState<number | undefined>(undefined);
   const [reload, setReload] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [fault, setFault] = useState<string | null>(null);
@@ -591,6 +594,23 @@ export function ExplainerStage(props: ExplainerStageProps) {
   detailRef.current = detail;
   const versionRef = useRef(version);
   versionRef.current = version;
+  const usedRef = useRef(false);
+  const pinnedByUserRef = useRef(false);
+  const markUsed = useCallback(() => {
+    if (usedRef.current) return;
+    usedRef.current = true;
+    latest.current.onUse?.(true);
+  }, []);
+  useEffect(() => () => latest.current.onUse?.(false), []);
+  useEffect(() => {
+    const onBlur = () => {
+      if (document.activeElement === frame.current) {
+        markUsed();
+      }
+    };
+    window.addEventListener('blur', onBlur);
+    return () => window.removeEventListener('blur', onBlur);
+  }, [markUsed]);
   const live = useRef<{ deck: DeckState | null; widgets: StageContext; readable: string }>({
     deck: null,
     widgets: {},
@@ -614,6 +634,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
 
   // Keep selected version in sync when the stage target is updated in-place (e.g. patched v1 -> v2).
   useEffect(() => {
+    pinnedByUserRef.current = false;
     setVersion(props.target.version);
     setZoomIdx(DEFAULT_ZOOM_IDX);
     stopTeachBackVoiceRef.current();
@@ -644,6 +665,13 @@ export function ExplainerStage(props: ExplainerStageProps) {
 
   useEffect(() => {
     let stale = false;
+    if (!pinnedByUserRef.current) {
+      usedRef.current = false;
+      latest.current.onUse?.(false);
+    } else {
+      usedRef.current = true;
+      latest.current.onUse?.(true);
+    }
     setError(null);
     setFault(null);
     setLink(null);
@@ -658,6 +686,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
         if (stale) return;
         generation.current += 1;
         setFrameReady(false);
+        if (version === undefined) setFrameVer(next.explainer.currentVersion);
         setShowing(next);
         setSources(Array.isArray(next.sources) ? next.sources : []);
         adopt(next.explainer);
@@ -694,6 +723,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
       },
       runAction: (explainerId, name, payload) => call('explainer_action', { explainerId, name, payload }),
       onAction: (name, payload) => {
+        markUsed();
         if (name === 'ask_tutor') {
           const prompt = (payload as { prompt?: unknown }).prompt;
           if (typeof prompt === 'string' && prompt.trim()) latest.current.onAskTutor(prompt, showing.explainer);
@@ -734,6 +764,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
         }
       },
       onDeckState: (deckState) => {
+        if (deckState && deckState.slideIndex > 0) markUsed();
         live.current.deck = deckState;
         publishFocus();
         void call('cast_update_deck_state', { deckState, explainerId: explainer.id }).catch(() => {});
@@ -783,7 +814,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
       }
       void call('cast_update_deck_state', { deckState: null }).catch(() => {});
     };
-  }, [showing, publishFocus]);
+  }, [showing, publishFocus, markUsed]);
 
   // A shared lesson follows what the Stage shows, so a new version reaches the followers too.
   useEffect(() => {
@@ -832,8 +863,10 @@ export function ExplainerStage(props: ExplainerStageProps) {
         const prev = detailRef.current;
         const newer = prev ? next.currentVersion > prev.currentVersion : false;
         adopt(next);
-        if (newer && versionRef.current === undefined) setReload((n) => n + 1);
-        else if (newer && versionRef.current !== next.currentVersion) setVersion(next.currentVersion);
+        if (newer && !usedRef.current) {
+          if (versionRef.current === undefined) setReload((n) => n + 1);
+          else setVersion(next.currentVersion);
+        }
       },
       (reason) => {
         if (stale) return;
@@ -930,7 +963,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
     }
   };
 
-  const shownVersion = version ?? detail?.currentVersion;
+  const shownVersion = version ?? frameVer ?? detail?.currentVersion;
 
   const stopNarration = useCallback(() => {
     if (readableFallbackTimerRef.current) {
@@ -1045,6 +1078,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
     }
     listeningRef.current = true;
     setListening(true);
+    markUsed();
     if (!live.current.deck && !live.current.readable.trim()) {
       waitingReadableRef.current = true;
       host.current?.requestReadableText();
@@ -1219,7 +1253,11 @@ export function ExplainerStage(props: ExplainerStageProps) {
                             versions={detail.versions}
                             shown={shownVersion ?? detail.currentVersion}
                             current={detail.currentVersion}
-                            onPick={(chosen) => setVersion(chosen === detail.currentVersion ? undefined : chosen)}
+                            onPick={(chosen) => {
+                              pinnedByUserRef.current = true;
+                              markUsed();
+                              setVersion(chosen === detail.currentVersion ? undefined : chosen);
+                            }}
                           />
                         )}
                         <ZoomControl index={zoomIdx} onChange={setZoomIdx} />

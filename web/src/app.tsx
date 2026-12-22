@@ -550,7 +550,6 @@ function Studio(props: StudioProps) {
   const startReviewRef = useRef<(scope: ReviewScope) => void>(() => {});
   startReviewRef.current = (scope) => {
     if (modeRef.current !== 'review') reviewReturn.current = modeRef.current;
-    setPendingReviewLesson(null);
     const paused = reviewScope !== null && reviewLeft(reviewSession) > 0;
     const same =
       reviewScope !== null &&
@@ -1775,6 +1774,7 @@ function Studio(props: StudioProps) {
                 onToggleFocus={() => setFocus((f) => !f)}
                 onClose={closeExplainer}
                 onLoaded={handleExplainerLoaded}
+                onUse={(used) => (stageUsedRef.current = used)}
                 onFilter={(subjectId, topicId) => applyFilter({ view: 'all', subjectId, topicId })}
                 onLibraryChanged={reloadLibraryNow}
                 onAskTutor={askTutor}
