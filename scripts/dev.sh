@@ -66,8 +66,8 @@ app() {
   data_dir="$(node -e '
     const fs = require("node:fs");
     const path = require("node:path");
-    const realpath = fs.realpathSync.native || fs.realpathSync;
-    function canonical(target) {
+    const sameFile = (a, b) => a.dev === b.dev && a.ino === b.ino;
+    function splitExisting(target) {
       let cur = path.resolve(target);
       const tail = [];
       while (!fs.existsSync(cur)) {
@@ -76,26 +76,41 @@ app() {
         tail.unshift(path.basename(cur));
         cur = parent;
       }
-      const base = fs.existsSync(cur) ? realpath(cur) : cur;
-      return path.join(base, ...tail);
+      return { base: cur, stat: fs.existsSync(cur) ? fs.statSync(cur) : null, tail };
     }
-    const resolvedData = canonical(process.argv[1]);
-    const resolvedPlatform = canonical(process.argv[2]);
-    const fold = process.platform === "darwin" || process.platform === "win32"
-      ? (p) => p.toLowerCase()
-      : (p) => p;
-    const rel = path.relative(fold(resolvedPlatform), fold(resolvedData));
-    let sameOrInside = rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-    if (!sameOrInside && fs.existsSync(resolvedData) && fs.existsSync(resolvedPlatform)) {
-      const sd = fs.statSync(resolvedData);
-      const sp = fs.statSync(resolvedPlatform);
-      if (sd.dev === sp.dev && sd.ino === sp.ino) sameOrInside = true;
+    function ancestorStats(dir) {
+      const out = [];
+      let cur = dir;
+      while (true) {
+        if (fs.existsSync(cur)) out.push(fs.statSync(cur));
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
+      return out;
     }
-    if (sameOrInside) {
-      console.error(`refusing to launch dev app against platform data dir: ${resolvedData}`);
+    const data = splitExisting(process.argv[1]);
+    const plat = splitExisting(process.argv[2]);
+    let blocked = false;
+    if (plat.tail.length === 0 && plat.stat) {
+      // Platform data dir exists: compare by (dev, ino) across data_dir and all existing ancestors.
+      blocked = ancestorStats(data.base).some((st) => sameFile(st, plat.stat));
+    } else if (plat.stat && data.stat && sameFile(data.stat, plat.stat)) {
+      // Platform data dir does not exist yet under a real parent: check remaining segments under it.
+      const norm = process.platform === "darwin" || process.platform === "win32"
+        ? (s) => s.toLowerCase()
+        : (s) => s;
+      if (data.tail.length >= plat.tail.length) {
+        blocked = plat.tail.every((seg, i) => norm(data.tail[i]) === norm(seg));
+      }
+    }
+    if (blocked) {
+      console.error(`refusing to launch dev app against platform data dir: ${path.resolve(process.argv[1])}`);
       process.exit(1);
     }
-    process.stdout.write(resolvedData);
+    const realpath = fs.realpathSync.native || fs.realpathSync;
+    const out = data.stat ? path.join(realpath(data.base), ...data.tail) : path.resolve(process.argv[1]);
+    process.stdout.write(out);
   ' "$data_dir" "$platform_data_dir")"
 
   if [[ ! -f assets/runtime.js || ! -f assets/kit.js || ! -f assets/kit.css || ! -f web/dist/index.html ]]; then
@@ -130,7 +145,11 @@ app() {
     unset DIDACTUM_OMLX_API_KEY
   fi
 
-  exec "$PWD/target/debug/didactum-desktop"
+  local target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
+  if [[ "$target_dir" != /* ]]; then
+    target_dir="$PWD/$target_dir"
+  fi
+  exec "$target_dir/debug/didactum-desktop"
 }
 
 verify_mcp() {
