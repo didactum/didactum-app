@@ -515,6 +515,7 @@ async fn a_slideshow_turn_auto_loads_the_skill_compiles_the_deck_and_patches_one
                 user_text: "Build a slideshow on Hohmann transfers for my study group".into(),
                 attachments: Vec::new(),
                 active_explainer: None,
+                trail: Vec::new(),
                 cancel: CancelToken::new(),
             },
             &host,

@@ -1,5 +1,6 @@
 use protocol::locale::{resolve_locale, Locale};
-use protocol::types::{ExplainerSummary, LearnerProfile};
+use protocol::text::clip;
+use protocol::types::{ExplainerSummary, LearnerProfile, TrailEntry, TrailOrigin};
 
 use crate::arc::Arc;
 use crate::skills::SkillRegistry;
@@ -237,6 +238,7 @@ pub fn build_tier2_context_tail(
     profile: Option<&LearnerProfile>,
     recent_forms: &[String],
     arc: Option<&Arc>,
+    trail: &[TrailEntry],
 ) -> String {
     let mut tail = String::with_capacity(1536);
     push_learner_profile(&mut tail, profile);
@@ -297,6 +299,8 @@ pub fn build_tier2_context_tail(
         ));
     }
 
+    push_conversation_trail(&mut tail, trail);
+
     push_misconceptions(&mut tail, &outline.active_misconceptions);
     push_analogy_bridges(&mut tail, &outline.recent_explainers);
     push_recent_forms(&mut tail, recent_forms);
@@ -307,6 +311,51 @@ pub fn build_tier2_context_tail(
     }
 
     tail
+}
+
+/// Artifacts made or opened in this conversation, oldest first (last 6 live items).
+fn push_conversation_trail(prompt: &mut String, trail: &[TrailEntry]) {
+    struct TrailSummary<'a> {
+        explainer_id: &'a str,
+        kind: &'static str,
+        title: &'a str,
+        made: bool,
+    }
+    let mut items: Vec<TrailSummary<'_>> = Vec::new();
+    for entry in trail {
+        if entry.deleted {
+            continue;
+        }
+        let is_made = entry.origin == TrailOrigin::Made;
+        if let Some(existing) = items.iter_mut().find(|i| i.explainer_id == entry.explainer_id) {
+            existing.kind = entry.kind.as_str();
+            existing.title = entry.title.as_str();
+            existing.made |= is_made;
+        } else {
+            items.push(TrailSummary {
+                explainer_id: entry.explainer_id.as_str(),
+                kind: entry.kind.as_str(),
+                title: entry.title.as_str(),
+                made: is_made,
+            });
+        }
+    }
+    if items.is_empty() {
+        return;
+    }
+    let start = items.len().saturating_sub(6);
+    prompt.push_str(
+        "\n[THIS CONVERSATION] made or opened here, oldest first. A better take on one of these: update it (`make` with `update: its id`). A new idea, a new form or a new purpose: make a new one, never over an old lesson.\n",
+    );
+    for item in &items[start..] {
+        let how = if item.made { "made here" } else { "opened" };
+        prompt.push_str(&format!(
+            "- explainer_id={} kind={} title=\"{}\" ({how})\n",
+            item.explainer_id,
+            item.kind,
+            clip(item.title, 60),
+        ));
+    }
 }
 
 /// Recent Stage `@forms` used in this session so the tutor varies form instead of falling into a rut.
@@ -334,7 +383,7 @@ pub fn build_system_prompt_with_profile(
     active_explainer: Option<&ExplainerSummary>,
     profile: Option<&LearnerProfile>,
 ) -> String {
-    let tail = build_tier2_context_tail(outline, active_explainer, profile, &[], None);
+    let tail = build_tier2_context_tail(outline, active_explainer, profile, &[], None, &[]);
     let mut prompt = String::with_capacity(DIDACTUM_STATIC_SYSTEM_PROMPT.len() + tail.len());
     prompt.push_str(DIDACTUM_STATIC_SYSTEM_PROMPT);
     prompt.push_str(&tail);
@@ -612,12 +661,54 @@ mod tests {
             Some(&profile_b),
             &["shader.wave".to_string(), "audio.strudel".to_string()],
             None,
+            &[],
         );
         assert!(tail.contains("[LEARNER PROFILE]"));
         assert!(tail.contains("nurse"));
         assert!(tail.contains("[RECENT FORMS]\nrecent: shader.wave, audio.strudel"));
+        assert!(!tail.contains("[THIS CONVERSATION]"), "empty trail must emit no section");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conversation_trail_renders_last_six_live_artifacts_oldest_first_when_non_empty() {
+        let entry = |seq: i64, id: &str, title: &str, origin: TrailOrigin, deleted: bool| TrailEntry {
+            id: format!("t-{seq}"),
+            conversation_id: "c1".into(),
+            seq,
+            explainer_id: id.into(),
+            slug: id.into(),
+            title: title.into(),
+            kind: protocol::ExplainerKind::Lesson,
+            version: 1,
+            current_version: 1,
+            origin,
+            message_id: None,
+            deleted,
+            created_at: seq,
+        };
+        let long_title = "A very long lesson title that exceeds sixty characters by quite a lot to verify clipping";
+        let trail = vec![
+            entry(1, "e1", "Oldest Dropped", TrailOrigin::Opened, false),
+            entry(2, "e2", "Second Opened", TrailOrigin::Opened, false),
+            entry(3, "e2", "Second Updated", TrailOrigin::Made, false),
+            entry(4, "e-del", "Deleted Lesson", TrailOrigin::Made, true),
+            entry(5, "e3", "Third", TrailOrigin::Made, false),
+            entry(6, "e4", "Fourth", TrailOrigin::Opened, false),
+            entry(7, "e5", "Fifth", TrailOrigin::Made, false),
+            entry(8, "e6", "Sixth", TrailOrigin::Made, false),
+            entry(9, "e7", long_title, TrailOrigin::Made, false),
+        ];
+        let tail = build_tier2_context_tail(&LibraryOutline::default(), None, None, &[], None, &trail);
+        assert!(tail.contains("[THIS CONVERSATION]"));
+        assert!(!tail.contains("explainer_id=e1"), "must keep only the last 6 live artifacts");
+        assert!(!tail.contains("explainer_id=e-del"), "deleted artifacts must be omitted");
+        let pos_e2 = tail.find("- explainer_id=e2 kind=lesson title=\"Second Updated\" (made here)").expect("e2");
+        let pos_e4 = tail.find("- explainer_id=e4 kind=lesson title=\"Fourth\" (opened)").expect("e4");
+        let clipped = clip(long_title, 60);
+        let pos_e7 = tail.find(&format!("- explainer_id=e7 kind=lesson title=\"{clipped}\" (made here)")).expect("e7");
+        assert!(pos_e2 < pos_e4 && pos_e4 < pos_e7, "trail must remain oldest first");
     }
 
     #[test]

@@ -4944,7 +4944,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let active_explainer_lookup = active_explainer_id.clone();
     let effective_explainer_id = active_explainer_id.or_else(|| conv.active_explainer_id.clone());
     let effective_explainer_lookup = effective_explainer_id.clone();
-    let (history, user_message, active_explainer) = off_worker(move || {
+    let (history, user_message, active_explainer, trail) = off_worker(move || {
         let history = db_turn.list_messages(&conv_id_turn)?;
         if let Ok(Some(raw)) = db_turn.get_conversation_arc(&conv_id_turn) {
             if let Ok(mut arc) = serde_json::from_str::<tutor::Arc>(&raw) {
@@ -4960,6 +4960,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             let _ = db_turn.update_conversation(&conv_id_turn, None, None, Some(Some(eid.as_str())));
             let _ = db_turn.record_trail(&conv_id_turn, eid, None, TrailOrigin::Opened);
         }
+        let trail = db_turn.list_trail(&conv_id_turn).unwrap_or_default();
         let user_message = db_turn.append_message(AppendMessageInput {
             conversation_id: conv_id_turn,
             role: "user".to_string(),
@@ -4972,7 +4973,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             .as_deref()
             .and_then(|id| db_turn.get_explainer(id).ok())
             .map(|d| d.summary);
-        Ok((history, user_message, active_explainer))
+        Ok((history, user_message, active_explainer, trail))
     })
     .await?;
 
@@ -5162,6 +5163,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             user_text: turn_user_text,
             attachments: processed_attachments,
             active_explainer,
+            trail,
             cancel: cancel.clone(),
         };
 

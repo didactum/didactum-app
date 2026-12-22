@@ -5,7 +5,9 @@ use std::time::Duration;
 use protocol::constants::limits;
 use protocol::locale::{resolve_locale, Locale};
 use protocol::text::{sentence_spans, truncate_utf8};
-use protocol::types::{ChatMessage, ExplainerKind, ExplainerSummary, ToolCallRecord, TutorStreamEvent};
+use protocol::types::{
+    ChatMessage, ExplainerKind, ExplainerSummary, ToolCallRecord, TrailEntry, TutorStreamEvent,
+};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -62,6 +64,7 @@ pub struct TurnRequest {
     pub user_text: String,
     pub attachments: Vec<ProcessedAttachment>,
     pub active_explainer: Option<ExplainerSummary>,
+    pub trail: Vec<TrailEntry>,
     pub cancel: CancelToken,
 }
 
@@ -215,6 +218,7 @@ impl TutorEngine {
             profile.as_ref(),
             &recent_forms,
             arc.as_ref(),
+            &req.trail,
         );
         append_text(&mut user_message, &tier2_tail);
         let guard_ctx = AnswerGuardContext::extract(
@@ -2956,6 +2960,7 @@ where
         profile.as_ref(),
         &recent_forms,
         arc.as_ref(),
+        &req.trail,
     );
     let (system_part, mut user_part) = build_external_prompt_parts(
         &system_prompt,
@@ -3293,6 +3298,7 @@ mod tests {
                     user_text: "explain".into(),
                     attachments: Vec::new(),
                     active_explainer: None,
+                trail: Vec::new(),
                     cancel: CancelToken::new(),
                 },
                 &Quiet,
@@ -3413,6 +3419,7 @@ mod tests {
                     user_text: "teach me ohm's law".into(),
                     attachments: Vec::new(),
                     active_explainer: None,
+                trail: Vec::new(),
                     cancel: CancelToken::new(),
                 },
                 &Quiet,
@@ -3434,6 +3441,7 @@ mod tests {
                 user_text: "What is 6 * 7?".into(),
                 attachments: Vec::new(),
                 active_explainer: None,
+                trail: Vec::new(),
                 cancel: CancelToken::new(),
             },
             &Quiet,
@@ -3652,6 +3660,7 @@ mod tests {
                 user_text: "build it".into(),
                 attachments: Vec::new(),
                 active_explainer: None,
+                trail: Vec::new(),
                 cancel: CancelToken::new(),
             },
             &Quiet,
