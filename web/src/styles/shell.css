@@ -1711,6 +1711,11 @@ button.tool-pill:hover {
   opacity: 1;
 }
 
+/* A hidden or locked screen pauses transitions, and an agent's picture would show no lesson. */
+.board iframe.at-once {
+  transition: none;
+}
+
 .focused .stage {
   padding: 4px 10px 8px;
 }
