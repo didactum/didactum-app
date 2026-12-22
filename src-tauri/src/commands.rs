@@ -5507,10 +5507,15 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                     CliProvider::Agy => model.clone(),
                     CliProvider::Claude => format!("claude:{model}"),
                 };
+                let external_mcp_tools: &'static [&'static str] = match provider {
+                    CliProvider::Claude => didactum_mcp::tools::IN_APP_TOOL_NAMES,
+                    CliProvider::Agy => &[],
+                };
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
                     .for_conversation(bg_conv_id.clone())
                     .for_model(host_model, effort != "low")
-                    .with_sources(source_refs);
+                    .with_sources(source_refs)
+                    .with_external_mcp_tools(external_mcp_tools);
                 let cancel_for_cli = cancel.clone();
                 let telemetry_state = Arc::clone(&bg_state);
                 tutor::run_external_turn_multimodal(

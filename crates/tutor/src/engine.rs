@@ -1874,6 +1874,19 @@ Didactum's own tools are live. Call one by writing a tag in your reply:\n\
 \n\
 TOOLS (JSON Schema)\n";
 
+fn external_protocol_note(mcp_tools: &[&str]) -> String {
+    if mcp_tools.is_empty() {
+        return EXTERNAL_EXPLAINER_PROTOCOL_NOTE.to_string();
+    }
+    let list = mcp_tools.join(", ");
+    EXTERNAL_EXPLAINER_PROTOCOL_NOTE.replace(
+        "Host shell, filesystem, browser and MCP tools are off: never call one (except `read_file` on a staged attachment path listed under Current Learner Message).",
+        &format!(
+            "Host shell, filesystem and browser tools are off: never call one. Your only live Didactum MCP tools are: {list} (never call any other MCP tool; use <didactum_tool> tags and <stage> blocks below to plan and make artifacts)."
+        ),
+    )
+}
+
 /// Normalized visual attachment image extracted from [`ProcessedAttachment::image_data_uris`] for
 /// multimodal external CLI providers (`claude` stream-json image blocks, `agy` isolated attachment
 /// staging).
@@ -2808,10 +2821,11 @@ fn build_external_prompt_parts(
     history: &[ChatMessage],
     user_text: &str,
     attachments: &[ProcessedAttachment],
+    external_mcp_tools: &[&str],
 ) -> (String, String) {
     let mut system_out = String::with_capacity(system_prompt.len() + 22_000);
     system_out.push_str(system_prompt);
-    system_out.push_str(EXTERNAL_EXPLAINER_PROTOCOL_NOTE);
+    system_out.push_str(&external_protocol_note(external_mcp_tools));
     let defs = tutor_tool_definitions();
     let selected: Vec<_> = defs
         .iter()
@@ -3054,6 +3068,7 @@ where
         &req.history,
         &req.user_text,
         &req.attachments,
+        host.external_mcp_tools(),
     );
     if let Some(cue) = guard_ctx.turn_ladder_cue() {
         user_part.push_str("\n\n");
@@ -4003,6 +4018,139 @@ mark s2 lie why:\"bad\"";
                 assert!(outline.is_empty());
             }
             other => panic!("expected Drafting event, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn external_protocol_note_names_six_mcp_tools_for_claude_and_keeps_agy_off() {
+        struct McpAwareHost {
+            mcp_tools: &'static [&'static str],
+        }
+        impl TutorHost for McpAwareHost {
+            fn list_library_outline(&self) -> BoxFuture<'_, Result<LibraryOutline, TutorError>> {
+                Box::pin(async { Ok(LibraryOutline::default()) })
+            }
+            fn search_library(
+                &self,
+                _: SearchQuery,
+            ) -> BoxFuture<'_, Result<Vec<SearchHit>, TutorError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_explainer(
+                &self,
+                _: &str,
+            ) -> BoxFuture<'_, Result<ExplainerReadResult, TutorError>> {
+                Box::pin(async { Err(TutorError::Host("unused".into())) })
+            }
+            fn create_explainer(
+                &self,
+                _: CreateExplainerRequest,
+            ) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> {
+                Box::pin(async { Err(TutorError::Host("unused".into())) })
+            }
+            fn patch_explainer(
+                &self,
+                _: PatchExplainerRequest,
+            ) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> {
+                Box::pin(async { Err(TutorError::Host("unused".into())) })
+            }
+            fn create_quiz(
+                &self,
+                _: CreateQuizRequest,
+            ) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> {
+                Box::pin(async { Err(TutorError::Host("unused".into())) })
+            }
+            fn create_flashcards(
+                &self,
+                _: CreateFlashcardsRequest,
+            ) -> BoxFuture<'_, Result<FlashcardsWriteResult, TutorError>> {
+                Box::pin(async { Err(TutorError::Host("unused".into())) })
+            }
+            fn link_concepts(
+                &self,
+                _: LinkConceptsRequest,
+            ) -> BoxFuture<'_, Result<LinkConceptsResult, TutorError>> {
+                Box::pin(async { Err(TutorError::Host("unused".into())) })
+            }
+            fn log_mastery(
+                &self,
+                _: LogMasteryRequest,
+            ) -> BoxFuture<'_, Result<LogMasteryResult, TutorError>> {
+                Box::pin(async { Err(TutorError::Host("unused".into())) })
+            }
+            fn organize_library(
+                &self,
+                _: OrganizeLibraryRequest,
+            ) -> BoxFuture<'_, Result<OrganizeLibraryResult, TutorError>> {
+                Box::pin(async { Err(TutorError::Host("unused".into())) })
+            }
+            fn external_mcp_tools(&self) -> &'static [&'static str] {
+                self.mcp_tools
+            }
+        }
+
+        let make_req = || TurnRequest {
+            conversation_id: "conv-proto".into(),
+            history: Vec::new(),
+            user_text: "hello".into(),
+            attachments: Vec::new(),
+            active_explainer: None,
+            trail: Vec::new(),
+            cancel: CancelToken::new(),
+        };
+
+        // Agy (no MCP tools): keeps "MCP tools are off".
+        let agy_host = McpAwareHost { mcp_tools: &[] };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let captured_agy = Arc::new(Mutex::new(String::new()));
+        let cap_a = Arc::clone(&captured_agy);
+        let _ = run_external_turn_multimodal(
+            make_req(),
+            &agy_host,
+            &tx,
+            move |sys, _usr, _imgs, mut on_ev| async move {
+                *cap_a.lock().unwrap() = sys;
+                on_ev(ExternalDelta::Text("OK".into()));
+                Ok(ExternalTurnResult::default())
+            },
+        )
+        .await
+        .expect("agy turn");
+        let agy_sys = captured_agy.lock().unwrap().clone();
+        assert!(
+            agy_sys.contains("MCP tools are off"),
+            "agy system prompt must still say MCP tools are off"
+        );
+
+        // Claude (6 in-app MCP tools): names all 6 and does NOT say "MCP tools are off".
+        let claude_host = McpAwareHost {
+            mcp_tools: &["find", "look", "read", "see", "show", "wait"],
+        };
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let captured_claude = Arc::new(Mutex::new(String::new()));
+        let cap_c = Arc::clone(&captured_claude);
+        let _ = run_external_turn_multimodal(
+            make_req(),
+            &claude_host,
+            &tx2,
+            move |sys, _usr, _imgs, mut on_ev| async move {
+                *cap_c.lock().unwrap() = sys;
+                on_ev(ExternalDelta::Text("OK".into()));
+                Ok(ExternalTurnResult::default())
+            },
+        )
+        .await
+        .expect("claude turn");
+        let claude_sys = captured_claude.lock().unwrap().clone();
+        assert!(
+            !claude_sys.contains("MCP tools are off"),
+            "Claude system prompt must not say MCP tools are off"
+        );
+        for name in ["find", "look", "read", "see", "show", "wait"] {
+            assert!(
+                claude_sys.contains(name),
+                "Claude system prompt must name live MCP tool `{name}`"
+            );
         }
     }
 }

@@ -603,6 +603,11 @@ pub trait TutorHost: Send + Sync {
     fn show(&self, _req: ShowRequest) -> BoxFuture<'_, Result<ShowResult, String>> {
         Box::pin(async { Err("not available".to_string()) })
     }
+
+    /// Short names of in-app MCP tools live on this external CLI turn (empty when MCP tools are off).
+    fn external_mcp_tools(&self) -> &'static [&'static str] {
+        &[]
+    }
 }
 
 /// Request to persist a live `<stage>` turn into a single-file `explainers/<id>/v<n>/index.html`.
