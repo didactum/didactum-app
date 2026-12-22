@@ -5124,6 +5124,12 @@ impl PartialReply {
             TutorStreamEvent::ExplainerUpdated { explainer_id, .. } => {
                 self.last_explainer = Some(explainer_id.clone());
             }
+            TutorStreamEvent::StageOps { delta, .. }
+                if delta.get("refused").and_then(Value::as_bool) == Some(true) =>
+            {
+                self.content.clear();
+                self.tool_since_text = false;
+            }
             _ => {}
         }
     }

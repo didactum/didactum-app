@@ -159,7 +159,7 @@ export function reduceTurn(turn: LiveTurn, event: TutorEvent): LiveTurn {
       return { ...turn, text: turn.text + event.delta };
     case 'stage_ops':
       if (event.delta.refused === true) {
-        return { ...turn, stageOps: [], betGateActive: false };
+        return { ...turn, stageOps: [], betGateActive: false, text: '' };
       }
       return {
         ...turn,
