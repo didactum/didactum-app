@@ -45,12 +45,19 @@ impl OmlxSupervisor {
         self
     }
 
+    /// Override what `DIDACTUM_ENGINE` asked for (for tests).
+    #[doc(hidden)]
+    pub fn with_engine_preference(mut self, preference: Option<EngineKind>) -> Self {
+        self.routing.preference = preference;
+        self
+    }
+
     /// The engine of the managed server that is running.
     pub fn running_engine(&self) -> Option<EngineKind> {
         self.running_kind()
     }
 
-    fn oxil_binary(&self) -> Option<DetectedBinary> {
+    pub(crate) fn oxil_binary(&self) -> Option<DetectedBinary> {
         let config = self.config();
         let found = match &self.routing.oxil_override {
             Some(path) => path.is_file().then(|| DetectedBinary {

@@ -5,15 +5,17 @@ use std::path::{Path, PathBuf};
 use super::{
     health_fields, DetectedBinary, EngineKind, HealthProbe, LaunchConfig, LaunchSpec, LocalEngine,
 };
+use crate::catalog::is_qwen_3_5;
 use crate::installer::executable;
 
 pub const OXIL_RELEASES_URL: &str = "https://api.github.com/repos/masterfasa/oxil/releases/latest";
 pub(crate) const OXIL_SERVER: &str = "oxil-server";
 
 /// `config.json` `model_type`s OXIL has kernels for.
-const MODEL_TYPES: [&str; 13] = [
+const MODEL_TYPES: [&str; 14] = [
     "qwen4",
     "qwen4_moe",
+    "qwen4_moe_text",
     "mistral5",
     "mistral_large5",
     "muse_glimmer",
@@ -51,8 +53,7 @@ impl LocalEngine for OxilEngine {
 
     fn launch_spec(&self, cfg: &LaunchConfig) -> LaunchSpec {
         let mut spec = LaunchSpec::new(&cfg.binary);
-        // Loopback only, whatever host oMLX is given.
-        spec.args(["--host", "127.0.0.1", "--port"])
+        spec.args(["--host", &cfg.host, "--port"])
             .arg(cfg.port.to_string())
             .arg("--model-dir")
             .arg(&cfg.models_dir)
@@ -60,6 +61,10 @@ impl LocalEngine for OxilEngine {
             // Apart from oMLX's cache: the two on-disk formats differ.
             .arg(cfg.base_dir.join("cache/oxil"))
             .args(["--ssd-max-gb", "20", "--no-load"]);
+        // Spare the SSD: write only on eviction, only long prefixes, within a daily budget.
+        spec.env("OXIL_SSD_POLICY", "eviction")
+            .env("OXIL_SSD_MIN_TOKENS", "16384")
+            .env("OXIL_SSD_WRITE_BUDGET_GB_DAY", "8");
         match &cfg.api_key {
             Some(key) => spec.env("OXIL_API_KEY", key),
             None => spec.env_remove("OXIL_API_KEY"),
@@ -106,17 +111,18 @@ fn declared_type(dir: &Path) -> Option<String> {
 
 fn supports_name(model_id: &str) -> bool {
     let leaf = model_id.rsplit('/').next().unwrap_or(model_id);
-    let name: String = leaf
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| !matches!(c, '-' | ' '))
-        .collect();
+    let lower = leaf.to_ascii_lowercase().replace(' ', "-");
+    let name: String = lower.chars().filter(|c| !matches!(c, '-' | ' ')).collect();
     // A point or underscore release (`qwen3.5`, `qwen3_8`) is a different architecture.
     let point_release = name.match_indices("qwen3").any(|(at, m)| {
         let mut rest = name[at + m.len()..].chars();
         matches!(rest.next(), Some('.' | '_')) && rest.next().is_some_and(|c| c.is_ascii_digit())
     });
-    if point_release || ["gemma4", "inkling"].iter().any(|n| name.contains(n)) {
+    // `Qwen3-5` and `Qwen35` are 3.5 too, which only the hyphenated name can tell from a size.
+    if point_release
+        || is_qwen_3_5(&lower)
+        || ["gemma4", "inkling"].iter().any(|n| name.contains(n))
+    {
         return false;
     }
     [

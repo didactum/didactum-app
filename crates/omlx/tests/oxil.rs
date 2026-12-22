@@ -10,8 +10,8 @@ use omlx::{EngineKind, OmlxConfig, OmlxSupervisor, OxilInstaller};
 use serde_json::{json, Value};
 
 /// Both engines in one file, told apart by the command line. `/health` says loading until
-/// `<base>/ready` exists. `MODE` is `managed`, or `legacy` for OXIL 0.2.3: no key, no
-/// model status.
+/// `<base>/ready` exists. `MODE` is `managed`; `open`, whose model status ignores the key;
+/// or `nostatus`, which checks the key but has no model status.
 const STUB: &str = r#"#!/usr/bin/env python3
 import http.server, json, os, socketserver, sys, threading
 
@@ -34,6 +34,9 @@ def log(line):
         f.write(line + "\n")
 
 log("start " + ("omlx" if omlx else "oxil"))
+if not omlx:
+    with open(os.path.join(base, "oxil.pid"), "w") as f:
+        f.write(str(os.getpid()))
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def reply(self, status, body):
@@ -47,17 +50,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self.headers.get("Authorization") == "Bearer " + key
 
     def do_GET(self):
-        legacy = MODE == "legacy" and not omlx
+        mode = "managed" if omlx else MODE
+        status = self.path == "/v1/models/status"
         if self.path == "/health":
-            if omlx or legacy or os.path.exists(os.path.join(base, "ready")):
+            if omlx or mode != "managed" or os.path.exists(os.path.join(base, "ready")):
                 self.reply(200, {"status": "ok", "loaded_model": None})
             else:
                 self.reply(503, {"status": "loading"})
-        elif legacy:
-            self.reply(404, {})
-        elif not self.allowed():
+        elif not self.allowed() and not (status and mode == "open"):
             self.reply(401, {})
-        elif self.path == "/v1/models/status":
+        elif status and mode != "nostatus":
             ids = ["Qwen3-4B", "gemma-4-12b"]
             self.reply(200, {"models": [{"id": i, "loaded": i in loaded} for i in ids]})
         else:
@@ -110,6 +112,7 @@ fn supervisor(root: &Path, mode: &str) -> OmlxSupervisor {
     config.binary_override = Some(omlx);
     OmlxSupervisor::new(config)
         .with_oxil_binary(oxil)
+        .with_engine_preference(None)
         .with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
 }
 
@@ -119,6 +122,11 @@ fn calls(root: &Path) -> Vec<String> {
         .lines()
         .map(str::to_string)
         .collect()
+}
+
+fn oxil_pid(root: &Path) -> u32 {
+    let pid = std::fs::read_to_string(root.join("base/oxil.pid")).unwrap();
+    pid.parse().unwrap()
 }
 
 fn args(root: &Path) -> Vec<String> {
@@ -191,17 +199,20 @@ async fn switching_to_a_model_oxil_cannot_serve_moves_to_omlx_and_back() {
     supervisor.stop().await.unwrap();
 }
 
-#[tokio::test]
-async fn a_build_without_keys_or_model_status_falls_back_to_omlx() {
+async fn falls_back_to_omlx(mode: &str) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let supervisor = supervisor(root, "legacy");
+    let supervisor = supervisor(root, mode);
     supervisor.restore_active_model(Some("Qwen3-4B".into()));
 
     let status = supervisor.start().await.unwrap();
     assert!(status.running && status.last_error.is_none(), "{status:?}");
     assert_eq!(supervisor.running_engine(), Some(EngineKind::Omlx));
     assert_eq!(calls(root), ["start oxil", "start omlx"]);
+    assert!(
+        !alive(oxil_pid(root)),
+        "the rejected server is still running"
+    );
 
     // It is not tried again.
     supervisor.stop().await.unwrap();
@@ -211,10 +222,197 @@ async fn a_build_without_keys_or_model_status_falls_back_to_omlx() {
 }
 
 #[tokio::test]
+async fn a_build_that_lists_models_without_the_key_falls_back_to_omlx() {
+    falls_back_to_omlx("open").await;
+}
+
+#[tokio::test]
+async fn a_build_without_model_status_falls_back_to_omlx() {
+    falls_back_to_omlx("nostatus").await;
+}
+
+#[tokio::test]
+async fn status_reports_the_oxil_server_that_is_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let supervisor = supervisor(root, "managed");
+    std::fs::write(root.join("base/ready"), "").unwrap();
+    supervisor.set_active_model("Qwen3-4B").await.unwrap();
+
+    // The model on disk changes under the server, so routing would now choose oMLX.
+    model(root, "Qwen3-4B", "gemma4");
+    let status = supervisor.status();
+    let binary = root.join("oxil-server").display().to_string();
+    assert_eq!(status.binary_path, Some(binary), "{status:?}");
+    supervisor.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn downloading_a_qwen4_model_leaves_oxil_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let hub = Server::start().await;
+    let config = br#"{"model_type":"qwen4"}"#;
+    hub.json(
+        "/api/models/org/Qwen4-4B/revision/main",
+        json!({ "sha": "abc123" }),
+    );
+    hub.json(
+        "/api/models/org/Qwen4-4B/tree/abc123?recursive=true",
+        json!([
+            {"type": "file", "path": "config.json", "size": config.len()},
+            {"type": "file", "path": "model.safetensors", "size": 4},
+        ]),
+    );
+    for (file, body) in [("config.json", &config[..]), ("model.safetensors", b"stub")] {
+        let path = format!("/org/Qwen4-4B/resolve/abc123/{file}");
+        hub.put(&path, Route::Body(body.to_vec()));
+    }
+    let supervisor = supervisor(root, "managed").with_hf_endpoint(&hub.url);
+    std::fs::write(root.join("base/ready"), "").unwrap();
+    supervisor.set_active_model("Qwen3-4B").await.unwrap();
+    let before = supervisor.process_ids();
+
+    let (progress, _) = recorder();
+    supervisor
+        .download_model("org/Qwen4-4B", progress)
+        .await
+        .unwrap();
+
+    assert!(root.join("models/org/Qwen4-4B/config.json").is_file());
+    assert_eq!(supervisor.process_ids(), before);
+    assert_eq!(supervisor.running_engine(), Some(EngineKind::Oxil));
+    supervisor.stop().await.unwrap();
+}
+
+const FOLDER: &str = "oxil-v9.9.9-macos-arm64";
+
+/// Tar `members` of `dir` and publish it, with its digest, as the latest release.
+fn publish(server: &Server, dir: &Path, members: &[&str]) -> OxilInstaller {
+    let archive = format!("{FOLDER}.tar.gz");
+    let packed = std::process::Command::new("/usr/bin/tar")
+        .current_dir(dir)
+        .args(["-czPf", &archive])
+        .args(members)
+        .status()
+        .unwrap();
+    assert!(packed.success());
+    let bytes = std::fs::read(dir.join(&archive)).unwrap();
+    let digest = std::process::Command::new("/usr/bin/shasum")
+        .args(["-a", "256"])
+        .arg(dir.join(&archive))
+        .output()
+        .unwrap();
+    let digest = String::from_utf8(digest.stdout).unwrap()[..64].to_string();
+    let asset = json!({
+        "name": archive,
+        "size": bytes.len(),
+        "digest": format!("sha256:{digest}"),
+        "browser_download_url": format!("{}/{archive}", server.url),
+    });
+    server.json("/release", json!({ "assets": [asset] }));
+    server.put(&format!("/{archive}"), Route::Body(bytes));
+
+    let mut installer = OxilInstaller::new(dir.join("base"));
+    installer.release_url = format!("{}/release", server.url);
+    installer.xattr_cmd = "/usr/bin/true".into();
+    installer
+}
+
+async fn refused(installer: &OxilInstaller) -> String {
+    let (progress, _) = recorder();
+    let error = installer.install(progress).await.unwrap_err();
+    assert!(!installer.base_dir.join("bin/oxil-server").exists());
+    error.to_string()
+}
+
+#[tokio::test]
+async fn refuses_archives_with_links_or_escaping_paths() {
+    use std::os::unix::fs::symlink;
+
+    let server = Server::start().await;
+    let outside = tempfile::tempdir().unwrap();
+    let external = outside.path().join("oxil-server");
+    script(&external, "#!/bin/sh\nexit 0\n");
+
+    for case in ["binary", "folder", "hardlink", "parent", "absolute"] {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = dir.path().join(FOLDER);
+        let mut members = vec![FOLDER.to_string()];
+        if case == "folder" {
+            symlink(outside.path(), &inner).unwrap();
+        } else {
+            std::fs::create_dir(&inner).unwrap();
+            let binary = inner.join("oxil-server");
+            if case == "binary" {
+                symlink(&external, &binary).unwrap();
+            } else {
+                script(&binary, "#!/bin/sh\nexit 0\n");
+            }
+        }
+        match case {
+            "hardlink" => {
+                std::fs::hard_link(inner.join("oxil-server"), inner.join("twin")).unwrap()
+            }
+            "parent" => members.push(format!("{FOLDER}/../{FOLDER}/oxil-server")),
+            "absolute" => members.push(external.display().to_string()),
+            _ => {}
+        }
+        let members: Vec<&str> = members.iter().map(String::as_str).collect();
+        let error = refused(&publish(&server, dir.path(), &members)).await;
+        assert!(error.contains("link or a path outside"), "{case}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn a_link_the_listing_missed_is_still_not_installed() {
+    let server = Server::start().await;
+    let outside = tempfile::tempdir().unwrap();
+    script(&outside.path().join("oxil-server"), "#!/bin/sh\nexit 0\n");
+
+    for case in ["binary", "folder"] {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = dir.path().join(FOLDER);
+        std::fs::create_dir(&inner).unwrap();
+        script(&inner.join("oxil-server"), "#!/bin/sh\nexit 0\n");
+        let mut installer = publish(&server, dir.path(), &[FOLDER]);
+
+        // A `tar` that lists the archive honestly, then unpacks a link.
+        let link = match case {
+            "binary" => format!(
+                "mkdir \"$4/{FOLDER}\" && ln -s '{}/oxil-server' \"$4/{FOLDER}/oxil-server\"",
+                outside.path().display()
+            ),
+            _ => format!("ln -s '{}' \"$4/{FOLDER}\"", outside.path().display()),
+        };
+        installer.tar_cmd = dir.path().join("tar");
+        script(
+            &installer.tar_cmd,
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\n-t*) exec /usr/bin/tar \"$@\" ;;\n*) {link} ;;\nesac\n"
+            ),
+        );
+        let error = refused(&installer).await;
+        assert!(error.contains("the release has no"), "{case}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_cannot_load_mlx_is_not_installed() {
+    let server = Server::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let inner = dir.path().join(FOLDER);
+    std::fs::create_dir(&inner).unwrap();
+    script(&inner.join("oxil-server"), "#!/bin/sh\nexit 1\n");
+    let error = refused(&publish(&server, dir.path(), &[FOLDER])).await;
+    assert!(error.contains("oxil-server failed"), "{error}");
+}
+
+#[tokio::test]
 async fn installs_only_a_verified_tarball_whose_server_runs() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let folder = "oxil-v9.9.9-macos-arm64";
+    let folder = FOLDER;
     std::fs::create_dir_all(root.join(folder)).unwrap();
     script(
         &root.join(folder).join("oxil-server"),

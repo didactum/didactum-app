@@ -1,6 +1,6 @@
 //! Install `oxil-server` from the `masterfasa/oxil` macOS arm64 release tarball.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use crate::bundle::{clear_quarantine, run_bounded, swap_bundle_fast, DEFAULT_XATTR_CMD};
@@ -88,6 +88,7 @@ impl OxilInstaller {
         .await?;
 
         emit(progress, "copying", "Unpacking OXIL", None);
+        self.inspect(&archive).await?;
         run_bounded(
             &self.tar_cmd,
             &[
@@ -101,9 +102,7 @@ impl OxilInstaller {
         .await?;
         let folder = tarball.name.trim_end_matches(".tar.gz");
         let staged = unpacked.join(folder).join(SERVER);
-        // A link could point anywhere outside the verified archive.
-        let regular = std::fs::symlink_metadata(&staged).is_ok_and(|m| m.is_file());
-        if !regular || executable(staged.clone()).is_none() {
+        if !contained(&unpacked, folder) || executable(staged.clone()).is_none() {
             return Err(OmlxError::Unavailable(format!(
                 "the release has no {folder}/{SERVER}"
             )));
@@ -127,6 +126,31 @@ impl OxilInstaller {
             path,
             source: "oxil-managed",
         })
+    }
+
+    /// Refuse, before unpacking, any member that could write or point outside the folder:
+    /// absolute paths, `..`, and anything but plain files and folders (so no links).
+    async fn inspect(&self, archive: &Path) -> Result<()> {
+        let list = |flags: &'static str| async move {
+            let args = [flags.as_ref(), archive.as_os_str()];
+            run_bounded(&self.tar_cmd, &args, Duration::from_secs(300)).await
+        };
+        let escapes = |name: &str| {
+            Path::new(name)
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+        };
+        let outside = list("-tzf").await?.lines().any(escapes);
+        let special = list("-tvzf")
+            .await?
+            .lines()
+            .any(|line| !line.starts_with(['-', 'd']));
+        if outside || special {
+            return Err(OmlxError::Integrity(
+                "the release archive holds a link or a path outside its folder".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// The arm64 tarball and its digest, from GitHub or the `.sha256` file beside it.
@@ -163,6 +187,24 @@ impl OxilInstaller {
             sha256,
         })
     }
+}
+
+/// Whether `unpacked/folder/oxil-server` is a real file inside a real folder, with no link
+/// on the way.
+fn contained(unpacked: &Path, folder: &str) -> bool {
+    let dir = unpacked.join(folder);
+    let staged = dir.join(SERVER);
+    let inside = || {
+        Some(
+            staged
+                .canonicalize()
+                .ok()?
+                .starts_with(unpacked.canonicalize().ok()?),
+        )
+    };
+    std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+        && std::fs::symlink_metadata(&staged).is_ok_and(|m| m.is_file())
+        && inside() == Some(true)
 }
 
 /// The digest in the `<name>.sha256` asset (`shasum` format).

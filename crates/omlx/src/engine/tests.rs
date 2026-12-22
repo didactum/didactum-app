@@ -20,7 +20,7 @@ fn oxil_launch_flags_and_key() {
         spec.args,
         [
             "--host",
-            "127.0.0.1",
+            "0.0.0.0",
             "--port",
             "4321",
             "--model-dir",
@@ -36,15 +36,22 @@ fn oxil_launch_flags_and_key() {
             "--no-load",
         ]
     );
+    let wear = [
+        ("OXIL_SSD_POLICY", "eviction"),
+        ("OXIL_SSD_MIN_TOKENS", "16384"),
+        ("OXIL_SSD_WRITE_BUDGET_GB_DAY", "8"),
+    ]
+    .map(|(name, value)| (name.to_string(), Some(value.into())));
+    assert_eq!(spec.env[..3], wear);
     assert_eq!(
-        spec.env,
+        spec.env[3..],
         [("OXIL_API_KEY".to_string(), Some("secret".into()))]
     );
     let keyless = OxilEngine.launch_spec(&LaunchConfig {
         api_key: None,
         ..config()
     });
-    assert_eq!(keyless.env, [("OXIL_API_KEY".to_string(), None)]);
+    assert_eq!(keyless.env[3..], [("OXIL_API_KEY".to_string(), None)]);
 }
 
 #[test]
@@ -61,6 +68,19 @@ fn omlx_keeps_its_own_command_line() {
     assert_eq!(env("HF_HUB_OFFLINE"), Some(Some("1".into())));
     assert_eq!(env("OMLX_TRUST_REMOTE_CODE"), Some(None));
     assert_eq!(env("OXIL_API_KEY"), None);
+}
+
+#[test]
+fn debug_output_never_holds_the_key() {
+    let shown = [
+        format!("{:?}", config()),
+        format!("{:?}", OxilEngine.launch_spec(&config())),
+        format!("{:?}", OmlxEngine.launch_spec(&config())),
+    ];
+    for text in shown {
+        assert!(!text.contains("secret"), "{text}");
+        assert!(text.contains("<redacted>"), "{text}");
+    }
 }
 
 #[test]
@@ -83,6 +103,9 @@ fn oxil_serves_its_families_and_leaves_the_rest_to_omlx() {
         "thinkingmachines/Inkling-Small",
         "mlx-community/Qwen3.5-4B-MLX-4bit",
         "Qwen3_8-27B",
+        "Qwen3-5-4B",
+        "Qwen35-4B",
+        "Qwen 3 5 4B",
         "some/other-model",
     ] {
         assert!(!OxilEngine.supports_model(id, None), "{id}");
@@ -97,6 +120,7 @@ fn config_json_outranks_the_name() {
         OxilEngine.supports_model(id, Some(dir.path()))
     };
     assert!(check(r#"{"model_type":"qwen4_moe"}"#, "renamed"));
+    assert!(check(r#"{"model_type":"qwen4_moe_text"}"#, "renamed"));
     assert!(check(
         r#"{"text_config":{"model_type":"gemma3_text"}}"#,
         "renamed"

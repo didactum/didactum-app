@@ -7,7 +7,8 @@
 mod omlx;
 mod oxil;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -25,8 +26,10 @@ pub enum EngineKind {
     Oxil,
 }
 
+const REDACTED: &str = "<redacted>";
+
 /// Everything an engine needs to build its command line.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct LaunchConfig {
     pub binary: PathBuf,
     pub host: String,
@@ -44,12 +47,48 @@ pub struct LaunchConfig {
     pub serve_help: String,
 }
 
+/// Hand-written so the key never reaches a log.
+impl fmt::Debug for LaunchConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LaunchConfig")
+            .field("binary", &self.binary)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("base_dir", &self.base_dir)
+            .field("models_dir", &self.models_dir)
+            .field("api_key", &self.api_key.as_ref().map(|_| REDACTED))
+            .field("offline", &self.offline)
+            .field("trust_remote_code", &self.trust_remote_code)
+            .field("total_ram_gb", &self.total_ram_gb)
+            .field("serve_help", &self.serve_help)
+            .finish()
+    }
+}
+
 /// A command line, with `None` marking an inherited variable to remove.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LaunchSpec {
     pub program: PathBuf,
     pub args: Vec<OsString>,
     pub env: Vec<(String, Option<OsString>)>,
+}
+
+impl fmt::Debug for LaunchSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let env: Vec<_> = self
+            .env
+            .iter()
+            .map(|(name, value)| match value {
+                Some(_) if name.ends_with("API_KEY") => (name, Some(OsStr::new(REDACTED))),
+                value => (name, value.as_deref()),
+            })
+            .collect();
+        f.debug_struct("LaunchSpec")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env", &env)
+            .finish()
+    }
 }
 
 impl LaunchSpec {

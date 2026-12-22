@@ -884,6 +884,7 @@ impl OmlxSupervisor {
         let (engine, binary) = match (external, running_kind) {
             (true, _) => (None, None),
             (false, Some(EngineKind::Omlx)) => (Some(EngineKind::Omlx), self.binary()),
+            (false, Some(EngineKind::Oxil)) => (Some(EngineKind::Oxil), self.oxil_binary()),
             _ => match self.select_engine(model.as_deref()) {
                 Some((engine, binary)) => (Some(engine.kind()), Some(binary)),
                 None => (None, None),
@@ -2031,7 +2032,9 @@ impl OmlxSupervisor {
         let _lifecycle = self.inner.lifecycle.lock().await;
         let (needed, prev_active) = {
             let state = self.state();
+            // Only oMLX runs model code; an OXIL server is left running.
             let needed = state.process.is_some()
+                && state.engine == Some(EngineKind::Omlx)
                 && !state.trusts_remote_code
                 && models_dir_has_qwen4(&self.inner.config.models_dir);
             (needed, state.active_model.clone())
