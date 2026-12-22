@@ -209,6 +209,13 @@ pub async fn dispatch_command(
         "organize_explainer" => off_state(state, move |s| cmd_organize_explainer(s, args)).await,
         "delete_explainer" => off_state(state, move |s| cmd_delete_explainer(s, args)).await,
         "restore_explainer" => off_state(state, move |s| cmd_restore_explainer(s, args)).await,
+        "list_conversation_trail" => {
+            off_state(state, move |s| cmd_list_conversation_trail(s, args)).await
+        }
+        "trail_visit" => off_state(state, move |s| cmd_trail_visit(s, args)).await,
+        "bring_back_explainer_version" => {
+            off_state(state, move |s| cmd_bring_back_explainer_version(s, args)).await
+        }
         "purge_explainer" => off_state(state, move |s| cmd_purge_explainer(s, args)).await,
         "list_recently_deleted" => off_state(state, cmd_list_recently_deleted).await,
         "list_concept_graph" => off_state(state, move |s| cmd_list_concept_graph(s, args)).await,
@@ -2841,6 +2848,45 @@ fn cmd_restore_explainer(state: &Arc<AppState>, args: Value) -> Result<Value, Ap
         None,
     ));
     to_json(detail)
+}
+
+fn cmd_list_conversation_trail(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let conversation_id = req_str(&args, "conversationId")?;
+    to_json(state.db().list_trail(conversation_id)?)
+}
+
+fn cmd_trail_visit(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let conversation_id = req_str(&args, "conversationId")?;
+    let explainer_id = req_str(&args, "explainerId")?;
+    let db = state.db();
+    if !db.trail_has(conversation_id, explainer_id)? {
+        return Ok(json!({ "ok": false }));
+    }
+    db.update_conversation(conversation_id, None, None, Some(Some(explainer_id)))?;
+    Ok(json!({ "ok": true }))
+}
+
+fn cmd_bring_back_explainer_version(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let explainer_id = opt_str(&args, "explainerId")
+        .or_else(|| opt_str(&args, "id"))
+        .ok_or_else(|| ApiError::bad_request("missing required field 'explainerId'"))?;
+    let version = args
+        .get("version")
+        .and_then(Value::as_i64)
+        .filter(|&v| v >= 1)
+        .ok_or_else(|| {
+            ApiError::bad_request("missing required positive integer field 'version'")
+        })?;
+    let note = opt_str(&args, "note").unwrap_or("");
+    let detail = state
+        .bring_back_version(&state.db(), &state.blobs(), explainer_id, version, note)
+        .map_err(ApiError::internal)?;
+    state.announce_lesson(&detail);
+    let current_version = detail.summary.current_version;
+    Ok(json!({
+        "explainer": detail,
+        "version": current_version,
+    }))
 }
 
 fn cmd_purge_explainer(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
