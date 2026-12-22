@@ -121,13 +121,31 @@ function discoverControlSock(opts) {
   return null;
 }
 
+const MAX_SOCKET_PATH_LEN = 100; // macOS sockaddr_un.sun_path limit is 104 bytes incl. NUL
+
+function cargoTargetDirs() {
+  const envDir = process.env.CARGO_TARGET_DIR?.trim();
+  return [envDir ? resolve(ROOT, envDir) : null, join(ROOT, 'target')].filter(Boolean);
+}
+
+function makeTempDataDir(prefix) {
+  const base = tmpdir();
+  const probe = join(base, `${prefix}XXXXXX`, 'control.sock');
+  const root =
+    process.platform !== 'win32' && Buffer.byteLength(probe) >= MAX_SOCKET_PATH_LEN ? '/tmp' : base;
+  return mkdtempSync(join(root, prefix));
+}
+
 function findMcpBinary(explicitPath) {
   const envBin = process.env.DIDACTUM_MCP_BIN?.trim();
+  const targetBins = cargoTargetDirs().flatMap((dir) => [
+    join(dir, 'debug', 'didactum-mcp'),
+    join(dir, 'release', 'didactum-mcp'),
+  ]);
   const candidates = [
     explicitPath,
     envBin,
-    join(ROOT, 'target', 'debug', 'didactum-mcp'),
-    join(ROOT, 'target', 'release', 'didactum-mcp'),
+    ...targetBins,
     join(ROOT, 'crates', 'didactum-mcp', 'target', 'debug', 'didactum-mcp'),
     join(ROOT, 'crates', 'didactum-mcp', 'target', 'release', 'didactum-mcp'),
   ].filter(Boolean);
@@ -141,10 +159,10 @@ function findMcpBinary(explicitPath) {
 }
 
 function findOptionalHeadlessBinary() {
-  const candidates = [
-    join(ROOT, 'target', 'debug', 'didactum_headless'),
-    join(ROOT, 'target', 'release', 'didactum_headless'),
-  ];
+  const candidates = cargoTargetDirs().flatMap((dir) => [
+    join(dir, 'debug', 'didactum_headless'),
+    join(dir, 'release', 'didactum_headless'),
+  ]);
   for (const p of candidates) {
     if (existsSync(p)) return p;
   }
@@ -193,7 +211,7 @@ function ensureDesktopBinaries(opts) {
     },
   );
 
-  const appBin = join(ROOT, 'target', 'debug', 'didactum-desktop');
+  const appBin = join(cargoTargetDirs()[0], 'debug', 'didactum-desktop');
   if (!existsSync(appBin)) {
     throw new Error(`Expected built desktop binary at ${appBin}`);
   }
@@ -308,7 +326,7 @@ async function runSeeMode(opts) {
     } else {
       const bins = ensureDesktopBinaries(opts);
       mcpBin = bins.mcpBin;
-      tempDataDir = mkdtempSync(join(tmpdir(), 'da-see-'));
+      tempDataDir = makeTempDataDir('da-see-');
       desktop = await spawnDesktopApp(bins.appBin, tempDataDir);
       socketPath = desktop.socketPath;
       console.log(`[verify-mcp] spawned didactum-desktop for --see (${socketPath})`);
@@ -376,7 +394,7 @@ async function runActMode(opts) {
   let desktopFull = null;
   let clientFull = null;
   try {
-    tempDirFull = mkdtempSync(join(tmpdir(), 'da-act-full-'));
+    tempDirFull = makeTempDataDir('da-act-full-');
     desktopFull = await spawnDesktopApp(bins.appBin, tempDirFull, { DIDACTUM_CONTROL: 'full' });
     console.log(`[verify-mcp] spawned didactum-desktop with DIDACTUM_CONTROL=full (${desktopFull.socketPath})`);
 
@@ -420,7 +438,7 @@ async function runActMode(opts) {
   let desktopTutor = null;
   let clientTutor = null;
   try {
-    tempDirTutor = mkdtempSync(join(tmpdir(), 'da-act-tutor-'));
+    tempDirTutor = makeTempDataDir('da-act-tutor-');
     desktopTutor = await spawnDesktopApp(bins.appBin, tempDirTutor);
     console.log(`[verify-mcp] relaunched didactum-desktop without DIDACTUM_CONTROL (${desktopTutor.socketPath})`);
 
@@ -463,7 +481,7 @@ async function runShowMode(opts) {
   let desktop = null;
   let client = null;
   try {
-    tempDir = mkdtempSync(join(tmpdir(), 'da-show-'));
+    tempDir = makeTempDataDir('da-show-');
     desktop = await spawnDesktopApp(bins.appBin, tempDir);
     console.log(`[verify-mcp] spawned didactum-desktop for --show (${desktop.socketPath})`);
 
@@ -544,7 +562,7 @@ async function runWaitMode(opts) {
   let tutorClient = null;
   let fullClient = null;
   try {
-    tempDir = mkdtempSync(join(tmpdir(), 'da-wait-'));
+    tempDir = makeTempDataDir('da-wait-');
     desktop = await spawnDesktopApp(bins.appBin, tempDir, { DIDACTUM_CONTROL: 'full' });
     console.log(`[verify-mcp] spawned didactum-desktop for --wait (${desktop.socketPath})`);
 
@@ -960,7 +978,7 @@ async function main() {
     } else {
       const headlessBin = findOptionalHeadlessBinary();
       if (headlessBin) {
-        tempDataDir = mkdtempSync(join(tmpdir(), 'didactum-verify-mcp-'));
+        tempDataDir = makeTempDataDir('da-mcp-');
         headless = await spawnHeadless(headlessBin, tempDataDir);
         baseMcpArgs.push('--socket', headless.socketPath);
         liveControlAttached = true;

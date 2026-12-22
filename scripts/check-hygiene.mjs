@@ -225,6 +225,25 @@ function scanText(label, text, patterns, { wholeStart = false } = {}) {
   return findings;
 }
 
+function listRepoFiles(root) {
+  try {
+    // Tracked files plus newly staged files in the index; ignores untracked/gitignored scratch files.
+    const out = execFileSync('git', ['ls-files', '-z'], {
+      cwd: root,
+      encoding: 'utf8',
+      maxBuffer: 1 << 26,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return out
+      .split('\0')
+      .filter(Boolean)
+      .map((rel) => join(root, rel))
+      .filter((full) => existsSync(full) && lstatSync(full).isFile());
+  } catch {
+    return walkRepo(root); // not a git checkout (e.g. a source tarball)
+  }
+}
+
 function main() {
   const argv = process.argv.slice(2);
   let binaryPath = null;
@@ -239,7 +258,7 @@ function main() {
     }
   }
 
-  const files = walkRepo(ROOT);
+  const files = listRepoFiles(ROOT);
   const violations = [];
 
   if (files.length === 0) {
