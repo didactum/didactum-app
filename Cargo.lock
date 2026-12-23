@@ -945,7 +945,7 @@ dependencies = [
 
 [[package]]
 name = "content"
-version = "1.2.0"
+version = "1.4.0"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -1308,7 +1308,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "db"
-version = "1.2.0"
+version = "1.4.0"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -1434,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "didactum-desktop"
-version = "1.2.0"
+version = "1.4.0"
 dependencies = [
  "base64 0.22.1",
  "cc",
@@ -1477,7 +1477,7 @@ dependencies = [
 
 [[package]]
 name = "didactum-dsp"
-version = "1.2.0"
+version = "1.4.0"
 dependencies = [
  "fundsp",
  "serde",
@@ -1486,7 +1486,7 @@ dependencies = [
 
 [[package]]
 name = "didactum-mcp"
-version = "1.2.0"
+version = "1.4.0"
 dependencies = [
  "db",
  "http",
@@ -4482,7 +4482,7 @@ dependencies = [
 
 [[package]]
 name = "omlx"
-version = "1.2.0"
+version = "1.4.0"
 dependencies = [
  "dirs 5.0.1",
  "hex",
@@ -5048,7 +5048,7 @@ dependencies = [
 
 [[package]]
 name = "protocol"
-version = "1.2.0"
+version = "1.4.0"
 dependencies = [
  "flate2",
  "hex",
@@ -5438,7 +5438,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "render"
-version = "1.2.0"
+version = "1.4.0"
 dependencies = [
  "acorde",
  "acorde-render-svg",
@@ -6093,7 +6093,7 @@ dependencies = [
 
 [[package]]
 name = "sheet-log"
-version = "1.2.0"
+version = "1.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6269,7 +6269,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stage"
-version = "1.2.0"
+version = "1.4.0"
 dependencies = [
  "render",
  "serde",
@@ -7208,7 +7208,7 @@ dependencies = [
 
 [[package]]
 name = "truth"
-version = "1.2.0"
+version = "1.4.0"
 dependencies = [
  "exmex",
  "num-bigint",
@@ -7237,7 +7237,7 @@ dependencies = [
 
 [[package]]
 name = "tutor"
-version = "1.2.0"
+version = "1.4.0"
 dependencies = [
  "base64 0.22.1",
  "cc",
