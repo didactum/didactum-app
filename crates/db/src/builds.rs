@@ -98,7 +98,10 @@ enum Ref {
     /// The build named is not finished yet.
     Open,
     /// What to change or draw from, plus the briefs of builds on the way that never landed.
-    Target { id: Option<String>, unmet: Vec<String> },
+    Target {
+        id: Option<String>,
+        unmet: Vec<String>,
+    },
 }
 
 fn read_row(r: &Row<'_>) -> rusqlite::Result<BuildRow> {
@@ -141,7 +144,11 @@ fn row(conn: &Connection, id: &str) -> Result<Option<BuildRow>, DbError> {
         .optional()?)
 }
 
-fn rows(conn: &Connection, tail: &str, args: impl rusqlite::Params) -> Result<Vec<BuildRow>, DbError> {
+fn rows(
+    conn: &Connection,
+    tail: &str,
+    args: impl rusqlite::Params,
+) -> Result<Vec<BuildRow>, DbError> {
     let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM lesson_builds b {tail}"))?;
     let found = stmt.query_map(args, read_row)?;
     Ok(found.collect::<Result<Vec<_>, _>>()?)
@@ -198,14 +205,18 @@ fn restore_arc_step(conn: &Connection, build: &BuildRow) -> Result<(), DbError> 
     let Some(mut arc) = raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()) else {
         return Ok(());
     };
-    let Some(step) = arc.get_mut("steps").and_then(Value::as_array_mut).and_then(|steps| {
-        steps.iter_mut().find(|s| {
-            s.get("title").and_then(Value::as_str) == Some(step_title)
-                && s.get("artifact_id").is_none_or(Value::is_null)
-                && s.get("build_id").is_none_or(Value::is_null)
-                && s.get("done").is_none_or(Value::is_null)
+    let Some(step) = arc
+        .get_mut("steps")
+        .and_then(Value::as_array_mut)
+        .and_then(|steps| {
+            steps.iter_mut().find(|s| {
+                s.get("title").and_then(Value::as_str) == Some(step_title)
+                    && s.get("artifact_id").is_none_or(Value::is_null)
+                    && s.get("build_id").is_none_or(Value::is_null)
+                    && s.get("done").is_none_or(Value::is_null)
+            })
         })
-    }) else {
+    else {
         return Ok(());
     };
     step["build_id"] = Value::String(build.id.clone());
@@ -231,7 +242,11 @@ pub(crate) fn hydrate_arc(conn: &Connection, raw: String) -> Result<String, DbEr
     };
     let mut changed = false;
     for step in steps.iter_mut().filter_map(Value::as_object_mut) {
-        let Some(build_id) = step.get("build_id").and_then(Value::as_str).map(str::to_string) else {
+        let Some(build_id) = step
+            .get("build_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
             continue;
         };
         if step.get("artifact_id").is_some_and(|a| !a.is_null()) {
@@ -241,7 +256,13 @@ pub(crate) fn hydrate_arc(conn: &Connection, raw: String) -> Result<String, DbEr
         }
         match row(conn, &build_id)? {
             Some(build) if build.state.is_open() => {}
-            Some(BuildRow { state: BuildState::Done, explainer_id: Some(id), kind, passive, .. }) => {
+            Some(BuildRow {
+                state: BuildState::Done,
+                explainer_id: Some(id),
+                kind,
+                passive,
+                ..
+            }) => {
                 step.remove("build_id");
                 step.insert("artifact_id".into(), Value::String(id));
                 step.insert("kind".into(), Value::String(kind));
@@ -405,7 +426,8 @@ impl DidactumDb {
                 if build.gave_way && !busy.is_empty() {
                     continue;
                 }
-                let Ref::Target { id: update, unmet } = resolve(tx, build.update_ref.clone())? else {
+                let Ref::Target { id: update, unmet } = resolve(tx, build.update_ref.clone())?
+                else {
                     continue;
                 };
                 // A failed lesson's brief is never put in front of a quiz drawn from it.
@@ -415,7 +437,11 @@ impl DidactumDb {
                 if update.as_ref().is_some_and(|u| writing.contains(u)) {
                     continue;
                 }
-                let brief = unmet.into_iter().chain([build.brief.clone()]).collect::<Vec<_>>().join("\n");
+                let brief = unmet
+                    .into_iter()
+                    .chain([build.brief.clone()])
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 tx.execute(
                     "UPDATE lesson_builds
                      SET state = 'building', rev = rev + 1, started_ms = ?2,
@@ -542,7 +568,10 @@ impl DidactumDb {
     }
 
     /// Cancels what a chat has waiting or being written. Returns the ids.
-    pub fn cancel_conversation_builds(&self, conversation_id: &str) -> Result<Vec<String>, DbError> {
+    pub fn cancel_conversation_builds(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<String>, DbError> {
         self.write_tx(|tx| {
             let ids: Vec<String> = rows(
                 tx,

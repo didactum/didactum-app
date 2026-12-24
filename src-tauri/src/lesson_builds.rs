@@ -127,8 +127,10 @@ impl LessonBuilds {
     }
 
     pub fn set_give_way_after(&self, after: Duration) {
-        self.give_way_ms
-            .store(u64::try_from(after.as_millis()).unwrap_or(u64::MAX), Ordering::SeqCst);
+        self.give_way_ms.store(
+            u64::try_from(after.as_millis()).unwrap_or(u64::MAX),
+            Ordering::SeqCst,
+        );
     }
 
     /// Stops every run and claims nothing until [`Self::resume`].
@@ -345,7 +347,10 @@ impl LessonBuilds {
             }
             Err(err) => tracing::warn!(error = %err, "could not cancel the chat's builds"),
         }
-        for run in running.values().filter(|r| r.conversation_id == conversation_id) {
+        for run in running
+            .values()
+            .filter(|r| r.conversation_id == conversation_id)
+        {
             run.stop(StopReason::Learner);
         }
     }
@@ -363,7 +368,10 @@ impl LessonBuilds {
         let now = protocol::clock::now_millis();
         rows.into_iter()
             .map(|row| {
-                let live = running.get(&row.id).map(|r| r.progress.clone()).unwrap_or_default();
+                let live = running
+                    .get(&row.id)
+                    .map(|r| r.progress.clone())
+                    .unwrap_or_default();
                 BuildNote {
                     age_secs: u64::try_from((now - row.created_ms) / 1000).unwrap_or(0),
                     phase: live.phase,
@@ -432,7 +440,10 @@ impl LessonBuilds {
         }
         let profile = state.profiles.active();
         let busy = || -> HashSet<String> { lock(&state.active_turns).keys().cloned().collect() };
-        let row = match profile.db.claim_next_build(protocol::clock::now_millis(), busy) {
+        let row = match profile
+            .db
+            .claim_next_build(protocol::clock::now_millis(), busy)
+        {
             Ok(row) => row?,
             Err(err) => {
                 tracing::warn!(error = %err, "could not claim a lesson build");
@@ -539,9 +550,16 @@ impl BuildControl for Control {
                 return SaveGate::Steer(notes);
             }
         }
-        match self.move_to(BuildState::Building, BuildState::Saving, BuildPatch::default()) {
+        match self.move_to(
+            BuildState::Building,
+            BuildState::Saving,
+            BuildPatch::default(),
+        ) {
             Some(row) => {
-                let mut progress = running.get(&self.id).map(|r| r.progress.clone()).unwrap_or_default();
+                let mut progress = running
+                    .get(&self.id)
+                    .map(|r| r.progress.clone())
+                    .unwrap_or_default();
                 progress.phase = Some(BuildPhase::Checking);
                 self.set_progress(&mut running, progress);
                 self.publish(&row, &running);
@@ -596,7 +614,10 @@ struct Registered<'a>(&'a LessonBuilds, String, CancelToken);
 impl Drop for Registered<'_> {
     fn drop(&mut self) {
         let mut running = lock(&self.0.running);
-        if running.get(&self.1).is_some_and(|r| r.cancel.same_as(&self.2)) {
+        if running
+            .get(&self.1)
+            .is_some_and(|r| r.cancel.same_as(&self.2))
+        {
             running.remove(&self.1);
         }
     }
@@ -651,8 +672,12 @@ async fn attempt(
     };
     let supports_vision = crate::commands::backend_supports_vision(&backend);
     let (model, base_url) = match &backend {
-        EngineBackend::Omlx { model, base_url, .. }
-        | EngineBackend::Custom { model, base_url, .. } => (model.clone(), Some(base_url.clone())),
+        EngineBackend::Omlx {
+            model, base_url, ..
+        }
+        | EngineBackend::Custom {
+            model, base_url, ..
+        } => (model.clone(), Some(base_url.clone())),
         EngineBackend::Cli(cli) => match cli.provider {
             CliProvider::Agy => (cli.model.clone(), None),
             CliProvider::Claude => (format!("claude:{}", cli.model), None),
@@ -690,8 +715,13 @@ async fn attempt(
                 .iter()
                 .filter_map(|id| profile.db.get_attachment(id).ok())
                 .collect();
-            crate::commands::build_processed_attachments(state, &profile.blobs, &records, supports_vision)
-                .await
+            crate::commands::build_processed_attachments(
+                state,
+                &profile.blobs,
+                &records,
+                supports_vision,
+            )
+            .await
         }
     };
     let input = BuildInput {
@@ -702,7 +732,10 @@ async fn attempt(
         attachments,
         base: read(request.update.as_ref()).await.map_err(refused)?,
         source: read(request.source.as_ref()).await.map_err(refused)?,
-        outline: host.list_library_outline().await.map_err(BuildError::Server)?,
+        outline: host
+            .list_library_outline()
+            .await
+            .map_err(BuildError::Server)?,
         profile: host.get_learner_profile().await.map_err(server)?,
         request,
     };
@@ -763,17 +796,18 @@ fn end(state: &AppState, profile: &ActiveProfile, row: &BuildRow, run: &Running,
     let builds = &state.builds;
     let running = lock(&builds.running);
     let open = [BuildState::Building, BuildState::Saving];
-    let requeue_or_fail = |to: BuildState, patch: BuildPatch| {
-        match profile.db.move_build(&row.id, &open, to, patch) {
-            Ok(Some(row)) => {
-                if !row.state.is_open() {
-                    lock(&builds.inputs).remove(&row.id);
-                }
-                builds.publish(state, &profile.id, &row, &running);
+    let requeue_or_fail = |to: BuildState, patch: BuildPatch| match profile
+        .db
+        .move_build(&row.id, &open, to, patch)
+    {
+        Ok(Some(row)) => {
+            if !row.state.is_open() {
+                lock(&builds.inputs).remove(&row.id);
             }
-            Ok(None) => {}
-            Err(err) => tracing::warn!(error = %err, "could not record how a build ended"),
+            builds.publish(state, &profile.id, &row, &running);
         }
+        Ok(None) => {}
+        Err(err) => tracing::warn!(error = %err, "could not record how a build ended"),
     };
     let why = *lock(&run.why);
     let outcome = match done.outcome {
@@ -788,10 +822,19 @@ fn end(state: &AppState, profile: &ActiveProfile, row: &BuildRow, run: &Running,
         }
         Err(_) if why.is_some() => return,
         Err(BuildError::Server(err)) => {
-            let faults = profile.db.get_build(&row.id).ok().flatten().map_or(0, |b| b.faults);
+            let faults = profile
+                .db
+                .get_build(&row.id)
+                .ok()
+                .flatten()
+                .map_or(0, |b| b.faults);
             let backoff = FAULT_BACKOFF_MS.get(faults as usize);
             tracing::warn!(build = %row.id, error = %err, "lesson build hit a server error");
-            let to = if backoff.is_some() { BuildState::Queued } else { BuildState::Failed };
+            let to = if backoff.is_some() {
+                BuildState::Queued
+            } else {
+                BuildState::Failed
+            };
             let patch = BuildPatch {
                 fault: true,
                 not_before_ms: backoff.map(|ms| protocol::clock::now_millis() + ms),
@@ -846,7 +889,14 @@ fn end(state: &AppState, profile: &ActiveProfile, row: &BuildRow, run: &Running,
         builds.publish(state, &profile.id, &row, &running);
     }
     if !outcome.unabsorbed_steer.is_empty() {
-        follow_up(state, profile, &row, done.request, &outcome.unabsorbed_steer, &running);
+        follow_up(
+            state,
+            profile,
+            &row,
+            done.request,
+            &outcome.unabsorbed_steer,
+            &running,
+        );
     }
 }
 
@@ -879,7 +929,10 @@ fn follow_up(
         return;
     };
     if let Some(message_id) = made.message_id.as_deref() {
-        if let Ok(mut linked) = profile.db.link_builds(std::slice::from_ref(&row.id), message_id) {
+        if let Ok(mut linked) = profile
+            .db
+            .link_builds(std::slice::from_ref(&row.id), message_id)
+        {
             row = linked.pop().unwrap_or(row);
         }
     }

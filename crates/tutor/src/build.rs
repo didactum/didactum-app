@@ -18,12 +18,12 @@ use crate::client::{
     CompletionResponse, InklingClient, StreamDelta, ToolDefinition,
 };
 use crate::engine::{
-    append_text, assistant_history_text, build_user_message, execute_tool,
-    extract_external_images, is_image_rejection_http_400, is_known_text_only_endpoint,
-    is_text_only_model_rejection, mark_text_only_endpoint, messages_contain_image_url,
-    parse_call_arguments, parse_external_didactum_tool, strip_image_urls_from_messages,
-    tool_error_outcome, truncate_html, EndpointRecovery, ExternalAction, ExternalActionFilter,
-    ExternalDelta, ExternalImage, ExternalTurnResult, RecoveryCause, MAX_GET_EXPLAINER_HTML_BYTES,
+    append_text, assistant_history_text, build_user_message, execute_tool, extract_external_images,
+    is_image_rejection_http_400, is_known_text_only_endpoint, is_text_only_model_rejection,
+    mark_text_only_endpoint, messages_contain_image_url, parse_call_arguments,
+    parse_external_didactum_tool, strip_image_urls_from_messages, tool_error_outcome,
+    truncate_html, EndpointRecovery, ExternalAction, ExternalActionFilter, ExternalDelta,
+    ExternalImage, ExternalTurnResult, RecoveryCause, MAX_GET_EXPLAINER_HTML_BYTES,
     UNREADY_BACKOFF,
 };
 use crate::error::TutorError;
@@ -246,7 +246,10 @@ fn user_message(input: &BuildInput) -> ChatCompletionMessage {
         push_artifact(&mut text, "Draw it from this artifact", source);
     }
     if !request.user_text.trim().is_empty() {
-        text.push_str(&format!("\n\n## The learner's words\n{}", request.user_text.trim()));
+        text.push_str(&format!(
+            "\n\n## The learner's words\n{}",
+            request.user_text.trim()
+        ));
     }
     text.push_str(&format!(
         "\n\n## Brief\nkind: {}\ntitle: {}\n{}",
@@ -319,7 +322,10 @@ impl<'a> Run<'a> {
         if !notes.is_empty() {
             self.steer_turns = (self.steer_turns + 1).min(MAX_STEER_TURNS);
         }
-        notes.into_iter().map(|n| format!("{STEER_PREFIX}{n}")).collect()
+        notes
+            .into_iter()
+            .map(|n| format!("{STEER_PREFIX}{n}"))
+            .collect()
     }
 
     /// Count a reply that saved nothing, and give up after the last one.
@@ -337,7 +343,10 @@ impl<'a> Run<'a> {
             Err(e) => return tool_error_outcome(&call.id, &call.name, e).compact_json,
         };
         match call.name.as_str() {
-            TOOL_SEARCH_LIBRARY | TOOL_GET_EXPLAINER | TOOL_INSPECT_ATTACHMENT | TOOL_LOAD_SKILL => {
+            TOOL_SEARCH_LIBRARY
+            | TOOL_GET_EXPLAINER
+            | TOOL_INSPECT_ATTACHMENT
+            | TOOL_LOAD_SKILL => {
                 self.control.progress(BuildPhase::Researching, &[], 0);
                 execute_tool(
                     &call.id,
@@ -409,7 +418,11 @@ impl<'a> Run<'a> {
                 .iter()
                 .enumerate()
                 .map(|(at, c)| {
-                    let result = if at == make_at { make_result.clone() } else { other.to_string() };
+                    let result = if at == make_at {
+                        make_result.clone()
+                    } else {
+                        other.to_string()
+                    };
                     (c.id.clone(), c.name.clone(), result)
                 })
                 .collect()
@@ -422,12 +435,16 @@ impl<'a> Run<'a> {
                 self.failed_attempt(e)?;
                 let error = format!("`make` arguments were not valid JSON ({e}). Nothing was saved. Call it again, shorter.");
                 let result = tool_error_outcome(&calls[make_at].id, TOOL_MAKE, &error).compact_json;
-                return Ok(Step::Again { results: answer(result, &not_run), followups: Vec::new() });
+                return Ok(Step::Again {
+                    results: answer(result, &not_run),
+                    followups: Vec::new(),
+                });
             }
         };
         pin_args(&mut args, &self.input.request);
 
-        self.control.progress(BuildPhase::Checking, &self.outline, self.items);
+        self.control
+            .progress(BuildPhase::Checking, &self.outline, self.items);
         match self.control.begin_save(self.steer_turns < MAX_STEER_TURNS) {
             SaveGate::Go => {}
             SaveGate::Stopped => return Err(BuildError::Cancelled),
@@ -436,7 +453,10 @@ impl<'a> Run<'a> {
                 let held = json!({ "ok": false, "status": "not_saved", "error": "The brief changed. Call `make` again with the change." }).to_string();
                 return Ok(Step::Again {
                     results: answer(held.clone(), &held),
-                    followups: notes.into_iter().map(|n| format!("{STEER_PREFIX}{n}")).collect(),
+                    followups: notes
+                        .into_iter()
+                        .map(|n| format!("{STEER_PREFIX}{n}"))
+                        .collect(),
                 });
             }
         }
@@ -447,7 +467,11 @@ impl<'a> Run<'a> {
             ..TurnMade::default()
         };
         let outcome = execute_make(self.host, &args, self.locale, None, &mut turn).await;
-        let saved = outcome.record.explainer_id.clone().filter(|_| outcome.record.ok);
+        let saved = outcome
+            .record
+            .explainer_id
+            .clone()
+            .filter(|_| outcome.record.ok);
         let Some(explainer_id) = saved else {
             if !self.control.save_refused(&outcome.compact_json) {
                 return Err(BuildError::Cancelled);
@@ -484,7 +508,10 @@ pub struct LessonBuilderAgent {
 
 impl LessonBuilderAgent {
     pub fn new(client: InklingClient) -> Self {
-        Self { client, recovery: None }
+        Self {
+            client,
+            recovery: None,
+        }
     }
 
     pub fn with_endpoint_recovery(mut self, recovery: EndpointRecovery) -> Self {
@@ -513,7 +540,9 @@ impl LessonBuilderAgent {
             for note in run.steers() {
                 push_user(&mut messages, note);
             }
-            let response = self.complete(&mut client, &mut messages, &tools, &mut run, cancel).await?;
+            let response = self
+                .complete(&mut client, &mut messages, &tools, &mut run, cancel)
+                .await?;
             host.record_inference(InferenceSample {
                 usage: response.usage.clone(),
                 timing: response.timing,
@@ -529,7 +558,11 @@ impl LessonBuilderAgent {
                 .map(|tc| {
                     let name = tc.function.name.trim().to_string();
                     let args = parse_call_arguments(&name, &tc.function.arguments);
-                    Call { id: tc.id.clone(), name, args }
+                    Call {
+                        id: tc.id.clone(),
+                        name,
+                        args,
+                    }
                 })
                 .collect();
             if calls.is_empty() {
@@ -554,7 +587,9 @@ impl LessonBuilderAgent {
                 }
             }
         }
-        Err(BuildError::Refused("The builder ran out of turns.".to_string()))
+        Err(BuildError::Refused(
+            "The builder ran out of turns.".to_string(),
+        ))
     }
 
     /// One streamed reply, reporting the draft as it grows. A request that fails before
@@ -580,7 +615,12 @@ impl LessonBuilderAgent {
             let attempt = client
                 .stream_chat_completion(messages, tools, cancel, |delta| {
                     shown = true;
-                    if let StreamDelta::ToolCall { index, name, arguments } = delta {
+                    if let StreamDelta::ToolCall {
+                        index,
+                        name,
+                        arguments,
+                    } = delta
+                    {
                         if name == TOOL_MAKE {
                             makes.insert(index);
                         }
@@ -608,7 +648,8 @@ impl LessonBuilderAgent {
                 strip_image_urls_from_messages(messages);
                 continue;
             }
-            let (Some(recovery), Some(pause)) = (&self.recovery, UNREADY_BACKOFF.get(resends)) else {
+            let (Some(recovery), Some(pause)) = (&self.recovery, UNREADY_BACKOFF.get(resends))
+            else {
                 return Err(BuildError::Server(err));
             };
             if shown || resends >= resend_limit(&err) {
@@ -707,14 +748,20 @@ where
         let on_event: Box<dyn FnMut(ExternalDelta) + Send> = Box::new(move |event| {
             let _ = tx.send(event);
         });
-        let mut reply = std::pin::pin!(generate(system.clone(), prompt.clone(), images.clone(), on_event));
+        let mut reply = std::pin::pin!(generate(
+            system.clone(),
+            prompt.clone(),
+            images.clone(),
+            on_event
+        ));
         let mut filter = ExternalActionFilter::with_stage_id("build");
         let mut drafts = DraftTracker::new();
         let mut feed = |event: ExternalDelta, run: &mut Run<'_>| match event {
             ExternalDelta::Text(chunk) => {
                 filter.push(&chunk, |_| {});
                 for event in filter.take_drafts() {
-                    if matches!(&event, TutorStreamEvent::Drafting { tool, .. } if tool == TOOL_MAKE) {
+                    if matches!(&event, TutorStreamEvent::Drafting { tool, .. } if tool == TOOL_MAKE)
+                    {
                         run.drafting(event);
                     }
                 }
@@ -758,9 +805,17 @@ where
                 echo.push_str(&format!("\n<didactum_tool>{raw}</didactum_tool>"));
                 let id = format!("build-{turn}-{at}");
                 match parse_external_didactum_tool(raw) {
-                    Ok((name, args)) => Call { id, name, args: Ok(args) },
+                    Ok((name, args)) => Call {
+                        id,
+                        name,
+                        args: Ok(args),
+                    },
                     // Unreadable envelopes are almost always a long `make`.
-                    Err(e) => Call { id, name: TOOL_MAKE.to_string(), args: Err(e) },
+                    Err(e) => Call {
+                        id,
+                        name: TOOL_MAKE.to_string(),
+                        args: Err(e),
+                    },
                 }
             })
             .collect();
@@ -768,7 +823,9 @@ where
             Step::Done(outcome) => return Ok(*outcome),
             Step::Again { results, followups } => {
                 if !echo.is_empty() {
-                    prompt.push_str(&format!("\n\n## Your previous reply{echo}\n\n## Tool results"));
+                    prompt.push_str(&format!(
+                        "\n\n## Your previous reply{echo}\n\n## Tool results"
+                    ));
                     for (_, name, result) in results {
                         prompt.push_str(&format!("\n{name}: {result}"));
                     }
@@ -779,5 +836,7 @@ where
             }
         }
     }
-    Err(BuildError::Refused("The builder ran out of turns.".to_string()))
+    Err(BuildError::Refused(
+        "The builder ran out of turns.".to_string(),
+    ))
 }

@@ -19,7 +19,8 @@ struct TestDir(PathBuf);
 
 impl TestDir {
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("didactum-builds-{}", uuid::Uuid::new_v4().simple()));
+        let dir =
+            std::env::temp_dir().join(format!("didactum-builds-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         Self(dir)
     }
@@ -60,7 +61,10 @@ fn sse(delta: Value, finish: &str) -> String {
 }
 
 fn say(text: &str) -> Reply {
-    Reply { body: sse(json!({"content": text}), "stop"), held: false }
+    Reply {
+        body: sse(json!({"content": text}), "stop"),
+        held: false,
+    }
 }
 
 fn calls(text: &str, calls: &[(&str, Value)]) -> Reply {
@@ -72,7 +76,10 @@ fn calls(text: &str, calls: &[(&str, Value)]) -> Reply {
                    "function": {"name": name, "arguments": args.to_string()}})
         })
         .collect();
-    Reply { body: sse(json!({"content": text, "tool_calls": calls}), "tool_calls"), held: false }
+    Reply {
+        body: sse(json!({"content": text, "tool_calls": calls}), "tool_calls"),
+        held: false,
+    }
 }
 
 fn held(mut reply: Reply) -> Reply {
@@ -94,7 +101,10 @@ fn page(heading: &str) -> Reply {
     );
     calls(
         "",
-        &[("make", json!({"kind": "explainer", "title": "x", "summary": "s", "html": html}))],
+        &[(
+            "make",
+            json!({"kind": "explainer", "title": "x", "summary": "s", "html": html}),
+        )],
     )
 }
 
@@ -116,7 +126,8 @@ async fn read_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
         .lines()
         .find_map(|l| {
             let (k, v) = l.split_once(':')?;
-            k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())?
         })
         .unwrap_or(0);
     let mut body = buf[head_end + 4..].to_vec();
@@ -158,7 +169,11 @@ async fn answer(mut stream: TcpStream, script: Arc<Script>) {
     } else {
         (&script.chat, &script.chat_seen)
     };
-    let reply = queue.lock().unwrap().pop_front().unwrap_or_else(|| say("ok"));
+    let reply = queue
+        .lock()
+        .unwrap()
+        .pop_front()
+        .unwrap_or_else(|| say("ok"));
     seen.lock().unwrap().push(request.to_string());
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
     let _ = stream.write_all(head.as_bytes()).await;
@@ -235,7 +250,12 @@ async fn open_app(dir: &TestDir, url: &str) -> Arc<AppState> {
         .await
         .expect("init AppState"),
     );
-    call(&state, "update_settings", json!({ "activeModel": "inkling-mock" })).await;
+    call(
+        &state,
+        "update_settings",
+        json!({ "activeModel": "inkling-mock" }),
+    )
+    .await;
     state
 }
 
@@ -260,12 +280,19 @@ async fn until<T, F: std::future::Future<Output = Option<T>>>(mut probe: impl Fn
 /// Sends a message and waits until its reply is saved.
 async fn send(state: &Arc<AppState>, conv: &str, text: &str) {
     let mut events = state.event_tx.subscribe();
-    call(state, "send_chat_message", json!({ "conversationId": conv, "content": text })).await;
+    call(
+        state,
+        "send_chat_message",
+        json!({ "conversationId": conv, "content": text }),
+    )
+    .await;
     tokio::time::timeout(PATIENCE, async {
         loop {
             match events.recv().await.expect("event") {
                 AppEvent::TutorEvent(TutorStreamEvent::Done { .. }) => break,
-                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) => panic!("{message}"),
+                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) => {
+                    panic!("{message}")
+                }
                 _ => {}
             }
         }
@@ -276,7 +303,12 @@ async fn send(state: &Arc<AppState>, conv: &str, text: &str) {
 }
 
 async fn builds(state: &Arc<AppState>, conv: &str) -> Vec<Value> {
-    let list = call(state, "list_lesson_builds", json!({ "conversationId": conv })).await;
+    let list = call(
+        state,
+        "list_lesson_builds",
+        json!({ "conversationId": conv }),
+    )
+    .await;
     list.as_array().cloned().unwrap_or_default()
 }
 
@@ -295,8 +327,18 @@ async fn build_in(state: &Arc<AppState>, conv: &str, at: usize, wanted: &str) ->
 /// What these tests made; a new library already holds its starter lessons.
 async fn artifacts(state: &Arc<AppState>) -> Vec<Value> {
     let list = call(state, "list_explainers", json!({})).await;
-    let mine = |a: &Value| matches!(a["title"].as_str(), Some("Inverses" | "Zero" | "Inverses again"));
-    list.as_array().into_iter().flatten().filter(|a| mine(a)).cloned().collect()
+    let mine = |a: &Value| {
+        matches!(
+            a["title"].as_str(),
+            Some("Inverses" | "Zero" | "Inverses again")
+        )
+    };
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| mine(a))
+        .cloned()
+        .collect()
 }
 
 fn asks_for(title: &str) -> Reply {
@@ -307,7 +349,12 @@ fn asks_for(title: &str) -> Reply {
 
 #[tokio::test]
 async fn chat_answers_while_a_build_streams_and_the_build_lands() {
-    let server = Server::start(vec![asks_for("Inverses"), say("Still here.")], vec![held(page("Inverses"))], false).await;
+    let server = Server::start(
+        vec![asks_for("Inverses"), say("Still here.")],
+        vec![held(page("Inverses"))],
+        false,
+    )
+    .await;
     let dir = TestDir::new();
     let state = open_app(&dir, &server.url).await;
     let conv = new_chat(&state).await;
@@ -317,7 +364,10 @@ async fn chat_answers_while_a_build_streams_and_the_build_lands() {
     server.builder_reached(1).await;
     send(&state, &conv, "Meanwhile, what is 3 x 4?").await;
     assert!(server.script.chat_seen.lock().unwrap()[1].contains("[BUILDS]"));
-    assert_eq!(build_in(&state, &conv, 0, "building").await["phase"], "drafting");
+    assert_eq!(
+        build_in(&state, &conv, 0, "building").await["phase"],
+        "drafting"
+    );
     assert!(artifacts(&state).await.is_empty());
     assert!(state.is_busy());
 
@@ -334,7 +384,11 @@ async fn chat_answers_while_a_build_streams_and_the_build_lands() {
     while let Ok(event) = events.try_recv() {
         match event {
             AppEvent::LibraryChanged(p) if p.fresh => {
-                assert_eq!(p.build_id.as_deref(), done["id"].as_str(), "a quiet build announced itself");
+                assert_eq!(
+                    p.build_id.as_deref(),
+                    done["id"].as_str(),
+                    "a quiet build announced itself"
+                );
                 arrived = true;
             }
             AppEvent::LessonBuild(view) if view.state == protocol::types::BuildState::Done => {
@@ -361,7 +415,10 @@ async fn cancel_and_save_cannot_both_win() {
     send(&state, &conv, "Teach me inverses").await;
     server.builder_reached(1).await;
     let id = builds(&state, &conv).await[0]["id"].clone();
-    assert_eq!(call(&state, "cancel_lesson_build", json!({ "id": id })).await["state"], "cancelled");
+    assert_eq!(
+        call(&state, "cancel_lesson_build", json!({ "id": id })).await["state"],
+        "cancelled"
+    );
     server.open_gate();
     until(|| async { (state.builds.running_count() == 0).then_some(()) }).await;
     assert!(artifacts(&state).await.is_empty());
@@ -378,7 +435,11 @@ async fn cancel_and_save_cannot_both_win() {
 async fn a_build_survives_restart_and_profile_switch() {
     let server = Server::start(
         vec![asks_for("Inverses")],
-        vec![held(page("Inverses")), held(page("Inverses")), held(page("Inverses"))],
+        vec![
+            held(page("Inverses")),
+            held(page("Inverses")),
+            held(page("Inverses")),
+        ],
         false,
     )
     .await;
@@ -390,11 +451,22 @@ async fn a_build_survives_restart_and_profile_switch() {
     server.builder_reached(1).await;
 
     let mut events = state.event_tx.subscribe();
-    call(&state, "profiles_create", json!({ "name": "Sibling", "switchTo": true })).await;
+    call(
+        &state,
+        "profiles_create",
+        json!({ "name": "Sibling", "switchTo": true }),
+    )
+    .await;
     until(|| async { (state.builds.running_count() == 0).then_some(()) }).await;
-    assert!(artifacts(&state).await.is_empty(), "built into the other learner's library");
+    assert!(
+        artifacts(&state).await.is_empty(),
+        "built into the other learner's library"
+    );
     while let Ok(event) = events.try_recv() {
-        assert!(!matches!(event, AppEvent::LessonBuild(_)), "another learner heard of the build");
+        assert!(
+            !matches!(event, AppEvent::LessonBuild(_)),
+            "another learner heard of the build"
+        );
     }
 
     call(&state, "profiles_switch", json!({ "id": home })).await;
@@ -437,7 +509,11 @@ async fn changing_a_running_build_updates_its_result() {
 
     then_say(&server, change(&first));
     send(&state, &conv, "With pizza, please").await;
-    assert_eq!(builds(&state, &conv).await.len(), 1, "a change opened a second card");
+    assert_eq!(
+        builds(&state, &conv).await.len(),
+        1,
+        "a change opened a second card"
+    );
     server.open_gate();
     let done = build_in(&state, &conv, 0, "done").await;
     assert!(server.builder_requests()[1].contains("[STEER FROM TUTOR]: use pizza slices"));
@@ -485,7 +561,10 @@ async fn arc_step_follows_its_build() {
         {"purpose": "practise", "kind": "quiz", "title": "Check"}
     ]});
     let server = Server::start(
-        vec![calls("Start here.", &[("plan", plan), brief("Inverses", json!({"step": 1}))])],
+        vec![calls(
+            "Start here.",
+            &[("plan", plan), brief("Inverses", json!({"step": 1}))],
+        )],
         vec![held(page("Inverses"))],
         false,
     )
@@ -494,7 +573,11 @@ async fn arc_step_follows_its_build() {
     let state = open_app(&dir, &server.url).await;
     let conv = new_chat(&state).await;
     let arc = || -> Value {
-        let raw = state.db().get_conversation_arc(&conv).unwrap().expect("arc");
+        let raw = state
+            .db()
+            .get_conversation_arc(&conv)
+            .unwrap()
+            .expect("arc");
         serde_json::from_str(&raw).unwrap()
     };
     send(&state, &conv, "Teach me inverses").await;
@@ -503,7 +586,10 @@ async fn arc_step_follows_its_build() {
     assert_eq!(arc()["steps"][0]["build_id"], id);
 
     // A second ask for the same step is refused while the first is written.
-    then_say(&server, calls("", &[brief("Inverses again", json!({"step": 1}))]));
+    then_say(
+        &server,
+        calls("", &[brief("Inverses again", json!({"step": 1}))]),
+    );
     then_say(&server, say("It is on its way."));
     send(&state, &conv, "Where is it?").await;
     assert_eq!(builds(&state, &conv).await.len(), 1);

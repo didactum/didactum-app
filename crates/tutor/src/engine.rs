@@ -1510,7 +1510,7 @@ fn has_unsaved_artifact(records: &[ToolCallRecord]) -> bool {
         !failed.ok
             && !records[at + 1..]
                 .iter()
-                .any(|r| r.ok && (r.build.is_some() || record_artifact_family(r) == Some(family)))
+                .any(|r| r.ok && record_artifact_family(r) == Some(family))
     })
 }
 
@@ -3185,6 +3185,7 @@ const EXTERNAL_TOOL_NAMES: &[&str] = &[
     TOOL_SHOW,
 ];
 
+#[allow(clippy::too_many_arguments)]
 fn build_external_prompt_parts(
     system_prompt: &str,
     tier2_tail: &str,
