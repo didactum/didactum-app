@@ -110,7 +110,10 @@ fn skill_guidance_never_disturbs_the_cached_static_prefix() {
     let profile_start = base.find("\n[LEARNER PROFILE]").unwrap();
     let cached = &base[..profile_start];
     assert_eq!(cached, DIDACTUM_STATIC_SYSTEM_PROMPT);
-    assert!(cached.contains("PLAYBOOKS (load_skill") && cached.contains("- slideshow:") && cached.contains("load_skill"));
+    assert!(cached.contains("PLAYBOOKS (load_skill") && cached.contains("load_skill"));
+    // The slideshow playbook travels with the builder, which writes every deck.
+    let slideshow = tutor::find_skill("slideshow").unwrap().instructions;
+    assert!(tutor::builder_system_text("slideshow").contains(slideshow));
 
     // Playbooks are delivered on demand via load_skill tool results, and mutable learner state
     // rides in Tier 2 on the user message, so Tier 0 `system` stays strictly byte-identical.

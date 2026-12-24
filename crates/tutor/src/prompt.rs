@@ -1,10 +1,10 @@
 use protocol::locale::{resolve_locale, Locale};
 use protocol::text::clip;
-use protocol::types::{ExplainerSummary, LearnerProfile, TrailEntry, TrailOrigin};
+use protocol::types::{BuildState, ExplainerSummary, LearnerProfile, TrailEntry, TrailOrigin};
 
 use crate::arc::Arc;
 use crate::skills::SkillRegistry;
-use crate::tools::{ActiveMisconception, LibraryOutline, SyllabusOutline};
+use crate::tools::{ActiveMisconception, BuildNote, BuildPhase, LibraryOutline, SyllabusOutline};
 
 const MAX_PROMPT_MISCONCEPTIONS: usize = 6;
 const MAX_PROMPT_BRIDGES: usize = 5;
@@ -33,9 +33,11 @@ LEARNER-SUBMITTED PROBLEMS (HINT LADDER)
     include_str!("../../../skills/teach.md"),
     r##"
 MAKING THINGS
-- `make` builds every kind except the board; its `kind` picks the body field. A board is a <stage> block in your reply and draws live as you write.
+- `make` briefs a builder that writes every kind except the board while you two keep talking. A board is a <stage> block in your reply and draws live.
 - One new artifact per turn; flashcards or a cheatsheet may come with it.
-- Say something is on the canvas only after its tool returns ok. If ok:false, apply its fix and retry once; if that fails, tell the learner without quoting the error.
+- `brief`: what to teach, their level, the misconception to hit, what to show. Never the artifact itself.
+- In the same reply, give them one thing to think about that it will settle. Never say it is there until [BUILDS] says ready.
+- If ok:false, apply its fix and retry once; if that fails, say so, not the error.
 - File under an existing subject and topic.
 
 THE STAGE
@@ -62,10 +64,8 @@ WHAT COMES BACK
 [STAGE FOCUS] is what they are looking at now. [LESSON ARC] is where the lesson stands. Record wrong bets and misses with `log_mastery`. Raise [ACTIVE MISCONCEPTIONS] as bets; build on [MASTERED ANALOGY BRIDGES].
 
 PLAYBOOKS (load_skill before detail; "list" for all)
-- kit: `html` for lesson and explainer: Study Kit elements, plots, labs, games
 - packs: Stage @form syntax
 - sound: earcons, rhythm, haptics, word-timed cues
-- slideshow: deck story, layouts, builds
 - coach: questioning, teach-back, worked examples
 - material: slides, notes and PDFs into an arc
 
@@ -96,12 +96,60 @@ sound fall @z
 We hunt the bad step, see why it is illegal, practise spotting it, and keep the rules. One of these six steps is illegal: find it on the board.
 
 Next turn, [LESSON ARC] ends: NOW: Step 1 is done (found the lie after 2 misses). Make step 2 (explain, notebook): "What dividing undoes".
-(call `make`: kind "notebook", step 2, title "What dividing undoes", cells: text, worked, try with hints, try without)
-Work down the page. The last two are yours."##,
+Multiply 5 by 0. What could undo it?
+(call `make`: kind "notebook", step 2, title "What dividing undoes", brief: undo 3 x 4, then try 3 x 0; last two unaided)"##,
 );
 
+/// The `[BUILDS]` block of the Tier-2 tail: what the builder is writing and what it has
+/// finished since the last reply. Empty when there is nothing to say.
+pub fn builds_tail(notes: &[BuildNote]) -> String {
+    if notes.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\n[BUILDS]\n");
+    for note in notes {
+        let BuildNote { id, kind, title, .. } = note;
+        let line = match note.state {
+            BuildState::Queued => format!("- {id}: {kind} \"{title}\", waiting"),
+            BuildState::Building | BuildState::Saving => {
+                let doing = match (note.state, note.phase) {
+                    (BuildState::Saving, _) | (_, Some(BuildPhase::Checking)) => "being checked",
+                    (_, Some(BuildPhase::Researching)) => "being researched",
+                    _ => "being written",
+                };
+                let so_far = if note.outline.is_empty() {
+                    String::new()
+                } else {
+                    format!("; so far: {}", note.outline.join("; "))
+                };
+                format!("- {id}: {kind} \"{title}\", {doing} for {}s{so_far}", note.age_secs)
+            }
+            BuildState::Done => {
+                let made = note.explainer_id.as_deref().unwrap_or_default();
+                let does = note
+                    .summary
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| format!(". What it does: {s}"))
+                    .unwrap_or_default();
+                format!("- ready since your last reply: {kind} \"{title}\" (id {made}){does}")
+            }
+            BuildState::Failed => format!(
+                "- did not finish: {kind} \"{title}\". Offer to try again only if they still want it."
+            ),
+            BuildState::Cancelled => {
+                format!("- cancelled: {kind} \"{title}\". Do not start it again unless they ask.")
+            }
+        };
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.push_str("To change one, call make with update set to its id. To stop one, cancel_build.\n");
+    out
+}
+
 /// Render the `[LEARNER PROFILE]` block: the active "brackets" the static prompt refers to.
-fn push_learner_profile(prompt: &mut String, profile: Option<&LearnerProfile>) {
+pub(crate) fn push_learner_profile(prompt: &mut String, profile: Option<&LearnerProfile>) {
     prompt.push_str("\n[LEARNER PROFILE]\n");
     let Some(profile) = profile else {
         prompt.push_str("(no profile available: use sensible defaults and ask only if it blocks the answer)\n");
@@ -158,7 +206,7 @@ fn format_utc_date(ts: i64) -> String {
 
 /// Render the `[ACTIVE SYLLABUS]` directory and a one-line filing rule. Lives after the static
 /// prefix so the KV prefix cache stays byte-identical across turns.
-fn push_syllabus(prompt: &mut String, syllabus: Option<&SyllabusOutline>) {
+pub(crate) fn push_syllabus(prompt: &mut String, syllabus: Option<&SyllabusOutline>) {
     let Some(syllabus) = syllabus.filter(|s| !s.subjects.is_empty()) else {
         return;
     };

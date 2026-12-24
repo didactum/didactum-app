@@ -2,6 +2,7 @@
 
 pub mod answer_guard;
 pub mod arc;
+pub mod build;
 pub mod client;
 pub mod docx;
 pub mod engine;
@@ -23,6 +24,11 @@ pub use answer_guard::{
     ExplainerKeyContext, GuardCheckResult,
 };
 pub use arc::{Arc, ArcStep};
+pub use build::{
+    builder_system_text, builder_tool_definitions, pin_args, run_external_builder_agent,
+    BuildControl, BuildError, BuildInput, BuildOutcome, LessonBuilderAgent, SaveGate,
+    MAX_BUILDER_TURNS, STEER_PREFIX,
+};
 pub use make::{execute_make, execute_plan, ToolOutcome, TurnMade};
 pub use client::{
     canonicalize_json, canonicalize_schema_preserving_properties, http_status_of,
@@ -71,12 +77,13 @@ pub use tools::{
     compile_slideshow_html, compile_test_html, execute_load_skill,
     execute_load_skill_with_registry,
     parse_create_slideshow_args, parse_show_args, resolve_slide_patch, slide_patch_target, tutor_tool_definitions,
-    BoxFuture, CreateExplainerRequest, CreateFlashcardsRequest, CreateQuizRequest, ExplainerReadResult,
+    BoxFuture, BuildNote, BuildPhase, BuildQueue, BuildReceipt, BuildRequest, CreateExplainerRequest, CreateFlashcardsRequest, CreateQuizRequest, ExplainerReadResult,
     ExplainerWriteResult, FlashcardInput, FlashcardsWriteResult, GuardBlockEvent, InferenceSample, LibraryOutline,
     LinkConceptsRequest, LinkConceptsResult, LogMasteryRequest, LogMasteryResult,
     OrganizeLibraryRequest, OrganizeLibraryResult, PatchExplainerRequest, QuizQuestionInput,
     RenderReceipt, SanitizerTally, SaveLearnerProfileRequest, SaveStageSessionRequest, ShowRequest, ShowResult,
     SlideInput, SlideshowBuild,
     SyllabusOutline, SyllabusOutlineSubject, TurnFault, TutorHost, WriteCheckVerdict, SLIDESHOW_TAG,
-    TOOL_LOAD_SKILL, TOOL_MAKE, TOOL_PLAN, TOOL_SHOW,
+    foreground_tool_definitions, TOOL_CANCEL_BUILD, TOOL_LOAD_SKILL, TOOL_MAKE, TOOL_PLAN,
+    TOOL_SHOW,
 };

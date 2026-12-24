@@ -7,7 +7,7 @@ use std::pin::Pin;
 use protocol::constants::limits;
 use protocol::locale::Locale;
 use protocol::types::{
-    Difficulty, ExplainerDetail, ExplainerKind, ExplainerSummary, LearnerProfile, LinkRelation,
+    BuildState, Difficulty, ExplainerDetail, ExplainerKind, ExplainerSummary, LearnerProfile, LinkRelation,
     SearchHit, SearchQuery, SearchScope, StudyStats, Subject,
 };
 use protocol::validation::{is_slug, slugify};
@@ -482,10 +482,94 @@ pub struct GuardBlockEvent {
     pub explicit_solution_request: bool,
 }
 
+/// One artifact the tutor asked the builder to write. Stored with the build, so it survives a
+/// restart. The host fills the attachment and source fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BuildRequest {
+    pub kind: String,
+    pub title: String,
+    pub brief: String,
+    pub step: Option<usize>,
+    pub step_title: Option<String>,
+    /// Id of an artifact or of an earlier build to publish the next version of.
+    pub update: Option<String>,
+    /// Id of an artifact or of an earlier build to draw from.
+    pub source: Option<String>,
+    pub difficulty: Option<String>,
+    pub subject: Option<String>,
+    pub topic: Option<String>,
+    pub minutes: Option<u64>,
+    pub user_text: String,
+    pub attachment_ids: Vec<String>,
+    pub source_refs: Vec<(String, i64)>,
+    pub open_explainer_id: Option<String>,
+}
+
+/// What became of a queued `make`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildReceipt {
+    /// A new build.
+    Queued { id: String },
+    /// The same thing is already open.
+    AlreadyBuilding { id: String },
+    /// Added to the brief of a build that has not started.
+    Changed { id: String },
+    /// Sent to the builder while it writes.
+    Steered { id: String },
+}
+
+/// Where a running build is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildPhase {
+    Researching,
+    Drafting,
+    Checking,
+}
+
+impl BuildPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Researching => "researching",
+            Self::Drafting => "drafting",
+            Self::Checking => "checking",
+        }
+    }
+}
+
+/// One line of `[BUILDS]`: a build still open, or a result the tutor has not replied to yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildNote {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub state: BuildState,
+    pub phase: Option<BuildPhase>,
+    pub age_secs: u64,
+    pub outline: Vec<String>,
+    pub explainer_id: Option<String>,
+    pub summary: Option<String>,
+}
+
+/// The background builder as a tutor turn sees it.
+pub trait BuildQueue: Send + Sync {
+    /// `Err` is the refusal the tutor is told.
+    fn enqueue(&self, req: BuildRequest) -> BoxFuture<'_, Result<BuildReceipt, String>>;
+    /// `Ok` is the cancelled build's title.
+    fn cancel(&self, id: &str) -> BoxFuture<'_, Result<String, String>>;
+    fn open_and_untold(&self) -> BoxFuture<'_, Vec<BuildNote>>;
+}
+
 /// Decoupled host boundary allowing `crates/tutor` to operate independently of
 /// SQLite (`crates/db`) and the content sandbox (`crates/content`).
 pub trait TutorHost: Send + Sync {
     fn list_library_outline(&self) -> BoxFuture<'_, Result<LibraryOutline, TutorError>>;
+
+    /// Present when `make` can be handed to a background builder. Without it every `make` is
+    /// written and saved inside the turn.
+    fn builds(&self) -> Option<&dyn BuildQueue> {
+        None
+    }
 
     fn create_explainer(
         &self,
@@ -622,6 +706,7 @@ pub struct SaveStageSessionRequest {
     pub summary: String,
 }
 
+pub const TOOL_CANCEL_BUILD: &str = "cancel_build";
 pub const TOOL_GET_EXPLAINER: &str = "get_explainer";
 pub const TOOL_INSPECT_ATTACHMENT: &str = "inspect_attachment";
 pub const TOOL_LINK_CONCEPTS: &str = "link_concepts";
@@ -641,7 +726,7 @@ pub const MAX_SLIDES: usize = 40;
 
 const ARTIFACT_TOOLS_JSON: &str = include_str!("../../../skills/artifact_tools.json");
 
-fn artifact_tool_def(name: &str, board_note: &str) -> ToolDefinition {
+pub(crate) fn artifact_tool_def(name: &str, board_note: &str) -> ToolDefinition {
     let root: Value =
         serde_json::from_str(ARTIFACT_TOOLS_JSON).expect("skills/artifact_tools.json must be valid JSON");
     let spec = root
@@ -955,6 +1040,34 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
         ),
     ];
 
+    defs.sort_by(|a, b| a.function.name.cmp(&b.function.name));
+    defs
+}
+
+/// The chat's tools while a builder writes: `make` takes a brief instead of a body, and
+/// `cancel_build` stops one.
+pub fn foreground_tool_definitions() -> Vec<ToolDefinition> {
+    let mut defs = tutor_tool_definitions();
+    for def in &mut defs {
+        if def.function.name == TOOL_MAKE {
+            let mut brief = artifact_tool_def(
+                "make_brief",
+                "A board is not made here: write a <stage> block in your reply.",
+            );
+            brief.function.name = TOOL_MAKE.to_string();
+            *def = brief;
+        }
+    }
+    defs.push(ToolDefinition::function(
+        TOOL_CANCEL_BUILD,
+        "Stop a build listed in [BUILDS]. Use it when they no longer want it.",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["build"],
+            "properties": { "build": { "type": "string" } }
+        }),
+    ));
     defs.sort_by(|a, b| a.function.name.cmp(&b.function.name));
     defs
 }
