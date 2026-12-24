@@ -466,6 +466,7 @@ export const id: Messages = {
   'omlx.readingCatalog': 'Membaca katalog model…',
   'omlx.recommended': 'Disarankan',
   'omlx.needsRam': 'Perlu RAM {gb} GB',
+  'omlx.needsEngine': 'Perlu {engine}',
   'omlx.ramBadge': 'RAM {n} GB',
   'omlx.download': 'Unduh',
   'omlx.downloadingModel': 'Mengunduh {name}',

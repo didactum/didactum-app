@@ -468,6 +468,7 @@ export const ru: Messages = {
   'omlx.readingCatalog': 'Читаю каталог моделей…',
   'omlx.recommended': 'Рекомендуется',
   'omlx.needsRam': 'Нужно {gb} ГБ ОЗУ',
+  'omlx.needsEngine': 'Нужен {engine}',
   'omlx.ramBadge': '{n} ГБ ОЗУ',
   'omlx.download': 'Скачать',
   'omlx.downloadingModel': 'Скачивание {name}',

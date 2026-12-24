@@ -35,6 +35,7 @@ pub use installer::{
 };
 pub use oxil_installer::{OxilInstaller, StagedOxil};
 pub use supervisor::{
-    FaultObserver, LogRing, OmlxConfig, OmlxFault, OmlxSupervisor, EXTERNAL_KEY_REJECTED,
+    FaultObserver, LogRing, OmlxConfig, OmlxFault, OmlxSupervisor, PickerModel, EXTERNAL_KEY_REJECTED,
+    SERVER_KEY_REJECTED,
     LOG_RING_LINES,
 };

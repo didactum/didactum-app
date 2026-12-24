@@ -31,7 +31,7 @@ import type {
 } from '../types';
 import { CustomServerPicker } from './CustomServerPicker';
 import { Icon } from './Icons';
-import { findLocalModel, LocalModelPicker } from './LocalModelPicker';
+import { findLocalModel, LocalModelPicker, needsEngine } from './LocalModelPicker';
 import { IconButton, Modal, notify, Progress } from './ui';
 
 const CHANNELS = [
@@ -196,7 +196,7 @@ export function OmlxSetupModal(props: {
   const selectedModel =
     models?.find((m) => m.id === pickedModelId) ??
     models?.find((m) => m.id === activeLocalId) ??
-    models?.find((m) => m.installed) ??
+    models?.find((m) => m.installed && !needsEngine(m)) ??
     models?.find((m) => m.recommendedForHost) ??
     models?.[0] ??
     null;
@@ -274,6 +274,8 @@ export function OmlxSetupModal(props: {
             </>
           )}
 
+          {busy?.startsWith('model:') && progress && !progress.done && bar(t('omlx.installing'))}
+
           {models === null ? (
             <p class="rail-hint">{t(managedExternally ? 'omlx.checkingModels' : 'omlx.readingCatalog')}</p>
           ) : models.length === 0 ? (
@@ -296,7 +298,7 @@ export function OmlxSetupModal(props: {
               downloading={downloadingModel}
               progress={progress}
             >
-              {selectedModel && (localActive && activeLocalId === selectedModel.id ? (
+              {selectedModel && !needsEngine(selectedModel) && (localActive && activeLocalId === selectedModel.id ? (
                 <span class="found model-picker-status">
                   <Icon name="check" />
                   {t('omlx.inUse')}

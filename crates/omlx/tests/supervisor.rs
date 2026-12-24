@@ -1137,6 +1137,7 @@ async fn external_omlx_reports_disjoint_models_dir_when_weights_only_in_didactum
 
     let mut cfg = OmlxConfig::new(root.path().join("base"), &models);
     cfg.external_base_url = Some(ext.url.clone());
+    cfg.binary_override = Some(root.path().join("no-omlx"));
     let sup = OmlxSupervisor::new(cfg);
     assert!(sup.refresh_health().await.running);
 
@@ -1397,6 +1398,7 @@ async fn switching_to_didactum_local_model_detaches_discovered_external_and_star
         api_key: None,
         source: "external oMLX (port 8000)".into(),
         version: None,
+        engine: None,
     };
     let sup = OmlxSupervisor::new(cfg)
         .with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
@@ -1429,18 +1431,19 @@ async fn switching_to_didactum_local_model_detaches_discovered_external_and_star
     assert_eq!(after_poll.active_model.as_deref(), Some("Qwen4-35B-A3B-oQ4e-mtp"));
     sup.stop().await.unwrap();
 
-    // By contrast, an explicitly configured external_base_url is never overridden automatically.
+    // Choosing an on-device model sets aside a configured server too.
     let mut explicit_cfg = OmlxConfig::new(&base, &models);
+    explicit_cfg.port = 0;
     explicit_cfg.external_base_url = Some(external.url.clone());
-    let explicit_sup = OmlxSupervisor::new(explicit_cfg);
-    let err = explicit_sup
+    let explicit_sup = OmlxSupervisor::new(explicit_cfg)
+        .with_timeouts(Duration::from_secs(30), Duration::from_millis(500));
+    let switched = explicit_sup
         .set_active_model("Qwen4-35B-A3B-oQ4e-mtp")
         .await
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("Connected external oMLX has no model named"),
-        "{err}"
-    );
+        .unwrap();
+    assert!(!explicit_sup.is_external() && switched.running, "{switched:?}");
+    assert_ne!(switched.base_url.as_deref(), Some(external.url.as_str()));
+    explicit_sup.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -1472,6 +1475,7 @@ async fn stale_auto_discovered_external_omlx_is_ignored_when_newer_managed_binar
         api_key: None,
         source: "running oMLX (127.0.0.1:8000)".into(),
         version: Some("0.8.5".into()),
+        engine: None,
     };
     let sup = OmlxSupervisor::new(cfg)
         .with_timeouts(Duration::from_secs(30), Duration::from_millis(500))

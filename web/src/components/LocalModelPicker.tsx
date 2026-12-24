@@ -8,6 +8,10 @@ import type { InstallProgress, ModelCatalogItem, OmlxStatus } from '../types';
 import { Icon } from './Icons';
 import { Progress } from './ui';
 
+/** The engine a model needs before this Mac can run it, when it cannot yet. */
+export const needsEngine = (model: ModelCatalogItem): string | undefined =>
+  (model as ModelCatalogItem & { needsEngine?: string }).needsEngine;
+
 const leaf = (id: string): string => id.trim().split('/').pop()!.toLowerCase();
 
 /** The catalog entry the engine means by `id`, which it may report owner-prefixed. */
@@ -30,8 +34,9 @@ export function LocalModelPicker(props: {
   const { models, status, selectedId, downloading } = props;
   const active = servedModel(status);
   const current = findLocalModel(models, active);
-  const installed = models.filter((m) => m.installed).sort((a, b) => Number(b === current) - Number(a === current));
-  const downloadable = models.filter((m) => !m.installed);
+  const ready = (m: ModelCatalogItem) => m.installed && !needsEngine(m);
+  const installed = models.filter(ready).sort((a, b) => Number(b === current) - Number(a === current));
+  const downloadable = models.filter((m) => !ready(m));
   // What the engine serves but the catalog does not list, or everything it holds before the catalog is read.
   const unlisted = (models.length ? [active] : [active, ...(status?.loadedModels ?? [])]).filter(
     (id, at, all): id is string => Boolean(id?.trim()) && all.indexOf(id) === at && !findLocalModel(models, id),
@@ -40,6 +45,8 @@ export function LocalModelPicker(props: {
 
   const label = (model: ModelCatalogItem) => {
     const parts = [model.displayName || model.shortName];
+    const engine = needsEngine(model);
+    if (engine) return [...parts, t('omlx.needsEngine', { engine })].join(' · ');
     if (!model.installed && model.sizeGb > 0) parts.push(gigabytes(model.sizeGb));
     if (model.recommendedForHost) {
       if (installed.length === 0) parts.push(t('omlx.recommended'));
@@ -49,7 +56,7 @@ export function LocalModelPicker(props: {
     return parts.join(' · ');
   };
   const option = (model: ModelCatalogItem) => (
-    <option key={model.id} value={model.id}>
+    <option key={model.id} value={model.id} disabled={Boolean(needsEngine(model))}>
       {label(model)}
     </option>
   );

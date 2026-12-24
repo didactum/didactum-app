@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::{recorder, script, Route, Server};
-use omlx::{EngineKind, OmlxConfig, OmlxSupervisor, OxilInstaller};
+use omlx::{EngineKind, OmlxConfig, OmlxSupervisor, OxilInstaller, PickerModel};
 use serde_json::{json, Value};
 
 /// Both engines in one file, told apart by the command line. `/health` says loading until
@@ -955,4 +955,201 @@ async fn asking_for_omlx_never_falls_back_to_oxil() {
     let error = supervisor.start().await.unwrap_err().to_string();
     assert!(error.contains("oMLX is not installed"), "{error}");
     assert!(calls(dir.path()).is_empty());
+}
+
+const SERVED: &str = "Qwen4-35B-A3B-oQ4e-mtp";
+
+/// An OXIL someone else runs, holding one model that is not on this Mac.
+async fn oxil_elsewhere() -> Server {
+    let server = Server::start().await;
+    server.json(
+        "/health",
+        json!({ "status": "ok", "version": "0.2.3", "loaded_model": SERVED }),
+    );
+    server.json(
+        "/v1/models/status",
+        json!({ "models": [{ "id": SERVED, "loaded": true }] }),
+    );
+    server.json(&format!("/v1/models/{SERVED}/load"), json!({}));
+    server
+}
+
+/// A Mac with no oMLX, set up to use `server`; OXIL is wherever `base/bin` has it.
+fn attached(root: &Path, server: &Server) -> OmlxSupervisor {
+    model(root, "Qwen3-4B", "qwen3");
+    model(root, "gemma-4-12b", "gemma4");
+    std::fs::create_dir_all(root.join("base/bin")).unwrap();
+    std::fs::write(root.join("base/ready"), "").unwrap();
+    let mut config = OmlxConfig::new(root.join("base"), root.join("models"));
+    config.port = 0;
+    config.external_base_url = Some(server.url.clone());
+    config.binary_override = Some(root.join("no-omlx"));
+    OmlxSupervisor::new(config)
+        .with_oxil_binary(root.join("base/bin/oxil-server"))
+        .with_engine_preference(None)
+        .with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
+}
+
+fn install_stub(root: &Path, at: &str) {
+    let stub = STUB
+        .replace("@MODE@", "managed")
+        .replace("@BASE@", &root.join("base").display().to_string());
+    std::fs::create_dir_all(root.join(at)).unwrap();
+    script(&root.join(at).join("oxil-server"), &stub);
+}
+
+async fn row(supervisor: &OmlxSupervisor, id: &str) -> PickerModel {
+    supervisor
+        .picker_models(None, None, |_| true)
+        .await
+        .into_iter()
+        .find(|m| m.item.id == id)
+        .unwrap_or_else(|| panic!("{id} is not in the picker"))
+}
+
+#[tokio::test]
+async fn an_on_device_pick_leaves_the_server_and_a_server_pick_returns_to_it() {
+    let server = oxil_elsewhere().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let supervisor = attached(root, &server);
+    install_stub(root, "base/bin");
+    supervisor.refresh_health().await;
+    assert_eq!(row(&supervisor, "Qwen3-4B").await.needs_engine, None);
+
+    // What the server has stays there.
+    supervisor.set_active_model(SERVED).await.unwrap();
+    assert!(supervisor.is_external() && calls(root).is_empty());
+
+    let status = supervisor.set_active_model("Qwen3-4B").await.unwrap();
+    assert!(!supervisor.is_external() && status.last_error.is_none(), "{status:?}");
+    assert_eq!(supervisor.running_engine(), Some(EngineKind::Oxil));
+    assert_eq!(status.active_model.as_deref(), Some("Qwen3-4B"));
+    // The server's model is still offered, as the server's.
+    let served = row(&supervisor, SERVED).await;
+    assert!(served.item.installed, "{served:?}");
+    assert_eq!(served.item.fit_label, "Ready on OXIL");
+
+    // The choice holds at the next launch.
+    supervisor.stop().await.unwrap();
+    let relaunched = attached(root, &server);
+    relaunched.restore_active_model(Some("Qwen3-4B".into()));
+    assert!(!relaunched.is_external());
+
+    let status = supervisor.set_active_model(SERVED).await.unwrap();
+    assert!(supervisor.is_external() && status.running, "{status:?}");
+    assert_eq!(status.base_url.as_deref(), Some(server.url.as_str()));
+    assert_eq!(status.active_model.as_deref(), Some(SERVED));
+    assert_eq!(supervisor.running_engine(), None);
+
+    let relaunched = attached(root, &server);
+    relaunched.restore_active_model(Some(SERVED.into()));
+    assert!(relaunched.is_external());
+}
+
+#[tokio::test]
+async fn a_model_nothing_here_can_run_is_marked_and_never_blamed_on_omlx() {
+    let server = oxil_elsewhere().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let supervisor = attached(root, &server);
+    install_stub(root, "base/bin");
+    supervisor.refresh_health().await;
+
+    let inkling = "Inkling-2-Mini-oQ4e-mtp";
+    assert_eq!(row(&supervisor, inkling).await.needs_engine, Some("oMLX"));
+    let local = row(&supervisor, "gemma-4-12b").await;
+    assert!(local.item.installed, "{local:?}");
+    assert_eq!(local.needs_engine, Some("oMLX"));
+
+    let error = supervisor.set_active_model("gemma-4-12b").await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "OXIL cannot run Gemma 4 yet; choose another model or install oMLX"
+    );
+    assert!(supervisor.is_external());
+    // Not even fetched: an OXIL elsewhere cannot run it either.
+    let (progress, _) = recorder();
+    let error = supervisor
+        .download_model(&format!("mlx-community/{inkling}"), progress)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("install oMLX"), "{error}");
+    let error = supervisor.set_active_model("no-such-model").await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Connected external OXIL has no model named no-such-model"
+    );
+}
+
+#[tokio::test]
+async fn a_move_that_fails_leaves_the_server_answering() {
+    let server = oxil_elsewhere().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let supervisor = attached(root, &server);
+    script(&root.join("base/bin/oxil-server"), "#!/bin/sh\nexit 1\n");
+    supervisor.refresh_health().await;
+
+    supervisor.set_active_model("Qwen3-4B").await.unwrap_err();
+    assert!(supervisor.is_external());
+    let status = supervisor.status();
+    assert!(status.running, "{status:?}");
+    assert_eq!(status.active_model.as_deref(), Some(SERVED));
+}
+
+#[tokio::test]
+async fn choosing_a_local_model_installs_oxil_when_no_engine_is_here() {
+    let server = oxil_elsewhere().await;
+    let releases = Server::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let supervisor = attached(root, &server);
+    install_stub(root, FOLDER);
+    let installer = publish(&releases, root, &[FOLDER]);
+    supervisor.refresh_health().await;
+
+    // Strict Offline Mode is on by default: no download behind the learner's back.
+    let (progress, _) = recorder();
+    let error = supervisor
+        .use_model("Qwen3-4B", &installer, progress)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Turn off Strict Offline Mode"), "{error}");
+    assert!(supervisor.is_external() && releases.requests.lock().unwrap().is_empty());
+
+    supervisor.set_offline_mode(false).await.unwrap();
+    let (progress, _) = recorder();
+    supervisor
+        .use_model("Qwen3-4B", &installer, progress)
+        .await
+        .unwrap();
+    assert_eq!(supervisor.running_engine(), Some(EngineKind::Oxil));
+    supervisor.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_discovered_oxil_is_not_mistaken_for_an_outdated_omlx() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let cli = base.join("oMLX.app/Contents/MacOS/omlx-cli");
+    std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    std::fs::write(
+        base.join("oMLX.app/Contents/Info.plist"),
+        "<plist><dict><key>CFBundleShortVersionString</key><string>0.8.6</string></dict></plist>",
+    )
+    .unwrap();
+    script(&cli, "#!/bin/sh\n");
+    let found = |engine| {
+        let config = OmlxConfig::new(&base, dir.path().join("models"));
+        OmlxSupervisor::new(config).with_discovered_server(omlx::DiscoveredServer {
+            base_url: "http://127.0.0.1:9".into(),
+            api_key: None,
+            source: "local router".into(),
+            version: Some("0.2.3".into()),
+            engine,
+        })
+    };
+    assert!(!found(Some(EngineKind::Omlx)).is_external());
+    assert!(found(Some(EngineKind::Oxil)).is_external());
 }

@@ -692,90 +692,21 @@ async fn cmd_omlx_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
 }
 
 async fn cmd_omlx_models(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    let status = state.omlx.status();
-    let external = state.omlx.is_external();
     // `sysctl` blocks.
     let (swap, pressure) =
         tokio::task::spawn_blocking(|| (omlx::swap_used_mb(), omlx::memory_pressure()))
             .await
             .map_err(|e| ApiError::internal(format!("memory probe failed: {e}")))?;
-    let mut models = omlx::model_catalog_for_engine(
-        &status.hardware,
-        &state.models_dir,
-        swap,
-        pressure,
-        state.omlx.is_oxil_only(),
-    );
-
-    // When connected to an externally managed oMLX server, weights sitting in Didactum's
-    // private models_dir are NOT automatically visible to that external server — only mark
-    // models `installed = true` if the external server itself advertises them.
-    if external {
-        for m in &mut models {
-            m.installed = false;
-            m.local_path = None;
-        }
-    }
-
-    // Collect every model advertised by the running server (loaded first, then unloaded-on-disk)
-    // so Didactum never asks to re-download weights already available on oMLX, and never tries
-    // to load a model an external oMLX server does not have.
-    let mut advertised: Vec<(String, bool)> = Vec::new();
-    for id in &status.loaded_models {
-        advertised.push((id.clone(), true));
-    }
-    for id in state.omlx.server_models() {
-        if !advertised.iter().any(|(existing, _)| existing == &id) {
-            advertised.push((id, false));
-        }
-    }
-
-    for (server_id, is_loaded) in advertised {
-        let label = if is_loaded {
-            "Loaded & ready on oMLX"
-        } else {
-            "Ready on oMLX"
-        };
-        let server_leaf = server_id.rsplit('/').next().unwrap_or(&server_id);
-        if let Some(existing) = models.iter_mut().find(|m| {
-            let repo_leaf = m.repo_id.rsplit('/').next().unwrap_or(&m.repo_id);
-            m.id.eq_ignore_ascii_case(&server_id)
-                || m.repo_id.eq_ignore_ascii_case(&server_id)
-                || repo_leaf.eq_ignore_ascii_case(server_leaf)
-        }) {
-            existing.id = server_id;
-            existing.installed = true;
-            existing.fit_label = label.to_string();
-        } else {
-            let family = omlx::model_family(&server_id);
-            let is_known = family != "mlx";
-            let supports_vision = state
-                .omlx
-                .base_url()
-                .map(|u| !tutor::is_known_text_only_endpoint(&u, &server_id))
-                .unwrap_or(true);
-            models.insert(
-                0,
-                protocol::ModelCatalogItem {
-                    id: server_id.clone(),
-                    display_name: server_id.clone(),
-                    short_name: omlx::model_short_name(&server_id),
-                    repo_id: server_id,
-                    family: family.to_string(),
-                    family_label: omlx::family_label(family).to_string(),
-                    size_gb: 0.0,
-                    min_ram_gb: 0,
-                    supports_vision,
-                    recommended_for_host: is_known,
-                    short_of_ram: false,
-                    fit_label: label.to_string(),
-                    installed: true,
-                    local_path: None,
-                },
-            );
-        }
-    }
-
+    let base_url = state.omlx.base_url();
+    let models = state
+        .omlx
+        .picker_models(swap, pressure, |model| {
+            base_url
+                .as_deref()
+                .map(|url| !tutor::is_known_text_only_endpoint(url, model))
+                .unwrap_or(true)
+        })
+        .await;
     to_json(models)
 }
 
@@ -885,7 +816,11 @@ async fn cmd_omlx_set_offline_mode(state: &Arc<AppState>, args: Value) -> Result
 
 async fn cmd_omlx_set_active_model(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let model_id = req_str(&args, "modelId")?.to_string();
-    let status = state.omlx.set_active_model(&model_id).await?;
+    let installer = OxilInstaller::new(&state.omlx_dir);
+    let status = state
+        .omlx
+        .use_model(&model_id, &installer, make_progress_sink(state))
+        .await?;
     off_state(state, move |s| {
         s.set_setting("active_model", &Value::String(model_id))
     })
