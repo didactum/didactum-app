@@ -7,7 +7,7 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,11 @@ use crate::installer::{
 };
 use crate::oxil_installer::OxilInstaller;
 use crate::process::ManagedProcess;
+
+mod on_device;
+
+use on_device::{engine_name, Detached};
+pub use on_device::PickerModel;
 
 /// A server fault, reported to the observer set with [`OmlxSupervisor::set_fault_observer`].
 /// Numbers and kinds only: never log text, paths or prompts.
@@ -348,9 +353,11 @@ fn read_log_tail(path: &Path, max_lines: usize) -> Vec<String> {
 
 /// Marks keys this supervisor minted, so only those are ever scrubbed from disk.
 const KEY_PREFIX: &str = "didactum-";
-const KEY_REJECTED: &str = "oMLX rejected the API key";
+const KEY_REJECTED: &str = "The on-device engine rejected the API key";
 /// What to do about it when the server is someone else's oMLX.
 pub const EXTERNAL_KEY_REJECTED: &str = "oMLX rejected the API key. Enter the key your oMLX expects in Settings \u{2192} On-Device AI \u{2192} oMLX API key; oMLX keeps it in ~/.omlx/settings.json (auth.api_key).";
+/// The same, for a connected server that is not oMLX.
+pub const SERVER_KEY_REJECTED: &str = "The connected server rejected the API key. Enter the key it expects in Settings \u{2192} On-Device AI \u{2192} oMLX API key.";
 /// The longest one health refresh may take, every step included.
 const PROBE_DEADLINE: Duration = Duration::from_secs(8);
 /// Longest a startup probe stands in for new ones when no warm-up ends the window first.
@@ -430,6 +437,10 @@ struct State {
     /// External endpoint found via `try_rediscover`.
     discovered: Option<DiscoveredServer>,
     external_version: Option<String>,
+    /// Which engine an external server is, when its health answer tells.
+    external_kind: Option<EngineKind>,
+    /// A server set aside for the built-in engine.
+    detached: Option<Detached>,
     /// An external server answered the last probe.
     connected: bool,
     ready: bool,
@@ -475,6 +486,8 @@ struct Inner {
     config: OmlxConfig,
     hardware: HardwareProfile,
     state: Mutex<State>,
+    /// The configured external server is set aside.
+    config_detached: AtomicBool,
     /// Set when startup has just looked for a running server; see [`STARTUP_WINDOW`].
     startup_probed: Mutex<Option<Instant>>,
     /// Serialises start and restart. `stop` never waits for it.
@@ -548,6 +561,7 @@ impl OmlxSupervisor {
                 config,
                 hardware,
                 state: Mutex::new(state),
+                config_detached: AtomicBool::new(false),
                 startup_probed: Mutex::new(None),
                 lifecycle: tokio::sync::Mutex::new(()),
                 health_flight: tokio::sync::Mutex::new(None),
@@ -639,7 +653,9 @@ impl OmlxSupervisor {
     /// in Didactum's own models folder, or if Didactum has a newer managed oMLX
     /// installed locally.
     pub fn with_discovered_server(self, server: DiscoveredServer) -> Self {
-        if let Some(managed_ver) = self.managed_binary_version() {
+        // OXIL numbers its own releases.
+        let comparable = server.engine != Some(EngineKind::Oxil);
+        if let Some(managed_ver) = self.managed_binary_version().filter(|_| comparable) {
             if is_stale_discovered_version(server.version.as_deref(), Some(&managed_ver)) {
                 tracing::info!(
                     base_url = %server.base_url,
@@ -656,6 +672,7 @@ impl OmlxSupervisor {
             if state.external_version.is_none() {
                 state.external_version = server.version.clone();
             }
+            state.external_kind = server.engine;
             state.discovered = Some(server);
         }
         self.signal_pending_heal_backoff(BackoffCancel::Abort);
@@ -686,12 +703,13 @@ impl OmlxSupervisor {
     /// the observer sees what oMLX said last.
     fn note_fault(&self, fault: OmlxFault) {
         let ring = &self.inner.log_ring;
+        let name = self.fault_name();
         let note = match fault {
             OmlxFault::CrashExit { exit_code, signal, uptime_s } => {
                 ring.push(&read_log_tail(&self.log_path(), LOG_RING_LINES).join("\n"));
                 let fmt = |v: Option<String>| v.unwrap_or_else(|| "-".into());
                 format!(
-                    "[didactum] oMLX exited: code={} signal={} uptime_s={}",
+                    "[didactum] {name} exited: code={} signal={} uptime_s={}",
                     fmt(exit_code.map(|v| v.to_string())),
                     fmt(signal.map(|v| v.to_string())),
                     fmt(uptime_s.map(|v| v.to_string())),
@@ -699,22 +717,32 @@ impl OmlxSupervisor {
             }
             OmlxFault::StartupTimeout => {
                 ring.push(&read_log_tail(&self.log_path(), LOG_RING_LINES).join("\n"));
-                format!("[didactum] oMLX did not answer within {} s", self.startup_timeout.as_secs())
+                format!("[didactum] {name} did not answer within {} s", self.startup_timeout.as_secs())
             }
             OmlxFault::Oom507 => {
                 ring.push(&read_log_tail(&self.log_path(), LOG_RING_LINES).join("\n"));
-                "[didactum] oMLX: HTTP 507, not enough memory to load the model".into()
+                format!("[didactum] {name}: HTTP 507, not enough memory to load the model")
             }
-            OmlxFault::Auth401 => "[didactum] oMLX rejected the API key (HTTP 401)".into(),
-            OmlxFault::Http(status) => format!("[didactum] oMLX answered HTTP {status}"),
+            OmlxFault::Auth401 => format!("[didactum] {name} rejected the API key (HTTP 401)"),
+            OmlxFault::Http(status) => format!("[didactum] {name} answered HTTP {status}"),
             OmlxFault::SelfHealed { attempt } => {
-                format!("[didactum] oMLX restarted after a crash (automatic restart {attempt})")
+                format!("[didactum] {name} restarted after a crash (automatic restart {attempt})")
             }
             OmlxFault::HealCircuitOpen { restarts } => format!(
-                "[didactum] oMLX crashed again after {restarts} automatic restarts; not restarting it for now"
+                "[didactum] {name} crashed again after {restarts} automatic restarts; not restarting it for now"
             ),
         };
         ring.push(&note);
+    }
+
+    /// The engine a fault is about: the connected server, else the one last launched.
+    fn fault_name(&self) -> &'static str {
+        let external = self.is_external();
+        let state = self.state();
+        engine_name(match external {
+            true => state.external_kind,
+            false => Some(state.engine.unwrap_or(EngineKind::Omlx)),
+        })
     }
 
     fn report(&self, fault: OmlxFault) {
@@ -746,6 +774,9 @@ impl OmlxSupervisor {
     }
 
     fn configured_external_url(&self) -> Option<String> {
+        if self.inner.config_detached.load(AtomicOrdering::SeqCst) {
+            return None;
+        }
         let url = self.inner.config.external_base_url.as_deref()?;
         let url = url.trim().trim_end_matches('/');
         let url = url.strip_suffix("/v1").unwrap_or(url);
@@ -814,7 +845,7 @@ impl OmlxSupervisor {
             .filter(|k| !k.is_empty());
         if matches!(
             state.last_error.as_deref(),
-            Some(KEY_REJECTED | EXTERNAL_KEY_REJECTED)
+            Some(KEY_REJECTED | EXTERNAL_KEY_REJECTED | SERVER_KEY_REJECTED)
         ) {
             state.last_error = None;
         }
@@ -853,10 +884,10 @@ impl OmlxSupervisor {
         state.process.as_ref().and(state.engine)
     }
 
-    /// The parser for whatever is serving: external servers are read as oMLX.
+    /// The parser for whatever is serving: an unidentified external server is read as oMLX.
     fn serving_engine(&self) -> &'static dyn LocalEngine {
         let kind = match self.external_url() {
-            Some(_) => None,
+            Some(_) => self.state().external_kind,
             None => self.running_kind(),
         };
         engine_for_kind(kind.unwrap_or(EngineKind::Omlx))
@@ -963,9 +994,10 @@ impl OmlxSupervisor {
         };
         let key = state.api_key.clone();
         let fault = Self::crash(&status, state.launched_at.take());
+        let engine = state.engine;
         state.process = None;
         state.clear_server();
-        state.last_error = Some(self.exit_report(&status.to_string(), key.as_deref()));
+        state.last_error = Some(self.exit_report(engine, &status.to_string(), key.as_deref()));
         drop(state);
         scrub_persisted_key(&self.inner.config.base_dir);
         self.report(fault);
@@ -975,14 +1007,15 @@ impl OmlxSupervisor {
         self.inner.config.base_dir.join("logs/didactum-omlx.log")
     }
 
-    fn exit_report(&self, status: &str, key: Option<&str>) -> String {
+    fn exit_report(&self, engine: Option<EngineKind>, status: &str, key: Option<&str>) -> String {
         let log = std::fs::read(self.log_path()).unwrap_or_default();
         let log = String::from_utf8_lossy(&log[log.len().saturating_sub(2000)..]).into_owned();
         let log = match key {
             Some(key) => log.replace(key, "<api-key>"),
             None => log,
         };
-        format!("oMLX exited ({status}). {}", log.trim())
+        let name = engine_name(Some(engine.unwrap_or(EngineKind::Omlx)));
+        format!("{name} exited ({status}). {}", log.trim())
     }
 
     /// Start the server and return once its port answers. It may still be
@@ -1003,7 +1036,7 @@ impl OmlxSupervisor {
                 }
                 false => {
                     Err(OmlxError::Unavailable(status.last_error.unwrap_or_else(
-                        || "the external oMLX is not reachable".into(),
+                        || "the connected server is not reachable".into(),
                     )))
                 }
             };
@@ -1045,7 +1078,10 @@ impl OmlxSupervisor {
             let Some((engine, binary)) = self.select_engine(model.as_deref()) else {
                 return Err(oxil_failure.unwrap_or_else(|| match self.fallback_oxil() {
                     Some(_) => needs_omlx(model.as_deref().unwrap_or_default()),
-                    None => OmlxError::NotFound("oMLX is not installed".into()),
+                    None if self.routing.preference == Some(EngineKind::Omlx) => {
+                        OmlxError::NotFound("oMLX is not installed".into())
+                    }
+                    None => OmlxError::NotFound("the on-device engine is not installed".into()),
                 }));
             };
             let path = binary.path.clone();
@@ -1081,7 +1117,8 @@ impl OmlxSupervisor {
         binary: DetectedBinary,
     ) -> Result<()> {
         let config = &self.inner.config;
-        let cancelled = || OmlxError::Conflict("oMLX start was cancelled".into());
+        let name = engine_name(Some(engine.kind()));
+        let cancelled = || OmlxError::Conflict(format!("{name} start was cancelled"));
         if self.state().generation != generation {
             return Err(cancelled());
         }
@@ -1135,7 +1172,7 @@ impl OmlxSupervisor {
                 state.trusts_remote_code = trusts_remote_code;
                 self.inner
                     .log_ring
-                    .push(&format!("[didactum] oMLX launched on port {port}"));
+                    .push(&format!("[didactum] {name} launched on port {port}"));
                 None
             }
         };
@@ -1155,7 +1192,7 @@ impl OmlxSupervisor {
                 if state.process.is_none() {
                     let why = state.last_error.clone();
                     return Err(OmlxError::Unavailable(
-                        why.unwrap_or_else(|| "oMLX exited while starting".into()),
+                        why.unwrap_or_else(|| format!("{name} exited while starting")),
                     ));
                 }
                 let exit = state.process.as_mut().and_then(ManagedProcess::exited);
@@ -1171,12 +1208,12 @@ impl OmlxSupervisor {
             if let Some(status) = exit {
                 scrub_persisted_key(&config.base_dir);
                 return Err(OmlxError::Unavailable(
-                    self.exit_report(&status.to_string(), Some(&key)),
+                    self.exit_report(Some(engine.kind()), &status.to_string(), Some(&key)),
                 ));
             }
             if let Some(server) = server {
                 let limit = tokio::time::Instant::now() + self.probe_deadline;
-                let health = probe(&server, engine, limit).await;
+                let (health, _) = probe(&server, engine, limit).await;
                 if !matches!(health, HealthProbe::Down(_)) {
                     if engine.kind() == EngineKind::Oxil {
                         check_oxil_contract(&server).await?;
@@ -1189,7 +1226,7 @@ impl OmlxSupervisor {
                 self.report(OmlxFault::StartupTimeout);
                 self.terminate().await?;
                 return Err(OmlxError::Unavailable(format!(
-                    "oMLX did not answer within {} s",
+                    "{name} did not answer within {} s",
                     self.startup_timeout.as_secs()
                 )));
             }
@@ -1261,6 +1298,7 @@ impl OmlxSupervisor {
                 if external
                     && !configured_external
                     && state.discovered.is_some()
+                    && state.external_kind != Some(EngineKind::Oxil)
                     && is_stale_discovered_version(version.as_deref(), managed_version.as_deref())
                 {
                     tracing::info!(
@@ -1307,7 +1345,11 @@ impl OmlxSupervisor {
         }
         let mut key_newly_rejected = false;
         if let Some(Ok((401 | 403, _))) = listing {
-            let rejected = if external { EXTERNAL_KEY_REJECTED } else { KEY_REJECTED };
+            let rejected = match (external, state.external_kind) {
+                (false, _) => KEY_REJECTED,
+                (true, Some(EngineKind::Omlx)) => EXTERNAL_KEY_REJECTED,
+                (true, _) => SERVER_KEY_REJECTED,
+            };
             key_newly_rejected = previous_error.as_deref() != Some(rejected);
             state.last_error = Some(rejected.into());
         } else if let Some(models) = status_models.filter(|m| !m.is_empty()) {
@@ -1393,9 +1435,10 @@ impl OmlxSupervisor {
         let Some(server) = found else {
             return false;
         };
+        let comparable = server.engine != Some(EngineKind::Oxil);
         let this = self.clone();
         let managed = tokio::task::spawn_blocking(move || this.managed_binary_version()).await;
-        if let Some(managed_ver) = managed.ok().flatten() {
+        if let Some(managed_ver) = managed.ok().flatten().filter(|_| comparable) {
             if is_stale_discovered_version(server.version.as_deref(), Some(&managed_ver)) {
                 tracing::info!(
                     base_url = %server.base_url,
@@ -1418,10 +1461,15 @@ impl OmlxSupervisor {
         if state.external_version.is_none() {
             state.external_version = server.version.clone();
         }
+        state.external_kind = server.engine;
         state.discovered = Some(server);
         state.last_error = None;
         drop(state);
         self.signal_pending_heal_backoff(BackoffCancel::Abort);
+        if self.chose_on_device() {
+            self.detach_server();
+            return false;
+        }
         true
     }
 
@@ -1478,7 +1526,13 @@ impl OmlxSupervisor {
         }
         let generation = self.state().generation;
         if let Some(server) = self.server() {
-            let health = probe(&server, self.serving_engine(), deadline).await;
+            let (health, kind) = probe(&server, self.serving_engine(), deadline).await;
+            if kind.is_some() && self.external_url().is_some() {
+                let mut state = self.state();
+                if state.generation == generation {
+                    state.external_kind = kind;
+                }
+            }
             self.apply(generation, &server, health, deadline).await;
         }
         self.status()
@@ -1507,6 +1561,7 @@ impl OmlxSupervisor {
             state.clear_server();
             state.discovered = None;
             state.external_version = None;
+            state.external_kind = None;
             state.process.take()
         };
         match process {
@@ -1764,16 +1819,56 @@ impl OmlxSupervisor {
         }
     }
 
-    /// Choose the model to serve. Auto-starts a stopped managed server when
-    /// installed, unloads previously loaded models to avoid HTTP 507 OOM on
-    /// constrained Macs, and loads `model_id`. When no binary is installed,
-    /// the choice is simply recorded.
+    /// Choose the model to serve. A model the connected server does not have moves to the
+    /// built-in engine, and one only a set-aside server has moves back. A move that fails
+    /// is undone, so the tutor that was answering still does.
     pub async fn set_active_model(&self, model_id: &str) -> Result<OmlxStatus> {
         if model_id.is_empty() || model_id.chars().any(char::is_control) {
             return Err(OmlxError::InvalidInput("invalid model id".into()));
         }
-        self.state().model_epoch += 1;
+        let (previous, model_epoch) = {
+            let mut state = self.state();
+            state.model_epoch += 1;
+            (state.active_model.clone(), state.model_epoch)
+        };
         self.signal_pending_heal_backoff(BackoffCancel::Abort);
+        let returned = self.only_set_aside_serves(model_id).await;
+        if returned {
+            self.reattach_server().await;
+            self.probe_health().await;
+        }
+        let mut left = false;
+        let result = self.switch_model(model_id, &mut left).await;
+        match &result {
+            Ok(_) => self.remember_choice(model_id),
+            Err(_) if left => {
+                self.reattach_server().await;
+                self.state().active_model = previous;
+                self.probe_health().await;
+            }
+            Err(_) if returned => {
+                self.detach_server();
+                let generation = {
+                    let mut state = self.state();
+                    // A discovered server that dropped during the move left nothing to detach.
+                    state.prefer_managed = true;
+                    state.active_model = previous.clone();
+                    state.generation
+                };
+                match self.start().await {
+                    Ok(_) => self.reload_model(generation, model_epoch, previous).await,
+                    Err(error) => tracing::warn!(%error, "could not restart the built-in engine"),
+                }
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// Load `model_id`, auto-starting a stopped managed server when installed and unloading
+    /// previously loaded models to avoid HTTP 507 OOM on constrained Macs. When no binary is
+    /// installed, the choice is simply recorded. `left` is set on leaving a connected server.
+    async fn switch_model(&self, model_id: &str, left: &mut bool) -> Result<OmlxStatus> {
         for attempt in 0..2 {
             // An external server is always asked: it may not have been probed yet.
             let external = self.external_url().is_some();
@@ -1803,7 +1898,9 @@ impl OmlxSupervisor {
             if !external
                 && target.is_none()
                 && self.routing.preference != Some(EngineKind::Omlx)
-                && self.oxil_binary().is_some()
+                && (self.oxil_binary().is_some()
+                    || (models_dir_has_model(&self.inner.config.models_dir, model_id)
+                        && !self.builtin_can_run(model_id)))
             {
                 return Err(needs_omlx(model_id));
             }
@@ -1858,20 +1955,35 @@ impl OmlxSupervisor {
                     }
                 }
 
-                let mut target_id = Self::resolve_server_model_id(&server, model_id)
-                    .await
-                    .unwrap_or_else(|| model_id.to_string());
-                let mut answer = {
+                let resolved = Self::resolve_server_model_id(&server, model_id).await;
+                let mut listed = resolved.is_some();
+                let mut target_id = resolved.unwrap_or_else(|| model_id.to_string());
+                let first = {
                     let path = format!("/v1/models/{}/load", encode_segment(&target_id));
                     server
                         .call_within(Method::POST, &path, None, MODEL_LOAD_TIMEOUT)
-                        .await?
+                        .await
+                };
+                let mut answer = match first {
+                    Ok(answer) => answer,
+                    Err(_)
+                        if external
+                            && attempt == 0
+                            && !listed
+                            && self.can_leave_server_for(model_id) =>
+                    {
+                        self.detach_server();
+                        *left = true;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
                 };
                 if answer.0 == 404 {
                     // Added after the server started: ask oMLX to rescan, re-resolve the canonical
                     // server ID (which may include an owner prefix), and retry once.
                     let _ = server.call(Method::POST, "/admin/api/reload", None).await;
                     if let Some(resolved) = Self::resolve_server_model_id(&server, model_id).await {
+                        listed = true;
                         target_id = resolved;
                     }
                     let path = format!("/v1/models/{}/load", encode_segment(&target_id));
@@ -1911,53 +2023,46 @@ impl OmlxSupervisor {
                         .await?;
                 }
                 let (status, body) = answer;
+                if external
+                    && attempt == 0
+                    && !listed
+                    && !matches!(status, 200 | 507)
+                    && self.can_leave_server_for(model_id)
+                {
+                    tracing::info!(
+                        model_id,
+                        "the connected server lacks this model; running it on the built-in engine"
+                    );
+                    self.detach_server();
+                    *left = true;
+                    continue;
+                }
                 let detail = body["detail"]
                     .as_str()
                     .or(body["error"]["message"].as_str())
                     .unwrap_or("no detail");
                 match status {
                     200 => {}
+                    // An OXIL, or a router in front of one, has no load route but serves what
+                    // it lists.
+                    404 if external
+                        && listed
+                        && self.state().external_kind != Some(EngineKind::Omlx) => {}
                     404 => {
-                        if external && models_dir_has_model(&self.inner.config.models_dir, model_id) {
-                            // When connected only via auto-discovery (not an explicitly configured
-                            // external URL), switch automatically to Didactum's built-in managed
-                            // oMLX so models stored in Didactum's folder work without manual setup.
-                            let auto_discovered = self.configured_external_url().is_none()
-                                && self.state().discovered.is_some();
-                            if attempt == 0
-                                && auto_discovered
-                                && self.select_engine(Some(model_id)).is_some()
-                            {
-                                tracing::info!(
-                                    model_id,
-                                    "auto-discovered external oMLX lacks Didactum-local model; switching to managed oMLX"
-                                );
-                                let mut state = self.state();
-                                state.discovered = None;
-                                state.external_version = None;
-                                state.prefer_managed = true;
-                                state.clear_server();
-                                state.last_error = None;
-                                drop(state);
-                                continue;
-                            }
-                            return Err(OmlxError::NotFound(format!(
-                                "Connected external oMLX has no model named {model_id}. Weights are in Didactum's folder ({}); add that folder to your external oMLX model paths or stop external oMLX to use Didactum's built-in engine.",
-                                self.inner.config.models_dir.display()
-                            )));
+                        if external {
+                            return Err(self.missing_on_server(model_id));
                         }
-                        if !external {
-                            Self::best_effort_restore_previous(&self.server(), &to_unload).await;
-                        }
+                        Self::best_effort_restore_previous(&self.server(), &to_unload).await;
                         return Err(OmlxError::NotFound(format!(
-                            "oMLX has no model named {model_id}"
+                            "{} has no model named {model_id}",
+                            self.serving_name()
                         )))
                     }
                     507 => {
                         tracing::warn!(
                             model_id,
                             detail,
-                            "oMLX HTTP 507 memory guard rejected model load"
+                            "HTTP 507: the memory guard rejected the model load"
                         );
                         self.report(OmlxFault::Oom507);
                         if !external {
@@ -1983,7 +2088,7 @@ impl OmlxSupervisor {
             }
             return Ok(self.probe_health().await);
         }
-        unreachable!("set_active_model always returns within two attempts")
+        unreachable!("switch_model always returns within two attempts")
     }
 
     /// Download a repository into the models folder, reporting progress.
@@ -2009,17 +2114,15 @@ impl OmlxSupervisor {
         if !external && validate_model_dir(&local).is_ok() && !download_in_progress(&local) {
             return Ok(());
         }
-        if is_omlx_only_entry(repo_id) && self.is_oxil_only() {
-            return Err(needs_omlx(name));
-        }
-
         let status = self.status();
         // OXIL does not download; Didactum fetches for it.
         let oxil = self.running_kind() == Some(EngineKind::Oxil);
         if external || (status.running && !status.offline_mode && !oxil) {
             let server = self
                 .server()
-                .ok_or_else(|| OmlxError::Unavailable("oMLX is not running".into()))?;
+                .ok_or_else(|| {
+                    OmlxError::Unavailable(format!("{} is not running", self.serving_name()))
+                })?;
             let poll = Duration::from_secs(1);
             let stall = self.download_stall;
             match download::through_server(&server, repo_id, progress, poll, stall).await? {
@@ -2028,11 +2131,16 @@ impl OmlxSupervisor {
                     return Ok(());
                 }
                 AdminOutcome::Unsupported(why) => {
-                    tracing::warn!(%why, external, "oMLX cannot download; fetching directly");
+                    tracing::warn!(%why, external, "the server cannot download; fetching directly");
                 }
             }
         }
 
+        // Another oMLX can be pointed at this folder and load it; OXIL or nothing cannot.
+        let omlx_elsewhere = external && self.state().external_kind == Some(EngineKind::Omlx);
+        if is_omlx_only_entry(repo_id) && self.is_oxil_only() && !omlx_elsewhere {
+            return Err(needs_omlx(name));
+        }
         let models_dir = &self.inner.config.models_dir;
         download::direct(
             &self.hf_endpoint,
@@ -2057,6 +2165,12 @@ impl OmlxSupervisor {
     /// All non-helper model IDs advertised by the running server (loaded and unloaded on disk).
     pub fn server_models(&self) -> Vec<String> {
         self.state().server_models.clone()
+    }
+
+    /// Whether a server was set aside for the built-in engine, so discovery stays off.
+    #[doc(hidden)]
+    pub fn prefers_managed(&self) -> bool {
+        self.state().prefer_managed
     }
 
     /// True when bound to an externally managed oMLX server rather than Didactum's child process.
@@ -2550,6 +2664,10 @@ impl OmlxSupervisor {
         if state.active_model.as_deref().is_none_or(|m| m.trim().is_empty()) {
             state.active_model = model.filter(|m| !m.trim().is_empty());
         }
+        drop(state);
+        if self.chose_on_device() {
+            self.detach_server();
+        }
     }
 
     /// Start an installed managed server that is not running and was not stopped by the
@@ -2614,7 +2732,7 @@ impl OmlxSupervisor {
                 return false;
             };
             let limit = tokio::time::Instant::now() + self.probe_deadline;
-            match probe(&server, self.serving_engine(), limit).await {
+            match probe(&server, self.serving_engine(), limit).await.0 {
                 HealthProbe::Ready {
                     default_model,
                     version,
@@ -2684,7 +2802,7 @@ impl OmlxSupervisor {
             HealOutcome::Failed(
                 status
                     .last_error
-                    .unwrap_or_else(|| "the external oMLX is not reachable".into()),
+                    .unwrap_or_else(|| "the connected server is not reachable".into()),
             )
         }
     }
@@ -2762,14 +2880,17 @@ async fn probe(
     server: &Server,
     engine: &dyn LocalEngine,
     deadline: tokio::time::Instant,
-) -> HealthProbe {
+) -> (HealthProbe, Option<EngineKind>) {
     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
     match server
         .call_within(Method::GET, "/health", None, left.min(Duration::from_secs(5)))
         .await
     {
-        Ok((status, body)) => engine.parse_health(status, body.to_string().as_bytes()),
-        Err(error) => HealthProbe::Down(error.to_string()),
+        Ok((status, body)) => (
+            engine.parse_health(status, body.to_string().as_bytes()),
+            discover::server_engine(&body),
+        ),
+        Err(error) => (HealthProbe::Down(error.to_string()), None),
     }
 }
 

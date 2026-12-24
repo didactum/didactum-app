@@ -466,6 +466,7 @@ export const ja: Messages = {
   'omlx.readingCatalog': 'モデルカタログを読み込み中…',
   'omlx.recommended': 'おすすめ',
   'omlx.needsRam': '{gb} GB の RAM が必要',
+  'omlx.needsEngine': '{engine} が必要',
   'omlx.ramBadge': 'メモリ {n} GB',
   'omlx.download': 'ダウンロード',
   'omlx.downloadingModel': '{name} をダウンロード中',

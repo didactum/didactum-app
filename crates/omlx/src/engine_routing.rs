@@ -77,13 +77,11 @@ impl OmlxSupervisor {
             .filter(|_| self.routing.preference != Some(EngineKind::Omlx))
     }
 
-    /// Whether local models can only come from OXIL here: no external server, no oMLX,
-    /// and oMLX not asked for. True before anything is installed too, since installing
-    /// the tutor installs OXIL alone.
+    /// Whether the built-in engine can only be OXIL: no oMLX here, and oMLX not asked for.
+    /// True before anything is installed too, since installing the tutor installs OXIL alone.
+    /// A connected server does not change what runs on this Mac.
     pub fn is_oxil_only(&self) -> bool {
-        !self.is_external()
-            && self.routing.preference != Some(EngineKind::Omlx)
-            && self.binary().is_none()
+        self.routing.preference != Some(EngineKind::Omlx) && self.binary().is_none()
     }
 
     /// The engine and binary that would serve `model`.
@@ -110,7 +108,7 @@ impl OmlxSupervisor {
         }
     }
 
-    fn oxil_supports(&self, model: &str) -> bool {
+    pub(crate) fn oxil_supports(&self, model: &str) -> bool {
         let models_dir = &self.config().models_dir;
         let leaf = model.rsplit('/').next().unwrap_or(model);
         let dir = scan_models_dir(models_dir)

@@ -466,6 +466,7 @@ export const ko: Messages = {
   'omlx.readingCatalog': '모델 카탈로그를 읽는 중…',
   'omlx.recommended': '권장',
   'omlx.needsRam': 'RAM {gb} GB 필요',
+  'omlx.needsEngine': '{engine} 필요',
   'omlx.ramBadge': '메모리 {n}GB',
   'omlx.download': '다운로드',
   'omlx.downloadingModel': '{name} 다운로드 중',

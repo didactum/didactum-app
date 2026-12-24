@@ -466,6 +466,7 @@ export const zhHans: Messages = {
   'omlx.readingCatalog': '正在读取模型目录…',
   'omlx.recommended': '推荐',
   'omlx.needsRam': '需要 {gb} GB 内存',
+  'omlx.needsEngine': '需要 {engine}',
   'omlx.ramBadge': '{n} GB 内存',
   'omlx.download': '下载',
   'omlx.downloadingModel': '正在下载 {name}',

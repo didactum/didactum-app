@@ -466,6 +466,7 @@ export const de: Messages = {
   'omlx.readingCatalog': 'Modellkatalog wird gelesen …',
   'omlx.recommended': 'Empfohlen',
   'omlx.needsRam': 'Benötigt {gb} GB RAM',
+  'omlx.needsEngine': 'Benötigt {engine}',
   'omlx.ramBadge': '{n} GB RAM',
   'omlx.download': 'Laden',
   'omlx.downloadingModel': '{name} wird geladen',

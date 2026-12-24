@@ -466,6 +466,7 @@ export const hi: Messages = {
   'omlx.readingCatalog': 'मॉडल कैटलॉग पढ़ा जा रहा है…',
   'omlx.recommended': 'सुझाया गया',
   'omlx.needsRam': '{gb} GB RAM चाहिए',
+  'omlx.needsEngine': '{engine} चाहिए',
   'omlx.ramBadge': '{n} GB RAM',
   'omlx.download': 'डाउनलोड करें',
   'omlx.downloadingModel': '{name} डाउनलोड हो रहा है',

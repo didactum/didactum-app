@@ -468,6 +468,7 @@ export const ar: Messages = {
   'omlx.readingCatalog': 'جارٍ قراءة فهرس النماذج…',
   'omlx.recommended': 'موصى به',
   'omlx.needsRam': 'يتطلب ذاكرة {gb} GB',
+  'omlx.needsEngine': 'يتطلب {engine}',
   'omlx.ramBadge': 'ذاكرة {n} GB',
   'omlx.download': 'تنزيل',
   'omlx.downloadingModel': 'جارٍ تنزيل {name}',
