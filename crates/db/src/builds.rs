@@ -567,27 +567,30 @@ impl DidactumDb {
         })
     }
 
-    /// Cancels what a chat has waiting or being written. Returns the ids.
+    /// Cancels everything a chat still has open and returns those rows. A save in flight loses
+    /// too: the chat is going away, and a refused one must not go back to `building`.
     pub fn cancel_conversation_builds(
         &self,
         conversation_id: &str,
-    ) -> Result<Vec<String>, DbError> {
+    ) -> Result<Vec<BuildRow>, DbError> {
         self.write_tx(|tx| {
-            let ids: Vec<String> = rows(
+            let mut open = rows(
                 tx,
-                "WHERE b.conversation_id = ?1 AND b.state IN ('queued','building')",
+                &format!("WHERE b.conversation_id = ?1 AND b.state IN {OPEN}"),
                 params![conversation_id],
-            )?
-            .into_iter()
-            .map(|b| b.id)
-            .collect();
-            for id in &ids {
-                tx.execute(
-                    "UPDATE lesson_builds SET state = 'cancelled', rev = rev + 1, finished_ms = ?2 WHERE id = ?1",
-                    params![id, now_millis()],
-                )?;
+            )?;
+            tx.execute(
+                &format!(
+                    "UPDATE lesson_builds SET state = 'cancelled', rev = rev + 1, finished_ms = ?2
+                     WHERE conversation_id = ?1 AND state IN {OPEN}"
+                ),
+                params![conversation_id, now_millis()],
+            )?;
+            for build in &mut open {
+                build.state = BuildState::Cancelled;
+                build.rev += 1;
             }
-            Ok(ids)
+            Ok(open)
         })
     }
 

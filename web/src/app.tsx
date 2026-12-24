@@ -246,6 +246,8 @@ function Studio(props: StudioProps) {
   /** A learner's file on the Stage; never beside a lesson. */
   const [source, setSource] = useState<{ attachmentId: string; page?: number } | null>(null);
   const [craftingDismissed, setCraftingDismissed] = useState(false);
+  /** The build whose page the learner left. It outlives later turns; a turn's own draft does not. */
+  const [dismissedBuild, setDismissedBuild] = useState<string | null>(null);
   const [focus, setFocus] = useState(false);
   const [railCollapsed, setRailCollapsed] = useState(() => readPref('rail') === 'collapsed');
   const [chatWidth, setChatWidth] = useState(() => clampChat(Number(readPref('chatWidth')) || 400));
@@ -298,8 +300,12 @@ function Studio(props: StudioProps) {
   activeTurnRef.current = isStreaming;
   const lessonBuilds = useLessonBuilds(chat.activeId);
   const runningBuild = lessonBuilds.running;
-  const activeBuildRef = useRef(false);
-  activeBuildRef.current = runningBuild !== null;
+  const runningBuildRef = useRef<string | null>(null);
+  runningBuildRef.current = runningBuild?.id ?? null;
+  const dismissCrafting = useCallback(() => {
+    setCraftingDismissed(true);
+    if (runningBuildRef.current) setDismissedBuild(runningBuildRef.current);
+  }, []);
   // The build's age on the clock the elapsed timer reads, fixed once per build.
   const buildSince = useMemo(
     () => (runningBuild?.startedMs ? performance.now() - Math.max(0, Date.now() - runningBuild.startedMs) : 0),
@@ -979,11 +985,9 @@ function Studio(props: StudioProps) {
 
   // Reset the "Back to Library" crafting dismissal once a turn finishes or chats switch.
   useEffect(() => {
-    if (!isStreaming && !activeBuildRef.current) setCraftingDismissed(false);
+    if (!isStreaming) setCraftingDismissed(false);
   }, [isStreaming, chat.activeId]);
-  useEffect(() => {
-    if (runningBuild?.id) setCraftingDismissed(false);
-  }, [runningBuild?.id]);
+  useEffect(() => setDismissedBuild(null), [chat.activeId]);
 
   // Polite 15-minute background update check + zero-intervention live hot-update apply when idle.
   useAppUpdate({ isStreaming: isStreaming || lessonBuilds.anyOpen });
@@ -1250,11 +1254,11 @@ function Studio(props: StudioProps) {
         modeRef.current = 'studio';
         chat.clearRpcStageOps?.();
         closeExplainer();
-        if (activeTurnRef.current || activeBuildRef.current) setCraftingDismissed(true);
+        if (activeTurnRef.current || runningBuildRef.current) dismissCrafting();
       }
       setFilter(next);
     },
-    [chat.clearRpcStageOps, closeExplainer],
+    [chat.clearRpcStageOps, closeExplainer, dismissCrafting],
   );
 
   const jumpToImportedDeck = useCallback(
@@ -1622,13 +1626,12 @@ function Studio(props: StudioProps) {
   const buildDrafting = Boolean(runningBuild?.phase) && runningBuild?.phase !== 'researching';
   const showDraftPage = Boolean(
     work &&
-      (chat.turn?.draft || buildDrafting) &&
+      ((chat.turn?.draft && !craftingDismissed) || (buildDrafting && runningBuild?.id !== dismissedBuild)) &&
       mode === 'studio' &&
       !source &&
       !showLivingSheet &&
       !target &&
-      !(castStageOpen && cast?.running) &&
-      !craftingDismissed,
+      !(castStageOpen && cast?.running),
   );
   showLivingSheetRef.current = showLivingSheet;
   viewingCastStageRef.current = viewingCastStage;
@@ -2018,7 +2021,7 @@ function Studio(props: StudioProps) {
               <DraftPage
                 work={work}
                 outline={chat.turn?.draft?.outline ?? runningBuild?.outline ?? []}
-                onBrowseLibrary={() => setCraftingDismissed(true)}
+                onBrowseLibrary={dismissCrafting}
               />
             ) : (
               <LibraryView

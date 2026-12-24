@@ -335,23 +335,26 @@ impl LessonBuilds {
         Ok(self.view(&row, &running))
     }
 
-    /// Before a chat is deleted: nothing more is written for it.
+    /// Before a chat is deleted: nothing more is written for it. The UI hears now, because a
+    /// purge takes the rows with it.
     pub fn cancel_conversation(&self, state: &AppState, conversation_id: &str) {
         let running = lock(&self.running);
-        match state.db().cancel_conversation_builds(conversation_id) {
-            Ok(ids) => {
-                let mut inputs = lock(&self.inputs);
-                for id in ids {
-                    inputs.remove(&id);
-                }
-            }
-            Err(err) => tracing::warn!(error = %err, "could not cancel the chat's builds"),
-        }
         for run in running
             .values()
             .filter(|r| r.conversation_id == conversation_id)
         {
             run.stop(StopReason::Learner);
+        }
+        let profile = state.profiles.active();
+        match profile.db.cancel_conversation_builds(conversation_id) {
+            Ok(rows) => {
+                let mut inputs = lock(&self.inputs);
+                for row in rows {
+                    inputs.remove(&row.id);
+                    self.publish(state, &profile.id, &row, &running);
+                }
+            }
+            Err(err) => tracing::warn!(error = %err, "could not cancel the chat's builds"),
         }
     }
 
@@ -570,7 +573,7 @@ impl BuildControl for Control {
     }
 
     fn save_refused(&self, error: &str) -> bool {
-        let running = lock(&self.state.builds.running);
+        let mut running = lock(&self.state.builds.running);
         let patch = BuildPatch {
             refused: true,
             error: Some(error.to_string()),
@@ -578,6 +581,9 @@ impl BuildControl for Control {
         };
         match self.move_to(BuildState::Saving, BuildState::Building, patch) {
             Some(row) => {
+                if let Some(run) = running.get_mut(&self.id) {
+                    run.progress.phase = Some(BuildPhase::Drafting);
+                }
                 self.publish(&row, &running);
                 true
             }
@@ -776,7 +782,11 @@ async fn attempt(
                 &cancel,
                 |system, user, images, on_event| {
                     let state = Arc::clone(state);
-                    let cli = cli.clone();
+                    // Nothing that reaches the learner's screen: this runs behind the chat.
+                    let cli = crate::commands::CliTurnConfig {
+                        allow_mcp: false,
+                        ..cli.clone()
+                    };
                     let stop = stop.clone();
                     async move {
                         crate::commands::run_cli_provider_turn(

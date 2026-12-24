@@ -2279,7 +2279,8 @@ async fn builder_agent_researches_and_steers_mid_flight() {
     assert_eq!(state.created_flashcards.len(), 1);
     assert_eq!(state.created_flashcards[0].cards[0].front, "12 slices for 4 people");
     let phases = control.phases.lock().unwrap();
-    for phase in [BuildPhase::Researching, BuildPhase::Drafting, BuildPhase::Checking] {
+    // `Checking` belongs to whoever grants the save, in `begin_save`.
+    for phase in [BuildPhase::Researching, BuildPhase::Drafting] {
         assert!(phases.contains(&phase), "never reported {phase:?}");
     }
 }

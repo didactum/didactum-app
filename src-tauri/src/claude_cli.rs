@@ -256,6 +256,8 @@ pub struct ClaudeChatRequest {
     /// Normalized visual attachments (photos, converted HEICs, rendered scanned PDF pages) sent
     /// via `--input-format stream-json` base64 image blocks with `--tools ""` (zero host tools).
     pub images: Vec<tutor::ExternalImage>,
+    /// Connects the in-app `didactum-mcp` tools, which act on the learner's screen.
+    pub allow_mcp: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -761,6 +763,7 @@ struct ClaudeEngine {
     prompt: String,
     system_prompt: Option<String>,
     images: Vec<tutor::ExternalImage>,
+    allow_mcp: bool,
     tool_blocks: std::collections::HashMap<u64, (u32, String)>,
 }
 
@@ -786,7 +789,10 @@ impl CliEngine for ClaudeEngine {
             .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_TUTOR_SYSTEM_PROMPT);
         let has_images = !self.images.is_empty();
-        let mcp_bin = resolve_didactum_mcp_binary();
+        let mcp_bin = self
+            .allow_mcp
+            .then(resolve_didactum_mcp_binary)
+            .flatten();
         let control_sock = if mcp_bin.is_some() {
             let sock = didactum_mcp::ipc::canonical_control_sock_path();
             sock.exists()
@@ -924,6 +930,7 @@ where
         prompt: req.prompt,
         system_prompt: req.system_prompt,
         images: req.images,
+        allow_mcp: req.allow_mcp,
         tool_blocks: std::collections::HashMap::new(),
     };
     let out = run_cli_turn(
@@ -1120,6 +1127,7 @@ mod tests {
                 offline_mode: true,
                 binary_path: Some(script),
                 images: Vec::new(),
+                allow_mcp: true,
             },
             &cancel,
             |_| {},
@@ -1162,6 +1170,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Energy = m
                 offline_mode: false,
                 binary_path: Some(script),
                 images: Vec::new(),
+                allow_mcp: true,
             },
             &cancel,
             |ev| match ev {
@@ -1208,6 +1217,7 @@ echo escaped > {}
                 offline_mode: false,
                 binary_path: Some(evil),
                 images: Vec::new(),
+                allow_mcp: true,
             },
             &cancel,
             |_| {},
@@ -1444,6 +1454,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Done","usa
                 offline_mode: false,
                 binary_path: Some(script),
                 images: Vec::new(),
+                allow_mcp: true,
             },
             &cancel,
             |ev| {

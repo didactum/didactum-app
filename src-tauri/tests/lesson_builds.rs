@@ -5,8 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use db::BuildPatch;
+use didactum_desktop_lib::claude_cli::{ENV_CLAUDE_BIN, ENV_CLAUDE_NO_SEATBELT, ENV_MCP_BIN};
 use didactum_desktop_lib::commands::dispatch_command;
 use didactum_desktop_lib::state::{AppEvent, AppState, AppStateConfig};
+use protocol::types::BuildState;
 use protocol::TutorStreamEvent;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -620,4 +623,179 @@ async fn a_one_at_a_time_server_answers_chat_then_finishes_the_build() {
     build_in(&state, &conv, 0, "done").await;
     assert_eq!(server.builder_requests().len(), 2);
     assert_eq!(artifacts(&state).await.len(), 1);
+}
+
+#[tokio::test]
+async fn deleting_a_chat_cancels_every_open_build() {
+    let server = Server::start(
+        vec![asks_for("Inverses")],
+        vec![held(page("Inverses"))],
+        false,
+    )
+    .await;
+    let dir = TestDir::new();
+    let state = open_app(&dir, &server.url).await;
+    let conv = new_chat(&state).await;
+    send(&state, &conv, "Teach me inverses").await;
+    server.builder_reached(1).await;
+    for title in ["Zero", "Inverses again"] {
+        then_say(&server, asks_for(title));
+        send(&state, &conv, title).await;
+    }
+    let ids: Vec<String> = builds(&state, &conv)
+        .await
+        .iter()
+        .map(|b| b["id"].as_str().unwrap().to_string())
+        .collect();
+    // One in every open state. The first two moves stand in for runs that are that far on.
+    let force = |id: &str, from, to| {
+        state
+            .db()
+            .move_build(id, &[from], to, BuildPatch::default())
+            .unwrap()
+    };
+    force(&ids[0], BuildState::Building, BuildState::Saving).expect("saving");
+    force(&ids[1], BuildState::Queued, BuildState::Building).expect("building");
+
+    let mut events = state.event_tx.subscribe();
+    call(&state, "delete_conversation", json!({ "id": conv })).await;
+
+    let mut told = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let AppEvent::LessonBuild(view) = event {
+            assert_eq!(view.state, BuildState::Cancelled);
+            told.push(view.id);
+        }
+    }
+    told.sort();
+    let mut wanted = ids.clone();
+    wanted.sort();
+    assert_eq!(told, wanted);
+    // A save refused from here on may not put its build back.
+    assert!(force(&ids[0], BuildState::Saving, BuildState::Building).is_none());
+
+    server.open_gate();
+    until(|| async { (state.builds.running_count() == 0).then_some(()) }).await;
+    let rows = state.db().list_builds(&conv).unwrap();
+    assert!(rows.iter().all(|b| b.state == BuildState::Cancelled));
+    assert!(artifacts(&state).await.is_empty());
+}
+
+/* ---------------- a CLI model ---------------- */
+
+/// Stands in for `claude`: keeps each call's arguments and input, and answers from the file
+/// named for it. The builder's first reply waits for `go`.
+const FAKE_CLAUDE: &str = r#"#!/bin/sh
+case "$*" in
+  *--version*) echo "2.1.336 (Claude Code)"; exit 0 ;;
+  *--print*) ;;
+  *) exit 0 ;;
+esac
+input=$(cat)
+case "$*" in
+  *"You write one study artifact"*) who=build ;;
+  *) who=chat ;;
+esac
+n=1
+while ! mkdir "$LOG/$who-$n" 2>/dev/null; do n=$((n+1)); done
+printf '%s\n' "$@" > "$LOG/$who-$n/args"
+printf '%s' "$input" > "$LOG/$who-$n/input"
+if [ "$who-$n" = build-1 ]; then
+  while [ ! -e "$LOG/go" ]; do sleep 0.05; done
+fi
+if [ -e "$LOG/$who-$n.reply" ]; then cat "$LOG/$who-$n.reply"; else cat "$LOG/ok.reply"; fi
+"#;
+
+fn claude_says(text: &str) -> String {
+    let delta = json!({"type": "stream_event", "event": {
+        "type": "content_block_delta", "index": 0,
+        "delta": {"type": "text_delta", "text": text}
+    }});
+    let result = json!({"type": "result", "subtype": "success", "is_error": false, "result": "ok"});
+    format!("{delta}\n{result}\n")
+}
+
+fn tag((name, arguments): (&str, Value)) -> String {
+    format!(
+        "<didactum_tool>{}</didactum_tool>",
+        json!({"name": name, "arguments": arguments})
+    )
+}
+
+#[tokio::test]
+async fn a_claude_build_runs_its_tool_loop_without_the_live_mcp_tools() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let log = TestDir::new();
+    let bin = log.path().join("claude");
+    let script = FAKE_CLAUDE.replace("$LOG", log.path().to_str().unwrap());
+    std::fs::write(&bin, script).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let reply = |name: &str, text: &str| {
+        std::fs::write(log.path().join(format!("{name}.reply")), claude_says(text)).unwrap();
+    };
+    let read = |call: &str, what: &str| {
+        std::fs::read_to_string(log.path().join(call).join(what)).unwrap_or_default()
+    };
+    reply("ok", "ok");
+    reply("chat-1", &tag(brief("Inverses", json!({}))));
+    reply(
+        "build-1",
+        &tag(("search_library", json!({"query": "inverses"}))),
+    );
+    let html = "<!doctype html><html><head><title>t</title></head><body><h1>Inverses</h1><p>Undo a multiplication by dividing.</p><didactum-lab type=\"nodes\"></didactum-lab></body></html>";
+    reply(
+        "build-2",
+        &tag((
+            "make",
+            json!({"kind": "explainer", "title": "x", "summary": "s", "html": html}),
+        )),
+    );
+    // Only this test uses the CLI provider, so nothing else reads these. Any executable will
+    // do as the MCP server: it is configured, never started.
+    std::env::set_var(ENV_CLAUDE_BIN, &bin);
+    std::env::set_var(ENV_CLAUDE_NO_SEATBELT, "1");
+    std::env::set_var(ENV_MCP_BIN, &bin);
+
+    let server = Server::start(Vec::new(), Vec::new(), false).await;
+    let dir = TestDir::new();
+    let state = open_app(&dir, &server.url).await;
+    call(&state, "update_settings", json!({ "offlineMode": false })).await;
+    call(
+        &state,
+        "set_inference_selection",
+        json!({ "provider": "claude", "claudeModel": "sonnet", "claudeEffort": "medium" }),
+    )
+    .await;
+    let conv = new_chat(&state).await;
+    send(&state, &conv, "Teach me inverses").await;
+    until(|| async { log.path().join("build-1/input").exists().then_some(()) }).await;
+
+    // A change sent while the builder is mid-reply reaches its next turn.
+    let id = builds(&state, &conv).await[0]["id"].clone();
+    let change = json!({"update": id, "brief": "use pizza slices"});
+    reply("chat-2", &tag(brief("Inverses", change)));
+    send(&state, &conv, "With pizza, please").await;
+    std::fs::write(log.path().join("go"), "").unwrap();
+
+    build_in(&state, &conv, 0, "done").await;
+    assert_eq!(artifacts(&state).await.len(), 1);
+    let second = read("build-2", "input");
+    assert!(second.contains("search_library: "), "{second}");
+    assert!(
+        second.contains("[STEER FROM TUTOR]: use pizza slices"),
+        "{second}"
+    );
+    // The chat reply gets the live tools; the build behind it gets none.
+    assert!(read("chat-1", "args").contains("--mcp-config"));
+    for call in ["build-1", "build-2"] {
+        let args = read(call, "args");
+        assert!(args.contains("--strict-mcp-config"));
+        assert!(!args.contains("--mcp-config"), "{args}");
+        assert!(!args.contains("--allowedTools"), "{args}");
+    }
+
+    for key in [ENV_CLAUDE_BIN, ENV_CLAUDE_NO_SEATBELT, ENV_MCP_BIN] {
+        std::env::remove_var(key);
+    }
 }

@@ -443,13 +443,13 @@ impl<'a> Run<'a> {
         };
         pin_args(&mut args, &self.input.request);
 
-        self.control
-            .progress(BuildPhase::Checking, &self.outline, self.items);
         match self.control.begin_save(self.steer_turns < MAX_STEER_TURNS) {
             SaveGate::Go => {}
             SaveGate::Stopped => return Err(BuildError::Cancelled),
             SaveGate::Steer(notes) => {
                 self.steer_turns += 1;
+                self.control
+                    .progress(BuildPhase::Drafting, &self.outline, self.items);
                 let held = json!({ "ok": false, "status": "not_saved", "error": "The brief changed. Call `make` again with the change." }).to_string();
                 return Ok(Step::Again {
                     results: answer(held.clone(), &held),
@@ -766,13 +766,12 @@ where
                     }
                 }
             }
-            ExternalDelta::Draft { key, tool, chunk } => {
-                let tool = tool.unwrap_or_default();
-                if let Some(event) = drafts.push("", &key, &tool, 0, &chunk) {
+            ExternalDelta::Draft { key, tool, chunk } if tool.as_deref() == Some(TOOL_MAKE) => {
+                if let Some(event) = drafts.push("", &key, TOOL_MAKE, 0, &chunk) {
                     run.drafting(event);
                 }
             }
-            ExternalDelta::Thinking(_) => {}
+            ExternalDelta::Draft { .. } | ExternalDelta::Thinking(_) => {}
         };
         let result = loop {
             tokio::select! {

@@ -301,8 +301,12 @@ const HIDDEN_TOOLS = new Set(['load_skill', 'plan', 'show']);
 /** Lookups and bookkeeping the learner never asked to see: only their running state shows. */
 const PLUMBING = new Set(['search_library', 'get_explainer', 'log_mastery', 'save_learner_profile', 'inspect_attachment', 'create_subject']);
 
+/** A `make` folded into a build that already has its card: it saved nothing and names nothing. */
+const foldedMake = (tool: ToolActivity) => tool.name === 'make' && !tool.build && !tool.explainerId && !tool.summary.trim();
+
 /** Failed or hidden calls never show as pills: their detail is for the model, which may still retry. */
-const shown = (tool: ToolActivity) => !HIDDEN_TOOLS.has(tool.name) && (tool.running || (tool.ok && !PLUMBING.has(tool.name)));
+const shown = (tool: ToolActivity) =>
+  !HIDDEN_TOOLS.has(tool.name) && (tool.running || (tool.ok && !PLUMBING.has(tool.name) && !foldedMake(tool)));
 
 function Unsaved({ tools, onRetry }: { tools: ToolActivity[]; onRetry?: () => void }) {
   const kind = unsavedWork(tools);

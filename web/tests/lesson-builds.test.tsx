@@ -81,7 +81,12 @@ describe('background lesson builds', () => {
       list_explainers: () => [],
       list_conversation_trail: () => [],
       list_conversations: () => [conversation],
-      list_messages: () => [message('m1', 'user', 'Teach me orbits'), message('m2', 'assistant', 'Guess first.', 'bld_1')],
+      list_messages: () => {
+        const asked = message('m2', 'assistant', 'Guess first.', 'bld_1');
+        // What a `make` leaves when it only changes a build that already has a card.
+        asked.toolCalls.push({ id: 'call-2', name: 'make', summary: '', explainerId: null, ok: true });
+        return [message('m1', 'user', 'Teach me orbits'), asked];
+      },
       list_lesson_builds: () => rows,
       cancel_lesson_build: () => view({ state: 'cancelled', rev: 5 }),
       retry_lesson_build: () => view({ rev: 7 }),
@@ -94,17 +99,39 @@ describe('background lesson builds', () => {
 
   afterEach(() => teardownApp(root));
 
-  it('the next question goes straight out while a lesson is being built', async () => {
-    await emitLessonBuild(view({ state: 'building', phase: 'drafting', rev: 2 }));
+  const ask = async (text: string) => {
     const composer = root.querySelector('textarea')!;
     await act(() => {
-      composer.value = 'And why ellipses?';
+      composer.value = text;
       composer.dispatchEvent(new Event('input', { bubbles: true }));
     });
     await act(() => void composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
     await settle();
+  };
+  const backToLibrary = () => [...root.querySelectorAll('button')].find((b) => b.textContent === 'Back to Library');
+
+  it('the next question goes straight out while a lesson is being built', async () => {
+    await emitLessonBuild(view({ state: 'building', phase: 'drafting', rev: 2 }));
+    await ask('And why ellipses?');
     expect(call).toHaveBeenCalledWith('send_chat_message', expect.objectContaining({ content: 'And why ellipses?' }));
     await emitTutor({ type: 'done', conversation_id: 'conv-1', message_id: 'm4' });
+  });
+
+  it('a change folded into a build leaves no pill of its own', () => {
+    expect(card()).not.toBeNull();
+    expect(root.querySelector('.msg-tutor')!.textContent).not.toContain('Working…');
+  });
+
+  it('a draft page the learner left stays left while they keep chatting', async () => {
+    await emitLessonBuild(view({ state: 'building', phase: 'drafting', rev: 2 }));
+    await act(() => void backToLibrary()!.click());
+    await ask('And why ellipses?');
+    expect(backToLibrary()).toBeUndefined();
+    // The build steps aside for the reply, then starts over.
+    await emitLessonBuild(view({ rev: 3 }));
+    await emitTutor({ type: 'done', conversation_id: 'conv-1', message_id: 'm4' });
+    await emitLessonBuild(view({ state: 'building', phase: 'drafting', rev: 4 }));
+    expect(backToLibrary()).toBeUndefined();
   });
 
   it('one card moves through every state in place and ignores late news', async () => {

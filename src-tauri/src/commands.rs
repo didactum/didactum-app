@@ -1221,6 +1221,8 @@ pub(crate) struct CliTurnConfig {
     pub(crate) effort: String,
     pub(crate) binary_path: Option<std::path::PathBuf>,
     pub(crate) available_raw_ids: Vec<String>,
+    /// Gives Claude Code the live `didactum-mcp` tools. Only a foreground chat reply may.
+    pub(crate) allow_mcp: bool,
 }
 
 /// The one chat dispatch for agy and Claude Code: re-probe-and-retry around a contained turn.
@@ -1273,6 +1275,7 @@ pub(crate) async fn run_cli_provider_turn(
             let user_prompt = user_prompt.clone();
             let images = images.clone();
             let cancel = cancel.clone();
+            let allow_mcp = cfg.allow_mcp;
             async move {
                 match provider {
                     CliProvider::Agy => {
@@ -1301,6 +1304,7 @@ pub(crate) async fn run_cli_provider_turn(
                             offline_mode: false,
                             binary_path,
                             images,
+                            allow_mcp,
                         };
                         crate::claude_cli::stream_claude_chat_events(req, &cancel, emit)
                             .await
@@ -5065,6 +5069,7 @@ pub(crate) async fn resolve_engine_backend(
                         },
                         binary_path: status.binary_path.map(std::path::PathBuf::from),
                         available_raw_ids,
+                        allow_mcp: false,
                     }),
                 }
             }
@@ -5088,6 +5093,7 @@ pub(crate) async fn resolve_engine_backend(
                     },
                     binary_path: status.binary_path.map(std::path::PathBuf::from),
                     available_raw_ids: Vec::new(),
+                    allow_mcp: false,
                 })
             }
         }
@@ -5540,7 +5546,8 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 let engine = TutorEngine::new(InklingClient::new(client_cfg));
                 engine.run_turn(req, &host, &turn_tx).await
             }
-            EngineBackend::Cli(cli) => {
+            EngineBackend::Cli(mut cli) => {
+                cli.allow_mcp = true;
                 let (provider, model, effort) = (cli.provider, cli.model.clone(), cli.effort.clone());
                 let host_model = match provider {
                     CliProvider::Agy => model.clone(),
@@ -7557,6 +7564,7 @@ mod tests {
             effort: "low".to_string(),
             binary_path: None,
             available_raw_ids: Vec::new(),
+            allow_mcp: false,
         });
         assert!(backend_supports_vision(&cli_backend));
         tutor::mark_text_only_endpoint(crate::agy::PROVIDER_AGY, "text-cli-test-model");
