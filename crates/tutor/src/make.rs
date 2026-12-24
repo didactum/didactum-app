@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 use crate::arc::Arc;
 use crate::tools::{
+    BuildQueue, BuildReceipt, BuildRequest,
     compile_cheatsheet_html, compile_flashcards_html, compile_notebook_html,
     compile_slideshow_html, compile_test_html, normalize_slug, optional_str, optional_trimmed,
     optional_trimmed_alias, parse_create_flashcards_args, parse_create_quiz_args,
@@ -27,19 +28,24 @@ pub struct ToolOutcome {
     pub library_changed: bool,
 }
 
-/// Counts new artifacts created in the current turn to enforce the quick-question structure guard.
+/// What the current turn has made (the quick-question structure guard) and what a queued
+/// `make` hands the builder about it.
 #[derive(Debug, Clone, Default)]
 pub struct TurnMade {
     pub new_artifacts: u8,
+    /// The learner's words this turn.
+    pub user_text: String,
+    /// The lesson open when the turn began.
+    pub open_explainer_id: Option<String>,
 }
 
 impl TurnMade {
     pub fn new() -> Self {
-        Self { new_artifacts: 0 }
+        Self::default()
     }
 }
 
-const BODY_FIELDS: &[&str] = &["html", "slides", "cells", "questions", "cards", "sections"];
+pub(crate) const BODY_FIELDS: &[&str] = &["html", "slides", "cells", "questions", "cards", "sections"];
 
 fn expected_body_field(kind: ExplainerKind) -> Option<&'static str> {
     match kind {
@@ -68,6 +74,7 @@ fn make_refusal(fix: impl Into<String>) -> ToolOutcome {
             summary: fix,
             explainer_id: None,
             ok: false,
+            build: None,
         },
         updated_explainer: None,
         library_changed: false,
@@ -89,6 +96,7 @@ fn plan_refusal(fix: impl Into<String>) -> ToolOutcome {
             summary: fix,
             explainer_id: None,
             ok: false,
+            build: None,
         },
         updated_explainer: None,
         library_changed: false,
@@ -128,10 +136,251 @@ pub async fn execute_plan(host: &dyn TutorHost, args: &Value) -> ToolOutcome {
             summary: format!("Planned {step_count}-step lesson: {}", arc.goal),
             explainer_id: None,
             ok: true,
+            build: None,
         },
         updated_explainer: None,
         library_changed: false,
     }
+}
+
+/// Where a new artifact lands in the plan.
+#[derive(Debug, Default)]
+struct Gate {
+    /// The arc step it fulfils.
+    step: Option<usize>,
+    /// A read-only step before it that this completes.
+    finishes_prev: Option<usize>,
+}
+
+/// The plan and quick-question guards a new artifact passes before it is written or queued.
+async fn gate_make(
+    host: &dyn TutorHost,
+    kind: ExplainerKind,
+    requested_step: Option<usize>,
+    arc: Option<&Arc>,
+    turn: &TurnMade,
+) -> Result<Gate, Box<ToolOutcome>> {
+    let refuse = |fix: String| Err(Box::new(make_refusal(fix)));
+    let companion = matches!(kind, ExplainerKind::Flashcards | ExplainerKind::Cheatsheet);
+    let mut gate = Gate::default();
+
+    if let Some((idx, step)) = arc.and_then(|a| a.next_unmade().map(|i| (i, &a.steps[i]))) {
+        // A companion that does not stand for that step may still come beside it.
+        if step.build_id.is_some() && (!companion || requested_step.is_some() || step.kind == kind.as_str()) {
+            return refuse(format!("Step {} is already being built.", idx + 1));
+        }
+    }
+    if arc.is_none() && turn.new_artifacts >= 1 && !companion {
+        return refuse("One artifact answers a question. For a lesson, call plan first.".to_string());
+    }
+    let Some(arc_ref) = arc else {
+        return Ok(gate);
+    };
+    let next = arc_ref.next_unmade();
+    let check_prev = |expected_idx: usize| -> Option<(usize, Option<String>)> {
+        if expected_idx == 0 {
+            return None;
+        }
+        let prev = &arc_ref.steps[expected_idx - 1];
+        if prev.artifact_id.is_some() && prev.done.is_none() {
+            let need_html = prev.kind == "lesson" && !prev.passive;
+            Some((
+                expected_idx - 1,
+                if need_html { prev.artifact_id.clone() } else { None },
+            ))
+        } else {
+            None
+        }
+    };
+
+    if let Some(step_1based) = requested_step {
+        let Some(expected_idx) = next else {
+            return refuse(
+                "All steps in the plan are already made. Use `update` to revise one, or call `plan` again."
+                    .to_string(),
+            );
+        };
+        let expected_n = expected_idx + 1;
+        if step_1based != expected_n {
+            return refuse(format!("Step {expected_n} comes first."));
+        }
+        if let Some((prev_idx, lesson_id)) = check_prev(expected_idx) {
+            let prev_html = match lesson_id {
+                Some(id) => host.get_explainer(&id).await.ok().map(|r| r.html),
+                None => None,
+            };
+            if arc_ref.can_advance_past_passive(prev_idx, prev_html.as_deref()) {
+                gate.finishes_prev = Some(prev_idx);
+            } else {
+                return refuse(format!(
+                    "Step {expected_n} waits until they finish step {}.",
+                    expected_idx
+                ));
+            }
+        }
+        gate.step = Some(expected_idx);
+    } else if let Some(expected_idx) = next {
+        if !companion {
+            if let Some((prev_idx, lesson_id)) = check_prev(expected_idx) {
+                let prev_html = match lesson_id {
+                    Some(id) => host.get_explainer(&id).await.ok().map(|r| r.html),
+                    None => None,
+                };
+                if arc_ref.can_advance_past_passive(prev_idx, prev_html.as_deref()) {
+                    gate.finishes_prev = Some(prev_idx);
+                } else {
+                    return refuse(format!(
+                        "Step {} waits until they finish step {}.",
+                        expected_idx + 1,
+                        expected_idx
+                    ));
+                }
+            }
+            gate.step = Some(expected_idx);
+        } else if arc_ref.steps[expected_idx].kind == kind.as_str() {
+            if let Some((prev_idx, lesson_id)) = check_prev(expected_idx) {
+                let prev_html = match lesson_id {
+                    Some(id) => host.get_explainer(&id).await.ok().map(|r| r.html),
+                    None => None,
+                };
+                if arc_ref.can_advance_past_passive(prev_idx, prev_html.as_deref()) {
+                    gate.finishes_prev = Some(prev_idx);
+                    gate.step = Some(expected_idx);
+                }
+            } else {
+                gate.step = Some(expected_idx);
+            }
+        }
+    } else if !companion {
+        return refuse(
+            "All steps in the plan are already made. Use `update` to revise one, or call `plan` again."
+                .to_string(),
+        );
+    }
+    Ok(gate)
+}
+
+/// The longest brief kept with a build.
+const BRIEF_MAX_CHARS: usize = 2_000;
+
+/// A `make` with no body: check it, then hand it to the builder and return at once.
+pub(crate) async fn queue_make(
+    host: &dyn TutorHost,
+    queue: &dyn BuildQueue,
+    args: &Value,
+    arc: Option<&mut Arc>,
+    turn: &mut TurnMade,
+) -> ToolOutcome {
+    let kind = match parse_make_kind(args) {
+        Ok(kind) => kind,
+        Err(refusal) => return *refusal,
+    };
+    let Some(title) = optional_trimmed(args, "title").map(|t| truncate_chars(&t, limits::TITLE_MAX)) else {
+        return make_refusal("Missing `title`. Name the idea, not the medium.");
+    };
+    let Some(brief) = optional_trimmed(args, "brief").map(|b| truncate_chars(&b, BRIEF_MAX_CHARS)) else {
+        return make_refusal(
+            "Missing `brief`. Say in at most 120 words what to teach, their level, the misconception to hit and what to show.",
+        );
+    };
+    let update = optional_trimmed_alias(args, &["update", "explainer_id", "explainerId"]);
+    let requested_step = args.get("step").and_then(Value::as_u64).map(|n| n as usize);
+    let gate = if update.is_some() {
+        Gate::default()
+    } else {
+        match gate_make(host, kind, requested_step, arc.as_deref(), turn).await {
+            Ok(gate) => gate,
+            Err(refusal) => return *refusal,
+        }
+    };
+    let is_update = update.is_some();
+    let step_title = gate
+        .step
+        .and_then(|i| arc.as_deref().and_then(|a| a.steps.get(i)))
+        .map(|s| s.title.clone());
+    let request = BuildRequest {
+        kind: kind.as_str().to_string(),
+        title: title.clone(),
+        brief,
+        step: gate.step.map(|i| i + 1),
+        step_title,
+        update,
+        source: optional_trimmed_alias(args, &["source", "source_explainer_id"]),
+        difficulty: optional_trimmed(args, "difficulty"),
+        subject: optional_trimmed_alias(args, &["subject", "subject_name"]),
+        topic: optional_trimmed_alias(args, &["topic", "topic_name"]),
+        minutes: args.get("minutes").and_then(Value::as_u64),
+        user_text: truncate_chars(turn.user_text.trim(), BRIEF_MAX_CHARS),
+        attachment_ids: Vec::new(),
+        source_refs: Vec::new(),
+        open_explainer_id: turn.open_explainer_id.clone(),
+    };
+    let receipt = match queue.enqueue(request).await {
+        Ok(receipt) => receipt,
+        Err(refusal) => return make_refusal(refusal),
+    };
+    let (status, id, card) = match &receipt {
+        BuildReceipt::Queued { id } => ("queued", id, true),
+        BuildReceipt::AlreadyBuilding { id } => ("already_building", id, false),
+        BuildReceipt::Changed { id } => ("changed", id, false),
+        BuildReceipt::Steered { id } => ("steered", id, false),
+    };
+    if card && !is_update {
+        turn.new_artifacts = turn.new_artifacts.saturating_add(1);
+        if let (Some(arc_ref), Some(step_idx)) = (arc, gate.step) {
+            if let Some(prev_idx) = gate.finishes_prev {
+                arc_ref.complete_passive_step(prev_idx);
+            }
+            if let Some(step) = arc_ref.steps.get_mut(step_idx) {
+                step.kind = kind.as_str().to_string();
+                step.build_id = Some(id.clone());
+            }
+            host.save_arc(arc_ref).await;
+        }
+    }
+    ToolOutcome {
+        compact_json: json!({
+            "ok": true,
+            "status": status,
+            "build_id": id,
+            "title": title,
+            "kind": kind.as_str(),
+        })
+        .to_string(),
+        record: ToolCallRecord {
+            id: String::new(),
+            name: TOOL_MAKE.to_string(),
+            summary: if card { title.clone() } else { String::new() },
+            explainer_id: None,
+            ok: true,
+            build: card.then(|| id.clone()),
+        },
+        updated_explainer: None,
+        library_changed: false,
+    }
+}
+
+/// The kind a `make` asks for, or the refusal that says how to fix it.
+fn parse_make_kind(args: &Value) -> Result<ExplainerKind, Box<ToolOutcome>> {
+    let refuse = |fix: String| Err(Box::new(make_refusal(fix)));
+    let Some(raw_kind) = optional_str(args, "kind").map(str::trim).filter(|s| !s.is_empty()) else {
+        return refuse(
+            "Missing `kind`. Pass one of: lesson, explainer, slideshow, notebook, quiz, test, flashcards, cheatsheet."
+                .to_string(),
+        );
+    };
+    let Some(kind) = ExplainerKind::parse(raw_kind) else {
+        return refuse(format!(
+            "Unknown kind `{raw_kind}`. Choose one of: lesson, explainer, slideshow, notebook, quiz, test, flashcards, cheatsheet."
+        ));
+    };
+    if kind == ExplainerKind::Board {
+        return refuse(
+            "A board is not made with `make`: write a <stage> block (in-app) or call `express` (MCP)."
+                .to_string(),
+        );
+    }
+    Ok(kind)
 }
 
 /// Execute `make`: create or update any study artifact (except `board`), enforcing structural
@@ -143,21 +392,10 @@ pub async fn execute_make(
     arc: Option<&mut Arc>,
     turn: &mut TurnMade,
 ) -> ToolOutcome {
-    let Some(raw_kind) = optional_str(args, "kind").map(str::trim).filter(|s| !s.is_empty()) else {
-        return make_refusal(
-            "Missing `kind`. Pass one of: lesson, explainer, slideshow, notebook, quiz, test, flashcards, cheatsheet.",
-        );
+    let kind = match parse_make_kind(args) {
+        Ok(kind) => kind,
+        Err(refusal) => return *refusal,
     };
-    let Some(kind) = ExplainerKind::parse(raw_kind) else {
-        return make_refusal(format!(
-            "Unknown kind `{raw_kind}`. Choose one of: lesson, explainer, slideshow, notebook, quiz, test, flashcards, cheatsheet."
-        ));
-    };
-    if kind == ExplainerKind::Board {
-        return make_refusal(
-            "A board is not made with `make`: write a <stage> block (in-app) or call `express` (MCP).",
-        );
-    }
 
     let expected_field = expected_body_field(kind).expect("non-board kind has a body field");
     for field in BODY_FIELDS {
@@ -179,97 +417,14 @@ pub async fn execute_make(
     let is_update = update_id.is_some();
 
     let requested_step = args.get("step").and_then(Value::as_u64).map(|n| n as usize);
-    let companion = matches!(kind, ExplainerKind::Flashcards | ExplainerKind::Cheatsheet);
-    let mut fulfilled_step_idx: Option<usize> = None;
-    let mut complete_prev_passive_idx: Option<usize> = None;
-
-    if !is_update {
-        if arc.is_none() && turn.new_artifacts >= 1 && !companion {
-            return make_refusal("One artifact answers a question. For a lesson, call plan first.");
+    let gate = if is_update {
+        Gate::default()
+    } else {
+        match gate_make(host, kind, requested_step, arc.as_deref(), turn).await {
+            Ok(gate) => gate,
+            Err(refusal) => return *refusal,
         }
-
-        if let Some(arc_ref) = arc.as_deref() {
-            let next = arc_ref.next_unmade();
-            let check_prev = |expected_idx: usize| -> Option<(usize, Option<String>)> {
-                if expected_idx == 0 {
-                    return None;
-                }
-                let prev = &arc_ref.steps[expected_idx - 1];
-                if prev.artifact_id.is_some() && prev.done.is_none() {
-                    let need_html = prev.kind == "lesson" && !prev.passive;
-                    Some((
-                        expected_idx - 1,
-                        if need_html { prev.artifact_id.clone() } else { None },
-                    ))
-                } else {
-                    None
-                }
-            };
-
-            if let Some(step_1based) = requested_step {
-                let Some(expected_idx) = next else {
-                    return make_refusal(
-                        "All steps in the plan are already made. Use `update` to revise one, or call `plan` again.",
-                    );
-                };
-                let expected_n = expected_idx + 1;
-                if step_1based != expected_n {
-                    return make_refusal(format!("Step {expected_n} comes first."));
-                }
-                if let Some((prev_idx, lesson_id)) = check_prev(expected_idx) {
-                    let prev_html = match lesson_id {
-                        Some(id) => host.get_explainer(&id).await.ok().map(|r| r.html),
-                        None => None,
-                    };
-                    if arc_ref.can_advance_past_passive(prev_idx, prev_html.as_deref()) {
-                        complete_prev_passive_idx = Some(prev_idx);
-                    } else {
-                        return make_refusal(format!(
-                            "Step {expected_n} waits until they finish step {}.",
-                            expected_idx
-                        ));
-                    }
-                }
-                fulfilled_step_idx = Some(expected_idx);
-            } else if let Some(expected_idx) = next {
-                if !companion {
-                    if let Some((prev_idx, lesson_id)) = check_prev(expected_idx) {
-                        let prev_html = match lesson_id {
-                            Some(id) => host.get_explainer(&id).await.ok().map(|r| r.html),
-                            None => None,
-                        };
-                        if arc_ref.can_advance_past_passive(prev_idx, prev_html.as_deref()) {
-                            complete_prev_passive_idx = Some(prev_idx);
-                        } else {
-                            return make_refusal(format!(
-                                "Step {} waits until they finish step {}.",
-                                expected_idx + 1,
-                                expected_idx
-                            ));
-                        }
-                    }
-                    fulfilled_step_idx = Some(expected_idx);
-                } else if arc_ref.steps[expected_idx].kind == kind.as_str() {
-                    if let Some((prev_idx, lesson_id)) = check_prev(expected_idx) {
-                        let prev_html = match lesson_id {
-                            Some(id) => host.get_explainer(&id).await.ok().map(|r| r.html),
-                            None => None,
-                        };
-                        if arc_ref.can_advance_past_passive(prev_idx, prev_html.as_deref()) {
-                            complete_prev_passive_idx = Some(prev_idx);
-                            fulfilled_step_idx = Some(expected_idx);
-                        }
-                    } else {
-                        fulfilled_step_idx = Some(expected_idx);
-                    }
-                }
-            } else if !companion {
-                return make_refusal(
-                    "All steps in the plan are already made. Use `update` to revise one, or call `plan` again.",
-                );
-            }
-        }
-    }
+    };
 
     let (outcome, saved_as_update) = if let Some(target_id) = update_id {
         execute_make_update(host, &target_id, kind, args, locale).await
@@ -280,9 +435,9 @@ pub async fn execute_make(
     if outcome.record.ok && !saved_as_update {
         turn.new_artifacts = turn.new_artifacts.saturating_add(1);
         if let (Some(arc_ref), Some(step_idx), Some(explainer_id)) =
-            (arc, fulfilled_step_idx, outcome.record.explainer_id.as_deref())
+            (arc, gate.step, outcome.record.explainer_id.as_deref())
         {
-            if let Some(prev_idx) = complete_prev_passive_idx {
+            if let Some(prev_idx) = gate.finishes_prev {
                 arc_ref.complete_passive_step(prev_idx);
             }
             if let Some(step) = arc_ref.steps.get_mut(step_idx) {
@@ -416,6 +571,7 @@ async fn create_explainer_outcome(
                     summary: write_summary(kind, &res.title, res.version, extra_summary.as_deref()),
                     explainer_id: Some(res.explainer_id.clone()),
                     ok: true,
+                    build: None,
                 },
                 updated_explainer: Some((res.explainer_id, res.slug, res.version)),
                 library_changed: true,
@@ -455,6 +611,7 @@ async fn create_quiz_outcome(
                     summary: write_summary(ExplainerKind::Quiz, &res.title, res.version, Some(&detail)),
                     explainer_id: Some(res.explainer_id.clone()),
                     ok: true,
+                    build: None,
                 },
                 updated_explainer: Some((res.explainer_id, res.slug, res.version)),
                 library_changed: true,
@@ -508,6 +665,7 @@ async fn create_flashcards_outcome(
                     summary: format!("Created {count} flashcards"),
                     explainer_id: Some(res.explainer_id),
                     ok: true,
+                    build: None,
                 },
                 updated_explainer: updated,
                 library_changed: true,
@@ -1242,6 +1400,7 @@ async fn apply_patch(
                     summary: write_summary(kind, &res.title, res.version, None),
                     explainer_id: Some(res.explainer_id.clone()),
                     ok: true,
+                    build: None,
                 },
                 updated_explainer: Some((res.explainer_id, res.slug, res.version)),
                 library_changed: true,
@@ -1648,7 +1807,7 @@ fn count_deck_slides(html: &str) -> usize {
 
 /// Extracts the embedded `<script type="application/json" id="dk-source">...</script>` payload
 /// from a compiled slideshow, notebook, test, or cheatsheet HTML document.
-fn extract_dk_source(html: &str) -> Option<Value> {
+pub(crate) fn extract_dk_source(html: &str) -> Option<Value> {
     let marker = "id=\"dk-source\"";
     let at = html.find(marker)?;
     let open_end = html[at..].find('>')? + at + 1;

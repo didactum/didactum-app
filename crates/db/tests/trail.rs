@@ -185,7 +185,7 @@ fn a_v13_library_gets_its_trail_and_open_kinds_with_nothing_lost() {
     let conn = Connection::open(&path).expect("raw reopen");
     conn.execute_batch("PRAGMA foreign_keys = ON;").expect("fk");
     let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("uv");
-    assert_eq!(uv, 15);
+    assert_eq!(uv, 16);
     let versions: i64 = conn.query_row("SELECT COUNT(*) FROM explainer_versions WHERE explainer_id = 'e1'", [], |r| r.get(0)).expect("versions");
     let cards: i64 = conn.query_row("SELECT COUNT(*) FROM flashcards WHERE explainer_id = 'e1'", [], |r| r.get(0)).expect("cards");
     assert_eq!((versions, cards), (2, 1));
@@ -243,7 +243,7 @@ fn a_v13_library_gets_its_trail_and_open_kinds_with_nothing_lost() {
     let raw = Connection::open(&nonutf8_path).expect("reopen non-utf8");
     let nonutf8_kind: String = raw.query_row("SELECT kind FROM explainers WHERE id = 'e-raw'", [], |r| r.get(0)).expect("kind");
     let nonutf8_uv: i64 = raw.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("uv");
-    assert_eq!((nonutf8_kind.as_str(), nonutf8_uv), ("lesson", 15));
+    assert_eq!((nonutf8_kind.as_str(), nonutf8_uv), ("lesson", 16));
 }
 
 #[test]

@@ -23,6 +23,7 @@ const FLASHCARDS_EXPLAINER_DUE_INDEX_SQL: &str =
     include_str!("../migrations/013_flashcards_explainer_due.sql");
 const OPEN_KINDS_SQL: &str = include_str!("../migrations/014_open_kinds.sql");
 const TRAIL_SQL: &str = include_str!("../migrations/015_trail.sql");
+const LESSON_BUILDS_SQL: &str = include_str!("../migrations/016_lesson_builds.sql");
 
 /// Thread-safe handle to Didactum's local SQLite + FTS5 knowledge database.
 ///
@@ -199,6 +200,7 @@ fn apply_migrations(conn: &Connection) -> Result<(), DbError> {
         FLASHCARDS_EXPLAINER_DUE_INDEX_SQL,
         OPEN_KINDS_SQL,
         TRAIL_SQL,
+        LESSON_BUILDS_SQL,
     ];
     for (version, sql) in (1_i64..).zip(steps) {
         if user_version(conn)? >= version {

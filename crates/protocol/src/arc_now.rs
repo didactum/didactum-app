@@ -13,6 +13,8 @@ pub struct ArcStepView<'a> {
     pub passive: bool,
     /// True once the learner has sent a message after this step was made.
     pub learner_replied: bool,
+    /// A background build is writing this step.
+    pub building: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -50,6 +52,13 @@ pub fn compute_arc_now_line(view: &ArcNowView<'_>) -> String {
         }
         return "NOW: The arc is finished. In one line, note only what they practised or passed — never claim mastery of anything untested or missed. Make nothing."
             .to_string();
+    }
+
+    if let Some(idx) = next_unmade_index(view.steps).filter(|&i| view.steps[i].building) {
+        return format!(
+            "NOW: Step {} is being built. Talk about the idea behind it. Make nothing new unless they ask.",
+            idx + 1
+        );
     }
 
     if let Some(in_progress) = view
@@ -123,8 +132,9 @@ pub fn render_arc_tail(view: &ArcNowView<'_>) -> String {
                 step.purpose, step.kind, step.title
             ));
         } else {
+            let being_built = if step.building { " - being built" } else { "" };
             out.push_str(&format!(
-                "{n}. {} {} \"{}\"\n",
+                "{n}. {} {} \"{}\"{being_built}\n",
                 step.purpose, step.kind, step.title
             ));
         }

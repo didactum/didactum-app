@@ -529,6 +529,7 @@ impl InMemoryArc {
                 // Outside agents receive the learner's messages in their own chat rather than
                 // Didactum's composer, so passive steps always expose the passive-step NOW line.
                 learner_replied: true,
+                building: false,
             })
             .collect()
     }

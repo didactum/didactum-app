@@ -28,6 +28,7 @@ import type {
   HotUpdateApplied,
   InstallProgress,
   KioskStatus,
+  LessonBuild,
   LibraryChanged,
   OmlxStatus,
   PhoneDropAttachedEvent,
@@ -211,6 +212,7 @@ export const EVENTS = {
   tutor: `${BRAND.MSG_PREFIX}tutor-event`,
   install: `${BRAND.MSG_PREFIX}install-progress`,
   library: `${BRAND.MSG_PREFIX}library-changed`,
+  lessonBuild: `${BRAND.MSG_PREFIX}lesson-build`,
   omlx: `${BRAND.MSG_PREFIX}omlx-status`,
   kioskStatus: `${BRAND.MSG_PREFIX}kiosk-status`,
   kioskUnlockRequested: `${BRAND.MSG_PREFIX}kiosk-unlock-requested`,
@@ -250,6 +252,8 @@ export interface EventHandlers {
   tutorEvent?: (event: unknown) => void;
   installProgress?: (progress: InstallProgress) => void;
   libraryChanged?: (change: LibraryChanged) => void;
+  /** One background lesson build changed or moved on. */
+  lessonBuild?: (build: LessonBuild) => void;
   omlxStatus?: (status: OmlxStatus) => void;
   kioskStatus?: (status: KioskStatus) => void;
   /** ⌘Q, closing the window or the Unlock pill asked to leave Kiosk Mode. */
@@ -305,6 +309,7 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
     [EVENTS.tutor, handlers.tutorEvent],
     [EVENTS.install, handlers.installProgress],
     [EVENTS.library, handlers.libraryChanged],
+    [EVENTS.lessonBuild, handlers.lessonBuild],
     [EVENTS.omlx, handlers.omlxStatus],
     [EVENTS.kioskStatus, handlers.kioskStatus],
     [EVENTS.kioskUnlockRequested, handlers.kioskUnlockRequested && (() => handlers.kioskUnlockRequested?.())],

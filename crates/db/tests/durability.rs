@@ -7,7 +7,7 @@ use protocol::types::{FlashcardRating, SearchQuery};
 use rusqlite::Connection;
 
 /// The shipped migrations, oldest first: `MIGRATIONS[..n]` is exactly a schema-`n` database.
-const MIGRATIONS: [&str; 15] = [
+const MIGRATIONS: [&str; 16] = [
     include_str!("../migrations/001_init.sql"),
     include_str!("../migrations/002_telemetry_queue.sql"),
     include_str!("../migrations/003_syllabus.sql"),
@@ -23,6 +23,7 @@ const MIGRATIONS: [&str; 15] = [
     include_str!("../migrations/013_flashcards_explainer_due.sql"),
     include_str!("../migrations/014_open_kinds.sql"),
     include_str!("../migrations/015_trail.sql"),
+    include_str!("../migrations/016_lesson_builds.sql"),
 ];
 
 const SEED_V1: &str = "

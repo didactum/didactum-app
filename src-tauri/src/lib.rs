@@ -17,6 +17,7 @@ pub mod dock;
 pub mod headless;
 pub mod hot_update;
 pub mod kiosk;
+pub mod lesson_builds;
 pub mod mcp_control;
 pub mod menu;
 pub mod phone_drop;
@@ -618,6 +619,7 @@ async fn finish_desktop_setup(
     }
     state.schedule_orphan_sweep();
     state.steward.schedule_sweep(&state);
+    state.builds.start(&state);
     if let Some(config) = airdrop::AirDropConfig::from_env() {
         Arc::clone(&state).start_airdrop_watcher(config);
     }

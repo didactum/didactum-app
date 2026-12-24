@@ -36,6 +36,9 @@ pub struct ArcStep {
     /// True once the learner has sent a message after this step was made.
     #[serde(default)]
     pub learner_replied: bool,
+    /// The background build writing this step, until it lands or gives up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,13 +133,14 @@ impl Arc {
                 auto: false,
                 passive: false,
                 learner_replied: false,
+                build_id: None,
             });
         }
 
         let mut steps = Vec::new();
         let continued = if let Some(prev) = previous {
             for s in &prev.steps {
-                if s.artifact_id.is_some() || s.done.is_some() {
+                if s.artifact_id.is_some() || s.done.is_some() || s.build_id.is_some() {
                     steps.push(s.clone());
                 }
             }
@@ -173,6 +177,7 @@ impl Arc {
     ) {
         if let Some(s) = self.steps.get_mut(step) {
             s.artifact_id = Some(artifact_id.into());
+            s.build_id = None;
             s.passive = passive;
             s.learner_replied = false;
         }
@@ -286,6 +291,9 @@ impl Arc {
             return None;
         }
         let next = self.next_unmade()?;
+        if self.steps[next].build_id.is_some() {
+            return None;
+        }
         let prev = next.checked_sub(1)?;
         let step = self.steps.get(prev)?;
         if step.auto { return None; }
@@ -319,6 +327,7 @@ impl Arc {
                 done: s.done.as_deref(),
                 passive: s.passive || matches!(s.kind.as_str(), "cheatsheet" | "explainer"),
                 learner_replied: external_agent || s.learner_replied,
+                building: s.build_id.is_some() && s.artifact_id.is_none(),
             })
             .collect()
     }

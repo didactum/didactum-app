@@ -427,6 +427,122 @@ fn is_missing_schema_object(err: &rusqlite::Error, needle: &str) -> bool {
     }
 }
 
+/// [`DidactumDb::record_trail`] inside the caller's transaction, for a given reply.
+pub(crate) fn record_trail_tx(
+    tx: &Connection,
+    conversation_id: &str,
+    explainer_id: &str,
+    version: Option<i64>,
+    origin: TrailOrigin,
+    message_id: Option<&str>,
+) -> Result<Option<TrailEntry>, DbError> {
+    let conv_exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM conversations WHERE id = ?1",
+            params![conversation_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if conv_exists.is_none() {
+        return Err(DbError::NotFound(format!(
+            "conversation '{conversation_id}' not found"
+        )));
+    }
+
+    let exp = tx
+        .query_row(
+            "SELECT id, slug, title, kind, current_version, deleted_at
+             FROM explainers
+             WHERE id = ?1 OR slug = ?1
+             ORDER BY id = ?1 DESC
+             LIMIT 1",
+            params![explainer_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((eid, slug, title, kind_str, current_version, deleted_at)) = exp else {
+        return Err(DbError::NotFound(format!(
+            "explainer '{explainer_id}' not found"
+        )));
+    };
+
+    let target_version = version.unwrap_or(current_version);
+    let version_id: Option<String> = tx
+        .query_row(
+            "SELECT id FROM explainer_versions WHERE explainer_id = ?1 AND version = ?2 LIMIT 1",
+            params![eid, target_version],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(version_id) = version_id else {
+        return Ok(None);
+    };
+
+    if origin == TrailOrigin::Opened {
+        let already: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM conversation_trail WHERE conversation_id = ?1 AND explainer_id = ?2 LIMIT 1",
+                params![conversation_id, eid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if already.is_some() {
+            return Ok(None);
+        }
+    }
+
+    let seq: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM conversation_trail WHERE conversation_id = ?1",
+        params![conversation_id],
+        |r| r.get(0),
+    )?;
+    let id = new_id();
+    let created_at = now_secs();
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO conversation_trail
+            (id, conversation_id, seq, explainer_id, version_id, origin, message_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            id,
+            conversation_id,
+            seq,
+            eid,
+            version_id,
+            origin.as_str(),
+            message_id,
+            created_at,
+        ],
+    )?;
+    if inserted == 0 {
+        return Ok(None);
+    }
+
+    Ok(Some(TrailEntry {
+        id,
+        conversation_id: conversation_id.to_string(),
+        seq,
+        explainer_id: eid,
+        slug,
+        title,
+        kind: crate::explainers::decode_explainer_kind(&kind_str),
+        version: target_version,
+        current_version,
+        origin,
+        message_id: message_id.map(str::to_string),
+        deleted: deleted_at.is_some(),
+        created_at,
+    }))
+}
+
 impl DidactumDb {
     /// Records an artifact visit or creation on a conversation's trail.
     /// `version: None` resolves to the explainer's `current_version`.
@@ -439,112 +555,7 @@ impl DidactumDb {
         version: Option<i64>,
         origin: TrailOrigin,
     ) -> Result<Option<TrailEntry>, DbError> {
-        self.write_tx(|tx| {
-            let conv_exists: Option<i64> = tx
-                .query_row(
-                    "SELECT 1 FROM conversations WHERE id = ?1",
-                    params![conversation_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if conv_exists.is_none() {
-                return Err(DbError::NotFound(format!(
-                    "conversation '{conversation_id}' not found"
-                )));
-            }
-
-            let exp = tx
-                .query_row(
-                    "SELECT id, slug, title, kind, current_version, deleted_at
-                     FROM explainers
-                     WHERE id = ?1 OR slug = ?1
-                     ORDER BY id = ?1 DESC
-                     LIMIT 1",
-                    params![explainer_id],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, String>(3)?,
-                            r.get::<_, i64>(4)?,
-                            r.get::<_, Option<i64>>(5)?,
-                        ))
-                    },
-                )
-                .optional()?;
-            let Some((eid, slug, title, kind_str, current_version, deleted_at)) = exp else {
-                return Err(DbError::NotFound(format!(
-                    "explainer '{explainer_id}' not found"
-                )));
-            };
-
-            let target_version = version.unwrap_or(current_version);
-            let version_id: Option<String> = tx
-                .query_row(
-                    "SELECT id FROM explainer_versions WHERE explainer_id = ?1 AND version = ?2 LIMIT 1",
-                    params![eid, target_version],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let Some(version_id) = version_id else {
-                return Ok(None);
-            };
-
-            if origin == TrailOrigin::Opened {
-                let already: Option<i64> = tx
-                    .query_row(
-                        "SELECT 1 FROM conversation_trail WHERE conversation_id = ?1 AND explainer_id = ?2 LIMIT 1",
-                        params![conversation_id, eid],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if already.is_some() {
-                    return Ok(None);
-                }
-            }
-
-            let seq: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM conversation_trail WHERE conversation_id = ?1",
-                params![conversation_id],
-                |r| r.get(0),
-            )?;
-            let id = new_id();
-            let created_at = now_secs();
-            let inserted = tx.execute(
-                "INSERT OR IGNORE INTO conversation_trail
-                    (id, conversation_id, seq, explainer_id, version_id, origin, message_id, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
-                params![
-                    id,
-                    conversation_id,
-                    seq,
-                    eid,
-                    version_id,
-                    origin.as_str(),
-                    created_at,
-                ],
-            )?;
-            if inserted == 0 {
-                return Ok(None);
-            }
-
-            Ok(Some(TrailEntry {
-                id,
-                conversation_id: conversation_id.to_string(),
-                seq,
-                explainer_id: eid,
-                slug,
-                title,
-                kind: crate::explainers::decode_explainer_kind(&kind_str),
-                version: target_version,
-                current_version,
-                origin,
-                message_id: None,
-                deleted: deleted_at.is_some(),
-                created_at,
-            }))
-        })
+        self.write_tx(|tx| record_trail_tx(tx, conversation_id, explainer_id, version, origin, None))
     }
 
     /// Lists all trail entries for a conversation in sequence order.
@@ -603,9 +614,18 @@ impl DidactumDb {
     ) -> Result<usize, DbError> {
         self.write_tx(|tx| {
             let updated = tx.execute(
+                // What a background build made belongs to the reply that asked for it, not to
+                // whichever reply is saved next.
                 "UPDATE conversation_trail
                  SET message_id = ?2
-                 WHERE conversation_id = ?1 AND message_id IS NULL AND origin = 'made'",
+                 WHERE conversation_id = ?1 AND message_id IS NULL AND origin = 'made'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM lesson_builds b
+                       JOIN explainer_versions v
+                         ON v.explainer_id = b.explainer_id AND v.version = b.version
+                       WHERE b.conversation_id = ?1 AND v.id = conversation_trail.version_id
+                         AND b.message_id IS NOT ?2
+                   )",
                 params![conversation_id, message_id],
             )?;
             Ok(updated)
@@ -645,11 +665,12 @@ impl DidactumDb {
                     |r| r.get::<_, Option<String>>(0),
                 )
                 .optional();
-            match res {
-                Ok(opt) => Ok(opt.flatten()),
-                Err(e) if is_missing_schema_object(&e, "no such column") => Ok(None),
-                Err(e) => Err(e.into()),
-            }
+            let raw = match res {
+                Ok(opt) => opt.flatten(),
+                Err(e) if is_missing_schema_object(&e, "no such column") => None,
+                Err(e) => return Err(e.into()),
+            };
+            raw.map(|raw| crate::builds::hydrate_arc(conn, raw)).transpose()
         })
     }
 

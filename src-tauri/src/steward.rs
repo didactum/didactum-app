@@ -154,7 +154,7 @@ fn sample_gates(state: &AppState) -> Gates {
     let today = now_secs() / 86_400;
     Gates {
         model_ready: status.running && !status.loading && status.active_model.is_some() && state.omlx.base_url().is_some(),
-        generating: state.is_generating(),
+        generating: state.is_busy(),
         sight_analyzing: sight_analyzing(state),
         now_secs: now_secs(),
         last_turn_end_secs: ledger.last_turn_end,
@@ -175,7 +175,7 @@ async fn process(state: &Arc<AppState>, job: Job) {
     match job {
         Job::Sweep => {
             sweep(&db);
-            if !state.is_generating() {
+            if !state.is_busy() {
                 let _ = state.sweep_active_profile_orphans().await;
             }
         }

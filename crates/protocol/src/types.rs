@@ -367,6 +367,79 @@ pub struct ToolCallRecord {
     pub summary: String,
     pub explainer_id: Option<String>,
     pub ok: bool,
+    /// The background build this `make` queued. `id` stays the tool call's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+}
+
+/// Where a background lesson build stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildState {
+    Queued,
+    Building,
+    Saving,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl BuildState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Building => "building",
+            Self::Saving => "saving",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "queued" => Some(Self::Queued),
+            "building" => Some(Self::Building),
+            "saving" => Some(Self::Saving),
+            "done" => Some(Self::Done),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    /// Not finished one way or another.
+    pub fn is_open(self) -> bool {
+        matches!(self, Self::Queued | Self::Building | Self::Saving)
+    }
+}
+
+/// One background build as the app shows it. Never carries error text: that stays in the row
+/// and the log.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LessonBuildView {
+    pub id: String,
+    pub conversation_id: String,
+    pub message_id: Option<String>,
+    pub kind: String,
+    pub title: String,
+    pub state: BuildState,
+    pub explainer_id: Option<String>,
+    pub version: Option<i64>,
+    pub is_update: bool,
+    pub summary: Option<String>,
+    pub retryable: bool,
+    pub started_ms: Option<i64>,
+    /// Live only, never stored: `researching`, `drafting` or `checking`.
+    pub phase: Option<String>,
+    /// Live only, never stored: headings written so far.
+    pub outline: Vec<String>,
+    /// Live only, never stored: questions, cards or slides written so far.
+    pub items: u32,
+    /// Order views by `rev` first, then `tick`.
+    pub rev: i64,
+    pub tick: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

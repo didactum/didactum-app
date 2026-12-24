@@ -37,6 +37,7 @@ export interface ToolActivity {
   ok: boolean;
   summary: string;
   explainerId: string | null;
+  build?: string;
 }
 
 const MAKE_KINDS = ['quiz', 'flashcards', 'test', 'notebook', 'slideshow', 'cheatsheet', 'explainer', 'lesson'] as const;

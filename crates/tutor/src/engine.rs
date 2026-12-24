@@ -21,24 +21,24 @@ use crate::client::{
 };
 use crate::arc::Arc as LessonArc;
 use crate::error::TutorError;
-use crate::make::{execute_make, execute_plan, ToolOutcome, TurnMade};
+use crate::make::{execute_make, execute_plan, queue_make, ToolOutcome, TurnMade, BODY_FIELDS};
 use crate::media::{AttachmentKind, ProcessedAttachment};
 use crate::prompt::{
-    build_system_prompt_for_turn_with_registry, build_tier2_context_tail,
+    build_system_prompt_for_turn_with_registry, build_tier2_context_tail, builds_tail,
     push_explainer_outline_line,
 };
 use crate::tools::{
-    execute_load_skill_with_registry, inspect_attachment, parse_get_explainer_args,
+    execute_load_skill_with_registry, foreground_tool_definitions, inspect_attachment, parse_get_explainer_args,
     parse_link_concepts_args, parse_log_mastery_args, parse_organize_library_args,
     parse_save_learner_profile_args, parse_search_library_args, parse_show_args,
     repair_lesson_json,
     tutor_tool_definitions, InferenceSample, LibraryOutline, OrganizeLibraryResult,
-    SaveStageSessionRequest, TurnFault, TutorHost, TOOL_GET_EXPLAINER, TOOL_INSPECT_ATTACHMENT,
+    SaveStageSessionRequest, TurnFault, TutorHost, TOOL_CANCEL_BUILD, TOOL_GET_EXPLAINER, TOOL_INSPECT_ATTACHMENT,
     TOOL_LINK_CONCEPTS, TOOL_LOAD_SKILL, TOOL_LOG_MASTERY, TOOL_MAKE, TOOL_ORGANIZE_LIBRARY,
     TOOL_PLAN, TOOL_SAVE_LEARNER_PROFILE, TOOL_SEARCH_LIBRARY, TOOL_SHOW,
 };
 
-const MAX_GET_EXPLAINER_HTML_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_GET_EXPLAINER_HTML_BYTES: usize = 64 * 1024;
 
 /// Characters of earlier conversation sent with a turn, roughly 16k tokens of English.
 const HISTORY_CHAR_BUDGET: usize = 64_000;
@@ -97,7 +97,7 @@ pub type EndpointRecovery = Box<
 >;
 
 /// Pauses before each resend of a request that failed before showing anything.
-const UNREADY_BACKOFF: [Duration; 4] = [
+pub(crate) const UNREADY_BACKOFF: [Duration; 4] = [
     Duration::from_millis(200),
     Duration::from_secs(1),
     Duration::from_secs(3),
@@ -217,7 +217,9 @@ impl TutorEngine {
                 }
             }
         }
-        let mut turn_made = TurnMade::new();
+        let mut turn_made = turn_state(&req);
+        let foreground_tools = host.builds().map(|_| foreground_tool_definitions());
+        let tools = foreground_tools.as_deref().unwrap_or(&self.tools);
         let active_prior_stage = prior_stage_from_read(active_explainer_read.as_ref());
         let recent_forms = extract_recent_forms(active_prior_stage.as_ref(), &req.history);
         let tier2_tail = build_tier2_context_tail(
@@ -227,7 +229,7 @@ impl TutorEngine {
             &recent_forms,
             arc.as_ref(),
             &req.trail,
-        );
+        ) + &builds_block(host).await;
         append_text(&mut user_message, &tier2_tail);
         let guard_ctx = AnswerGuardContext::extract(
             &req.user_text,
@@ -322,7 +324,7 @@ impl TutorEngine {
                 let mut visible_buf = String::new();
                 let emitted_stage_this_attempt = std::sync::atomic::AtomicBool::new(false);
                 let attempt = client
-                    .stream_chat_completion(&messages, &self.tools, &req.cancel, |delta| match delta {
+                    .stream_chat_completion(&messages, tools, &req.cancel, |delta| match delta {
                         StreamDelta::Thinking(chunk) => {
                             emitted_thinking = true;
                             let _ = event_tx.send(TutorStreamEvent::ThinkingDelta {
@@ -575,10 +577,12 @@ impl TutorEngine {
 
             // Thinking only, or nothing at all: ask once more with thinking off.
             // A `<stage>`-only reply (zero chat prose, >0 stage ops) is a valid non-empty reply.
+            // A queued build's card stands in for a reply that has nothing else to say.
             if resp.tool_calls.is_empty()
                 && stage_truth_repair.is_none()
                 && accumulated_text.trim().is_empty()
                 && !emitted_stage_ops
+                && !all_tool_records.iter().any(is_queued_make)
             {
                 if !retried_empty {
                     retried_empty = true;
@@ -721,7 +725,7 @@ impl TutorEngine {
                         host.save_arc(arc_ref).await;
                     }
                 }
-                let mut output = finalize_turn(
+                let output = finalize_turn(
                     Uuid::new_v4().to_string(),
                     accumulated_text,
                     accumulated_reasoning,
@@ -729,12 +733,7 @@ impl TutorEngine {
                     turns_used,
                     updated_explainer_ids,
                 );
-                apply_post_stream_guard(&guard_ctx, host, event_tx, &conv_id, &mut output);
-                let _ = event_tx.send(TutorStreamEvent::Done {
-                    conversation_id: conv_id,
-                    message_id: output.message_id.clone(),
-                });
-                return Ok(output);
+                return Ok(deliver(&guard_ctx, host, event_tx, conv_id, output));
             }
 
             messages.push(ChatCompletionMessage::assistant(
@@ -742,6 +741,8 @@ impl TutorEngine {
                 resp.tool_calls.clone(),
             ));
 
+            let mut queued_build = false;
+            let mut wants_reply = false;
             for tc in resp.tool_calls {
                 if req.cancel.is_cancelled() {
                     let _ = event_tx.send(TutorStreamEvent::Error {
@@ -820,12 +821,41 @@ impl TutorEngine {
                 }
 
                 publish_tool_outcome(event_tx, &conv_id, &outcome, &mut all_tool_records, &mut updated_explainer_ids);
+                if is_queued_make(&outcome.record) {
+                    queued_build = true;
+                } else if !(outcome.record.ok && matches!(tool_name.as_str(), TOOL_PLAN | TOOL_CANCEL_BUILD)) {
+                    wants_reply = true;
+                }
 
                 messages.push(ChatCompletionMessage::tool_result(
                     tc.id,
                     tool_name,
                     outcome.compact_json,
                 ));
+            }
+
+            // The builder has the work and the learner has their words: nothing is worth
+            // another round.
+            if queued_build
+                && !wants_reply
+                && stage_truth_repair.is_none()
+                && !truncated
+                && !accumulated_text.trim().is_empty()
+            {
+                if let Some(arc_ref) = arc.as_mut() {
+                    if arc_ref.mark_closed_if_finished() {
+                        host.save_arc(arc_ref).await;
+                    }
+                }
+                let output = finalize_turn(
+                    Uuid::new_v4().to_string(),
+                    accumulated_text,
+                    accumulated_reasoning,
+                    all_tool_records,
+                    turns_used,
+                    updated_explainer_ids,
+                );
+                return Ok(deliver(&guard_ctx, host, event_tx, conv_id, output));
             }
 
             // A board refused beside tool calls: the tools ran, now ask again or go without it.
@@ -854,7 +884,7 @@ impl TutorEngine {
                 delta: note,
             });
         }
-        let mut output = finalize_turn(
+        let output = finalize_turn(
             Uuid::new_v4().to_string(),
             accumulated_text,
             accumulated_reasoning,
@@ -862,13 +892,46 @@ impl TutorEngine {
             turns_used,
             updated_explainer_ids,
         );
-        apply_post_stream_guard(&guard_ctx, host, event_tx, &conv_id, &mut output);
-        let _ = event_tx.send(TutorStreamEvent::Done {
-            conversation_id: conv_id,
-            message_id: output.message_id.clone(),
-        });
-        Ok(output)
+        Ok(deliver(&guard_ctx, host, event_tx, conv_id, output))
     }
+}
+
+/// What the tools need to know about the turn that calls them.
+fn turn_state(req: &TurnRequest) -> TurnMade {
+    TurnMade {
+        user_text: req.user_text.clone(),
+        open_explainer_id: req.active_explainer.as_ref().map(|e| e.id.clone()),
+        ..TurnMade::new()
+    }
+}
+
+/// `[BUILDS]` for this turn's Tier-2 tail, or nothing.
+async fn builds_block(host: &dyn TutorHost) -> String {
+    match host.builds() {
+        Some(queue) => builds_tail(&queue.open_and_untold().await),
+        None => String::new(),
+    }
+}
+
+/// A `make` the builder took: it succeeded and nothing is saved yet.
+fn is_queued_make(record: &ToolCallRecord) -> bool {
+    record.name == TOOL_MAKE && record.ok && record.explainer_id.is_none()
+}
+
+/// Guard the finished reply and announce it.
+fn deliver(
+    guard_ctx: &AnswerGuardContext,
+    host: &dyn TutorHost,
+    event_tx: &mpsc::UnboundedSender<TutorStreamEvent>,
+    conv_id: String,
+    mut output: TurnOutput,
+) -> TurnOutput {
+    apply_post_stream_guard(guard_ctx, host, event_tx, &conv_id, &mut output);
+    let _ = event_tx.send(TutorStreamEvent::Done {
+        conversation_id: conv_id,
+        message_id: output.message_id.clone(),
+    });
+    output
 }
 
 /// The one place a finished tool call is published: its record, the explainer it touched and
@@ -987,7 +1050,7 @@ pub fn clear_text_only_endpoints() {
 
 /// Returns `true` when the rejection specifically indicates the endpoint/model is text-only
 /// (as opposed to one corrupt image attachment), making it safe to cache across turns.
-fn is_text_only_model_rejection(err: &TutorError) -> bool {
+pub(crate) fn is_text_only_model_rejection(err: &TutorError) -> bool {
     let TutorError::Http(message) = err else {
         return false;
     };
@@ -1178,7 +1241,7 @@ impl ProtocolArtifactFilter {
     }
 }
 
-fn messages_contain_image_url(messages: &[ChatCompletionMessage]) -> bool {
+pub(crate) fn messages_contain_image_url(messages: &[ChatCompletionMessage]) -> bool {
     messages.iter().any(|m| match &m.content {
         Some(MessageContent::Parts(parts)) => parts
             .iter()
@@ -1187,7 +1250,7 @@ fn messages_contain_image_url(messages: &[ChatCompletionMessage]) -> bool {
     })
 }
 
-fn strip_image_urls_from_messages(messages: &mut [ChatCompletionMessage]) -> usize {
+pub(crate) fn strip_image_urls_from_messages(messages: &mut [ChatCompletionMessage]) -> usize {
     let mut total_stripped = 0usize;
     for msg in messages.iter_mut() {
         let has_image = matches!(
@@ -1276,7 +1339,7 @@ fn history_turns(history: &[ChatMessage], budget: usize) -> Vec<(&'static str, S
 }
 
 /// Put `later` after a user message's text, keeping any images.
-fn append_text(message: &mut ChatCompletionMessage, later: &str) {
+pub(crate) fn append_text(message: &mut ChatCompletionMessage, later: &str) {
     let text = match &mut message.content {
         Some(MessageContent::Text(text)) => Some(text),
         Some(MessageContent::Parts(parts)) => parts.iter_mut().find_map(|part| match part {
@@ -1308,7 +1371,7 @@ fn prepend_text(message: &mut ChatCompletionMessage, earlier: &str) {
     }
 }
 
-fn build_user_message(user_text: &str, attachments: &[ProcessedAttachment]) -> ChatCompletionMessage {
+pub(crate) fn build_user_message(user_text: &str, attachments: &[ProcessedAttachment]) -> ChatCompletionMessage {
     let mut text = user_text.trim().to_string();
     let mut image_uris = Vec::new();
 
@@ -1390,7 +1453,7 @@ fn is_lesson_write(name: &str) -> bool {
 }
 
 /// [`parse_tool_arguments`], repairing a malformed lesson payload before giving up on it.
-fn parse_call_arguments(tool_name: &str, raw: &str) -> Result<Value, String> {
+pub(crate) fn parse_call_arguments(tool_name: &str, raw: &str) -> Result<Value, String> {
     parse_tool_arguments(raw).or_else(|err| {
         if !is_lesson_write(tool_name) {
             return Err(err);
@@ -1454,7 +1517,11 @@ fn has_unsaved_artifact(records: &[ToolCallRecord]) -> bool {
 /// Drop sentences announcing a canvas build when nothing was saved. External engines write
 /// their prose before the tool runs, so the claim cannot be prevented, only removed.
 fn without_false_claims(text: String, records: &[ToolCallRecord]) -> String {
-    if !has_unsaved_artifact(records) {
+    let unsaved = has_unsaved_artifact(records);
+    // Only queued so far: nothing is on the canvas yet either.
+    let only_queued = records.iter().any(|r| r.build.is_some())
+        && !records.iter().any(|r| r.ok && r.explainer_id.is_some());
+    if !unsaved && !only_queued {
         return text;
     }
     let mut kept = String::with_capacity(text.len());
@@ -1473,7 +1540,12 @@ fn without_false_claims(text: String, records: &[ToolCallRecord]) -> String {
             }
         }
     }
-    kept.trim().to_string()
+    let kept = kept.trim();
+    // A queued reply that was all claim is better than an empty one.
+    if kept.is_empty() && !unsaved {
+        return text;
+    }
+    kept.to_string()
 }
 
 fn claims_a_build(sentence: &str) -> bool {
@@ -1489,7 +1561,7 @@ fn claims_a_build(sentence: &str) -> bool {
 }
 
 /// What a past reply says to the model, including that a build in it never landed.
-fn assistant_history_text(msg: &ChatMessage) -> String {
+pub(crate) fn assistant_history_text(msg: &ChatMessage) -> String {
     let mut text = strip_protocol_artifacts(&msg.content);
     if has_unsaved_artifact(&msg.tool_calls) {
         if !text.is_empty() {
@@ -1497,11 +1569,18 @@ fn assistant_history_text(msg: &ChatMessage) -> String {
         }
         text.push_str("(The canvas build in this reply failed. Nothing was saved.)");
     }
+    // Never depends on how the build ended, so old turns stay byte-identical for the KV cache.
+    for record in msg.tool_calls.iter().filter(|r| r.build.is_some()) {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&format!("(You had \u{201c}{}\u{201d} built.)", record.summary));
+    }
     text
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_tool(
+pub(crate) async fn execute_tool(
     tool_id: &str,
     tool_name: &str,
     args: &Value,
@@ -1524,6 +1603,7 @@ async fn execute_tool(
                     ),
                     explainer_id: None,
                     ok: true,
+                    build: None,
                 },
                 updated_explainer: None,
                 library_changed: false,
@@ -1531,9 +1611,38 @@ async fn execute_tool(
             Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
         },
         TOOL_MAKE => {
-            let mut outcome = execute_make(host, args, locale, arc.as_mut(), turn).await;
+            // A call that carries its body is already written: save it now. A brief goes to
+            // the builder.
+            let brief_only = BODY_FIELDS.iter().all(|f| args.get(*f).is_none_or(Value::is_null));
+            let mut outcome = match host.builds() {
+                Some(queue) if brief_only => queue_make(host, queue, args, arc.as_mut(), turn).await,
+                _ => execute_make(host, args, locale, arc.as_mut(), turn).await,
+            };
             outcome.record.id = tool_id.to_string();
             outcome
+        }
+        TOOL_CANCEL_BUILD => {
+            let id = args.get("build").and_then(Value::as_str).map(str::trim).unwrap_or_default();
+            let cancelled = match host.builds() {
+                Some(queue) => queue.cancel(id).await,
+                None => Err("Nothing is being built.".to_string()),
+            };
+            match cancelled {
+                Ok(title) => ToolOutcome {
+                    compact_json: json!({ "ok": true, "status": "cancelled", "title": title }).to_string(),
+                    record: ToolCallRecord {
+                        id: tool_id.to_string(),
+                        name: tool_name.to_string(),
+                        summary: format!("Cancelled \"{title}\""),
+                        explainer_id: None,
+                        ok: true,
+                        build: None,
+                    },
+                    updated_explainer: None,
+                    library_changed: false,
+                },
+                Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
+            }
         }
         TOOL_PLAN => {
             let mut outcome = execute_plan(host, args).await;
@@ -1561,6 +1670,7 @@ async fn execute_tool(
                             summary,
                             explainer_id: None,
                             ok: true,
+                            build: None,
                         },
                         updated_explainer: None,
                         library_changed: false,
@@ -1593,6 +1703,7 @@ async fn execute_tool(
                                 summary,
                                 explainer_id,
                                 ok: true,
+                                build: None,
                             },
                             updated_explainer: None,
                             library_changed,
@@ -1624,6 +1735,7 @@ async fn execute_tool(
                         ),
                         explainer_id: Some(res.source_id),
                         ok: true,
+                        build: None,
                     },
                     updated_explainer: None,
                     library_changed: true,
@@ -1659,6 +1771,7 @@ async fn execute_tool(
                             summary,
                             explainer_id: None,
                             ok: true,
+                            build: None,
                         },
                         updated_explainer: None,
                         library_changed: false,
@@ -1702,6 +1815,7 @@ async fn execute_tool(
                             summary: format!("Found {count} library result(s)"),
                             explainer_id: None,
                             ok: true,
+                            build: None,
                         },
                         updated_explainer: None,
                         library_changed: false,
@@ -1756,6 +1870,7 @@ async fn execute_tool(
                             ),
                             explainer_id: Some(read_res.detail.summary.id),
                             ok: true,
+                            build: None,
                         },
                         updated_explainer: None,
                         library_changed: false,
@@ -1797,6 +1912,7 @@ async fn execute_tool(
                             },
                             explainer_id: None,
                             ok: true,
+                            build: None,
                         },
                         updated_explainer: None,
                         library_changed: exam_changed,
@@ -1826,6 +1942,7 @@ async fn execute_tool(
                         ),
                         explainer_id: Some(res.explainer_id),
                         ok: true,
+                        build: None,
                     },
                     updated_explainer: None,
                     library_changed: true,
@@ -1937,7 +2054,7 @@ fn summarize_organize_library_result(
 }
 
 /// The detail goes to the model and the log. The record the learner's screen reads carries none.
-fn tool_error_outcome(tool_id: &str, tool_name: &str, error_msg: &str) -> ToolOutcome {
+pub(crate) fn tool_error_outcome(tool_id: &str, tool_name: &str, error_msg: &str) -> ToolOutcome {
     warn!(tool = %tool_name, error = %error_msg, "tool call failed");
     let mut result = json!({ "ok": false, "error": error_msg });
     if artifact_family(tool_name, None).is_some() {
@@ -1951,13 +2068,14 @@ fn tool_error_outcome(tool_id: &str, tool_name: &str, error_msg: &str) -> ToolOu
             summary: "Not saved".to_string(),
             explainer_id: None,
             ok: false,
+            build: None,
         },
         updated_explainer: None,
         library_changed: false,
     }
 }
 
-fn truncate_html(input: &str, max_bytes: usize) -> String {
+pub(crate) fn truncate_html(input: &str, max_bytes: usize) -> String {
     let kept = truncate_utf8(input, max_bytes);
     if kept.len() == input.len() {
         return input.to_string();
@@ -2992,7 +3110,7 @@ impl ExternalActionFilter {
     }
 }
 
-fn parse_external_didactum_tool(raw_block: &str) -> Result<(String, Value), String> {
+pub(crate) fn parse_external_didactum_tool(raw_block: &str) -> Result<(String, Value), String> {
     let envelope = parse_tool_arguments(raw_block)
         .or_else(|err| {
             // Only a lesson write is worth repairing; a guessed library action is not.
@@ -3057,6 +3175,7 @@ fn normalize_external_tool_invocation(name: &str, args: Value) -> (String, Value
 }
 
 const EXTERNAL_TOOL_NAMES: &[&str] = &[
+    TOOL_CANCEL_BUILD,
     TOOL_LINK_CONCEPTS,
     TOOL_LOG_MASTERY,
     TOOL_MAKE,
@@ -3066,6 +3185,7 @@ const EXTERNAL_TOOL_NAMES: &[&str] = &[
     TOOL_SHOW,
 ];
 
+#[allow(clippy::too_many_arguments)]
 fn build_external_prompt_parts(
     system_prompt: &str,
     tier2_tail: &str,
@@ -3074,11 +3194,22 @@ fn build_external_prompt_parts(
     user_text: &str,
     attachments: &[ProcessedAttachment],
     external_mcp_tools: &[&str],
+    builds: bool,
 ) -> (String, String) {
     let mut system_out = String::with_capacity(system_prompt.len() + 22_000);
     system_out.push_str(system_prompt);
-    system_out.push_str(&external_protocol_note(external_mcp_tools));
-    let defs = tutor_tool_definitions();
+    let note = external_protocol_note(external_mcp_tools);
+    let defs = if builds {
+        // The builder has the Study Kit; the chat only briefs it.
+        system_out.push_str(&note.replace(
+            "The `kit` and `packs` playbooks are printed below",
+            "The `packs` playbook is printed below",
+        ));
+        foreground_tool_definitions()
+    } else {
+        system_out.push_str(&note);
+        tutor_tool_definitions()
+    };
     let selected: Vec<_> = defs
         .iter()
         .filter(|d| EXTERNAL_TOOL_NAMES.contains(&d.function.name.as_str()))
@@ -3087,7 +3218,7 @@ fn build_external_prompt_parts(
     if let Ok(json_tools) = serde_json::to_string(&selected) {
         system_out.push_str(&json_tools);
     }
-    if let Some(kit) = crate::skills::find_skill("kit") {
+    if let Some(kit) = crate::skills::find_skill("kit").filter(|_| !builds) {
         system_out.push_str("\n\nPLAYBOOK kit\n");
         system_out.push_str(kit.instructions);
     }
@@ -3488,7 +3619,7 @@ where
             }
         }
     }
-    let mut turn_made = TurnMade::new();
+    let mut turn_made = turn_state(&req);
     let recent_forms = extract_recent_forms(active_prior_stage.as_ref(), &req.history);
     let tier2_tail = build_tier2_context_tail(
         &outline,
@@ -3497,7 +3628,7 @@ where
         &recent_forms,
         arc.as_ref(),
         &req.trail,
-    );
+    ) + &builds_block(host).await;
     let (system_part, mut user_part) = build_external_prompt_parts(
         &system_prompt,
         &tier2_tail,
@@ -3506,6 +3637,7 @@ where
         &req.user_text,
         &req.attachments,
         host.external_mcp_tools(),
+        host.builds().is_some(),
     );
     if let Some(cue) = guard_ctx.turn_ladder_cue() {
         user_part.push_str("\n\n");
@@ -3913,7 +4045,7 @@ where
             host.save_arc(arc_ref).await;
         }
     }
-    if content.is_empty() && !emitted_stage_ops {
+    if content.is_empty() && !emitted_stage_ops && !all_tool_records.iter().any(is_queued_make) {
         if all_tool_records.is_empty() {
             host.record_turn_fault(TurnFault::Stream { http_status: None }, 0);
             let _ = event_tx.send(TutorStreamEvent::Error {

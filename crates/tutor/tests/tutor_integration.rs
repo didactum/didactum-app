@@ -10,7 +10,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tutor::{
-    AttachmentKind, BoxFuture, CancelToken, CreateExplainerRequest, CreateFlashcardsRequest,
+    AttachmentKind, BoxFuture, BuildControl, BuildInput, BuildNote, BuildPhase, BuildQueue,
+    BuildReceipt, BuildRequest, CancelToken, CreateExplainerRequest, CreateFlashcardsRequest,
+    LessonBuilderAgent, SaveGate,
     CreateQuizRequest, ExplainerReadResult, ExplainerWriteResult, FlashcardsWriteResult,
     InklingClient, InklingClientConfig, LibraryOutline, LinkConceptsRequest, LinkConceptsResult,
     LogMasteryRequest, LogMasteryResult, OrganizeLibraryRequest, OrganizeLibraryResult,
@@ -33,9 +35,34 @@ struct HostState {
 #[derive(Clone, Default)]
 struct MockHost {
     state: Arc<Mutex<HostState>>,
+    queue: Option<Arc<FakeQueue>>,
+}
+
+#[derive(Default)]
+struct FakeQueue {
+    queued: Mutex<Vec<BuildRequest>>,
+}
+
+impl BuildQueue for FakeQueue {
+    fn enqueue(&self, request: BuildRequest) -> BoxFuture<'_, Result<BuildReceipt, String>> {
+        self.queued.lock().unwrap().push(request);
+        Box::pin(async { Ok(BuildReceipt::Queued { id: "bld_1".to_string() }) })
+    }
+
+    fn cancel(&self, _id: &str) -> BoxFuture<'_, Result<String, String>> {
+        Box::pin(async { Err("no such build".to_string()) })
+    }
+
+    fn open_and_untold(&self) -> BoxFuture<'_, Vec<BuildNote>> {
+        Box::pin(async { Vec::new() })
+    }
 }
 
 impl TutorHost for MockHost {
+    fn builds(&self) -> Option<&dyn BuildQueue> {
+        self.queue.as_deref().map(|q| q as &dyn BuildQueue)
+    }
+
     fn list_library_outline(&self) -> BoxFuture<'_, Result<LibraryOutline, TutorError>> {
         Box::pin(async {
             Ok(LibraryOutline {
@@ -2096,4 +2123,164 @@ async fn native_stage_only_reply_with_trailing_whitespace_saves_empty_content() 
         .expect("stage-only whitespace reply succeeds");
     server.await.unwrap();
     assert_eq!(out.content, "", "whitespace-only stage reply must save empty content");
+}
+
+fn tool_reply(name: &str, args: Value, content: &str) -> String {
+    let call = json!({"index":0,"id":"c1","type":"function","function":{"name":name,"arguments":args.to_string()}});
+    sse_reply(json!({"content": content, "tool_calls":[call]}), "tool_calls")
+}
+
+async fn turn_on_queue_host(bodies: Vec<String>) -> (TurnOutput, MockHost, Vec<Value>) {
+    let (url, seen) = spawn_sse_script(bodies).await;
+    let host = MockHost { queue: Some(Arc::default()), ..MockHost::default() };
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let req = TurnRequest {
+        conversation_id: "conv".to_string(),
+        history: Vec::new(),
+        user_text: "Teach me what dividing undoes".to_string(),
+        attachments: Vec::new(),
+        active_explainer: None,
+        trail: Vec::new(),
+        cancel: CancelToken::new(),
+    };
+    let output = engine_at(&url).run_turn(req, &host, &tx).await.unwrap();
+    let requests = seen.lock().unwrap().clone();
+    (output, host, requests)
+}
+
+#[tokio::test]
+async fn queued_make_ends_the_turn() {
+    let brief = json!({"kind":"notebook","title":"What dividing undoes","brief":"undo 3 x 4"});
+    let (output, host, requests) =
+        turn_on_queue_host(vec![tool_reply("make", brief.clone(), "Multiply 5 by 0. What could undo it?")]).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(output.content, "Multiply 5 by 0. What could undo it?");
+    assert_eq!(output.tool_calls[0].build.as_deref(), Some("bld_1"));
+    assert_eq!(host.queue.unwrap().queued.lock().unwrap()[0].brief, "undo 3 x 4");
+    let offered = requests[0]["tools"].to_string();
+    assert!(offered.contains("cancel_build") && offered.contains("\"brief\""));
+
+    // Without words of its own the model is asked once; the card then stands in for them.
+    let silent = sse_reply(json!({}), "stop");
+    let (output, _, requests) = turn_on_queue_host(vec![tool_reply("make", brief, ""), silent]).await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(output.content, "");
+}
+
+#[tokio::test]
+async fn make_with_a_body_still_saves_in_the_turn() {
+    let full = json!({"kind":"flashcards","title":"Inverses","cards":[{"front":"3 x 4","back":"12"}]});
+    let done = sse_reply(json!({"content":"Try the first card."}), "stop");
+    let (output, host, _) = turn_on_queue_host(vec![tool_reply("make", full, ""), done]).await;
+    assert!(host.queue.as_ref().unwrap().queued.lock().unwrap().is_empty());
+    assert_eq!(host.state.lock().unwrap().created_flashcards.len(), 1);
+    assert_eq!(output.tool_calls[0].build, None);
+}
+
+#[derive(Default)]
+struct FakeControl {
+    note_at_save: Mutex<Option<String>>,
+    refusals: Mutex<u32>,
+    phases: Mutex<Vec<BuildPhase>>,
+}
+
+impl BuildControl for FakeControl {
+    fn take_steer(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn begin_save(&self, accept_steer: bool) -> SaveGate {
+        match self.note_at_save.lock().unwrap().take().filter(|_| accept_steer) {
+            Some(note) => SaveGate::Steer(vec![note]),
+            None => SaveGate::Go,
+        }
+    }
+
+    fn save_refused(&self, _error: &str) -> bool {
+        *self.refusals.lock().unwrap() += 1;
+        true
+    }
+
+    fn progress(&self, phase: BuildPhase, _outline: &[String], _items: u32) {
+        self.phases.lock().unwrap().push(phase);
+    }
+}
+
+async fn build_flashcards(
+    bodies: Vec<String>,
+    control: &FakeControl,
+) -> (tutor::BuildOutcome, MockHost, Vec<Value>) {
+    let (url, seen) = spawn_sse_script(bodies).await;
+    let host = MockHost::default();
+    let input = BuildInput {
+        request: BuildRequest {
+            kind: "flashcards".to_string(),
+            title: "Inverses".to_string(),
+            brief: "undo multiplying".to_string(),
+            ..BuildRequest::default()
+        },
+        recent: Vec::new(),
+        attachments: Vec::new(),
+        base: None,
+        source: None,
+        outline: host.list_library_outline().await.unwrap(),
+        profile: None,
+    };
+    let client = InklingClient::new(InklingClientConfig::new(&url, "", "m"));
+    let outcome = LessonBuilderAgent::new(client)
+        .run(&input, &host, control, &CancelToken::new())
+        .await
+        .unwrap();
+    let requests = seen.lock().unwrap().clone();
+    (outcome, host, requests)
+}
+
+fn cards(front: &str) -> Value {
+    json!({"kind":"quiz","title":"Retargeted","cards":[{"front":front,"back":"12"}]})
+}
+
+#[tokio::test]
+async fn builder_repairs_a_refused_body() {
+    let empty = json!({"kind":"flashcards","title":"Inverses","cards":[]});
+    let control = FakeControl::default();
+    let (outcome, host, requests) = build_flashcards(
+        vec![tool_reply("make", empty, ""), tool_reply("make", cards("3 x 4"), "")],
+        &control,
+    )
+    .await;
+    assert_eq!(outcome.explainer_id, "deck_1");
+    assert_eq!(*control.refusals.lock().unwrap(), 1);
+    assert!(requests[1]["messages"].to_string().contains("\\\"ok\\\":false"));
+    // The tutor's kind and title hold whatever the builder wrote.
+    let state = host.state.lock().unwrap();
+    assert!(state.created_quizzes.is_empty());
+    assert_eq!(state.created_flashcards[0].title.as_deref(), Some("Inverses"));
+}
+
+#[tokio::test]
+async fn builder_agent_researches_and_steers_mid_flight() {
+    let control = FakeControl::default();
+    *control.note_at_save.lock().unwrap() = Some("use pizza slices".to_string());
+    let (_, host, requests) = build_flashcards(
+        vec![
+            tool_reply("search_library", json!({"query":"division"}), ""),
+            tool_reply("get_explainer", json!({"explainer_id":"exp_keep"}), ""),
+            tool_reply("make", cards("3 x 4"), ""),
+            tool_reply("make", cards("12 slices for 4 people"), ""),
+        ],
+        &control,
+    )
+    .await;
+    assert_eq!(requests.len(), 4);
+    assert!(!requests[2].to_string().contains("pizza"));
+    assert!(requests[3].to_string().contains("[STEER FROM TUTOR]: use pizza slices"));
+    // Only the draft that took the change in was saved.
+    let state = host.state.lock().unwrap();
+    assert_eq!(state.created_flashcards.len(), 1);
+    assert_eq!(state.created_flashcards[0].cards[0].front, "12 slices for 4 people");
+    let phases = control.phases.lock().unwrap();
+    // `Checking` belongs to whoever grants the save, in `begin_save`.
+    for phase in [BuildPhase::Researching, BuildPhase::Drafting] {
+        assert!(phases.contains(&phase), "never reported {phase:?}");
+    }
 }

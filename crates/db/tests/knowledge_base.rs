@@ -540,6 +540,7 @@ fn conversations_messages_attachments_settings_and_fts_cleanup() {
                 summary: "Searched thermodynamics".into(),
                 explainer_id: None,
                 ok: true,
+                build: None,
             }],
             attachment_ids: vec![att.id.clone()],
         })

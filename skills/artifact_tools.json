@@ -26,6 +26,27 @@
       }
     }
   },
+  "make_brief": {
+    "description": "Have one study artifact built, or a new version of one (`update`), while you keep talking. Returns at once with a build id; the result appears in [BUILDS]. {board}",
+    "order": ["kind", "title", "brief", "step", "update", "source", "difficulty", "subject", "topic", "minutes"],
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "title", "brief"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["lesson", "explainer", "slideshow", "notebook", "quiz", "test", "flashcards", "cheatsheet"] },
+        "title": { "type": "string", "description": "Names the idea, not the medium." },
+        "brief": { "type": "string", "description": "At most 120 words: what to teach, their level, the misconception to hit, what to show or have them try. Not the artifact itself." },
+        "step": { "type": "integer", "minimum": 1, "description": "The [LESSON ARC] step this fulfils. Omit when there is no plan." },
+        "update": { "type": "string", "description": "Id of an artifact, or of a build in [BUILDS], to change. `brief` then says only what changes." },
+        "source": { "type": "string", "description": "quiz, test, flashcards: id of the artifact or build they are drawn from." },
+        "difficulty": { "type": "string", "enum": ["introductory", "intermediate", "advanced"] },
+        "subject": { "type": "string", "description": "An existing subject from the library tree." },
+        "topic": { "type": "string", "description": "An existing topic under that subject." },
+        "minutes": { "type": "integer", "minimum": 1, "description": "test: time limit. Omit for untimed." }
+      }
+    }
+  },
   "make": {
     "description": "Make one study artifact, or a new version of one (`update`). `kind` picks the body field: lesson, explainer -> `html`; slideshow -> `slides`; notebook -> `cells`; quiz, test -> `questions`; flashcards -> `cards`; cheatsheet -> `sections`. Every kind but lesson and explainer is compiled for you: themed, offline, in the learner's language. {board}",
     "order": ["kind", "title", "step", "update", "summary", "difficulty", "subject", "topic", "tags", "source", "minutes", "html", "slides", "cells", "questions", "cards", "sections"],
