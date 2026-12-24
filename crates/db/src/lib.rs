@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod builds;
 pub mod chat;
 pub mod cheatsheet;
 pub mod checkpoint;
@@ -20,6 +21,7 @@ pub mod telemetry;
 pub mod trail;
 
 pub use archive::{Archive, ArchiveBlob, MergeReport, ARCHIVE_EXTENSION, ARCHIVE_FORMAT};
+pub use builds::{BuildMade, BuildPatch, BuildRow, Enqueued, NewBuild, MAX_OPEN_BUILDS};
 pub use chat::{AppendMessageInput, SaveAttachmentInput, SaveSourceWorkInput};
 pub use cheatsheet::{
     parse_cheatsheet_enrichment, CheatsheetCard, CheatsheetEnrichment, CheatsheetLessonSummary,
