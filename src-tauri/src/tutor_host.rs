@@ -5,7 +5,7 @@ use db::{
     OrganizeExplainerInput, Syllabus,
 };
 use protocol::{
-    ApiError, ExplainerKind, LearnerProfile, LinkRelation, SearchHit, SearchQuery, Subject, Topic,
+    ApiError, ExplainerDetail, ExplainerKind, LearnerProfile, LinkRelation, SearchHit, SearchQuery, Subject, Topic,
 };
 use protocol::locale::resolve_locale;
 use protocol::validation::slugify;
@@ -14,7 +14,8 @@ use tutor::tools::{
     LibraryItemEntry, LibrarySubjectEntry, LibraryTopicEntry, OrganizeLibraryAction,
 };
 use tutor::{
-    compile_flashcards_html, compile_quiz_html, sanitize_explainer_html, BoxFuture,
+    compile_flashcards_html, compile_quiz_html, sanitize_explainer_html, BoxFuture, BuildNote,
+    BuildQueue, BuildReceipt, BuildRequest, ProcessedAttachment,
     CreateExplainerRequest, CreateFlashcardsRequest, CreateQuizRequest, ExplainerReadResult,
     ExplainerWriteResult, FlashcardsWriteResult, LibraryOutline, LinkConceptsRequest,
     LinkConceptsResult, LogMasteryRequest, LogMasteryResult, OrganizeLibraryRequest,
@@ -715,6 +716,11 @@ pub struct AppTutorHost {
     source_refs: Vec<(String, i64)>,
     /// Short names of in-app MCP tools live on this external CLI turn (empty when off).
     external_mcp_tools: &'static [&'static str],
+    /// Writes for a background build: nothing opens or waits to be shown.
+    quiet: bool,
+    /// The files of this turn, handed to a build it queues.
+    turn_attachment_ids: Vec<String>,
+    turn_attachments: Vec<ProcessedAttachment>,
 }
 
 impl AppTutorHost {
@@ -732,6 +738,9 @@ impl AppTutorHost {
             thinking: false,
             source_refs: Vec::new(),
             external_mcp_tools: &[],
+            quiet: false,
+            turn_attachment_ids: Vec::new(),
+            turn_attachments: Vec::new(),
         }
     }
 
@@ -754,6 +763,34 @@ impl AppTutorHost {
     pub fn with_external_mcp_tools(mut self, tools: &'static [&'static str]) -> Self {
         self.external_mcp_tools = tools;
         self
+    }
+
+    pub fn quiet(mut self) -> Self {
+        self.quiet = true;
+        self
+    }
+
+    pub fn with_turn_attachments(
+        mut self,
+        ids: Vec<String>,
+        attachments: Vec<ProcessedAttachment>,
+    ) -> Self {
+        self.turn_attachment_ids = ids;
+        self.turn_attachments = attachments;
+        self
+    }
+
+    /// Opens a written lesson for the learner and waits briefly for its render receipt.
+    async fn reveal(&self, detail: &ExplainerDetail) -> Option<tutor::RenderReceipt> {
+        if self.quiet {
+            return None;
+        }
+        self.state
+            .control
+            .begin_render_watch(&detail.summary.id, detail.summary.current_version);
+        self.state.announce_lesson(detail);
+        self.maybe_await_render(&detail.summary.id, detail.summary.current_version)
+            .await
     }
 
     fn link_sources_to_explainer(&self, explainer_id: &str) {
@@ -823,6 +860,58 @@ impl AppTutorHost {
             .control
             .await_render(explainer_id, version, std::time::Duration::from_millis(450))
             .await
+    }
+}
+
+impl BuildQueue for AppTutorHost {
+    fn enqueue(&self, mut req: BuildRequest) -> BoxFuture<'_, Result<BuildReceipt, String>> {
+        Box::pin(async move {
+            let conversation_id = self.conversation_id.as_deref().ok_or("No chat is open.")?;
+            req.attachment_ids = self.turn_attachment_ids.clone();
+            req.source_refs = self.source_refs.clone();
+            self.state.builds.enqueue(
+                &self.state,
+                &self.profile,
+                conversation_id,
+                req,
+                &self.turn_attachments,
+            )
+        })
+    }
+
+    fn cancel(&self, id: &str) -> BoxFuture<'_, Result<String, String>> {
+        let id = id.to_string();
+        Box::pin(async move {
+            let missing = || format!("There is no build \"{id}\" in this chat.");
+            let mine = self
+                .profile
+                .db
+                .get_build(&id)
+                .ok()
+                .flatten()
+                .is_some_and(|b| Some(b.conversation_id.as_str()) == self.conversation_id.as_deref());
+            if !mine {
+                return Err(missing());
+            }
+            let view = self
+                .state
+                .builds
+                .cancel(&self.state, &self.profile, &id)
+                .map_err(|e| e.message)?;
+            match view.state {
+                protocol::types::BuildState::Cancelled => Ok(view.title),
+                _ => Err(format!("\"{}\" is already being saved.", view.title)),
+            }
+        })
+    }
+
+    fn open_and_untold(&self) -> BoxFuture<'_, Vec<BuildNote>> {
+        Box::pin(async move {
+            match self.conversation_id.as_deref() {
+                Some(id) => self.state.builds.notes(&self.profile, id),
+                None => Vec::new(),
+            }
+        })
     }
 }
 
@@ -936,13 +1025,7 @@ impl TutorHost for AppTutorHost {
                 )
                 .map_err(TutorError::Host)?;
             self.link_sources_to_explainer(&detail.summary.id);
-            self.state
-                .control
-                .begin_render_watch(&detail.summary.id, detail.summary.current_version);
-            self.state.announce_lesson(&detail);
-            let rendered = self
-                .maybe_await_render(&detail.summary.id, detail.summary.current_version)
-                .await;
+            let rendered = self.reveal(&detail).await;
 
             Ok(ExplainerWriteResult {
                 explainer_id: detail.summary.id,
@@ -993,13 +1076,7 @@ impl TutorHost for AppTutorHost {
                 )
                 .map_err(TutorError::Host)?;
             self.link_sources_to_explainer(&detail.summary.id);
-            self.state
-                .control
-                .begin_render_watch(&detail.summary.id, detail.summary.current_version);
-            self.state.announce_lesson(&detail);
-            let rendered = self
-                .maybe_await_render(&detail.summary.id, detail.summary.current_version)
-                .await;
+            let rendered = self.reveal(&detail).await;
 
             Ok(ExplainerWriteResult {
                 explainer_id: detail.summary.id,
@@ -1079,13 +1156,7 @@ impl TutorHost for AppTutorHost {
             }
 
             self.link_sources_to_explainer(&detail.summary.id);
-            self.state
-                .control
-                .begin_render_watch(&detail.summary.id, detail.summary.current_version);
-            self.state.announce_lesson(&detail);
-            let rendered = self
-                .maybe_await_render(&detail.summary.id, detail.summary.current_version)
-                .await;
+            let rendered = self.reveal(&detail).await;
 
             Ok(ExplainerWriteResult {
                 explainer_id: detail.summary.id,
@@ -1193,15 +1264,19 @@ impl TutorHost for AppTutorHost {
                 .map_err(|e| TutorError::Host(e.to_string()))?;
 
             self.link_sources_to_explainer(&explainer_id);
-            self.state.emit(AppEvent::LibraryChanged(LibraryChangedPayload {
-                explainer_id: Some(explainer_id.clone()),
-                slug: slug.clone(),
-                version,
-                cast_recap: false,
-                fresh: true,
-                title: Some(title),
-                kind: Some("flashcards".into()),
-            }));
+            if !self.quiet {
+                self.state.emit(AppEvent::LibraryChanged(LibraryChangedPayload {
+                    explainer_id: Some(explainer_id.clone()),
+                    slug: slug.clone(),
+                    version,
+                    cast_recap: false,
+                    fresh: true,
+                    title: Some(title),
+                    kind: Some("flashcards".into()),
+                    conversation_id: None,
+                    build_id: None,
+                }));
+            }
 
             Ok(FlashcardsWriteResult {
                 explainer_id,
@@ -1824,7 +1899,9 @@ impl TutorHost for AppTutorHost {
                     )
                     .map_err(TutorError::Host)?
             };
-            self.state.announce_lesson(&detail);
+            if !self.quiet {
+                self.state.announce_lesson(&detail);
+            }
             Ok(Some(ExplainerWriteResult {
                 explainer_id: detail.summary.id,
                 slug: detail.summary.slug,
@@ -1840,6 +1917,10 @@ impl TutorHost for AppTutorHost {
 
     fn external_mcp_tools(&self) -> &'static [&'static str] {
         self.external_mcp_tools
+    }
+
+    fn builds(&self) -> Option<&dyn BuildQueue> {
+        (self.conversation_id.is_some() && !self.quiet).then_some(self as &dyn BuildQueue)
     }
 
     fn load_arc(&self) -> BoxFuture<'_, Option<tutor::Arc>> {

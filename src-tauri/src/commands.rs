@@ -310,6 +310,21 @@ pub async fn dispatch_command(
         )),
         "send_chat_message" => cmd_send_chat_message(state, args).await,
         "stop_chat_generation" => cmd_stop_chat_generation(state, args),
+        "list_lesson_builds" => {
+            off_state(state, move |s| {
+                to_json(s.builds.list(s, req_str(&args, "conversationId")?)?)
+            })
+            .await
+        }
+        "cancel_lesson_build" => {
+            off_state(state, move |s| {
+                to_json(s.builds.cancel(s, &s.profiles.active(), req_str(&args, "id")?)?)
+            })
+            .await
+        }
+        "retry_lesson_build" => {
+            off_state(state, move |s| to_json(s.builds.retry(s, req_str(&args, "id")?)?)).await
+        }
 
         "cast_status" => cmd_cast_status(state),
         "cast_start" => cmd_cast_start(state, args).await,
@@ -1627,7 +1642,7 @@ pub fn apply_live_hot_update(
         .updater
         .ready_live()
         .ok_or_else(|| ApiError::conflict("no live update is ready to apply"))?;
-    if matches!(trigger, Trigger::Sleep | Trigger::Idle) && state.is_generating() {
+    if matches!(trigger, Trigger::Sleep | Trigger::Idle) && state.is_busy() {
         return Err(ApiError::conflict(
             "a lesson is being generated; the update waits",
         ));
@@ -1749,7 +1764,7 @@ pub async fn apply_staged_update(
         state.updater.clear();
         return Err(ApiError::conflict("the staged update is gone; check for updates again"));
     }
-    if matches!(trigger, Trigger::Sleep | Trigger::Idle) && state.is_generating() {
+    if matches!(trigger, Trigger::Sleep | Trigger::Idle) && state.is_busy() {
         return Err(ApiError::conflict("a lesson is being generated; the update waits"));
     }
     let app = updater::locate_app(exe)?;
@@ -2116,7 +2131,7 @@ pub async fn stage_updates_in_background(state: Arc<AppState>) {
                 tracing::info!(error = %error, "background update check");
             }
         }
-        if !state.is_generating() {
+        if !state.is_busy() {
             quietly_check_omlx(&state).await;
         }
         let jitter = u64::from(uuid::Uuid::new_v4().as_u128() as u16) % (20 * 60);
@@ -2149,7 +2164,7 @@ where
         };
         let Some(trigger) = updater::silent_trigger(
             state.updater.has_ready(),
-            state.is_generating(),
+            state.is_busy(),
             going_to_sleep,
             state.idle_duration(),
             threshold,
@@ -3884,6 +3899,7 @@ fn cmd_delete_conversation(state: &Arc<AppState>, args: Value) -> Result<Value, 
     if let Some(token) = cancelled {
         token.cancel();
     }
+    state.builds.cancel_conversation(state, id);
     let att_ids = state.db().list_conversation_attachment_ids(id)?;
     state.db().delete_conversation(id)?;
     for att_id in att_ids {
@@ -3926,6 +3942,7 @@ fn cmd_purge_conversation(state: &Arc<AppState>, args: Value) -> Result<Value, A
     if let Some(token) = cancelled {
         token.cancel();
     }
+    state.builds.cancel_conversation(state, id);
     let att_ids = state.db().purge_conversation(id)?;
     for att_id in att_ids {
         state
@@ -4947,6 +4964,24 @@ pub(crate) enum EngineBackend {
     Cli(CliTurnConfig),
 }
 
+/// Waits for oMLX to take requests again, freeing other models first when it ran out of memory.
+pub(crate) fn omlx_recovery(state: &Arc<AppState>, model: String) -> tutor::EndpointRecovery {
+    let omlx = state.omlx.clone();
+    Box::new(move |cause| {
+        let omlx = omlx.clone();
+        let model = model.clone();
+        Box::pin(async move {
+            if cause == tutor::RecoveryCause::OutOfMemory {
+                omlx.reclaim_memory(&model).await;
+            }
+            if !omlx.await_ready(OMLX_READY_WAIT).await {
+                return None;
+            }
+            Some((omlx.base_url()?, omlx.api_key().unwrap_or_default()))
+        })
+    })
+}
+
 async fn resolve_omlx_backend(state: &Arc<AppState>) -> Result<EngineBackend, ApiError> {
     // Starting, reloading or just crashed: the turn waits instead of failing.
     if !state.omlx.is_serving() {
@@ -5398,6 +5433,8 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         );
         turn_user_text = format!("{guided_note}\n\n{turn_user_text}");
     }
+    let turn_started_ms = protocol::clock::now_millis();
+    let turn_attachment_ids: Vec<String> = user_attachments.iter().map(|a| a.id.clone()).collect();
     let cancel = CancelToken::new();
     if continue_arc {
         state.register_continuation_turn(&conversation_id, &cancel);
@@ -5417,9 +5454,13 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         let (turn_tx, mut turn_rx) = tokio::sync::mpsc::unbounded_channel::<TutorStreamEvent>();
         let fwd_state = Arc::clone(&bg_state);
         let db_fwd = db.clone();
+        // Dropping it calls off the watch: the reply is showing something.
+        let waiting = Arc::new(std::sync::Mutex::new(None::<crate::lesson_builds::ChatWait>));
+        let first_sign = Arc::clone(&waiting);
         let fwd_handle = tokio::spawn(async move {
             let mut partial = PartialReply::default();
             while let Some(ev) = turn_rx.recv().await {
+                first_sign.lock().unwrap_or_else(PoisonError::into_inner).take();
                 partial.record(&ev);
                 if let TutorStreamEvent::ExplainerUpdated {
                     conversation_id,
@@ -5447,6 +5488,8 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             partial
         });
 
+        let build_profile = profile.clone();
+        let turn_files = processed_attachments.clone();
         let req = TurnRequest {
             conversation_id: bg_conv_id.clone(),
             history,
@@ -5466,26 +5509,17 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
                     .for_conversation(bg_conv_id.clone())
                     .for_model(model.clone(), thinking_enabled)
-                    .with_sources(source_refs);
+                    .with_sources(source_refs)
+                    .with_turn_attachments(turn_attachment_ids, turn_files);
+                *waiting.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(bg_state.builds.watch_chat(&bg_state, &base_url, false));
                 let client_cfg = InklingClientConfig::new(base_url, api_key, model)
                     .with_affinity_key(format!("didactum-{bg_conv_id}"))
                     .with_thinking(thinking_enabled);
                 let client = InklingClient::new(client_cfg);
-                let omlx = bg_state.omlx.clone();
                 let turn_model = client.config().model.clone();
-                let engine = TutorEngine::new(client).with_endpoint_recovery(Box::new(move |cause| {
-                    let omlx = omlx.clone();
-                    let turn_model = turn_model.clone();
-                    Box::pin(async move {
-                        if cause == tutor::RecoveryCause::OutOfMemory {
-                            omlx.reclaim_memory(&turn_model).await;
-                        }
-                        if !omlx.await_ready(OMLX_READY_WAIT).await {
-                            return None;
-                        }
-                        Some((omlx.base_url()?, omlx.api_key().unwrap_or_default()))
-                    })
-                }));
+                let engine = TutorEngine::new(client)
+                    .with_endpoint_recovery(omlx_recovery(&bg_state, turn_model));
                 engine.run_turn(req, &host, &turn_tx).await
             }
             EngineBackend::Custom {
@@ -5496,7 +5530,10 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
                     .for_conversation(bg_conv_id.clone())
                     .for_model(model.clone(), thinking_enabled)
-                    .with_sources(source_refs);
+                    .with_sources(source_refs)
+                    .with_turn_attachments(turn_attachment_ids, turn_files);
+                *waiting.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(bg_state.builds.watch_chat(&bg_state, &base_url, true));
                 let client_cfg = InklingClientConfig::new(base_url, api_key, model)
                     .generic_openai()
                     .with_thinking(thinking_enabled);
@@ -5515,6 +5552,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                     .for_conversation(bg_conv_id.clone())
                     .for_model(host_model, effort != "low")
                     .with_sources(source_refs)
+                    .with_turn_attachments(turn_attachment_ids, turn_files)
                     .with_external_mcp_tools(external_mcp_tools);
                 let cancel_for_cli = cancel.clone();
                 let telemetry_state = Arc::clone(&bg_state);
@@ -5545,12 +5583,20 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         };
         drop(turn_tx);
         let partial = fwd_handle.await.unwrap_or_default();
+        drop(waiting);
 
-        // The title and open lesson follow a saved reply, whole or partial.
+        // The builds, title and open lesson follow a saved reply, whole or partial.
+        let link_state = Arc::clone(&bg_state);
         let follow_reply = move |db: &db::DidactumDb,
                                  conv_id: &str,
                                  last_explainer: Option<String>,
+                                 tool_calls: &[ToolCallRecord],
                                  message_id: &str| {
+            let builds: Vec<String> = tool_calls.iter().filter_map(|t| t.build.clone()).collect();
+            // First, so the trail of a build that already finished moves to this reply.
+            link_state
+                .builds
+                .reply_saved(&link_state, &build_profile, &builds, message_id);
             let _ = db.attach_trail_to_message(conv_id, message_id);
             let new_title = if is_first_turn
                 && (original_title == DEFAULT_CONVERSATION_TITLE
@@ -5584,7 +5630,15 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                         tool_calls: output.tool_calls,
                         attachment_ids: Vec::new(),
                     })?;
-                    follow_reply(&db_save, &conv_id_save, last_explainer, &saved.id);
+                    follow_reply(
+                        &db_save,
+                        &conv_id_save,
+                        last_explainer,
+                        &saved.tool_calls,
+                        &saved.id,
+                    );
+                    // This reply had their results in front of it.
+                    let _ = db_save.mark_builds_told(&conv_id_save, turn_started_ms);
                     Ok::<_, db::DbError>(saved)
                 })
                 .await;
@@ -5645,7 +5699,13 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                             tool_calls,
                             attachment_ids: Vec::new(),
                         })?;
-                        follow_reply(&db_save, &conv_id_save, last_explainer, &saved.id);
+                        follow_reply(
+                            &db_save,
+                            &conv_id_save,
+                            last_explainer,
+                            &saved.tool_calls,
+                            &saved.id,
+                        );
                         Ok::<_, db::DbError>(())
                     })
                     .await;
@@ -5664,6 +5724,8 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         }
 
         bg_state.finish_turn(&bg_conv_id, &cancel);
+        // A build held back for this turn may start now.
+        bg_state.builds.wake();
     });
 
     if continue_arc {
@@ -6551,7 +6613,7 @@ fn resolve_active_model(state: &Arc<AppState>) -> Result<String, ApiError> {
 const ATTACHMENT_RECOVERY_CONCURRENCY: usize = 4;
 const VISION_URIS_SIDECAR: &str = ".didactum-vision-uris.json";
 
-fn backend_supports_vision(backend: &EngineBackend) -> bool {
+pub(crate) fn backend_supports_vision(backend: &EngineBackend) -> bool {
     match backend {
         EngineBackend::Omlx { base_url, model, .. }
         | EngineBackend::Custom { base_url, model, .. } => {
@@ -6639,7 +6701,7 @@ impl Drop for AttachmentGateCleanup {
     }
 }
 
-async fn build_processed_attachments(
+pub(crate) async fn build_processed_attachments(
     state: &Arc<AppState>,
     blobs: &Arc<content::BlobStore>,
     records: &[protocol::AttachmentRecord],

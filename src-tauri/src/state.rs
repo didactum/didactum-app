@@ -45,6 +45,7 @@ pub const EVENT_RESYNC: &str = "didactum:resync";
 pub const EVENT_TUTOR: &str = "didactum:tutor-event";
 pub const EVENT_INSTALL_PROGRESS: &str = "didactum:install-progress";
 pub const EVENT_LIBRARY_CHANGED: &str = "didactum:library-changed";
+pub const EVENT_LESSON_BUILD: &str = "didactum:lesson-build";
 pub const EVENT_OMLX_STATUS: &str = "didactum:omlx-status";
 pub const EVENT_AIRDROP_RECEIVED: &str = "didactum:airdrop-received";
 pub const EVENT_AIRDROP_WARNING: &str = "didactum:airdrop-warning";
@@ -82,6 +83,11 @@ pub struct LibraryChangedPayload {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// Set when a background build saved this, with the chat that asked for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
 }
 
 /// Unified event envelope broadcast to both Tauri windows and headless SSE subscribers.
@@ -90,6 +96,8 @@ pub enum AppEvent {
     TutorEvent(TutorStreamEvent),
     InstallProgress(InstallProgress),
     LibraryChanged(LibraryChangedPayload),
+    /// One background lesson build changed or moved on.
+    LessonBuild(protocol::types::LessonBuildView),
     OmlxStatus(OmlxStatus),
     KioskStatus(KioskStatus),
     KioskUnlockRequested,
@@ -159,6 +167,7 @@ impl AppEvent {
             Self::TutorEvent(_) => EVENT_TUTOR,
             Self::InstallProgress(_) => EVENT_INSTALL_PROGRESS,
             Self::LibraryChanged(_) => EVENT_LIBRARY_CHANGED,
+            Self::LessonBuild(_) => EVENT_LESSON_BUILD,
             Self::OmlxStatus(_) => EVENT_OMLX_STATUS,
             Self::KioskStatus(_) => EVENT_KIOSK_STATUS,
             Self::KioskUnlockRequested => EVENT_KIOSK_UNLOCK_REQUESTED,
@@ -186,6 +195,7 @@ impl AppEvent {
             Self::TutorEvent(ev) => serde_json::to_value(ev).unwrap_or_else(|_| json!({})),
             Self::InstallProgress(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
             Self::LibraryChanged(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
+            Self::LessonBuild(v) => serde_json::to_value(v).unwrap_or_else(|_| json!({})),
             Self::OmlxStatus(s) => serde_json::to_value(s).unwrap_or_else(|_| json!({})),
             Self::KioskStatus(s) => serde_json::to_value(s).unwrap_or_else(|_| json!({})),
             Self::KioskUnlockRequested => json!({}),
@@ -275,6 +285,8 @@ impl AppEvent {
             fresh: false,
             title: None,
             kind: None,
+            conversation_id: None,
+            build_id: None,
         })
     }
 
@@ -287,6 +299,8 @@ impl AppEvent {
             fresh: true,
             title: Some(detail.summary.title.clone()),
             kind: Some(detail.summary.kind.as_str().to_string()),
+            conversation_id: None,
+            build_id: None,
         })
     }
 
@@ -299,6 +313,8 @@ impl AppEvent {
             fresh: false,
             title: None,
             kind: None,
+            conversation_id: None,
+            build_id: None,
         })
     }
 }
@@ -623,6 +639,10 @@ pub struct AppState {
     pub cast_sight: Arc<CastSightEngine>,
     /// Idle library steward: rescue cards, links and hints, written silently.
     pub steward: StewardEngine,
+    /// Lessons being written behind the chat.
+    pub builds: crate::lesson_builds::LessonBuilds,
+    /// One lesson version at a time: a build and a chat turn must not take the same number.
+    lesson_write: Mutex<()>,
     /// On-demand ephemeral LAN file drop ("Attach → From phone").
     pub phone_drop: PhoneDropServer,
     /// When a learner last did something in Didactum (ms since the epoch).
@@ -895,6 +915,8 @@ impl AppState {
             active_turns: Mutex::new(HashMap::new()),
             active_continuation_turns: Mutex::new(HashMap::new()),
             turn_started: tokio::sync::watch::Sender::new(0),
+            builds: Default::default(),
+            lesson_write: Mutex::new(()),
             vision_cache: Mutex::new(VisionCache::default()),
             attachment_gates: Mutex::new(HashMap::new()),
             in_flight_attachments: Arc::new(Mutex::new(HashMap::new())),
@@ -952,6 +974,19 @@ impl AppState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .is_empty()
+    }
+
+    /// Whether a reply or a background build is running: nothing that restarts the model or
+    /// the app should start now.
+    pub fn is_busy(&self) -> bool {
+        self.is_generating() || self.builds.running_count() > 0
+    }
+
+    pub fn has_active_turn(&self, conversation_id: &str) -> bool {
+        self.active_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(conversation_id)
     }
 
     /// The model a turn or Teacher Sight pass runs on: what oMLX serves right now, then the stored
@@ -1387,7 +1422,11 @@ impl AppState {
         let leaving_blobs = self.blobs();
         let recap_work = self.cast_sight.take_recap_for_persist();
         let blobs = Arc::clone(&next.blobs);
-        let summary = self.profiles.activate(next)?;
+        // Builds stop before the library under them changes and recover when their learner returns.
+        self.builds.pause_all();
+        let activated = self.profiles.activate(next);
+        self.builds.resume();
+        let summary = activated?;
         self.store_slot.replace(blobs);
         self.showings.revoke_all();
         self.showing_tokens
@@ -1620,6 +1659,10 @@ impl AppState {
             summary,
             what,
         } = meta;
+        let _one_at_a_time = self
+            .lesson_write
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let current = db.get_explainer(id).map_err(|e| e.to_string())?;
         let next = db.next_explainer_version(&current.summary.id).map_err(|e| e.to_string())?;
         write_lesson_page(blobs, &current.summary.id, next, html.to_string())
@@ -1747,6 +1790,7 @@ impl AppState {
             token.cancel();
         }
 
+        self.builds.pause_all();
         if let Err(err) = self.omlx.stop().await {
             tracing::warn!(error = %err, "error stopping oMLX during shutdown");
         }
