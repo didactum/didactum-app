@@ -95,9 +95,12 @@ export function OmlxSetupModal(props: {
 
   const refresh = async () => {
     try {
-      const [next, list] = await Promise.all([call<OmlxStatus>('omlx_status'), call<ModelCatalogItem[]>('omlx_models')]);
+      // The status probe identifies a connected server, which the model list depends on.
+      const next = await call<OmlxStatus>('omlx_status');
       if (!mountedRef.current) return;
       props.onStatus(next);
+      const list = await call<ModelCatalogItem[]>('omlx_models');
+      if (!mountedRef.current) return;
       setModels(list);
     } catch (reason) {
       if (mountedRef.current) setError(errorText(reason));

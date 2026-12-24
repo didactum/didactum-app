@@ -884,10 +884,10 @@ impl OmlxSupervisor {
         state.process.as_ref().and(state.engine)
     }
 
-    /// The parser for whatever is serving: external servers are read as oMLX.
+    /// The parser for whatever is serving: an unidentified external server is read as oMLX.
     fn serving_engine(&self) -> &'static dyn LocalEngine {
         let kind = match self.external_url() {
-            Some(_) => None,
+            Some(_) => self.state().external_kind,
             None => self.running_kind(),
         };
         engine_for_kind(kind.unwrap_or(EngineKind::Omlx))
@@ -1347,8 +1347,8 @@ impl OmlxSupervisor {
         if let Some(Ok((401 | 403, _))) = listing {
             let rejected = match (external, state.external_kind) {
                 (false, _) => KEY_REJECTED,
-                (true, Some(EngineKind::Oxil)) => SERVER_KEY_REJECTED,
-                (true, _) => EXTERNAL_KEY_REJECTED,
+                (true, Some(EngineKind::Omlx)) => EXTERNAL_KEY_REJECTED,
+                (true, _) => SERVER_KEY_REJECTED,
             };
             key_newly_rejected = previous_error.as_deref() != Some(rejected);
             state.last_error = Some(rejected.into());
@@ -1826,10 +1826,10 @@ impl OmlxSupervisor {
         if model_id.is_empty() || model_id.chars().any(char::is_control) {
             return Err(OmlxError::InvalidInput("invalid model id".into()));
         }
-        let previous = {
+        let (previous, model_epoch) = {
             let mut state = self.state();
             state.model_epoch += 1;
-            state.active_model.clone()
+            (state.active_model.clone(), state.model_epoch)
         };
         self.signal_pending_heal_backoff(BackoffCancel::Abort);
         let returned = self.only_set_aside_serves(model_id).await;
@@ -1848,9 +1848,16 @@ impl OmlxSupervisor {
             }
             Err(_) if returned => {
                 self.detach_server();
-                self.state().active_model = previous;
-                if let Err(error) = self.start().await {
-                    tracing::warn!(%error, "could not restart the built-in engine");
+                let generation = {
+                    let mut state = self.state();
+                    // A discovered server that dropped during the move left nothing to detach.
+                    state.prefer_managed = true;
+                    state.active_model = previous.clone();
+                    state.generation
+                };
+                match self.start().await {
+                    Ok(_) => self.reload_model(generation, model_epoch, previous).await,
+                    Err(error) => tracing::warn!(%error, "could not restart the built-in engine"),
                 }
             }
             Err(_) => {}
@@ -2036,10 +2043,11 @@ impl OmlxSupervisor {
                     .unwrap_or("no detail");
                 match status {
                     200 => {}
-                    // An OXIL without a load route still serves what it lists.
+                    // An OXIL, or a router in front of one, has no load route but serves what
+                    // it lists.
                     404 if external
                         && listed
-                        && self.state().external_kind == Some(EngineKind::Oxil) => {}
+                        && self.state().external_kind != Some(EngineKind::Omlx) => {}
                     404 => {
                         if external {
                             return Err(self.missing_on_server(model_id));
@@ -2129,7 +2137,7 @@ impl OmlxSupervisor {
         }
 
         // Another oMLX can be pointed at this folder and load it; OXIL or nothing cannot.
-        let omlx_elsewhere = external && self.state().external_kind != Some(EngineKind::Oxil);
+        let omlx_elsewhere = external && self.state().external_kind == Some(EngineKind::Omlx);
         if is_omlx_only_entry(repo_id) && self.is_oxil_only() && !omlx_elsewhere {
             return Err(needs_omlx(name));
         }
@@ -2157,6 +2165,12 @@ impl OmlxSupervisor {
     /// All non-helper model IDs advertised by the running server (loaded and unloaded on disk).
     pub fn server_models(&self) -> Vec<String> {
         self.state().server_models.clone()
+    }
+
+    /// Whether a server was set aside for the built-in engine, so discovery stays off.
+    #[doc(hidden)]
+    pub fn prefers_managed(&self) -> bool {
+        self.state().prefer_managed
     }
 
     /// True when bound to an externally managed oMLX server rather than Didactum's child process.

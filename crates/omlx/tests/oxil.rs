@@ -1052,7 +1052,7 @@ async fn a_model_nothing_here_can_run_is_marked_and_never_blamed_on_omlx() {
     let server = oxil_elsewhere().await;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let supervisor = attached(root, &server);
+    let supervisor = attached(root, &server).with_hf_endpoint(&server.url);
     install_stub(root, "base/bin");
     supervisor.refresh_health().await;
 
@@ -1152,4 +1152,132 @@ async fn a_discovered_oxil_is_not_mistaken_for_an_outdated_omlx() {
     };
     assert!(!found(Some(EngineKind::Omlx)).is_external());
     assert!(found(Some(EngineKind::Oxil)).is_external());
+}
+
+#[tokio::test]
+async fn an_unidentified_server_is_not_assumed_to_be_omlx() {
+    // A router or proxy: healthy, with nothing that says which engine is behind it.
+    let server = oxil_elsewhere().await;
+    server.json("/health", json!({ "status": "ok" }));
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let supervisor = attached(root, &server).with_hf_endpoint(&server.url);
+    install_stub(root, "base/bin");
+
+    let inkling = "Inkling-2-Mini-oQ4e-mtp";
+    let repo = format!("mlx-community/{inkling}");
+    // Before the first probe and after it, only a proven oMLX would fetch this.
+    for probed in [false, true] {
+        if probed {
+            supervisor.refresh_health().await;
+        }
+        let row = row(&supervisor, inkling).await;
+        assert_eq!(row.needs_engine, Some("oMLX"), "probed={probed}");
+        let (progress, _) = recorder();
+        let error = supervisor.download_model(&repo, progress).await.unwrap_err();
+        assert!(error.to_string().contains("install oMLX"), "{error}");
+    }
+    let requests = server.requests.lock().unwrap();
+    assert!(!requests.iter().any(|r| r.starts_with("/api/models/")), "{requests:?}");
+}
+
+#[tokio::test]
+async fn a_listed_model_behind_a_router_needs_no_load_route() {
+    let server = Server::start().await;
+    server.json("/health", json!({ "status": "ok" }));
+    server.json("/v1/models", json!({ "data": [{ "id": SERVED }] }));
+    let dir = tempfile::tempdir().unwrap();
+    let supervisor = attached(dir.path(), &server);
+
+    let status = supervisor.set_active_model(SERVED).await.unwrap();
+    assert_eq!(status.active_model.as_deref(), Some(SERVED));
+    assert!(supervisor.is_external());
+}
+
+/// `Qwen3-4B` is active again and was loaded a second time, into the restarted engine.
+fn assert_answering_again(supervisor: &OmlxSupervisor, root: &Path) {
+    let status = supervisor.status();
+    assert_eq!(status.active_model.as_deref(), Some("Qwen3-4B"));
+    let log = calls(root);
+    let loads = log
+        .iter()
+        .filter(|call| *call == "oxil /v1/models/Qwen3-4B/load")
+        .count();
+    assert_eq!(loads, 2, "{log:?}");
+}
+
+#[tokio::test]
+async fn a_failed_return_to_the_server_reloads_the_model_that_was_answering() {
+    let server = oxil_elsewhere().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let supervisor = attached(root, &server);
+    install_stub(root, "base/bin");
+    supervisor.refresh_health().await;
+    supervisor.set_active_model("Qwen3-4B").await.unwrap();
+
+    // Still listed there, but something else is loaded now and it refuses to load.
+    server.json(
+        "/health",
+        json!({ "status": "ok", "version": "0.2.3", "loaded_model": "other" }),
+    );
+    server.json(
+        "/v1/models/status",
+        json!({ "models": [{ "id": SERVED, "loaded": false }, { "id": "other", "loaded": true }] }),
+    );
+    server.put(
+        &format!("/v1/models/{SERVED}/load"),
+        Route::Status("500 Internal Server Error", b"{}".to_vec()),
+    );
+    supervisor.set_active_model(SERVED).await.unwrap_err();
+
+    assert!(!supervisor.is_external() && supervisor.prefers_managed());
+    assert_eq!(supervisor.running_engine(), Some(EngineKind::Oxil));
+    assert_answering_again(&supervisor, root);
+    supervisor.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_discovered_server_that_drops_during_the_return_stays_set_aside() {
+    // One OXIL cannot run here, so only the server could have served it.
+    let only_there = "gemma-4-31b";
+    let server = Server::start().await;
+    server.json("/health", json!({ "status": "ok", "loaded_model": only_there }));
+    server.json(
+        "/v1/models/status",
+        json!({ "models": [{ "id": only_there, "loaded": true }] }),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    model(root, "Qwen3-4B", "qwen3");
+    std::fs::create_dir_all(root.join("base")).unwrap();
+    std::fs::write(root.join("base/ready"), "").unwrap();
+    install_stub(root, "base/bin");
+    let mut config = OmlxConfig::new(root.join("base"), root.join("models"));
+    config.port = 0;
+    config.binary_override = Some(root.join("no-omlx"));
+    let supervisor = OmlxSupervisor::new(config)
+        .with_oxil_binary(root.join("base/bin/oxil-server"))
+        .with_engine_preference(None)
+        .with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
+        .with_discovered_server(omlx::DiscoveredServer {
+            base_url: server.url.clone(),
+            api_key: None,
+            source: "local router".into(),
+            version: None,
+            engine: Some(EngineKind::Oxil),
+        });
+    supervisor.set_active_model("Qwen3-4B").await.unwrap();
+    assert!(!supervisor.is_external());
+
+    server.put(
+        "/health",
+        Route::Status("500 Internal Server Error", b"{}".to_vec()),
+    );
+    supervisor.set_active_model(only_there).await.unwrap_err();
+
+    assert!(!supervisor.is_external() && supervisor.prefers_managed());
+    assert_eq!(supervisor.running_engine(), Some(EngineKind::Oxil));
+    assert_answering_again(&supervisor, root);
+    supervisor.stop().await.unwrap();
 }

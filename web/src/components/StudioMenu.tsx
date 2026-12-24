@@ -25,7 +25,7 @@ import { servedModel } from '../lib/format';
 import type { AgyEffort, CastStatus, InstallProgress, ModelCatalogItem, OmlxStatus, ProfilesState, Skin, Theme } from '../types';
 import { CustomServerPicker } from './CustomServerPicker';
 import { Icon, type IconName } from './Icons';
-import { findLocalModel, LocalModelPicker } from './LocalModelPicker';
+import { findLocalModel, LocalModelPicker, needsEngine } from './LocalModelPicker';
 import { profileColor } from './ProfileSwitcher';
 import { notify } from './ui';
 
@@ -134,17 +134,18 @@ function TutorPanel(props: {
   const showCustom = Boolean(custom) && (customActive || customOpen);
   const localShown = (!cli || offline) && !showCustom;
 
+  /** Re-reads the list; `false` when there was nothing to replace it with. */
+  const loadModels = async (): Promise<boolean> => {
+    const items = await call<ModelCatalogItem[]>('omlx_models').catch(() => null);
+    if (!mountedRef.current || !Array.isArray(items) || items.length === 0) return false;
+    setLocalModels(items.filter((m): m is ModelCatalogItem => Boolean(m && typeof m.id === 'string')));
+    return true;
+  };
+
   useEffect(() => {
     mountedRef.current = true;
-    let cancelled = false;
-    call<ModelCatalogItem[]>('omlx_models')
-      .then((items) => {
-        if (cancelled || !Array.isArray(items)) return;
-        setLocalModels(items.filter((m): m is ModelCatalogItem => Boolean(m && typeof m.id === 'string')));
-      })
-      .catch(() => {});
+    void loadModels();
     return () => {
-      cancelled = true;
       mountedRef.current = false;
     };
   }, []);
@@ -188,11 +189,7 @@ function TutorPanel(props: {
         model: picked,
         engines,
         onAfterDownload: async (targetId) => {
-          const refreshed = await call<ModelCatalogItem[]>('omlx_models').catch(() => null);
-          if (!mountedRef.current) return;
-          if (Array.isArray(refreshed) && refreshed.length > 0) {
-            setLocalModels(refreshed.filter((m): m is ModelCatalogItem => Boolean(m && typeof m.id === 'string')));
-          } else if (picked) {
+          if (!(await loadModels()) && mountedRef.current && picked) {
             setLocalModels((prev) =>
               prev.map((m) => (m.id === picked.id || m.id === targetId ? { ...m, id: targetId, installed: true } : m)),
             );
@@ -201,6 +198,8 @@ function TutorPanel(props: {
         onOmlx: props.onOmlx,
         onEngines: props.onEngines,
       });
+      // Moving between a connected server and this Mac changes what each row offers.
+      await loadModels();
     } catch (error) {
       notify(errorText(error), 'bad');
     } finally {
@@ -250,7 +249,7 @@ function TutorPanel(props: {
     downloadingModel?.id ??
     activeLocal?.id ??
     servedModel(omlx) ??
-    localModels.find((m) => m.installed)?.id ??
+    localModels.find((m) => m.installed && !needsEngine(m))?.id ??
     '';
 
   return (

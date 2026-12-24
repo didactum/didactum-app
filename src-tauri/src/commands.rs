@@ -697,6 +697,10 @@ async fn cmd_omlx_models(state: &Arc<AppState>) -> Result<Value, ApiError> {
         tokio::task::spawn_blocking(|| (omlx::swap_used_mb(), omlx::memory_pressure()))
             .await
             .map_err(|e| ApiError::internal(format!("memory probe failed: {e}")))?;
+    // What the picker offers depends on what a connected server is and holds.
+    if state.omlx.is_external() && state.omlx.server_models().is_empty() {
+        state.omlx.refresh_health().await;
+    }
     let base_url = state.omlx.base_url();
     let models = state
         .omlx

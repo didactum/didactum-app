@@ -111,6 +111,10 @@ impl OmlxSupervisor {
         let configured = self.configured_external_url().is_some();
         self.signal_pending_heal_backoff(BackoffCancel::Abort);
         let mut state = self.state();
+        // Another caller set it aside while this one waited; its record holds what the server was.
+        if configured && self.inner.config_detached.load(AtomicOrdering::SeqCst) {
+            return;
+        }
         let server = if configured {
             let config = &self.inner.config;
             DiscoveredServer {
@@ -289,8 +293,9 @@ impl OmlxSupervisor {
     ) -> Vec<PickerModel> {
         let status = self.status();
         let external = self.is_external();
-        // Another oMLX fetches its own copy of what only oMLX can run.
-        let server_downloads = external && self.state().external_kind != Some(EngineKind::Oxil);
+        // Another oMLX fetches its own copy of what only oMLX can run. An unidentified server
+        // may be anything, so it has to prove it is oMLX first.
+        let server_downloads = external && self.state().external_kind == Some(EngineKind::Omlx);
         let mut models: Vec<PickerModel> = model_catalog_for_engine(
             &status.hardware,
             &self.inner.config.models_dir,
@@ -406,5 +411,45 @@ impl OmlxSupervisor {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::PoisonError;
+
+    use super::*;
+    use crate::supervisor::OmlxConfig;
+
+    #[test]
+    fn two_callers_detaching_at_once_keep_what_the_server_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = OmlxConfig::new(dir.path(), dir.path().join("models"));
+        config.external_base_url = Some("http://127.0.0.1:9".into());
+        let supervisor = OmlxSupervisor::new(config);
+        {
+            let mut state = supervisor.state();
+            state.external_kind = Some(EngineKind::Oxil);
+            state.external_version = Some("0.2.3".into());
+        }
+
+        std::thread::scope(|scope| {
+            // Holds both callers after they have seen the server and before either takes it.
+            let gate = supervisor
+                .inner
+                .heal
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for _ in 0..2 {
+                scope.spawn(|| supervisor.detach_server());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            drop(gate);
+        });
+
+        let state = supervisor.state();
+        let server = &state.detached.as_ref().expect("set aside").server;
+        assert_eq!(server.engine, Some(EngineKind::Oxil));
+        assert_eq!(server.version.as_deref(), Some("0.2.3"));
     }
 }
