@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { t } from '../i18n';
 import type { Arrival } from '../lib/handover';
 import type { LiveTurn } from '../lib/stream';
+import type { LessonBuild } from '../types';
 import { runningLabel } from './ChatPane';
 import { IconButton } from './ui';
 
@@ -73,7 +74,38 @@ function resolveWorkMeta(tool: string, kind?: string): { label: string; itemsKey
   return { label, itemsKey: entry.itemsKey };
 }
 
-export function deriveWork(input: { turn: LiveTurn | null; chatHidden: boolean; since: number }): PaneWork | null {
+/** What a background build is writing, in the same shape as a turn's live work. */
+function buildWork(build: LessonBuild, since: number): PaneWork {
+  const meta = resolveWorkMeta('make', build.kind)!;
+  const label =
+    build.phase === 'researching'
+      ? t('build.researching')
+      : build.state === 'saving' || build.phase === 'checking'
+        ? t('build.checking')
+        : meta.label;
+  return {
+    label,
+    title: build.title,
+    last: build.outline[build.outline.length - 1],
+    items: build.items,
+    itemsKey: meta.itemsKey,
+    since,
+    draftId: build.id,
+  };
+}
+
+/** The reply's own work comes first; a background build shows when the reply has none. */
+export function deriveWork(input: {
+  turn: LiveTurn | null;
+  chatHidden: boolean;
+  since: number;
+  build?: LessonBuild | null;
+  buildSince?: number;
+}): PaneWork | null {
+  return turnWork(input) ?? (input.build ? buildWork(input.build, input.buildSince ?? 0) : null);
+}
+
+function turnWork(input: { turn: LiveTurn | null; chatHidden: boolean; since: number }): PaneWork | null {
   const { turn, chatHidden, since } = input;
   if (!turn || turn.status !== 'streaming') return null;
 

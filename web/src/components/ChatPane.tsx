@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText, recordCastTranscript, startPhoneDrop, stopPhoneDrop } from '../api';
 import type { Chat } from '../hooks/useChat';
+import type { LessonBuilds } from '../hooks/useLessonBuilds';
 import { findTrailEntry, firstTrailEntry } from '../hooks/useTrail';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { ReadAloud } from './ReadAloud';
@@ -18,7 +19,15 @@ import { learnerError } from '../lib/format';
 import { DECK_STARTER_SLUG, GAME_STARTER_SLUG, LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from '../lib/starters';
 import { type LiveTurn, splitBetHold, type ToolActivity, turnActive, unsavedWork } from '../lib/stream';
 import { type MessageKey, t, tn, useLocale } from '../i18n';
-import type { AttachmentRecord, ChatMessage, ExplainerDetail, InstallProgress, PhoneDropSession, TrailEntry } from '../types';
+import type {
+  AttachmentRecord,
+  ChatMessage,
+  ExplainerDetail,
+  InstallProgress,
+  LessonBuild,
+  PhoneDropSession,
+  TrailEntry,
+} from '../types';
 import { hasIcon, Icon } from './Icons';
 import { setPendingSourceInk, takePendingSourceInk, useSourceFocus, useStageFocus } from '../lib/stageFocus';
 import { notify, Progress } from './ui';
@@ -216,6 +225,76 @@ function ToolPill({
   );
 }
 
+const buildLabel = (build: LessonBuild): string => {
+  const title = build.title;
+  switch (build.state) {
+    case 'queued':
+      return t('build.next', { title });
+    case 'saving':
+      return t('build.checking');
+    case 'building':
+      if (build.phase === 'researching') return t('build.researching');
+      return build.phase === 'checking' ? t('build.checking') : t('build.running', { title });
+    case 'done':
+      return t(build.isUpdate ? 'trail.updated' : 'trail.made', { title });
+    case 'failed':
+      return t('build.failed', { title });
+    case 'cancelled':
+      return t('build.cancelled', { title });
+  }
+};
+
+/** A background build's card. One outer node through every state, so it updates in place. */
+function BuildPill({
+  build,
+  entry,
+  builds,
+  onOpen,
+}: {
+  build: LessonBuild;
+  entry?: TrailEntry;
+  builds: LessonBuilds;
+  onOpen: (id: string, version?: number) => void;
+}) {
+  const done = build.state === 'done' && build.explainerId !== null;
+  const working = build.state === 'building' || build.state === 'saving';
+  const tone = done ? 'ok' : build.state === 'failed' ? 'failed' : working ? 'running' : '';
+  const line = build.state === 'building' && build.phase === 'drafting' ? build.outline[build.outline.length - 1] : '';
+  const icon = <Icon name={done ? (hasIcon(build.kind) ? build.kind : 'explainer') : working ? 'tool' : 'check'} size={13} />;
+  const version = entry && entry.version !== entry.currentVersion ? entry.version : undefined;
+  return (
+    <div class={`tool-pill build-pill ${tone}`} data-build-id={build.id}>
+      {done ? (
+        <button type="button" onClick={() => onOpen(build.explainerId!, version)} title={t('chat.openCanvas')}>
+          {icon}
+          <span dir="auto">{buildLabel(build)}</span>
+          <Icon name="chevron" size={13} />
+        </button>
+      ) : (
+        <>
+          {build.state === 'failed' ? <Icon name="alert" size={13} /> : working ? icon : null}
+          <span dir="auto">{buildLabel(build)}</span>
+          {line && (
+            <span class="build-pill-line" dir="auto">
+              {line}
+            </span>
+          )}
+          {(build.state === 'queued' || build.state === 'building') && (
+            <button type="button" class="build-pill-action" onClick={() => builds.cancel(build.id)}>
+              {t('common.cancel')}
+            </button>
+          )}
+          {build.state === 'failed' && build.retryable && (
+            <button type="button" class="build-pill-action" onClick={() => builds.retry(build.id)}>
+              {t('common.tryAgain')}
+            </button>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 /** Internal skill loading, lesson planning, and stage navigation are never surfaced as chat pills. */
 const HIDDEN_TOOLS = new Set(['load_skill', 'plan', 'show']);
 
@@ -287,7 +366,9 @@ function Message({
   onOpenAttachment,
   betHoldActive,
   onRevealBetGate,
+  builds,
 }: {
+  builds?: LessonBuilds;
   message: ChatMessage;
   trail?: TrailEntry[];
   onOpenAttachment?: (attachmentId: string) => void;
@@ -325,12 +406,15 @@ function Message({
       {tools.filter(shown).map((tool) => {
         let entry: TrailEntry | undefined;
         let isFirst = false;
-        if (tool.explainerId && orderedTrail && orderedTrail.length > 0) {
-          const nth = seenCounts.get(tool.explainerId) ?? 0;
-          seenCounts.set(tool.explainerId, nth + 1);
-          entry = findTrailEntry(orderedTrail, message.id, tool.explainerId, nth);
+        const build = tool.build ? builds?.byId[tool.build] : undefined;
+        const made = build ? build.explainerId : tool.explainerId;
+        if (made && orderedTrail && orderedTrail.length > 0) {
+          const nth = seenCounts.get(made) ?? 0;
+          seenCounts.set(made, nth + 1);
+          entry = findTrailEntry(orderedTrail, message.id, made, nth);
           if (entry) isFirst = firstTrailEntry(orderedTrail, entry.explainerId) === entry;
         }
+        if (build) return <BuildPill key={tool.id} build={build} entry={entry} builds={builds!} onOpen={onOpen} />;
         return <ToolPill key={tool.id} tool={tool} entry={entry} isFirst={isFirst} onOpen={onOpen} />;
       })}
       <Markdown text={visibleText} copyable onOpen={onOpen} />
@@ -366,7 +450,9 @@ function Live({
   tutorName,
   onRetry,
   onRevealBetGate,
+  builds,
 }: {
+  builds?: LessonBuilds;
   turn: LiveTurn;
   onOpen: (id: string, version?: number) => void;
   tutorName: string;
@@ -399,9 +485,14 @@ function Live({
   return (
     <article class="msg msg-tutor" aria-label={tutorName} aria-busy={active}>
       {turn.thinking && <Thinking text={turn.thinking} live={active && !turn.text} />}
-      {turn.tools.filter(shown).map((t) => (
-        <ToolPill key={t.id} tool={t} onOpen={onOpen} />
-      ))}
+      {turn.tools.filter(shown).map((t) => {
+        const build = t.build ? builds?.byId[t.build] : undefined;
+        return build ? (
+          <BuildPill key={t.id} build={build} builds={builds!} onOpen={onOpen} />
+        ) : (
+          <ToolPill key={t.id} tool={t} onOpen={onOpen} />
+        );
+      })}
       {turn.text && (
         <>
           <Markdown text={parts ? parts.first : turn.text} copyable onOpen={onOpen} />
@@ -437,6 +528,8 @@ function Live({
 
 export interface ChatPaneProps {
   chat: Chat;
+  /** Lessons being written behind this chat. */
+  lessonBuilds?: LessonBuilds;
   aiReady: boolean;
   /** What to call the tutor in copy: the loaded model's family, or `Tutor`. */
   tutorName: string;
@@ -807,7 +900,14 @@ export function ChatPane(props: ChatPaneProps) {
     else chat.prefill(prompt);
   };
 
-  const empty = chat.messages.length === 0 && !chat.turn;
+  // Builds no reply on screen holds: a follow-up, or one whose reply was never saved.
+  const referenced = new Set(
+    [...chat.messages.flatMap((m) => m.toolCalls), ...(chat.turn?.tools ?? [])].map((c) => c.build),
+  );
+  const loose = (props.lessonBuilds?.current ?? []).filter(
+    (b) => !referenced.has(b.id) && !(busy && b.state === 'queued' && b.messageId === null),
+  );
+  const empty = chat.messages.length === 0 && !chat.turn && loose.length === 0;
 
   const handleIncomingFiles = useCallback(
     async (files: Iterable<File>) => {
@@ -927,6 +1027,7 @@ export function ChatPane(props: ChatPaneProps) {
                 key={m.id}
                 message={m}
                 trail={props.trail}
+                builds={props.lessonBuilds}
                 onOpen={props.onOpenExplainer}
                 onOpenAttachment={props.onOpenAttachment}
                 tutorName={props.tutorName}
@@ -935,8 +1036,12 @@ export function ChatPane(props: ChatPaneProps) {
                 onRetry={!chat.turn && i === chat.messages.length - 1 ? () => chat.retry(activeExplainer?.id, sourcePage) : undefined}
               />
             ))}
+            {loose.map((b) => (
+              <BuildPill key={b.id} build={b} builds={props.lessonBuilds!} onOpen={props.onOpenExplainer} />
+            ))}
             {chat.turn && (chat.turn.status !== 'error' || chat.turn.text || chat.turn.thinking || chat.turn.tools.length > 0 || (chat.turn.stageOps?.length ?? 0) > 0) && (
               <Live
+                builds={props.lessonBuilds}
                 turn={chat.turn}
                 onOpen={props.onOpenExplainer}
                 tutorName={props.tutorName}

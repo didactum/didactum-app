@@ -397,6 +397,30 @@ export interface ToolCallRecord {
   summary: string;
   explainerId: string | null;
   ok: boolean;
+  /** The background build this `make` queued. */
+  build?: string;
+}
+
+/** One lesson being written behind the chat. Order views by `rev`, then `tick`. */
+export interface LessonBuild {
+  id: string;
+  conversationId: string;
+  messageId: string | null;
+  kind: string;
+  title: string;
+  state: 'queued' | 'building' | 'saving' | 'done' | 'failed' | 'cancelled';
+  explainerId: string | null;
+  version: number | null;
+  isUpdate: boolean;
+  summary: string | null;
+  retryable: boolean;
+  startedMs: number | null;
+  /** Live only: what the builder is doing now. */
+  phase: 'researching' | 'drafting' | 'checking' | null;
+  outline: string[];
+  items: number;
+  rev: number;
+  tick: number;
 }
 
 export interface AttachmentRecord {
@@ -756,6 +780,9 @@ export interface LibraryChanged {
   fresh?: boolean;
   title?: string;
   kind?: string;
+  /** Set when a background build saved this, with the chat that asked for it. */
+  conversationId?: string;
+  buildId?: string;
 }
 
 export type AirPlayTrustPolicy = 'lan_peers' | 'paired_only' | 'disabled';

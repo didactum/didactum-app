@@ -1074,6 +1074,39 @@ button.tool-pill:hover {
   background: var(--accent-soft);
 }
 
+/* A background build's card: one row, with its own buttons inside. */
+.tool-pill.build-pill button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.tool-pill.build-pill:has(> button:only-child:hover) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.tool-pill.build-pill .build-pill-line {
+  overflow: hidden;
+  color: var(--ink-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-pill.build-pill .build-pill-action {
+  flex: none;
+  color: var(--accent);
+  font-weight: 600;
+}
+
 .chat-waiting {
   display: flex;
   align-items: center;

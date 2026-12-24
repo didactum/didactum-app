@@ -8,6 +8,7 @@ import type {
   ExplainerDetail,
   KioskStatus,
   LearnerProfile,
+  LessonBuild,
   LibraryChanged,
   OmlxStatus,
   ProfilesState,
@@ -223,6 +224,20 @@ export async function emitTutor(event: unknown): Promise<void> {
 export async function emitLibraryChanged(payload: LibraryChanged): Promise<void> {
   await act(async () => {
     for (const sub of [...subscribers]) sub.libraryChanged?.(payload);
+  });
+  await settle();
+}
+
+export async function emitLessonBuild(build: LessonBuild): Promise<void> {
+  await act(async () => {
+    for (const sub of [...subscribers]) sub.lessonBuild?.(build);
+  });
+  await settle();
+}
+
+export async function emitReconnected(): Promise<void> {
+  await act(async () => {
+    for (const sub of [...subscribers]) sub.reconnected?.();
   });
   await settle();
 }

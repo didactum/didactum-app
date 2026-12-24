@@ -27,6 +27,7 @@ import { IconButton, notify, Toasts } from './components/ui';
 import { loadCheckpoints, takeRestored, useCheckpoint } from './lib/checkpoint';
 import { adaptLiveStageOps, buildPinnedExplainerArtifact } from './lib/livingSheetAdapter';
 import { consumeHotReloadState, useAppUpdate, useHotUpdateReload } from './hooks/useAppUpdate';
+import { useLessonBuilds } from './hooks/useLessonBuilds';
 import { useChat } from './hooks/useChat';
 import { useControl } from './hooks/useControl';
 import { useTrail } from './hooks/useTrail';
@@ -295,6 +296,15 @@ function Studio(props: StudioProps) {
   const isStreaming = turnActive(chat.turn);
   const activeTurnRef = useRef(false);
   activeTurnRef.current = isStreaming;
+  const lessonBuilds = useLessonBuilds(chat.activeId);
+  const runningBuild = lessonBuilds.running;
+  const activeBuildRef = useRef(false);
+  activeBuildRef.current = runningBuild !== null;
+  // The build's age on the clock the elapsed timer reads, fixed once per build.
+  const buildSince = useMemo(
+    () => (runningBuild?.startedMs ? performance.now() - Math.max(0, Date.now() - runningBuild.startedMs) : 0),
+    [runningBuild?.id, runningBuild?.startedMs],
+  );
   const stageUsedRef = useRef(false);
   const followedInTurnRef = useRef<string | null>(null);
   const castRunningRef = useRef(false);
@@ -484,6 +494,7 @@ function Studio(props: StudioProps) {
           casting: castRunningRef.current,
           typing,
           followedInTurn: followedInTurnRef.current,
+          conversationId: chatIdRef.current,
         },
         a,
       );
@@ -895,7 +906,9 @@ function Studio(props: StudioProps) {
                 version: payload.version ?? 1,
                 title: payload.title,
                 kind: payload.kind,
-                fromTurn: activeTurnRef.current,
+                fromTurn: !payload.buildId && activeTurnRef.current,
+                background: Boolean(payload.buildId),
+                conversationId: payload.conversationId,
               });
             }
           }
@@ -966,15 +979,18 @@ function Studio(props: StudioProps) {
 
   // Reset the "Back to Library" crafting dismissal once a turn finishes or chats switch.
   useEffect(() => {
-    if (!isStreaming) setCraftingDismissed(false);
+    if (!isStreaming && !activeBuildRef.current) setCraftingDismissed(false);
   }, [isStreaming, chat.activeId]);
+  useEffect(() => {
+    if (runningBuild?.id) setCraftingDismissed(false);
+  }, [runningBuild?.id]);
 
   // Polite 15-minute background update check + zero-intervention live hot-update apply when idle.
-  useAppUpdate({ isStreaming });
+  useAppUpdate({ isStreaming: isStreaming || lessonBuilds.anyOpen });
 
   // Seamless in-place WebView reload after a live hot update (waits for streaming turns to finish).
   useHotUpdateReload({
-    isStreaming,
+    isStreaming: isStreaming || lessonBuilds.anyOpen,
     conversationId: chat.activeId,
     activeExplainerId: target?.idOrSlug ?? null,
     mode,
@@ -1234,7 +1250,7 @@ function Studio(props: StudioProps) {
         modeRef.current = 'studio';
         chat.clearRpcStageOps?.();
         closeExplainer();
-        if (activeTurnRef.current) setCraftingDismissed(true);
+        if (activeTurnRef.current || activeBuildRef.current) setCraftingDismissed(true);
       }
       setFilter(next);
     },
@@ -1595,10 +1611,18 @@ function Studio(props: StudioProps) {
 
   const viewingCastStage = mode === 'studio' && target === null && source === null && !hasLiveSheetOps && castStageOpen && cast?.running === true;
   const focused = focus && mode === 'studio' && (target !== null || source !== null || viewingCastStage || hasLiveSheetOps);
-  const work = deriveWork({ turn: chat.turn ?? null, chatHidden: focused, since: turnStartedAt.current });
+  const work = deriveWork({
+    turn: chat.turn ?? null,
+    chatHidden: focused,
+    since: turnStartedAt.current,
+    build: runningBuild,
+    buildSince,
+  });
+  // A build has a page to show once it starts writing.
+  const buildDrafting = Boolean(runningBuild?.phase) && runningBuild?.phase !== 'researching';
   const showDraftPage = Boolean(
     work &&
-      chat.turn?.draft &&
+      (chat.turn?.draft || buildDrafting) &&
       mode === 'studio' &&
       !source &&
       !showLivingSheet &&
@@ -1748,6 +1772,7 @@ function Studio(props: StudioProps) {
       <main class="workspace">
           <div class="studio" style={{ '--chat-width': `${chatWidth}px` }}>
             <ChatPane
+              lessonBuilds={lessonBuilds}
               chat={chat}
               aiReady={status === null || ready}
               tutorName={tutorName}
@@ -1992,7 +2017,7 @@ function Studio(props: StudioProps) {
             ) : showDraftPage && work ? (
               <DraftPage
                 work={work}
-                outline={chat.turn?.draft?.outline ?? []}
+                outline={chat.turn?.draft?.outline ?? runningBuild?.outline ?? []}
                 onBrowseLibrary={() => setCraftingDismissed(true)}
               />
             ) : (
