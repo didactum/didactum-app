@@ -11,41 +11,41 @@ const sdk = (): Partial<DidactumSdk> | undefined => (window as any).Didactum;
 
 const CSS = `
 didactum-solve,didactum-test{display:block;margin-block:1.25rem}
-.dk-solve-done{display:flex;flex-wrap:wrap;justify-content:space-between;gap:.5rem;padding-block:.4rem;padding-inline:.6rem;margin-block:.35rem;border-inline-start:3px solid var(--dk-good);background:var(--dk-surface);border-radius:var(--dk-radius-sm);font-size:.92rem}
-.dk-solve-done span:last-child{color:var(--dk-good);font-weight:600}
-.dk-solve-step{margin-block-start:.5rem}
-.dk-right{color:var(--dk-good);font-weight:600}
-.dk-wrong{color:var(--dk-bad);font-weight:600}
+.dkx-solve-done{display:flex;flex-wrap:wrap;justify-content:space-between;gap:.5rem;padding-block:.4rem;padding-inline:.6rem;margin-block:.35rem;border-inline-start:3px solid var(--dk-good);background:var(--dk-surface);border-radius:var(--dk-radius-sm);font-size:.92rem}
+.dkx-solve-done span:last-child{color:var(--dk-good);font-weight:600}
+.dkx-solve-step{margin-block-start:.5rem}
+.dkx-right{color:var(--dk-good);font-weight:600}
+.dkx-wrong{color:var(--dk-bad);font-weight:600}
 didactum-test{padding-block:1rem;padding-inline:1.1rem;background:var(--dk-surface);color:var(--dk-fg);border:var(--dk-card-border,1px solid var(--dk-line));border-radius:var(--dk-radius,14px)}
-.dk-test-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:.5rem 1rem;margin-block-end:.85rem;padding-block-end:.6rem;border-block-end:1px solid var(--dk-line)}
-.dk-test-head h2{margin:0;font-size:1.15rem}
-.dk-test-meta{display:flex;flex-wrap:wrap;align-items:center;gap:.75rem;font-size:.9rem;color:var(--dk-muted);font-variant-numeric:tabular-nums}
-.dk-test-meta:only-child{flex:1;justify-content:space-between}
-.dk-test-timer{font-weight:600;color:var(--dk-fg)}
-.dk-test-strip{display:flex;flex-wrap:wrap;gap:.35rem;margin-block-end:1rem}
-.dk-test-jump{min-inline-size:2.2rem;min-block-size:2.2rem;padding-block:.25rem;padding-inline:.55rem;border:1px solid var(--dk-line);border-radius:var(--dk-radius-sm,8px);background:transparent;color:var(--dk-fg);font:inherit;font-size:.88rem;font-variant-numeric:tabular-nums;cursor:pointer;position:relative}
-.dk-test-jump[data-answered='true']{background:color-mix(in srgb,var(--dk-accent) 16%,transparent);border-color:var(--dk-accent)}
-.dk-test-jump[aria-current='step']{background:var(--dk-accent);color:var(--dk-on-accent);border-color:var(--dk-accent);font-weight:700}
-.dk-test-jump[data-flagged='true']::after{content:'';position:absolute;inset-block-start:3px;inset-inline-end:3px;inline-size:6px;block-size:6px;border-radius:50%;background:var(--dk-accent)}
-.dk-test-jump[aria-current='step'][data-flagged='true']::after{background:var(--dk-on-accent)}
-.dk-test-q{margin-block:0 1rem;padding:0;border:0}
-.dk-test-q legend,.dk-test-prompt{display:block;font-weight:600;margin-block-end:.75rem;color:var(--dk-fg);padding:0}
-.dk-test-opts{display:grid;gap:.45rem}
-.dk-test-opt{display:flex;align-items:flex-start;gap:.6rem;padding-block:.55rem;padding-inline:.75rem;border:1px solid var(--dk-line);border-radius:var(--dk-radius-sm,8px);cursor:pointer;background:var(--dk-bg)}
-.dk-test-opt input{margin-block-start:.25rem;accent-color:var(--dk-accent)}
-.dk-test-textarea{inline-size:100%;min-block-size:5.5rem;padding-block:.55rem;padding-inline:.7rem;border:1px solid var(--dk-line);border-radius:var(--dk-radius-sm,8px);background:var(--dk-bg);color:var(--dk-fg);font:inherit;resize:vertical}
-.dk-test-foot{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.5rem;margin-block-start:1rem;padding-block-start:.75rem;border-block-start:1px solid var(--dk-line)}
-.dk-test-nav{display:flex;flex-wrap:wrap;gap:.5rem}
-.dk-test-score{font-size:1.15rem;font-weight:700;margin-block:0 .75rem}
-.dk-test-concepts{list-style:none;margin-block:0 1rem;padding:0;display:grid;gap:.35rem}
-.dk-test-concepts li{display:flex;justify-content:space-between;gap:1rem;padding-block:.35rem;padding-inline:.65rem;border-radius:var(--dk-radius-sm,8px);background:var(--dk-bg);font-variant-numeric:tabular-nums}
-.dk-test-review{display:grid;gap:.75rem;margin-block:1rem}
-.dk-test-item{padding-block:.75rem;padding-inline:.9rem;border:1px solid var(--dk-line);border-inline-start-width:3px;border-radius:var(--dk-radius-sm,8px);background:var(--dk-bg)}
-.dk-test-item.is-right{border-inline-start-color:var(--dk-good)}
-.dk-test-item.is-wrong{border-inline-start-color:var(--dk-bad)}
-.dk-test-item p{margin-block:.35rem}
-.dk-test-item .dk-count{text-align:start}
-.dk-test-sr{position:absolute;inline-size:1px;block-size:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.dkx-test-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:.5rem 1rem;margin-block-end:.85rem;padding-block-end:.6rem;border-block-end:1px solid var(--dk-line)}
+.dkx-test-head h2{margin:0;font-size:1.15rem}
+.dkx-test-meta{display:flex;flex-wrap:wrap;align-items:center;gap:.75rem;font-size:.9rem;color:var(--dk-muted);font-variant-numeric:tabular-nums}
+.dkx-test-meta:only-child{flex:1;justify-content:space-between}
+.dkx-test-timer{font-weight:600;color:var(--dk-fg)}
+.dkx-test-strip{display:flex;flex-wrap:wrap;gap:.35rem;margin-block-end:1rem}
+.dkx-test-jump{min-inline-size:2.2rem;min-block-size:2.2rem;padding-block:.25rem;padding-inline:.55rem;border:1px solid var(--dk-line);border-radius:var(--dk-radius-sm,8px);background:transparent;color:var(--dk-fg);font:inherit;font-size:.88rem;font-variant-numeric:tabular-nums;cursor:pointer;position:relative}
+.dkx-test-jump[data-answered='true']{background:color-mix(in srgb,var(--dk-accent) 16%,transparent);border-color:var(--dk-accent)}
+.dkx-test-jump[aria-current='step']{background:var(--dk-accent);color:var(--dk-on-accent);border-color:var(--dk-accent);font-weight:700}
+.dkx-test-jump[data-flagged='true']::after{content:'';position:absolute;inset-block-start:3px;inset-inline-end:3px;inline-size:6px;block-size:6px;border-radius:50%;background:var(--dk-accent)}
+.dkx-test-jump[aria-current='step'][data-flagged='true']::after{background:var(--dk-on-accent)}
+.dkx-test-q{margin-block:0 1rem;padding:0;border:0}
+.dkx-test-q legend,.dkx-test-prompt{display:block;font-weight:600;margin-block-end:.75rem;color:var(--dk-fg);padding:0}
+.dkx-test-opts{display:grid;gap:.45rem}
+.dkx-test-opt{display:flex;align-items:flex-start;gap:.6rem;padding-block:.55rem;padding-inline:.75rem;border:1px solid var(--dk-line);border-radius:var(--dk-radius-sm,8px);cursor:pointer;background:var(--dk-bg)}
+.dkx-test-opt input{margin-block-start:.25rem;accent-color:var(--dk-accent)}
+.dkx-test-textarea{inline-size:100%;min-block-size:5.5rem;padding-block:.55rem;padding-inline:.7rem;border:1px solid var(--dk-line);border-radius:var(--dk-radius-sm,8px);background:var(--dk-bg);color:var(--dk-fg);font:inherit;resize:vertical}
+.dkx-test-foot{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.5rem;margin-block-start:1rem;padding-block-start:.75rem;border-block-start:1px solid var(--dk-line)}
+.dkx-test-nav{display:flex;flex-wrap:wrap;gap:.5rem}
+.dkx-test-score{font-size:1.15rem;font-weight:700;margin-block:0 .75rem}
+.dkx-test-concepts{list-style:none;margin-block:0 1rem;padding:0;display:grid;gap:.35rem}
+.dkx-test-concepts li{display:flex;justify-content:space-between;gap:1rem;padding-block:.35rem;padding-inline:.65rem;border-radius:var(--dk-radius-sm,8px);background:var(--dk-bg);font-variant-numeric:tabular-nums}
+.dkx-test-review{display:grid;gap:.75rem;margin-block:1rem}
+.dkx-test-item{padding-block:.75rem;padding-inline:.9rem;border:1px solid var(--dk-line);border-inline-start-width:3px;border-radius:var(--dk-radius-sm,8px);background:var(--dk-bg)}
+.dkx-test-item.is-right{border-inline-start-color:var(--dk-good)}
+.dkx-test-item.is-wrong{border-inline-start-color:var(--dk-bad)}
+.dkx-test-item p{margin-block:.35rem}
+.dkx-test-item .dkx-count{text-align:start}
+.dkx-test-sr{position:absolute;inline-size:1px;block-size:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 @media (prefers-reduced-motion:reduce){didactum-test *{transition:none!important;animation:none!important}}
 `;
 
@@ -383,13 +383,13 @@ function mountSolve(host: HTMLElement): void {
   if (solved) currentStep = steps.length - 1;
   let lastTrapBelief = '';
 
-  const leadEl = leadNodes.length ? el('div', { class: 'dk-solve-prompt' }, ...leadNodes) : null;
-  const progressEl = multi ? el('p', { class: 'dk-count' }) : null;
-  const doneList = multi ? el('div', { class: 'dk-solve-history' }) : null;
-  const activeStepPrompt = el('div', { class: multi ? 'dk-solve-prompt dk-solve-step' : 'dk-solve-prompt' });
-  const input = el('input', { type: 'text', class: 'dk-input', autocomplete: 'off' });
-  const verdict = el('p', { class: 'dk-feedback', 'aria-live': 'polite' });
-  const note = el('p', { class: 'dk-count' });
+  const leadEl = leadNodes.length ? el('div', { class: 'dkx-solve-prompt' }, ...leadNodes) : null;
+  const progressEl = multi ? el('p', { class: 'dkx-count' }) : null;
+  const doneList = multi ? el('div', { class: 'dkx-solve-history' }) : null;
+  const activeStepPrompt = el('div', { class: multi ? 'dkx-solve-prompt dkx-solve-step' : 'dkx-solve-prompt' });
+  const input = el('input', { type: 'text', class: 'dkx-input', autocomplete: 'off' });
+  const verdict = el('p', { class: 'dkx-feedback', 'aria-live': 'polite' });
+  const note = el('p', { class: 'dkx-count' });
   if (typeof saved?.value === 'string') input.value = saved.value;
 
   const current = () => steps[currentStep];
@@ -405,7 +405,7 @@ function mountSolve(host: HTMLElement): void {
     });
   };
 
-  const row = el('div', { class: 'dk-row' });
+  const row = el('div', { class: 'dkx-row' });
   const setNote = (text: string) => {
     note.replaceChildren();
     if (text) appendRichText(note, text);
@@ -413,7 +413,7 @@ function mountSolve(host: HTMLElement): void {
   const hintButton = btn(kitText('showHint'), 'dk-button dk-quiet', () => {
     setNote(current().hint);
   });
-  const askButton = btn(kitText('ask'), 'dk-button dk-ask', () => {
+  const askButton = btn(kitText('ask'), 'dk-button dkx-ask', () => {
     const step = current();
     const q = leadText && step.promptText && leadText !== step.promptText ? `${leadText} — ${step.promptText}` : step.promptText || leadText;
     const context: Record<string, unknown> = {
@@ -434,7 +434,7 @@ function mountSolve(host: HTMLElement): void {
   const settle = () => {
     input.disabled = check.disabled = true;
     verdict.textContent = kitText('correct');
-    verdict.className = 'dk-feedback dk-right';
+    verdict.className = 'dkx-feedback dkx-right';
     if (explanation) setNote(explanation);
   };
 
@@ -446,7 +446,7 @@ function mountSolve(host: HTMLElement): void {
         ...steps.slice(0, currentStep).map((s, idx) =>
           el(
             'div',
-            { class: 'dk-solve-done' },
+            { class: 'dkx-solve-done' },
             el('span', {}, s.promptText || kitText('step', { n: idx + 1 })),
             el('span', {}, `${stepValues[idx] ?? ''} ✓`),
           ),
@@ -477,7 +477,7 @@ function mountSolve(host: HTMLElement): void {
         stepAttempts = 0;
         input.value = '';
         verdict.textContent = '';
-        verdict.className = 'dk-feedback';
+        verdict.className = 'dkx-feedback';
         note.textContent = '';
         syncStepView();
         persist();
@@ -502,7 +502,7 @@ function mountSolve(host: HTMLElement): void {
     }
 
     verdict.textContent = kitText('notQuite');
-    verdict.className = 'dk-feedback dk-wrong';
+    verdict.className = 'dkx-feedback dkx-wrong';
     const trimmed = given.trim();
     const hitTrap = trimmed ? step.traps.find((t) => matches(trimmed, t.key, step.tolerance)) : undefined;
     if (trimmed) {
@@ -553,7 +553,7 @@ function mountScratchpad(host: HTMLElement): void {
   const key = slot(host, 'ink');
   const saved = sdk()?.store?.get(key);
   const strokes: Stroke[] = Array.isArray(saved) ? saved.filter(Array.isArray) : [];
-  const canvas = el('canvas', { class: 'dk-ink', width: String(W), height: String(H), 'aria-label': host.getAttribute('data-label') ?? 'scratchpad' });
+  const canvas = el('canvas', { class: 'dkx-ink', width: String(W), height: String(H), 'aria-label': host.getAttribute('data-label') ?? 'scratchpad' });
   const ctx = canvas.getContext('2d');
 
   const paint = () => {
@@ -608,7 +608,7 @@ function mountScratchpad(host: HTMLElement): void {
     paint();
   }, { 'aria-label': kitText('tryAgain') });
   // The tutor reads the working: the ink goes along as a small picture.
-  const ask = btn(kitText('ask'), 'dk-button dk-ask', () => {
+  const ask = btn(kitText('ask'), 'dk-button dkx-ask', () => {
     if (!strokes.length) return;
     const context: Record<string, unknown> = { strokes: strokes.length };
     const image = canvas.toDataURL?.('image/png') ?? '';
@@ -622,8 +622,8 @@ function mountScratchpad(host: HTMLElement): void {
     prevEl?.tagName === 'P' &&
     !prevEl.classList.contains('dk-cell-label');
   const promptNodes: Node[] =
-    promptText && !hasCompilerPrompt ? [richEl('p', { class: 'dk-prompt' }, promptText)] : [];
-  host.replaceChildren(...promptNodes, canvas, el('div', { class: 'dk-row' }, undo, clear, ask));
+    promptText && !hasCompilerPrompt ? [richEl('p', { class: 'dkx-prompt' }, promptText)] : [];
+  host.replaceChildren(...promptNodes, canvas, el('div', { class: 'dkx-row' }, undo, clear, ask));
   paint();
   new MutationObserver(paint).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-skin'] });
 }
@@ -737,8 +737,8 @@ function mountTest(host: HTMLElement): () => void {
   let announcedFive = remainingSec < 300;
   let announcedOne = remainingSec < 60;
 
-  const timerText = el('span', { class: 'dk-test-timer' });
-  const liveAnnouncer = el('span', { class: 'dk-test-sr', 'aria-live': 'polite', role: 'status' });
+  const timerText = el('span', { class: 'dkx-test-timer' });
+  const liveAnnouncer = el('span', { class: 'dkx-test-sr', 'aria-live': 'polite', role: 'status' });
   const bodyEl = el('div');
 
   const persist = () => {
@@ -862,9 +862,9 @@ function mountTest(host: HTMLElement): () => void {
     const showTitle = Boolean(title) && title !== pageH1;
     const header = el(
       'header',
-      { class: 'dk-test-head' },
+      { class: 'dkx-test-head' },
       ...(showTitle ? [el('h2', {}, title)] : []),
-      el('div', { class: 'dk-test-meta' }, ...metaKids),
+      el('div', { class: 'dkx-test-meta' }, ...metaKids),
     );
 
     if (revealed) {
@@ -872,7 +872,7 @@ function mountTest(host: HTMLElement): () => void {
       const percent = Math.round(g.score * 100);
       const conceptList = el(
         'ul',
-        { class: 'dk-test-concepts', 'aria-label': testText('byConcept') },
+        { class: 'dkx-test-concepts', 'aria-label': testText('byConcept') },
         ...Object.entries(g.byConcept).map(([concept, stats]) =>
           el(
             'li',
@@ -880,7 +880,7 @@ function mountTest(host: HTMLElement): () => void {
             el('span', {}, concept),
             el(
               'span',
-              { class: stats.right === stats.total ? 'dk-right' : 'dk-wrong' },
+              { class: stats.right === stats.total ? 'dkx-right' : 'dkx-wrong' },
               `${stats.right} / ${stats.total}`,
             ),
           ),
@@ -889,10 +889,10 @@ function mountTest(host: HTMLElement): () => void {
       const reviewItems = questions.map((q, i) => {
         const ok = isRight(i);
         const kids: (Node | string)[] = [
-          richEl('p', { class: 'dk-test-prompt' }, `${i + 1}. ${q.prompt}`),
+          richEl('p', { class: 'dkx-test-prompt' }, `${i + 1}. ${q.prompt}`),
           richEl(
             'p',
-            { class: ok ? 'dk-right' : 'dk-wrong' },
+            { class: ok ? 'dkx-right' : 'dkx-wrong' },
             `${ok ? kitText('correct') : kitText('notQuite')} — ${testText('yourAnswer')}: ${formatGiven(q, i)}`,
           ),
           richEl(
@@ -901,14 +901,14 @@ function mountTest(host: HTMLElement): () => void {
             `${q.type === 'short' ? testText('modelAnswer') : testText('correctAnswer')}: ${formatExpected(q)}`,
           ),
         ];
-        if (q.explanation) kids.push(richEl('p', { class: 'dk-count' }, q.explanation));
+        if (q.explanation) kids.push(richEl('p', { class: 'dkx-count' }, q.explanation));
         if (q.type === 'short') {
           const markedRight = shortMarks[String(i)] === true;
           const markedWrong = shortMarks[String(i)] === false;
           kids.push(
             el(
               'div',
-              { class: 'dk-row', role: 'group', 'aria-label': testText('modelAnswer') },
+              { class: 'dkx-row', role: 'group', 'aria-label': testText('modelAnswer') },
               btn(
                 testText('markRight'),
                 markedRight ? 'dk-button' : 'dk-button dk-quiet',
@@ -934,19 +934,19 @@ function mountTest(host: HTMLElement): () => void {
             ),
           );
         }
-        return el('article', { class: `dk-test-item ${ok ? 'is-right' : 'is-wrong'}` }, ...kids);
+        return el('article', { class: `dkx-test-item ${ok ? 'is-right' : 'is-wrong'}` }, ...kids);
       });
 
       const sections: (Node | string)[] = [
         header,
-        el('p', { class: 'dk-test-score', role: 'status' }, kitText('scored', { correct: g.correctCount, total: g.totalCount, percent })),
+        el('p', { class: 'dkx-test-score', role: 'status' }, kitText('scored', { correct: g.correctCount, total: g.totalCount, percent })),
         el('h3', {}, testText('byConcept')),
         conceptList,
-        el('div', { class: 'dk-test-review' }, ...reviewItems),
+        el('div', { class: 'dkx-test-review' }, ...reviewItems),
       ];
       if (g.missedConcepts.length > 0) {
         sections.push(
-          btn(kitText('reviewMissed'), 'dk-button dk-ask', () => {
+          btn(kitText('reviewMissed'), 'dk-button dkx-ask', () => {
             sdk()
               ?.askTutor?.(
                 `Help me review the concepts I missed on this test: ${g.missedConcepts.join(', ')}.`,
@@ -963,7 +963,7 @@ function mountTest(host: HTMLElement): () => void {
     const q = questions[index];
     const strip = el(
       'nav',
-      { class: 'dk-test-strip', 'aria-label': testText('questionNav') },
+      { class: 'dkx-test-strip', 'aria-label': testText('questionNav') },
       ...questions.map((_, i) => {
         const isFlagged = flagged.has(i);
         const label = isFlagged
@@ -971,7 +971,7 @@ function mountTest(host: HTMLElement): () => void {
           : kitText('question', { n: i + 1 });
         return btn(
           String(i + 1),
-          'dk-test-jump',
+          'dkx-test-jump',
           () => {
             index = i;
             persist();
@@ -1015,19 +1015,19 @@ function mountTest(host: HTMLElement): () => void {
           persist();
           render();
         });
-        return el('label', { class: 'dk-test-opt' }, input, richEl('span', {}, choice));
+        return el('label', { class: 'dkx-test-opt' }, input, richEl('span', {}, choice));
       });
       questionNode = el(
         'fieldset',
-        { class: 'dk-test-q' },
+        { class: 'dkx-test-q' },
         richEl('legend', {}, `${kitText('question', { n: index + 1 })}: ${q.prompt}`),
-        el('div', { class: 'dk-test-opts' }, ...opts),
+        el('div', { class: 'dkx-test-opts' }, ...opts),
       );
     } else if (q.type === 'numeric') {
       const input = el('input', {
         id: fieldId,
         type: 'text',
-        class: 'dk-input',
+        class: 'dkx-input',
         autocomplete: 'off',
       });
       if (typeof answers[String(index)] === 'string') input.value = answers[String(index)] as string;
@@ -1037,14 +1037,14 @@ function mountTest(host: HTMLElement): () => void {
       });
       questionNode = el(
         'div',
-        { class: 'dk-test-q' },
-        richEl('label', { for: fieldId, class: 'dk-test-prompt' }, `${kitText('question', { n: index + 1 })}: ${q.prompt}`),
+        { class: 'dkx-test-q' },
+        richEl('label', { for: fieldId, class: 'dkx-test-prompt' }, `${kitText('question', { n: index + 1 })}: ${q.prompt}`),
         input,
       );
     } else {
       const textarea = el('textarea', {
         id: fieldId,
-        class: 'dk-test-textarea',
+        class: 'dkx-test-textarea',
         rows: '4',
       });
       if (typeof answers[String(index)] === 'string') textarea.value = answers[String(index)] as string;
@@ -1054,8 +1054,8 @@ function mountTest(host: HTMLElement): () => void {
       });
       questionNode = el(
         'div',
-        { class: 'dk-test-q' },
-        richEl('label', { for: fieldId, class: 'dk-test-prompt' }, `${kitText('question', { n: index + 1 })}: ${q.prompt}`),
+        { class: 'dkx-test-q' },
+        richEl('label', { for: fieldId, class: 'dkx-test-prompt' }, `${kitText('question', { n: index + 1 })}: ${q.prompt}`),
         textarea,
       );
     }
@@ -1100,8 +1100,8 @@ function mountTest(host: HTMLElement): () => void {
 
     const footer = el(
       'div',
-      { class: 'dk-test-foot' },
-      el('div', { class: 'dk-test-nav' }, prevBtn, nextBtn, flagBtn),
+      { class: 'dkx-test-foot' },
+      el('div', { class: 'dkx-test-nav' }, prevBtn, nextBtn, flagBtn),
       submitBtn,
     );
     bodyEl.replaceChildren(header, strip, questionNode, footer);

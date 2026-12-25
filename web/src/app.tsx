@@ -6,7 +6,7 @@ import { CastStage } from './components/CastStage';
 import { ChatPane } from './components/ChatPane';
 import { ConceptGraph, type GraphMemory } from './components/ConceptGraph';
 import { ControlPresence } from './components/ControlPresence';
-import { ExplainerStage, type StageTarget } from './components/ExplainerStage';
+import { ExplainerStage, LiveStageView, type StageTarget } from './components/ExplainerStage';
 import { Icon } from './components/Icons';
 import { KioskModal } from './components/KioskModal';
 import { LearnerProfileModal } from './components/LearnerProfileModal';
@@ -237,6 +237,15 @@ function Studio(props: StudioProps) {
   fromGraphRef.current = fromGraph;
   const graphMemory = useRef<GraphMemory | null>(null);
   const [paneArrivals, setPaneArrivals] = useState<Arrival[]>([]);
+  // After a bet on a board: what comes next, offered once the board has finished explaining.
+  const [afterBet, setAfterBet] = useState<{ conversationId: string; revealed: boolean; next?: Arrival } | null>(null);
+  const afterBetRef = useRef(afterBet);
+  afterBetRef.current = afterBet;
+  // The saved id of the board drawn live, known once its turn has stored it.
+  const liveBoardRef = useRef<{ head: Record<string, unknown> | undefined; id: string } | null>(null);
+  const liveOpsRef = useRef(chat.liveStageOps);
+  liveOpsRef.current = chat.liveStageOps;
+  const boardRevealed = useCallback(() => setAfterBet((prev) => prev && { ...prev, revealed: true }), []);
   const [paneSaid, setPaneSaid] = useState<{ text: string; seq: number }>({ text: '', seq: 0 });
   const announcePane = useCallback((text: string) => {
     setPaneSaid((prev) => ({ text, seq: prev.seq + 1 }));
@@ -425,6 +434,7 @@ function Studio(props: StudioProps) {
       castStageOpenRef.current = false;
       setSource(null);
       setViewingLegacyOverLive(true);
+      chat.releaseSettledStage?.();
       setTarget((current) => {
         if (current && current.idOrSlug === idOrSlug && current.version === version) return current;
         const next: StageTarget = version === undefined ? { idOrSlug } : { idOrSlug, version };
@@ -432,7 +442,7 @@ function Studio(props: StudioProps) {
         return next;
       });
     },
-    [],
+    [chat.releaseSettledStage],
   );
 
   const openArrival = useCallback(
@@ -456,6 +466,11 @@ function Studio(props: StudioProps) {
 
   const autoOpenExplainer = useCallback(
     (a: Arrival) => {
+      // The saved copy of the board on screen: swapping to it would drop the learner's answer.
+      if (a.kind === 'board' && !a.background && showLivingSheetRef.current && (!a.conversationId || a.conversationId === chatIdRef.current)) {
+        liveBoardRef.current = { head: liveOpsRef.current?.[0], id: a.id };
+        return;
+      }
       const currentTarget = targetRef.current;
       const loaded = explainerRef.current;
       const matchesCurrent =
@@ -518,6 +533,10 @@ function Studio(props: StudioProps) {
       }
       announcePane(t(a.id === openId ? 'live.newVersion' : 'live.ready', { title }));
       setPaneArrivals((prev) => [a, ...prev.filter((item) => item.id !== a.id)].slice(0, 6));
+      const bet = afterBetRef.current;
+      if (bet && a.background && a.kind !== 'board' && a.conversationId === bet.conversationId) {
+        setAfterBet((prev) => prev && { ...prev, next: a });
+      }
     },
     [announcePane, openExplainer],
   );
@@ -1252,13 +1271,13 @@ function Studio(props: StudioProps) {
       } else {
         setMode('studio');
         modeRef.current = 'studio';
-        chat.clearRpcStageOps?.();
+        chat.dismissLiveStage?.();
         closeExplainer();
         if (activeTurnRef.current || runningBuildRef.current) dismissCrafting();
       }
       setFilter(next);
     },
-    [chat.clearRpcStageOps, closeExplainer, dismissCrafting],
+    [chat.dismissLiveStage, closeExplainer, dismissCrafting],
   );
 
   const jumpToImportedDeck = useCallback(
@@ -1335,6 +1354,12 @@ function Studio(props: StudioProps) {
     }
   };
 
+  // A continuation that found the learner mid-turn or mid-sentence gets one more try.
+  const pendingContinueRef = useRef<{ conversationId: string; sent: number } | null>(null);
+  const sentCount = chat.messages.filter((m) => m.role === 'user').length;
+  const sentCountRef = useRef(sentCount);
+  sentCountRef.current = sentCount;
+
   const continueArc = useCallback(
     (conversationId: string) => {
       const busy = activeTurnRef.current;
@@ -1344,7 +1369,11 @@ function Studio(props: StudioProps) {
         !sourceRef.current &&
         !castStageOpenRef.current &&
         (targetRef.current !== null || showLivingSheetRef.current);
-      if (busy || !engineReady || draftRef.current.trim() !== '' || chatIdRef.current !== conversationId || !stageOpen) {
+      if (!engineReady || chatIdRef.current !== conversationId || !stageOpen) {
+        return;
+      }
+      if (busy || draftRef.current.trim() !== '') {
+        pendingContinueRef.current = { conversationId, sent: sentCountRef.current };
         return;
       }
       const openArtifactId = explainerRef.current?.id ?? targetRef.current?.idOrSlug ?? null;
@@ -1355,14 +1384,37 @@ function Studio(props: StudioProps) {
   const continueArcRef = useRef(continueArc);
   continueArcRef.current = continueArc;
 
-  const submitBoardEvidence = useCallback((summary: string) => {
+  useEffect(() => {
+    const pending = pendingContinueRef.current;
+    if (!pending) return;
+    // Switching chats or sending something else replaces it.
+    if (pending.conversationId !== chat.activeId || pending.sent !== sentCount) {
+      pendingContinueRef.current = null;
+      return;
+    }
+    if (isStreaming || chat.draft.trim() !== '') return;
+    pendingContinueRef.current = null;
+    continueArcRef.current(pending.conversationId);
+  }, [chat.activeId, chat.draft, isStreaming, sentCount]);
+
+  const submitBoardEvidence = useCallback((summary: string, explainerId?: string) => {
     const cid = chatIdRef.current;
     if (!cid) return;
-    void call<{ arc?: { conversationId?: string; continue?: boolean } }>('arc_evidence', {
+    setAfterBet((prev) => ({ conversationId: cid, revealed: false, next: prev?.conversationId === cid ? prev.next : undefined }));
+    void call<{ arc?: { conversationId?: string; continue?: boolean; open?: string | null } }>('arc_evidence', {
       conversationId: cid,
       summary,
+      ...(explainerId ? { explainerId } : {}),
     })
       .then((res) => {
+        const open = res?.arc?.open;
+        if (open) {
+          // Already made: offered after the last sentence, with no model call.
+          return call<ExplainerDetail>('get_explainer', { idOrSlug: open }).then((made) => {
+            const next = { id: made.id, slug: made.slug, version: made.currentVersion, title: made.title, kind: made.kind, fromTurn: false };
+            setAfterBet((prev) => (prev?.conversationId === cid ? { ...prev, next } : prev));
+          });
+        }
         if (res?.arc?.continue && res.arc.conversationId) {
           continueArcRef.current(res.arc.conversationId);
         }
@@ -1577,6 +1629,14 @@ function Studio(props: StudioProps) {
   );
   const pinnedArtifacts = useMemo(() => buildPinnedExplainerArtifact(onStage, target), [onStage, target]);
   const showLivingSheet = hasLiveSheetOps && (!target || !viewingLegacyOverLive);
+  const openId = target ? (explainer?.id ?? target.idOrSlug) : null;
+  const nextStep =
+    afterBet?.revealed && afterBet.next && afterBet.conversationId === chat.activeId && afterBet.next.id !== openId
+      ? afterBet.next
+      : null;
+  const shownArrivals = nextStep
+    ? [{ ...nextStep, next: true }, ...paneArrivals.filter((a) => a.id !== nextStep.id)]
+    : paneArrivals;
 
   const openKcMap = useCallback(() => {
     setFocus(false);
@@ -1841,14 +1901,20 @@ function Studio(props: StudioProps) {
                 )}
                 <PaneLine
                   inline={trailVisible}
-                  arrivals={paneArrivals}
-                  openId={target ? (explainer?.id ?? target.idOrSlug) : null}
+                  arrivals={shownArrivals}
+                  openId={openId}
                   said={paneSaid.text}
                   saidSeq={paneSaid.seq}
                   work={work}
                   hideWork={showDraftPage}
-                  onOpen={openArrival}
-                  onDismiss={(a) => setPaneArrivals((prev) => prev.filter((item) => item.id !== a.id))}
+                  onOpen={(a) => {
+                    if (a.next) setAfterBet(null);
+                    openArrival(a);
+                  }}
+                  onDismiss={(a) => {
+                    if (a.next) setAfterBet(null);
+                    setPaneArrivals((prev) => prev.filter((item) => item.id !== a.id));
+                  }}
                 />
               </div>
               {mode === 'review' ? (
@@ -1911,6 +1977,25 @@ function Studio(props: StudioProps) {
                 onClose={closeExplainer}
                 onReturn={target ? () => setSource(null) : undefined}
               />
+            ) : showLivingSheet && adaptedSheet.fields.length === 0 ? (
+              <LiveStageView
+                deltas={chat.liveStageOps!}
+                sourceKey={chat.liveStageSource}
+                title={adaptedSheet.title}
+                focus={focused}
+                onToggleFocus={() => setFocus((f) => !f)}
+                onClose={() => {
+                  setFocus(false);
+                  chat.dismissLiveStage?.();
+                }}
+                onBetCommit={(ctx) => {
+                  chat.revealBetGate?.();
+                  const board = liveBoardRef.current;
+                  submitBoardEvidence(formatStageEvidence(ctx), board && board.head === chat.liveStageOps?.[0] ? board.id : undefined);
+                }}
+                onRevealDone={boardRevealed}
+                pinned={target && onStage ? { title: onStage.title, onOpen: () => setViewingLegacyOverLive(true) } : undefined}
+              />
             ) : showLivingSheet ? (
               <LivingSheet
                 sheetId={adaptedSheet.sheetId}
@@ -1957,8 +2042,9 @@ function Studio(props: StudioProps) {
                 liveStageSource={chat.liveStageSource}
                 onBetCommit={(ctx) => {
                   chat.revealBetGate?.();
-                  submitBoardEvidence(formatStageEvidence(ctx));
+                  submitBoardEvidence(formatStageEvidence(ctx), explainer?.kind === 'board' ? explainer.id : undefined);
                 }}
+                onRevealDone={boardRevealed}
                 onArcStepDone={continueArc}
                 onReturnToLivingSheet={hasLiveSheetOps ? () => setViewingLegacyOverLive(false) : undefined}
                 onToggleFocus={() => setFocus((f) => !f)}

@@ -25,7 +25,7 @@ const HAS_COMMAND = new RegExp(COMMAND);
 function Formula({ source }: { source: string }) {
   const ref = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => ref.current!.replaceChildren(typeset(source)), [source]);
-  return <span ref={ref} class="dk-math" dir="ltr" role="math" aria-label={source} />;
+  return <span ref={ref} class="dkx-math" dir="ltr" role="math" aria-label={source} />;
 }
 
 /** Copies `text`; it shows only while its block is hovered or holds focus (see `.copy-btn`). */

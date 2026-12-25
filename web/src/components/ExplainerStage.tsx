@@ -258,6 +258,8 @@ export interface ExplainerStageProps {
   liveStageOps?: Record<string, unknown>[];
   /** Origin key for `liveStageOps` (`rpc` vs `turn:<id>`). */
   liveStageSource?: string;
+  /** A board on this page has finished revealing what its gate held. */
+  onRevealDone?: () => void;
   /** Called when the learner commits on a bet/lie gate inside the Stage. */
   onBetCommit?: (context?: StageContext) => void;
   /** Called when an artifact action completes a lesson arc step that may auto-continue. */
@@ -277,6 +279,8 @@ function isBetCommitContext(stage?: string): boolean {
   );
 }
 
+const REVEAL_DONE = '[STAGE] reveal=done';
+
 /**
  * Lightweight live `<didactum-stage>` surface shown while `<stage>` tokens stream before a
  * saved `explainers/<id>/v<n>/index.html` opens in the sandboxed iframe.
@@ -289,6 +293,11 @@ export function LiveStageView(props: {
   onToggleFocus: () => void;
   onClose: () => void;
   onBetCommit?: (context?: StageContext) => void;
+  /** Everything the gate held back is now on the board. */
+  onRevealDone?: () => void;
+  title?: string;
+  /** The lesson opened underneath this board, when there is one. */
+  pinned?: { title: string; onOpen: () => void };
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const stageElRef = useRef<(HTMLElement & { applyDelta: (d: Record<string, unknown>) => void; destroy?: () => void; haptics?: { setPulseSink?: (cb: (kind: string) => void) => void } }) | null>(null);
@@ -297,6 +306,8 @@ export function LiveStageView(props: {
   latestDeltasRef.current = props.deltas;
   const onBetCommitRef = useRef(props.onBetCommit);
   onBetCommitRef.current = props.onBetCommit;
+  const onRevealDoneRef = useRef(props.onRevealDone);
+  onRevealDoneRef.current = props.onRevealDone;
   const originDelta = props.deltas[0];
 
   useEffect(() => {
@@ -312,7 +323,9 @@ export function LiveStageView(props: {
       const el = mount
         ? mount(containerRef.current, {
             onContext: (ctx: StageContext) => {
-              if (isBetCommitContext(ctx.stage)) {
+              if (ctx.stage === REVEAL_DONE) {
+                onRevealDoneRef.current?.();
+              } else if (isBetCommitContext(ctx.stage)) {
                 onBetCommitRef.current?.(ctx);
               }
             },
@@ -352,10 +365,15 @@ export function LiveStageView(props: {
       <header class="stage-head">
         <div class="crumbs">
           <span class="stage-title">
-            <h1 class="ellipsis" dir="auto">{t('stage.label')}</h1>
+            <h1 class="ellipsis" dir="auto">{props.title || t('stage.label')}</h1>
           </span>
         </div>
         <div class="stage-actions">
+          {props.pinned && (
+            <button type="button" class="badge review-pill" data-action="open-pinned-artifact" dir="auto" onClick={props.pinned.onOpen}>
+              {props.pinned.title}
+            </button>
+          )}
           <IconButton
             icon={props.focus ? 'unfocus' : 'focus'}
             label={props.focus ? t('stage.leaveFocus') : t('stage.focus')}
@@ -755,6 +773,11 @@ export function ExplainerStage(props: ExplainerStageProps) {
       onOpen: setLink,
       onShortcut: (shortcut) => latest.current.onShortcut(shortcut),
       onStageContext: (widgets) => {
+        // A signal to the app, not a new state of the page.
+        if (widgets.stage === REVEAL_DONE) {
+          latest.current.onRevealDone?.();
+          return;
+        }
         live.current.widgets = widgets;
         if (widgets.missedConcepts?.length) live.current.missedConcepts = widgets.missedConcepts;
         publishFocus();

@@ -96,12 +96,12 @@ export function mathNodes(source: string, extend?: MathExtension): DocumentFragm
       const end = source.indexOf('}', at);
       const words = source.slice(at + 1, end < 0 ? source.length : end);
       at = end < 0 ? source.length : end + 1;
-      return el('span', 'dk-text', words);
+      return el('span', 'dkx-text', words);
     }
     if (name === 'frac' || name === 'dfrac' || name === 'tfrac') {
       const top = argument(depth + 1);
       const bottom = argument(depth + 1);
-      return el('span', 'dk-frac', el('span', 'dk-num', top), el('span', 'dk-den', bottom));
+      return el('span', 'dkx-frac', el('span', 'dkx-num', top), el('span', 'dkx-den', bottom));
     }
     if (name === 'bar' || name === 'overline' || name === 'hat' || name === 'tilde' || name === 'vec') {
       const mark = name === 'hat' ? '\u0302' : name === 'tilde' ? '\u0303' : name === 'vec' ? '\u20D7' : '\u0304';
@@ -114,17 +114,17 @@ export function mathNodes(source: string, extend?: MathExtension): DocumentFragm
       return el('span', '', base, el('sup', '', top));
     }
     if (name === 'sqrt') {
-      const root = el('span', 'dk-sqrt');
+      const root = el('span', 'dkx-sqrt');
       if (source[at] === '[') {
         at++;
         root.append(el('sup', '', group(']', depth + 1)));
       }
-      root.append('√', el('span', 'dk-rad', argument(depth + 1)));
+      root.append('√', el('span', 'dkx-rad', argument(depth + 1)));
       return root;
     }
     const symbol = SYMBOLS.get(name);
     if (!symbol) return txt(`\\${name}`);
-    return name === 'sum' || name === 'int' ? el('span', 'dk-bigop', symbol) : txt(symbol);
+    return name === 'sum' || name === 'int' ? el('span', 'dkx-bigop', symbol) : txt(symbol);
   };
 
   return group('', 0);
@@ -141,7 +141,7 @@ export function renderMath(target: Element): void {
   target.setAttribute('data-math-source', source);
   target.setAttribute('role', 'math');
   target.setAttribute('aria-label', source);
-  target.classList.add('dk-math');
+  target.classList.add('dkx-math');
   target.replaceChildren(mathNodes(source));
 }
 

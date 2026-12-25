@@ -921,7 +921,7 @@ export function adaptLiveStageOps(
   const finalDurationMs = explicitDuration
     ? Math.max(durationMs, maxCueMs)
     : Math.max(DEFAULT_DURATION_MS, maxCueMs);
-  const hasTimeline = explicitDuration || maxCueMs > 0 || maxBeat > 1;
+  const hasTimeline = explicitDuration || maxCueMs > 0;
 
   return {
     sheetId,

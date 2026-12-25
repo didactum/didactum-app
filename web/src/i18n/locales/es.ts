@@ -323,6 +323,7 @@ export const es: Messages = {
 
   'live.ready': 'Listo: {title}',
   'live.open': 'Abrir',
+  'live.continueTo': 'Seguir con {title} →',
   'live.opened': 'Se abrió {title}',
   'live.newVersion': 'Nueva versión de {title}',
   'live.show': 'Mostrar',

@@ -30,6 +30,7 @@ struct HostState {
     linked: Vec<LinkConceptsRequest>,
     mastery_logs: Vec<LogMasteryRequest>,
     saved_stages: Vec<SaveStageSessionRequest>,
+    arc: Option<tutor::Arc>,
 }
 
 #[derive(Clone, Default)]
@@ -61,6 +62,16 @@ impl BuildQueue for FakeQueue {
 impl TutorHost for MockHost {
     fn builds(&self) -> Option<&dyn BuildQueue> {
         self.queue.as_deref().map(|q| q as &dyn BuildQueue)
+    }
+
+    fn load_arc(&self) -> BoxFuture<'_, Option<tutor::Arc>> {
+        let arc = self.state.lock().unwrap().arc.clone();
+        Box::pin(async move { arc })
+    }
+
+    fn save_arc(&self, arc: &tutor::Arc) -> BoxFuture<'_, ()> {
+        self.state.lock().unwrap().arc = Some(arc.clone());
+        Box::pin(async {})
     }
 
     fn list_library_outline(&self) -> BoxFuture<'_, Result<LibraryOutline, TutorError>> {
@@ -2149,6 +2160,83 @@ async fn turn_on_queue_host(bodies: Vec<String>) -> (TurnOutput, MockHost, Vec<V
 }
 
 #[tokio::test]
+async fn the_lesson_builds_on_the_turn_that_plans_it_and_a_retried_board_stays_one_board() {
+    let board = "<stage>\nscene \"Spot\"\nput li \"Lithium\"\nbeat wait:bet\n</stage>\nPlace your bet.";
+    let plan = json!({"goal":"Sunspots","steps":[
+        {"purpose":"explore","kind":"board","title":"Bet first"},
+        {"purpose":"explain","kind":"notebook","title":"Why brighter"}]});
+    let replies = vec![
+        tool_reply("plan", plan, board),
+        sse_reply(json!({"content":"Have a go."}), "stop"),
+        sse_reply(json!({"content": board}), "stop"),
+    ];
+    let (url, _) = spawn_sse_script(replies).await;
+    let host = MockHost { queue: Some(Arc::default()), ..MockHost::default() };
+    let engine = engine_at(&url);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let ask = |text: &str| TurnRequest {
+        conversation_id: "conv".to_string(),
+        history: Vec::new(),
+        user_text: text.to_string(),
+        attachments: Vec::new(),
+        active_explainer: None,
+        trail: Vec::new(),
+        cancel: CancelToken::new(),
+    };
+
+    // The model planned and never asked for a build: step 2 is queued anyway, with its card.
+    let first = engine.run_turn(ask("Teach me the solar cycle"), &host, &tx).await.unwrap();
+    let queued: Vec<_> = host.queue.as_ref().unwrap().queued.lock().unwrap().iter().map(|b| b.step).collect();
+    assert_eq!(queued, [Some(2)]);
+    assert!(first.tool_calls.iter().any(|c| c.build.as_deref() == Some("bld_1")));
+    {
+        let state = host.state.lock().unwrap();
+        let arc = state.arc.as_ref().unwrap();
+        assert_eq!(arc.steps[0].done, None, "building ahead must not answer the board");
+        assert_eq!(arc.steps[1].build_id.as_deref(), Some("bld_1"));
+    }
+
+    engine.run_turn(ask("That did not work, try again"), &host, &tx).await.unwrap();
+    let state = host.state.lock().unwrap();
+    assert_eq!(state.saved_stages.len(), 2);
+    assert_eq!(state.saved_stages[1].edit_target.as_deref(), Some("stage_exp_1"));
+}
+
+#[tokio::test]
+async fn a_retried_first_board_never_takes_the_place_of_a_later_one() {
+    let plan = json!({ "goal": "Sunspots", "steps": [
+        { "purpose": "explore", "kind": "board", "title": "Bet first" },
+        { "purpose": "explain", "kind": "lesson", "title": "Why brighter" },
+        { "purpose": "check", "kind": "board", "title": "Bet again" }
+    ] });
+    let mut arc = tutor::Arc::from_plan(&plan, None).unwrap();
+    arc.mark_made_with_passive(0, "b1", false);
+    arc.mark_made_with_passive(1, "les-2", true);
+    let host = MockHost::default();
+    host.state.lock().unwrap().arc = Some(arc);
+    let board = "<stage>\nscene \"Spot\"\nput li \"Lithium\"\nbeat wait:bet\n</stage>\nPlace your bet.";
+    let (url, _) = spawn_sse_script(vec![sse_reply(json!({ "content": board }), "stop")]).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let req = TurnRequest {
+        conversation_id: "conv".to_string(),
+        history: Vec::new(),
+        user_text: "That board did not work, try again".to_string(),
+        attachments: Vec::new(),
+        active_explainer: None,
+        trail: Vec::new(),
+        cancel: CancelToken::new(),
+    };
+
+    engine_at(&url).run_turn(req, &host, &tx).await.unwrap();
+
+    let state = host.state.lock().unwrap();
+    assert_eq!(state.saved_stages[0].edit_target.as_deref(), Some("b1"));
+    let steps = &state.arc.as_ref().unwrap().steps;
+    assert_eq!(steps[0].artifact_id.as_deref(), Some("b1"));
+    assert_eq!(steps[2].artifact_id, None, "the retry of step 1 must leave step 3 to be drawn");
+}
+
+#[tokio::test]
 async fn queued_make_ends_the_turn() {
     let brief = json!({"kind":"notebook","title":"What dividing undoes","brief":"undo 3 x 4"});
     let (output, host, requests) =
@@ -2225,6 +2313,7 @@ async fn build_flashcards(
         source: None,
         outline: host.list_library_outline().await.unwrap(),
         profile: None,
+        related: Vec::new(),
     };
     let client = InklingClient::new(InklingClientConfig::new(&url, "", "m"));
     let outcome = LessonBuilderAgent::new(client)

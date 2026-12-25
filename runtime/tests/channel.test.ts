@@ -154,7 +154,7 @@ describe('explainer channel', () => {
 
   it('bridges bounded readable text for non-deck explainers and steppers without scripts or hidden sections', () => {
     document.body.innerHTML =
-      '<main><h1>Waves</h1><section id="s1"><p>First   step</p></section><section id="s2" hidden><p>Second step</p></section><script>secret()</script><didactum-deck><didactum-slide>Deck</didactum-slide></didactum-deck><div class="dk-row"><button>Next</button></div></main>';
+      '<main><h1>Waves</h1><section id="s1"><p>First   step</p></section><section id="s2" hidden><p>Second step</p></section><script>secret()</script><didactum-deck><didactum-slide>Deck</didactum-slide></didactum-deck><div class="dkx-row"><button>Next</button></div></main>';
     const port = connect();
     expect(port.sent.filter((m) => m.type === 'didactum:readable_text')).toEqual([
       { type: 'didactum:readable_text', text: 'Waves First step' },

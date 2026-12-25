@@ -1,0 +1,1562 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Magnetic twisting and the Hale cycle</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+
+  :root {
+    --dk-bg: #0f172a;
+    --dk-surface: #172235;
+    --dk-fg: #f1f5f9;
+    --dk-muted: #94a3b8;
+    --dk-accent: #f59e0b;
+    --dk-on-accent: #111827;
+    --dk-line: rgba(148, 163, 184, 0.25);
+    --dk-good: #34d399;
+    --dk-bad: #f87171;
+  }
+
+  body {
+    margin: 0;
+    background: var(--dk-bg);
+    color: var(--dk-fg);
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    line-height: 1.62;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .dk-page {
+    max-width: 820px;
+    margin: 0 auto;
+    padding: 28px 20px 64px;
+    display: flex;
+    flex-direction: column;
+    gap: 28px;
+  }
+
+  .dk-card {
+    background: var(--dk-surface);
+    border: 1px solid var(--dk-line);
+    border-radius: 16px;
+    padding: 22px 24px;
+    min-width: 0;
+    overflow-wrap: break-word;
+  }
+
+  .dk-eyebrow {
+    font-size: 0.78rem;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--dk-accent);
+    margin: 0 0 8px;
+  }
+
+  h1 {
+    font-size: clamp(1.75rem, 3.6vw, 2.35rem);
+    line-height: 1.16;
+    letter-spacing: -0.02em;
+    margin: 0 0 12px;
+  }
+
+  h2 {
+    font-size: 1.28rem;
+    line-height: 1.25;
+    letter-spacing: -0.01em;
+    margin: 0 0 10px;
+  }
+
+  h3 {
+    font-size: 1.02rem;
+    line-height: 1.3;
+    margin: 0 0 6px;
+  }
+
+  p { margin: 0 0 12px; }
+  p:last-child { margin-bottom: 0; }
+
+  .dk-lead {
+    font-size: 1.06rem;
+    color: var(--dk-muted);
+    max-width: 64ch;
+  }
+
+  .dk-hero-stats {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    margin-top: 20px;
+  }
+
+  .dk-stat {
+    border: 1px solid var(--dk-line);
+    border-radius: 12px;
+    padding: 12px 14px;
+    background: color-mix(in srgb, var(--dk-bg) 50%, transparent);
+    min-width: 0;
+  }
+
+  .dk-stat-val {
+    font-size: 1.32rem;
+    font-weight: 800;
+    line-height: 1.15;
+    color: var(--dk-accent);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .dk-stat-label {
+    font-size: 0.8rem;
+    color: var(--dk-muted);
+    margin-top: 3px;
+  }
+
+  /* Misconception balance visual */
+  .dk-balance {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr);
+    gap: 10px;
+    align-items: center;
+    margin: 16px 0 12px;
+  }
+
+  .dk-bal-box {
+    border: 1px solid var(--dk-line);
+    border-radius: 12px;
+    padding: 12px;
+    text-align: center;
+    background: color-mix(in srgb, var(--dk-bg) 55%, transparent);
+    min-width: 0;
+  }
+
+  .dk-bal-box.is-net {
+    border-color: var(--dk-accent);
+    background: color-mix(in srgb, var(--dk-accent) 12%, var(--dk-surface));
+  }
+
+  .dk-bal-op {
+    font-size: 1.25rem;
+    font-weight: 800;
+    color: var(--dk-muted);
+    text-align: center;
+  }
+
+  .dk-bal-num {
+    font-size: 1.18rem;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .dk-bal-num.is-down { color: var(--dk-bad); }
+  .dk-bal-num.is-up { color: var(--dk-good); }
+  .dk-bal-num.is-net { color: var(--dk-accent); }
+
+  .dk-bal-cap {
+    font-size: 0.78rem;
+    color: var(--dk-muted);
+    margin-top: 2px;
+  }
+
+  .dk-bar-track {
+    position: relative;
+    height: 12px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--dk-fg) 10%, transparent);
+    overflow: hidden;
+    margin: 8px 0 4px;
+  }
+
+  .dk-bar-fill {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    border-radius: 999px;
+  }
+
+  .dk-note {
+    font-size: 0.88rem;
+    color: var(--dk-muted);
+    border-left: 3px solid var(--dk-accent);
+    padding: 6px 0 6px 12px;
+    margin-top: 12px;
+  }
+
+  /* Interactive canvas labs */
+  .dk-lab-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+
+  .dk-lab-title { flex: 1 1 280px; min-width: 0; }
+
+  .dk-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 14px;
+    font-size: 0.8rem;
+    color: var(--dk-muted);
+    align-items: center;
+  }
+
+  .dk-dot {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    margin-right: 5px;
+    vertical-align: middle;
+  }
+
+  .dk-canvas-wrap {
+    position: relative;
+    width: 100%;
+    border: 1px solid var(--dk-line);
+    border-radius: 14px;
+    overflow: hidden;
+    background: color-mix(in srgb, var(--dk-bg) 70%, var(--dk-surface));
+  }
+
+  canvas.dk-sim {
+    display: block;
+    width: 100%;
+    touch-action: pan-y;
+  }
+
+  #twist-canvas { height: 340px; }
+  #hale-canvas { height: 420px; }
+
+  .dk-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 14px;
+    margin-top: 14px;
+  }
+
+  .dk-btn {
+    appearance: none;
+    border: 1px solid var(--dk-line);
+    background: var(--dk-bg);
+    color: var(--dk-fg);
+    border-radius: 999px;
+    padding: 7px 14px;
+    font-size: 0.86rem;
+    font-weight: 700;
+    cursor: pointer;
+    transition: transform 0.12s ease, border-color 0.15s ease;
+  }
+
+  .dk-btn:hover { border-color: var(--dk-accent); }
+  .dk-btn:active { transform: scale(0.98); }
+
+  .dk-btn.is-primary {
+    background: var(--dk-accent);
+    color: var(--dk-on-accent);
+    border-color: var(--dk-accent);
+  }
+
+  .dk-btn.is-active {
+    border-color: var(--dk-accent);
+    background: color-mix(in srgb, var(--dk-accent) 18%, var(--dk-bg));
+  }
+
+  .dk-slider-group {
+    flex: 1 1 220px;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .dk-slider-label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.82rem;
+    color: var(--dk-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .dk-slider-label strong { color: var(--dk-fg); }
+
+  input[type="range"].dk-range {
+    width: 100%;
+    accent-color: var(--dk-accent);
+    cursor: pointer;
+  }
+
+  .dk-readouts {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+    margin-top: 12px;
+  }
+
+  .dk-chip {
+    border: 1px solid var(--dk-line);
+    border-radius: 10px;
+    padding: 8px 10px;
+    background: color-mix(in srgb, var(--dk-bg) 50%, transparent);
+    min-width: 0;
+  }
+
+  .dk-chip-k {
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--dk-muted);
+  }
+
+  .dk-chip-v {
+    font-size: 0.96rem;
+    font-weight: 700;
+    margin-top: 2px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Earth comparison cards */
+  .dk-two-col {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    margin-top: 14px;
+  }
+
+  .dk-mini-card {
+    border: 1px solid var(--dk-line);
+    border-radius: 14px;
+    padding: 16px;
+    background: color-mix(in srgb, var(--dk-bg) 45%, transparent);
+    min-width: 0;
+  }
+
+  .dk-mini-card.is-accent {
+    border-color: color-mix(in srgb, var(--dk-accent) 65%, var(--dk-line));
+  }
+
+  .dk-pill {
+    display: inline-block;
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--dk-fg) 10%, transparent);
+    color: var(--dk-muted);
+    margin-bottom: 8px;
+  }
+
+  .dk-pill.is-warm {
+    background: color-mix(in srgb, var(--dk-accent) 20%, transparent);
+    color: var(--dk-accent);
+  }
+
+  ul.dk-list {
+    margin: 8px 0 0;
+    padding-left: 18px;
+    color: var(--dk-fg);
+    font-size: 0.94rem;
+  }
+
+  ul.dk-list li { margin-bottom: 6px; }
+  ul.dk-list li:last-child { margin-bottom: 0; }
+
+  /* Polarity callout tags */
+  .dk-pol-n { color: #fb923c; font-weight: 700; }
+  .dk-pol-s { color: #38bdf8; font-weight: 700; }
+  @media (prefers-color-scheme: light) {
+    .dk-pol-n { color: #c2410c; }
+    .dk-pol-s { color: #0369a1; }
+  }
+
+  /* Fallback spacing for Study Kit custom elements */
+  didactum-stepper, didactum-quiz {
+    display: block;
+    min-width: 0;
+  }
+
+  .dk-summary {
+    border: 1px solid var(--dk-accent);
+    background: color-mix(in srgb, var(--dk-accent) 8%, var(--dk-surface));
+  }
+
+  .dk-summary-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    margin-top: 10px;
+  }
+
+  .dk-summary-item {
+    border-top: 2px solid var(--dk-accent);
+    padding-top: 8px;
+    font-size: 0.9rem;
+    min-width: 0;
+  }
+
+  @media (max-width: 680px) {
+    .dk-page { padding: 18px 14px 48px; gap: 20px; }
+    .dk-card { padding: 18px 16px; }
+    .dk-hero-stats { grid-template-columns: 1fr; }
+    .dk-balance { grid-template-columns: 1fr; gap: 6px; }
+    .dk-bal-op { font-size: 1rem; }
+    .dk-readouts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .dk-two-col { grid-template-columns: 1fr; }
+    .dk-summary-grid { grid-template-columns: 1fr; }
+    #twist-canvas { height: 300px; }
+    #hale-canvas { height: 400px; }
+  }
+</style>
+</head>
+<body>
+<main class="dk-page">
+
+  <!-- Hero -->
+  <header class="dk-card">
+    <p class="dk-eyebrow">Solar Physics · Beginner Lesson</p>
+    <h1>Magnetic twisting and the Hale cycle</h1>
+    <p class="dk-lead">
+      Because the Sun is a spinning ball of hot gas rather than solid rock, its equator races ahead of its poles. That simple speed gap winds magnetic field lines tight like rubber bands, powers the 11-year sunspot beat, flips both poles, and drives the full 22-year magnetic cycle.
+    </p>
+    <div class="dk-hero-stats">
+      <div class="dk-stat">
+        <div class="dk-stat-val">+0.1%</div>
+        <div class="dk-stat-label">Net sunlight rise at peak (~1.4 W/m²)</div>
+      </div>
+      <div class="dk-stat">
+        <div class="dk-stat-val">~11 yr</div>
+        <div class="dk-stat-label">One sunspot cycle (min → max → min)</div>
+      </div>
+      <div class="dk-stat">
+        <div class="dk-stat-val">~22 yr</div>
+        <div class="dk-stat-label">Full magnetic Hale cycle (two flips)</div>
+      </div>
+    </div>
+  </header>
+
+  <!-- Misconception correction -->
+  <section class="dk-card">
+    <p class="dk-eyebrow">First, Fix the Sunspot Surprise</p>
+    <h2>More dark sunspots actually make the Sun slightly brighter</h2>
+    <p>
+      It feels backwards: sunspots are cooler and dark, so packing more onto the Sun ought to dim Earth’s sunlight. Yet satellite measurements show that across solar maximum, total sunlight reaching Earth <strong>rises by about 0.1%</strong>—from roughly 1360.8 W/m² to 1362.2 W/m² (about <strong>+1.4 W/m²</strong>).
+    </p>
+    <p>
+      The missing piece is <strong>faculae</strong>: broad, bright magnetic patches that wrap around active sunspot zones. Faculae shine slightly brighter than the ordinary solar surface and cover a bigger area than the dark spots, so their extra light wins the tug-of-war.
+    </p>
+
+    <div class="dk-balance" aria-label="Solar brightness balance at solar maximum">
+      <div class="dk-bal-box">
+        <div class="dk-bal-num is-down">Dark sunspots</div>
+        <div class="dk-bar-track">
+          <div class="dk-bar-fill" style="left:15%; width:55%; background: var(--dk-bad);"></div>
+        </div>
+        <div class="dk-bal-cap">Block light in small cool cores</div>
+      </div>
+      <div class="dk-bal-op">+</div>
+      <div class="dk-bal-box">
+        <div class="dk-bal-num is-up">Bright faculae</div>
+        <div class="dk-bar-track">
+          <div class="dk-bar-fill" style="left:6%; width:86%; background: var(--dk-good);"></div>
+        </div>
+        <div class="dk-bal-cap">Extra glow over wider patches</div>
+      </div>
+      <div class="dk-bal-op">=</div>
+      <div class="dk-bal-box is-net">
+        <div class="dk-bal-num is-net">+0.1% net</div>
+        <div class="dk-bar-track">
+          <div class="dk-bar-fill" style="left:48%; width:26%; background: var(--dk-accent);"></div>
+        </div>
+        <div class="dk-bal-cap">About +1.4 W/m² at Earth</div>
+      </div>
+    </div>
+
+    <p class="dk-note">
+      <strong>One helpful nuance:</strong> On a single day when a giant dark sunspot faces straight at Earth, sunlight can dip briefly. Averaged over the active peak, however, bright faculae outweigh the spots.
+    </p>
+  </section>
+
+  <!-- Interactive Lab 1: Differential rotation & field twisting -->
+  <section class="dk-card">
+    <div class="dk-lab-head">
+      <div class="dk-lab-title">
+        <p class="dk-eyebrow">Interactive Lab 1 · The Twisting Engine</p>
+        <h2>Watch differential rotation wind the field tight</h2>
+        <p style="color:var(--dk-muted); font-size:0.93rem; margin-bottom:0;">
+          Drag the turn slider or press <strong>Play</strong>. The equator completes a lap in <strong>~25 days</strong> while the poles take <strong>~35 days</strong>. North–south magnetic lines get stretched into tight east–west coils until buoyant loops break through as <strong>bipolar sunspot pairs</strong> surrounded by bright faculae.
+        </p>
+      </div>
+      <div class="dk-legend" aria-hidden="true">
+        <span><i class="dk-dot" style="background:#fb923c"></i>North (N)</span>
+        <span><i class="dk-dot" style="background:#38bdf8"></i>South (S)</span>
+        <span><i class="dk-dot" style="background:#fef08a; border:1px solid #d97706"></i>Faculae</span>
+      </div>
+    </div>
+
+    <div class="dk-canvas-wrap">
+      <canvas id="twist-canvas" class="dk-sim" aria-label="Interactive simulation of solar differential rotation stretching magnetic field lines into coils and emerging bipolar sunspot pairs"></canvas>
+    </div>
+
+    <div class="dk-controls">
+      <button type="button" id="twist-play" class="dk-btn is-primary">Play</button>
+      <button type="button" id="twist-reset" class="dk-btn">Reset</button>
+      <button type="button" id="twist-pol" class="dk-btn is-active" title="Switch between Cycle A and reversed Cycle B">Cycle A (N pole +)</button>
+      <div class="dk-slider-group">
+        <div class="dk-slider-label">
+          <span>Equatorial rotations</span>
+          <strong id="twist-turns-lbl">0.0 turns (0 d)</strong>
+        </div>
+        <input id="twist-slider" class="dk-range" type="range" min="0" max="6" step="0.05" value="1.8" aria-label="Equatorial rotations">
+      </div>
+    </div>
+
+    <div class="dk-readouts">
+      <div class="dk-chip">
+        <div class="dk-chip-k">Equator laps</div>
+        <div class="dk-chip-v" id="twist-eq-val">1.8</div>
+      </div>
+      <div class="dk-chip">
+        <div class="dk-chip-k">Pole laps</div>
+        <div class="dk-chip-v" id="twist-pole-val">1.3</div>
+      </div>
+      <div class="dk-chip">
+        <div class="dk-chip-k">Lead gap</div>
+        <div class="dk-chip-v" id="twist-gap-val">0.5 laps</div>
+      </div>
+      <div class="dk-chip">
+        <div class="dk-chip-k">Field state</div>
+        <div class="dk-chip-v" id="twist-state-val">Stretching</div>
+      </div>
+    </div>
+
+    <p class="dk-note">
+      <strong>Spot the hemisphere mirror:</strong> Try toggling between <strong>Cycle A</strong> and <strong>Cycle B</strong> once spot pairs appear. Because the global field flips between cycles, the leading (right-side) spot swaps polarity in both hemispheres!
+    </p>
+  </section>
+
+  <!-- Guided derivation stepper -->
+  <section class="dk-card">
+    <p class="dk-eyebrow">Step-by-Step Story</p>
+    <h2>Four steps from smooth dipole to 22-year cycle</h2>
+    <didactum-stepper>
+      <section data-title="1. Stretch">At solar minimum, magnetic field lines run cleanly north–south between the Sun’s poles. Because the equator spins faster (~25 days) than the poles (~35 days), the hot gas drags the middle of every line eastward, wrapping it sideways into tight east–west coils beneath the surface.</section>
+      <section data-title="2. Buoy up">As those buried east–west ropes tighten, their magnetic pressure rises and pushes aside hot gas—making the rope lighter than its surroundings. Buoyant arches float up and poke through the glowing surface as a <strong>bipolar sunspot pair</strong>: one magnetic north foot and one magnetic south foot, ringed by bright faculae.</section>
+      <section data-title="3. Drift &amp; flip">New pairs first break out at mid-latitudes (around ±30°), then gradually shift closer to the equator over ~11 years. Meanwhile, the slightly higher-latitude <em>trailing</em> spots carry opposite polarity to their own pole. As surface flows carry that trailing flux poleward, it cancels and reverses both magnetic poles near solar maximum.</section>
+      <section data-title="4. Complete the 22-year loop">After ~11 years, sunspots fade back to a minimum—but the Sun’s north and south poles have traded places! So the next 11-year cycle emerges with reversed pair polarities. Only after a <strong>second</strong> flip (~22 years total) does the Sun return to its original magnetic state: one full <strong>Hale cycle</strong>.</section>
+    </didactum-stepper>
+  </section>
+
+  <!-- Interactive Lab 2: 22-Year Hale Cycle & Butterfly Diagram -->
+  <section class="dk-card">
+    <div class="dk-lab-head">
+      <div class="dk-lab-title">
+        <p class="dk-eyebrow">Interactive Lab 2 · The 22-Year Map</p>
+        <h2>Butterfly diagram, polar flips, and brightness vs. storms</h2>
+        <p style="color:var(--dk-muted); font-size:0.93rem; margin-bottom:0;">
+          Scrub from <strong>Year 0 to 22</strong> to watch two 11-year sunspot cycles draw twin butterfly wings as spots march toward the equator. Notice the poles flipping near solar max (Years ~5 and ~16), reversing each hemisphere’s leading color.
+        </p>
+      </div>
+      <div class="dk-legend" aria-hidden="true">
+        <span><i class="dk-dot" style="background:#fb923c"></i>Leading N (+)</span>
+        <span><i class="dk-dot" style="background:#38bdf8"></i>Leading S (−)</span>
+      </div>
+    </div>
+
+    <div class="dk-canvas-wrap">
+      <canvas id="hale-canvas" class="dk-sim" aria-label="Interactive 22-year Hale cycle and butterfly diagram showing polar flips, equatorward migration, sunlight variation, and space weather intensity"></canvas>
+    </div>
+
+    <div class="dk-controls">
+      <button type="button" id="hale-play" class="dk-btn is-primary">Play</button>
+      <button type="button" id="hale-reset" class="dk-btn">Reset</button>
+      <div class="dk-slider-group">
+        <div class="dk-slider-label">
+          <span>Timeline position</span>
+          <strong id="hale-year-lbl">Year 12.0 · Cycle B</strong>
+        </div>
+        <input id="hale-slider" class="dk-range" type="range" min="0" max="22" step="0.1" value="12" aria-label="Year in the 22-year Hale cycle">
+      </div>
+    </div>
+
+    <div class="dk-readouts">
+      <div class="dk-chip">
+        <div class="dk-chip-k">Sunspot phase</div>
+        <div class="dk-chip-v" id="hale-phase-val">Rising</div>
+      </div>
+      <div class="dk-chip">
+        <div class="dk-chip-k">North pole</div>
+        <div class="dk-chip-v" id="hale-np-val">S (−)</div>
+      </div>
+      <div class="dk-chip">
+        <div class="dk-chip-k">Total sunlight</div>
+        <div class="dk-chip-v" id="hale-tsi-val">1361.0 W/m²</div>
+      </div>
+      <div class="dk-chip">
+        <div class="dk-chip-k">Storm risk</div>
+        <div class="dk-chip-v" id="hale-storm-val">Low</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Earth effects contrast -->
+  <section class="dk-card">
+    <p class="dk-eyebrow">Why It Matters on Earth</p>
+    <h2>Tiny brightness swing, huge space-weather swings</h2>
+    <p>
+      The Sun’s ~0.1% brightness bump is too small to feel on your skin. What transforms Earth’s neighborhood at solar maximum is the <strong>twisted magnetic energy</strong> snapping free as solar flares and <strong>coronal mass ejections (CMEs)</strong>—giant clouds of magnetized plasma hurled into space.
+    </p>
+    <div class="dk-two-col">
+      <div class="dk-mini-card">
+        <span class="dk-pill">Total Sunlight</span>
+        <h3>Only ~0.1% change</h3>
+        <ul class="dk-list">
+          <li>Moves between roughly <strong>1360.8</strong> and <strong>1362.2 W/m²</strong> (~1.4 W/m² swing).</li>
+          <li>Bright <strong>faculae</strong> slightly outweigh dark sunspots at solar maximum.</li>
+          <li>Way too tiny to explain modern rapid global warming by itself.</li>
+        </ul>
+      </div>
+      <div class="dk-mini-card is-accent">
+        <span class="dk-pill is-warm">Magnetic Activity</span>
+        <h3>Dramatic surge at maximum</h3>
+        <ul class="dk-list">
+          <li><strong>Aurorae:</strong> vivid northern and southern lights expand much closer to mid-latitudes.</li>
+          <li><strong>CMEs &amp; flares:</strong> burst charged particles and X-rays toward Earth’s magnetic shield.</li>
+          <li><strong>Tech disruptions:</strong> short-wave radio blackouts, GPS/satellite drag, and power-grid currents.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- Short Check -->
+  <section class="dk-card">
+    <p class="dk-eyebrow">Quick Check</p>
+    <h2>Test the core picture</h2>
+    <p style="color:var(--dk-muted); font-size:0.93rem; margin-bottom:14px;">Four short questions covering brightness, twisting, polar flips, and Earth effects.</p>
+    <didactum-quiz>
+<script type="application/json">[{"answer":0,"concept":"faculae-brightness","explanation":"Faculae are wide, bright magnetic patches around active sunspot zones. Averaged over solar maximum, their extra brightness more than makes up for the cooler, darker sunspots.","options":["It rises by about 0.1% (~1.4 W/m²) because bright faculae outweigh the dark spots.","It drops sharply by about 5% because dark sunspots cover the surface.","It stays mathematically frozen to the exact same value year after year.","It drops by about 0.1% until the magnetic poles finish flipping."],"q":"At solar maximum, dark sunspots are far more common than at minimum. What happens to the Sun’s total sunlight averaged over the peak?"},{"answer":0,"concept":"differential-rotation","explanation":"This speed difference is called differential rotation. Because the equator outruns the poles, subsurface magnetic lines get stretched sideways until buoyant loops rise up as bipolar sunspot pairs.","options":["The Sun is gas, so its equator spins faster (~25 days) than its poles (~35 days).","Earth’s gravity pulls harder on the Sun’s equator than on its poles.","Solar flares push magnetic field lines sideways from outside the Sun.","The Sun spins backward once every 11 years."],"q":"What causes the Sun’s north–south magnetic field lines to wind up into tight east–west coils?"},{"answer":0,"concept":"hale-cycle","explanation":"One ~11-year sunspot cycle swaps the Sun’s north and south magnetic poles, reversing the leading polarity of new sunspot pairs. A second ~11-year cycle flips them back to the starting state.","options":["Sunspot counts rise and fall every ~11 years, but the poles flip each cycle—so it takes two cycles to restore the original polarity.","Sunspots only migrate from the poles to the equator during half of the cycle.","Earth’s orbit only aligns with the solar equator once every 22 years.","Faculae take 22 years to cool down into dark sunspots."],"q":"Why is the full magnetic Hale cycle about 22 years long instead of 11 years?"},{"answer":0,"concept":"space-weather","explanation":"The total brightness wiggle (~1.4 W/m²) is subtle, but twisted magnetic energy erupting as CMEs and flares hits Earth’s magnetic shield hard—driving aurorae, radio blackouts, satellite effects, and grid currents.","options":["Total sunlight shifts by only ~0.1%, while CMEs and flares can surge dramatically—sparking bright aurorae and radio or power-grid disruptions.","Sunlight surges by 10% and causes most radio blackouts by overheating antennas.","CMEs only happen at solar minimum when the Sun has zero sunspots.","Brighter aurorae prove that total sunlight reaching Earth has doubled."],"q":"Which statement correctly compares solar maximum effects on Earth?"}]</script>
+</didactum-quiz>
+  </section>
+
+  <!-- Takeaway summary -->
+  <section class="dk-card dk-summary">
+    <p class="dk-eyebrow">Keep This Mental Model</p>
+    <div class="dk-summary-grid">
+      <div class="dk-summary-item"><strong>1. Brighter at peak:</strong> Faculae beat spots by ~0.1% (~+1.4 W/m²) overall.</div>
+      <div class="dk-summary-item"><strong>2. Twist &amp; pop:</strong> ~25 d equator outruns ~35 d poles, coiling lines into bipolar pairs.</div>
+      <div class="dk-summary-item"><strong>3. 11 vs. 22 yr:</strong> Spots draw butterfly wings every ~11 yr; two polar flips make the ~22 yr Hale cycle.</div>
+    </div>
+  </section>
+
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  var REDUCED_MOTION = false;
+  if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    REDUCED_MOTION = true;
+  }
+
+  function parseColor(str) {
+    if (!str) return null;
+    str = str.trim();
+    if (str.charAt(0) === "#") {
+      var hex = str.slice(1);
+      if (hex.length === 3) {
+        return [
+          parseInt(hex.charAt(0) + hex.charAt(0), 16),
+          parseInt(hex.charAt(1) + hex.charAt(1), 16),
+          parseInt(hex.charAt(2) + hex.charAt(2), 16)
+        ];
+      }
+      if (hex.length >= 6) {
+        return [
+          parseInt(hex.slice(0, 2), 16),
+          parseInt(hex.slice(2, 4), 16),
+          parseInt(hex.slice(4, 6), 16)
+        ];
+      }
+    }
+    var m = str.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+    if (m) return [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10)];
+    return null;
+  }
+
+  function getTheme() {
+    var cs = getComputedStyle(document.documentElement);
+    var bg = cs.getPropertyValue("--dk-bg").trim() || "#0f172a";
+    var surface = cs.getPropertyValue("--dk-surface").trim() || "#172235";
+    var fg = cs.getPropertyValue("--dk-fg").trim() || "#f1f5f9";
+    var muted = cs.getPropertyValue("--dk-muted").trim() || "#94a3b8";
+    var accent = cs.getPropertyValue("--dk-accent").trim() || "#f59e0b";
+    var line = cs.getPropertyValue("--dk-line").trim() || "rgba(148,163,184,0.28)";
+    var good = cs.getPropertyValue("--dk-good").trim() || "#34d399";
+    var bad = cs.getPropertyValue("--dk-bad").trim() || "#f87171";
+    var rgb = parseColor(surface) || parseColor(bg) || [15, 23, 42];
+    var lum = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255;
+    var isLight = lum > 0.55;
+    return {
+      bg: bg, surface: surface, fg: fg, muted: muted, accent: accent,
+      line: line, good: good, bad: bad, isLight: isLight,
+      north: isLight ? "#c2410c" : "#fb923c",
+      south: isLight ? "#0369a1" : "#38bdf8",
+      faculae: isLight ? "#fef3c7" : "#fef08a",
+      faculaeRim: isLight ? "#d97706" : "#fde047",
+      canvasBg: isLight ? "#f8fafc" : "#0b1220",
+      grid: isLight ? "rgba(15,23,42,0.12)" : "rgba(226,232,240,0.13)"
+    };
+  }
+
+  function fitCanvas(canvas) {
+    var rect = canvas.getBoundingClientRect();
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    var w = Math.max(100, Math.round(rect.width));
+    var h = Math.max(100, Math.round(rect.height));
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
+    var ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { ctx: ctx, w: w, h: h };
+  }
+
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+
+  /* ----------------------------------------------------------------
+     Interactive Lab 1: Differential Rotation & Field Twisting
+     ---------------------------------------------------------------- */
+  var twistCanvas = document.getElementById("twist-canvas");
+  var twistPlayBtn = document.getElementById("twist-play");
+  var twistResetBtn = document.getElementById("twist-reset");
+  var twistPolBtn = document.getElementById("twist-pol");
+  var twistSlider = document.getElementById("twist-slider");
+  var twistTurnsLbl = document.getElementById("twist-turns-lbl");
+  var twistEqVal = document.getElementById("twist-eq-val");
+  var twistPoleVal = document.getElementById("twist-pole-val");
+  var twistGapVal = document.getElementById("twist-gap-val");
+  var twistStateVal = document.getElementById("twist-state-val");
+
+  var twistState = {
+    turns: 1.8,
+    playing: false,
+    cycleSign: 1, /* +1 = Cycle A (N pole +, S pole -), -1 = Cycle B (N pole -, S pole +) */
+    rafId: 0,
+    lastTs: 0
+  };
+
+  function updateTwistUI() {
+    var t = twistState.turns;
+    var days = Math.round(t * 25);
+    var poleTurns = t * (25 / 35);
+    var gap = t - poleTurns;
+    twistTurnsLbl.textContent = t.toFixed(1) + " turns (" + days + " d)";
+    twistEqVal.textContent = t.toFixed(1);
+    twistPoleVal.textContent = poleTurns.toFixed(1);
+    twistGapVal.textContent = gap.toFixed(2) + " laps";
+    if (t < 0.45) {
+      twistStateVal.textContent = "Smooth N–S";
+    } else if (t < 2.1) {
+      twistStateVal.textContent = "Stretching";
+    } else if (t < 3.6) {
+      twistStateVal.textContent = "Coils rising";
+    } else {
+      twistStateVal.textContent = "Active pairs";
+    }
+    twistPolBtn.textContent = twistState.cycleSign > 0 ? "Cycle A (N pole +)" : "Cycle B (N pole −)";
+    twistPlayBtn.textContent = twistState.playing ? "Pause" : "Play";
+  }
+
+  function drawTwist() {
+    var f = fitCanvas(twistCanvas);
+    var ctx = f.ctx, w = f.w, h = f.h;
+    var th = getTheme();
+    var t = twistState.turns;
+    var poleRatio = 25 / 35; /* ~0.714 */
+    var sign = twistState.cycleSign;
+
+    ctx.fillStyle = th.canvasBg;
+    ctx.fillRect(0, 0, w, h);
+
+    /* Subtle starfield in dark mode */
+    if (!th.isLight) {
+      ctx.fillStyle = "rgba(241,245,249,0.22)";
+      for (var si = 0; si < 34; si++) {
+        var sx = ((si * 173.3) % 1) * w;
+        var sy = ((si * 97.7 + 0.13) % 1) * h;
+        if (Math.hypot(sx - w * 0.5, sy - h * 0.5) > Math.min(w, h) * 0.36) {
+          ctx.beginPath();
+          ctx.arc(sx, sy, (si % 3 === 0) ? 1.4 : 0.9, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
+    var cx = w < 520 ? w * 0.5 : w * 0.44;
+    var cy = h * 0.52;
+    var R = Math.min(w * 0.33, h * 0.37);
+
+    /* Soft corona glow */
+    var halo = ctx.createRadialGradient(cx, cy, R * 0.85, cx, cy, R * 1.38);
+    halo.addColorStop(0, th.isLight ? "rgba(245,158,11,0.34)" : "rgba(251,191,36,0.30)");
+    halo.addColorStop(1, "rgba(245,158,11,0)");
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(cx, cy, R * 1.38, 0, Math.PI * 2);
+    ctx.fill();
+
+    /* Sun sphere clip */
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, R, 0, Math.PI * 2);
+    ctx.clip();
+
+    var disc = ctx.createRadialGradient(cx - R * 0.28, cy - R * 0.26, R * 0.08, cx, cy, R * 1.05);
+    disc.addColorStop(0, th.isLight ? "#fef08a" : "#fde68a");
+    disc.addColorStop(0.55, th.isLight ? "#f59e0b" : "#d97706");
+    disc.addColorStop(1, th.isLight ? "#b45309" : "#7c2d12");
+    ctx.fillStyle = disc;
+    ctx.fillRect(cx - R, cy - R, R * 2, R * 2);
+
+    /* Subtle latitude reference lines */
+    ctx.strokeStyle = "rgba(69,26,3,0.22)";
+    ctx.lineWidth = 1;
+    var refLats = [-60, -30, 0, 30, 60];
+    for (var ri = 0; ri < refLats.length; ri++) {
+      var rlat = refLats[ri] * Math.PI / 180;
+      var ry = cy - R * Math.sin(rlat);
+      var rw = R * Math.cos(rlat);
+      ctx.beginPath();
+      if (refLats[ri] === 0) {
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = "rgba(69,26,3,0.42)";
+      } else {
+        ctx.setLineDash([]);
+        ctx.strokeStyle = "rgba(69,26,3,0.18)";
+      }
+      ctx.moveTo(cx - rw, ry);
+      ctx.lineTo(cx + rw, ry);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+
+    /* Polar magnetic caps */
+    var nColor = sign > 0 ? th.north : th.south;
+    var sColor = sign > 0 ? th.south : th.north;
+    ctx.globalAlpha = 0.72;
+    ctx.fillStyle = nColor;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy - R * 0.94, R * 0.42, R * 0.16, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = sColor;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy + R * 0.94, R * 0.42, R * 0.16, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    /* Differential rotation field lines (in pole-comoving frame so wrapping reads cleanly) */
+    var shear = 1 - poleRatio;
+    var baseLons = [-1.15, -0.55, 0.05, 0.65, 1.25];
+    /* Back-side pass first for 3D wrap clarity */
+    var passes = [false, true];
+    for (var pi = 0; pi < passes.length; pi++) {
+      var wantFront = passes[pi];
+      for (var li = 0; li < baseLons.length; li++) {
+        var lon0 = baseLons[li];
+        var drawing = false;
+        ctx.beginPath();
+        for (var k = 0; k <= 120; k++) {
+          var latDeg = lerp(-80, 80, k / 120);
+          var lat = latDeg * Math.PI / 180;
+          var cosL = Math.cos(lat);
+          var lon = lon0 + 2 * Math.PI * t * shear * cosL * cosL;
+          var z = cosL * Math.cos(lon);
+          var isFront = z >= 0;
+          if (isFront === wantFront) {
+            var px = cx + R * cosL * Math.sin(lon);
+            var py = cy - R * Math.sin(lat);
+            if (!drawing) {
+              ctx.moveTo(px, py);
+              drawing = true;
+            } else {
+              ctx.lineTo(px, py);
+            }
+          } else {
+            drawing = false;
+          }
+        }
+        if (wantFront) {
+          ctx.strokeStyle = "rgba(255,255,255,0.90)";
+          ctx.lineWidth = li === 2 ? 3.2 : 2.1;
+          ctx.stroke();
+          ctx.strokeStyle = sign > 0 ? "rgba(56,189,248,0.58)" : "rgba(251,146,60,0.58)";
+          ctx.lineWidth = li === 2 ? 1.5 : 1.0;
+          ctx.stroke();
+        } else {
+          ctx.strokeStyle = "rgba(69,26,3,0.18)";
+          ctx.lineWidth = 1.1;
+          ctx.stroke();
+        }
+      }
+    }
+
+    /* Spinning speed marker beads showing equator racing past mid/high latitudes */
+    var beads = [
+      { latDeg: 58, rate: 1 - shear * Math.sin(58 * Math.PI / 180) * Math.sin(58 * Math.PI / 180) },
+      { latDeg: 28, rate: 1 - shear * Math.sin(28 * Math.PI / 180) * Math.sin(28 * Math.PI / 180) },
+      { latDeg: 0, rate: 1.0 },
+      { latDeg: -28, rate: 1 - shear * Math.sin(28 * Math.PI / 180) * Math.sin(28 * Math.PI / 180) },
+      { latDeg: -58, rate: 1 - shear * Math.sin(58 * Math.PI / 180) * Math.sin(58 * Math.PI / 180) }
+    ];
+    for (var bi = 0; bi < beads.length; bi++) {
+      var b = beads[bi];
+      var blat = b.latDeg * Math.PI / 180;
+      var blon = -0.35 + 2 * Math.PI * t * (b.rate - poleRatio);
+      var bz = Math.cos(blat) * Math.cos(blon);
+      if (bz > -0.05) {
+        var bx = cx + R * Math.cos(blat) * Math.sin(blon);
+        var by = cy - R * Math.sin(blat);
+        ctx.fillStyle = b.latDeg === 0 ? "#ffffff" : "rgba(255,255,255,0.72)";
+        ctx.strokeStyle = "rgba(15,23,42,0.55)";
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.arc(bx, by, b.latDeg === 0 ? 4.4 : 3.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+
+    /* Emerging bipolar sunspot pairs + bright faculae once coils tighten (t >= 2.0) */
+    var pairAlpha = clamp((t - 1.9) / 1.4, 0, 1);
+    if (pairAlpha > 0.02) {
+      var pairs = [
+        { hemi: 1, latDeg: 24, xOff: -0.22 },
+        { hemi: -1, latDeg: -22, xOff: 0.16 }
+      ];
+      if (t >= 3.4) {
+        pairs.push({ hemi: 1, latDeg: 18, xOff: 0.34 });
+        pairs.push({ hemi: -1, latDeg: -26, xOff: -0.34 });
+      }
+      for (var pIdx = 0; pIdx < pairs.length; pIdx++) {
+        var pr = pairs[pIdx];
+        var grow = pIdx < 2 ? pairAlpha : clamp((t - 3.4) / 1.2, 0, 1);
+        if (grow <= 0.02) continue;
+        var py0 = cy - R * Math.sin(pr.latDeg * Math.PI / 180);
+        var px0 = cx + R * pr.xOff;
+        var sep = R * 0.105 * (0.65 + 0.35 * grow);
+        var leadX = px0 + sep;
+        var trailX = px0 - sep;
+        var tiltY = pr.hemi * 3.5; /* Joy's law: leading spot slightly closer to equator */
+
+        /* Bright faculae patch wrapping the pair */
+        var fac = ctx.createRadialGradient(px0, py0, 2, px0, py0, R * 0.19 * grow);
+        fac.addColorStop(0, "rgba(255,252,220," + (0.78 * grow).toFixed(2) + ")");
+        fac.addColorStop(0.6, "rgba(254,240,138," + (0.36 * grow).toFixed(2) + ")");
+        fac.addColorStop(1, "rgba(254,240,138,0)");
+        ctx.fillStyle = fac;
+        ctx.beginPath();
+        ctx.ellipse(px0, py0, R * 0.20 * grow, R * 0.115 * grow, pr.hemi * 0.12, 0, Math.PI * 2);
+        ctx.fill();
+
+        /* Physically consistent Hale polarity:
+           Cycle A (sign=+1, interior field S->N dragged right at equator):
+           North hemi (hemi=+1): leading (right) = N, trailing (left) = S
+           South hemi (hemi=-1): leading (right) = S, trailing (left) = N */
+        var leadIsN = (sign * pr.hemi) > 0;
+        var spotR = 6.4 * grow + 2.2;
+
+        /* Trailing spot */
+        ctx.fillStyle = "#1f120b";
+        ctx.beginPath();
+        ctx.arc(trailX, py0 - tiltY, spotR, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = leadIsN ? th.south : th.north;
+        ctx.lineWidth = 2.6;
+        ctx.stroke();
+
+        /* Leading spot */
+        ctx.fillStyle = "#1f120b";
+        ctx.beginPath();
+        ctx.arc(leadX, py0 + tiltY, spotR, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = leadIsN ? th.north : th.south;
+        ctx.lineWidth = 2.6;
+        ctx.stroke();
+
+        /* Small buoyant magnetic arch connecting the pair */
+        ctx.strokeStyle = "rgba(255,255,255," + (0.85 * grow).toFixed(2) + ")";
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(trailX, py0 - tiltY);
+        ctx.quadraticCurveTo(px0, py0 - pr.hemi * (16 * grow), leadX, py0 + tiltY);
+        ctx.stroke();
+
+        if (grow > 0.55) {
+          ctx.font = "700 9px ui-sans-serif, system-ui, sans-serif";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillStyle = "#ffffff";
+          ctx.fillText(leadIsN ? "S" : "N", trailX, py0 - tiltY);
+          ctx.fillText(leadIsN ? "N" : "S", leadX, py0 + tiltY);
+        }
+      }
+    }
+
+    ctx.restore();
+
+    /* Sphere outline */
+    ctx.strokeStyle = th.isLight ? "rgba(120,53,15,0.45)" : "rgba(253,230,138,0.45)";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(cx, cy, R, 0, Math.PI * 2);
+    ctx.stroke();
+
+    /* Pole badges */
+    ctx.font = "800 12px ui-sans-serif, system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "bottom";
+    ctx.fillStyle = nColor;
+    ctx.fillText(sign > 0 ? "North Pole: N (+)" : "North Pole: S (−)", cx, cy - R - 10);
+    ctx.textBaseline = "top";
+    ctx.fillStyle = sColor;
+    ctx.fillText(sign > 0 ? "South Pole: S (−)" : "South Pole: N (+)", cx, cy + R + 10);
+
+    /* Rotation speed arrows on wide layout */
+    if (w >= 520) {
+      var rx = cx + R + 32;
+      var panelW = w - rx - 20;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      ctx.fillStyle = th.fg;
+      ctx.font = "700 12.5px ui-sans-serif, system-ui, sans-serif";
+      ctx.fillText("Spin speed by latitude", rx, h * 0.14);
+
+      var speeds = [
+        { label: "Poles", days: "~35 days", frac: 25 / 35 },
+        { label: "Mid-latitudes", days: "~28 days", frac: 25 / 28 },
+        { label: "Equator", days: "~25 days", frac: 1.0 }
+      ];
+      for (var spi = 0; spi < speeds.length; spi++) {
+        var sp = speeds[spi];
+        var sy0 = h * 0.25 + spi * 42;
+        ctx.fillStyle = th.muted;
+        ctx.font = "600 11.5px ui-sans-serif, system-ui, sans-serif";
+        ctx.fillText(sp.label + " · " + sp.days, rx, sy0);
+        var barMax = Math.max(80, panelW - 10);
+        ctx.fillStyle = th.grid;
+        ctx.beginPath();
+        ctx.roundRect ? ctx.roundRect(rx, sy0 + 17, barMax, 8, 4) : ctx.rect(rx, sy0 + 17, barMax, 8);
+        ctx.fill();
+        ctx.fillStyle = spi === 2 ? th.accent : (th.isLight ? "#64748b" : "#94a3b8");
+        ctx.beginPath();
+        ctx.roundRect ? ctx.roundRect(rx, sy0 + 17, barMax * sp.frac, 8, 4) : ctx.rect(rx, sy0 + 17, barMax * sp.frac, 8);
+        ctx.fill();
+      }
+
+      /* Live stage callout */
+      var boxY = h * 0.64;
+      ctx.fillStyle = th.isLight ? "rgba(245,158,11,0.10)" : "rgba(245,158,11,0.12)";
+      ctx.strokeStyle = th.accent;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect ? ctx.roundRect(rx, boxY, Math.max(120, panelW - 10), 82, 10) : ctx.rect(rx, boxY, Math.max(120, panelW - 10), 82);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = th.accent;
+      ctx.font = "700 11px ui-sans-serif, system-ui, sans-serif";
+      ctx.fillText(t < 2.0 ? "WHAT IS HAPPENING" : "BUOYANT BREAKOUT", rx + 12, boxY + 12);
+
+      ctx.fillStyle = th.fg;
+      ctx.font = "500 12px ui-sans-serif, system-ui, sans-serif";
+      var lines = [];
+      if (t < 0.5) {
+        lines = ["Field lines run nearly straight", "north–south at solar minimum."];
+      } else if (t < 2.0) {
+        lines = ["Equator outruns the poles,", "dragging lines into sideways coils."];
+      } else {
+        lines = ["Tight ropes float up as bipolar", "pairs ringed by bright faculae."];
+      }
+      for (var ln = 0; ln < lines.length; ln++) {
+        ctx.fillText(lines[ln], rx + 12, boxY + 34 + ln * 18);
+      }
+    }
+  }
+
+  function tickTwist(ts) {
+    if (!twistState.playing) return;
+    if (!twistState.lastTs) twistState.lastTs = ts;
+    var dt = Math.min((ts - twistState.lastTs) / 1000, 0.05);
+    twistState.lastTs = ts;
+    twistState.turns += dt * 0.65;
+    if (twistState.turns >= 6.0) {
+      twistState.turns = 6.0;
+      twistState.playing = false;
+    }
+    twistSlider.value = twistState.turns.toFixed(2);
+    updateTwistUI();
+    drawTwist();
+    if (twistState.playing) twistState.rafId = requestAnimationFrame(tickTwist);
+  }
+
+  twistPlayBtn.addEventListener("click", function () {
+    if (twistState.playing) {
+      twistState.playing = false;
+      cancelAnimationFrame(twistState.rafId);
+      updateTwistUI();
+    } else {
+      if (twistState.turns >= 5.95) twistState.turns = 0;
+      twistState.playing = true;
+      twistState.lastTs = 0;
+      updateTwistUI();
+      twistState.rafId = requestAnimationFrame(tickTwist);
+    }
+  });
+
+  twistResetBtn.addEventListener("click", function () {
+    twistState.playing = false;
+    cancelAnimationFrame(twistState.rafId);
+    twistState.turns = 0;
+    twistSlider.value = "0";
+    updateTwistUI();
+    drawTwist();
+  });
+
+  twistPolBtn.addEventListener("click", function () {
+    twistState.cycleSign *= -1;
+    updateTwistUI();
+    drawTwist();
+  });
+
+  twistSlider.addEventListener("input", function () {
+    twistState.playing = false;
+    cancelAnimationFrame(twistState.rafId);
+    twistState.turns = parseFloat(twistSlider.value) || 0;
+    updateTwistUI();
+    drawTwist();
+  });
+
+  /* ----------------------------------------------------------------
+     Interactive Lab 2: 22-Year Hale Cycle & Butterfly Diagram
+     ---------------------------------------------------------------- */
+  var haleCanvas = document.getElementById("hale-canvas");
+  var halePlayBtn = document.getElementById("hale-play");
+  var haleResetBtn = document.getElementById("hale-reset");
+  var haleSlider = document.getElementById("hale-slider");
+  var haleYearLbl = document.getElementById("hale-year-lbl");
+  var halePhaseVal = document.getElementById("hale-phase-val");
+  var haleNpVal = document.getElementById("hale-np-val");
+  var haleTsiVal = document.getElementById("hale-tsi-val");
+  var haleStormVal = document.getElementById("hale-storm-val");
+
+  var haleState = {
+    year: 12.0,
+    playing: false,
+    rafId: 0,
+    lastTs: 0
+  };
+
+  /* Asymmetric solar cycle activity curve peaking near year 4.3 of each 11-yr cycle */
+  function activityAt(year) {
+    var u = ((year % 11) + 11) % 11;
+    var x = u / 11;
+    var raw = Math.pow(x, 1.55) * Math.exp(-3.9 * x);
+    /* Peak of x^1.55 * exp(-3.9 x) occurs at x = 1.55/3.9 = 0.397 (~4.4 yr) */
+    var xMax = 1.55 / 3.9;
+    var norm = Math.pow(xMax, 1.55) * Math.exp(-3.9 * xMax);
+    return clamp(raw / norm, 0, 1);
+  }
+
+  /* Smooth polar field value: +1 means North pole = N(+), -1 means North pole = S(-) */
+  function northPoleSignAt(year) {
+    if (year < 4.5) return 1;
+    if (year < 6.5) return lerp(1, -1, (year - 4.5) / 2.0);
+    if (year < 15.5) return -1;
+    if (year < 17.5) return lerp(-1, 1, (year - 15.5) / 2.0);
+    return 1;
+  }
+
+  /* Deterministic pseudo-random butterfly spots */
+  function hash01(seed) {
+    var x = Math.sin(seed * 127.1 + 311.7) * 43758.5453;
+    return x - Math.floor(x);
+  }
+
+  var butterflySpots = [];
+  (function buildButterfly() {
+    for (var cyc = 0; cyc < 2; cyc++) {
+      var sign = cyc === 0 ? 1 : -1;
+      for (var i = 0; i < 340; i++) {
+        var u = 0.6 + hash01(cyc * 900 + i * 3 + 1) * 9.8;
+        var act = activityAt(u);
+        /* Reject low-activity samples so wings thin out naturally at minima */
+        if (hash01(cyc * 900 + i * 3 + 2) > act * 0.96 + 0.04) continue;
+        var year = cyc * 11 + u;
+        var meanLat = lerp(31, 8, (u - 0.6) / 9.8);
+        var spread = (hash01(cyc * 900 + i * 3 + 3) - 0.5) * 11.5;
+        var hemi = (i % 2 === 0) ? 1 : -1;
+        var lat = clamp(hemi * (meanLat + spread), -38, 38);
+        if (Math.abs(lat) < 3.5) continue;
+        var leadIsN = (sign * hemi) > 0;
+        butterflySpots.push({
+          year: year,
+          lat: lat,
+          leadIsN: leadIsN,
+          size: 1.9 + act * 1.9
+        });
+      }
+    }
+  })();
+
+  function updateHaleUI() {
+    var y = haleState.year;
+    var cycLabel = y < 11 ? "Cycle A" : "Cycle B";
+    var act = activityAt(y);
+    var np = northPoleSignAt(y);
+    var tsi = 1360.8 + act * 1.4;
+
+    haleYearLbl.textContent = "Year " + y.toFixed(1) + " · " + cycLabel;
+
+    if (act > 0.78) halePhaseVal.textContent = "Solar max";
+    else if (act < 0.16) halePhaseVal.textContent = "Solar min";
+    else if ((y % 11) < 4.4) halePhaseVal.textContent = "Rising";
+    else halePhaseVal.textContent = "Declining";
+
+    if (Math.abs(np) < 0.35) haleNpVal.textContent = "Flipping!";
+    else haleNpVal.textContent = np > 0 ? "N (+)" : "S (−)";
+
+    haleTsiVal.textContent = tsi.toFixed(1) + " W/m²";
+
+    if (act > 0.78) haleStormVal.textContent = "High (CMEs!)";
+    else if (act > 0.42) haleStormVal.textContent = "Moderate";
+    else haleStormVal.textContent = "Low";
+
+    halePlayBtn.textContent = haleState.playing ? "Pause" : "Play";
+  }
+
+  function drawHale() {
+    var f = fitCanvas(haleCanvas);
+    var ctx = f.ctx, w = f.w, h = f.h;
+    var th = getTheme();
+    var y = haleState.year;
+
+    ctx.fillStyle = th.canvasBg;
+    ctx.fillRect(0, 0, w, h);
+
+    var padL = 52;
+    var padR = 22;
+    var plotW = w - padL - padR;
+
+    /* Vertical layout bands */
+    var stripTop = 18;
+    var stripH = 82;
+    var bfTop = 122;
+    var bfH = 178;
+    var tsiTop = 328;
+    var tsiH = h - tsiTop - 28;
+
+    function xOf(yr) { return padL + (yr / 22) * plotW; }
+    function yLat(lat) { return bfTop + bfH * 0.5 - (lat / 40) * (bfH * 0.46); }
+
+    /* Top band: mini polarity Sun + Cycle A/B headers */
+    ctx.font = "700 11.5px ui-sans-serif, system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    ctx.fillStyle = th.muted;
+    ctx.fillText("CYCLE A (Years 0–11)", xOf(5.5), stripTop);
+    ctx.fillText("CYCLE B (Years 11–22 · Flipped!)", xOf(16.5), stripTop);
+
+    /* Mini Sun status sphere positioned at current timeline marker (clamped nicely) */
+    var np = northPoleSignAt(y);
+    var act = activityAt(y);
+    var sunR = 24;
+    var sunX = clamp(xOf(y), padL + sunR + 8, w - padR - sunR - 8);
+    var sunY = stripTop + 48;
+
+    var sg = ctx.createRadialGradient(sunX - 6, sunY - 6, 3, sunX, sunY, sunR);
+    sg.addColorStop(0, "#fef08a");
+    sg.addColorStop(1, "#d97706");
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(sunX, sunY, sunR, 0, Math.PI * 2);
+    ctx.clip();
+    ctx.fillStyle = sg;
+    ctx.fillRect(sunX - sunR, sunY - sunR, sunR * 2, sunR * 2);
+
+    /* Polar caps color smoothly flips around Year 5.5 and 16.5 */
+    var topCol = np > 0 ? th.north : th.south;
+    var botCol = np > 0 ? th.south : th.north;
+    ctx.globalAlpha = 0.25 + 0.65 * Math.abs(np);
+    ctx.fillStyle = topCol;
+    ctx.fillRect(sunX - sunR, sunY - sunR, sunR * 2, sunR * 0.48);
+    ctx.fillStyle = botCol;
+    ctx.fillRect(sunX - sunR, sunY + sunR * 0.52, sunR * 2, sunR * 0.48);
+    ctx.globalAlpha = 1;
+
+    /* Tiny live spot pair latitude indicators */
+    var u = y % 11;
+    var liveLat = lerp(31, 8, clamp((u - 0.5) / 9.8, 0, 1));
+    if (act > 0.14) {
+      var lyOff = (liveLat / 40) * sunR * 0.72;
+      ctx.fillStyle = "#1c1917";
+      ctx.beginPath();
+      ctx.arc(sunX + 4, sunY - lyOff, 2.2 + act * 1.4, 0, Math.PI * 2);
+      ctx.arc(sunX - 4, sunY + lyOff, 2.2 + act * 1.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    ctx.strokeStyle = th.fg;
+    ctx.globalAlpha = 0.35;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.arc(sunX, sunY, sunR, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    /* N/S side labels beside mini sun */
+    var labelRight = sunX + sunR + 8 < w - padR - 58;
+    ctx.textAlign = labelRight ? "left" : "right";
+    ctx.textBaseline = "middle";
+    ctx.font = "700 10.5px ui-sans-serif, system-ui, sans-serif";
+    var lx = labelRight ? sunX + sunR + 7 : sunX - sunR - 7;
+    ctx.fillStyle = Math.abs(np) < 0.35 ? th.accent : topCol;
+    ctx.fillText(Math.abs(np) < 0.35 ? "Flipping!" : (np > 0 ? "N pole" : "S pole"), lx, sunY - 12);
+    ctx.fillStyle = Math.abs(np) < 0.35 ? th.accent : botCol;
+    ctx.fillText(Math.abs(np) < 0.35 ? "Flipping!" : (np > 0 ? "S pole" : "N pole"), lx, sunY + 12);
+
+    /* Butterfly Plot Frame */
+    ctx.strokeStyle = th.grid;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(padL, bfTop, plotW, bfH);
+
+    /* Latitude gridlines */
+    var latTicks = [30, 0, -30];
+    ctx.font = "600 10.5px ui-sans-serif, system-ui, sans-serif";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    for (var lti = 0; lti < latTicks.length; lti++) {
+      var lv = latTicks[lti];
+      var ly = yLat(lv);
+      ctx.strokeStyle = lv === 0 ? (th.isLight ? "rgba(15,23,42,0.28)" : "rgba(226,232,240,0.28)") : th.grid;
+      ctx.beginPath();
+      ctx.moveTo(padL, ly);
+      ctx.lineTo(padL + plotW, ly);
+      ctx.stroke();
+      ctx.fillStyle = th.muted;
+      ctx.fillText(lv === 0 ? "0°" : (lv > 0 ? "+" + lv + "°" : lv + "°"), padL - 8, ly);
+    }
+
+    /* Cycle divider at Year 11 */
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = th.accent;
+    ctx.globalAlpha = 0.65;
+    ctx.beginPath();
+    ctx.moveTo(xOf(11), bfTop);
+    ctx.lineTo(xOf(11), tsiTop + tsiH);
+    ctx.stroke();
+    ctx.restore();
+
+    /* Polar flip vertical highlights */
+    var flips = [5.5, 16.5];
+    for (var fi = 0; fi < flips.length; fi++) {
+      var fx = xOf(flips[fi]);
+      ctx.fillStyle = th.isLight ? "rgba(245,158,11,0.11)" : "rgba(245,158,11,0.12)";
+      ctx.fillRect(fx - 10, bfTop, 20, bfH);
+      ctx.font = "700 9.5px ui-sans-serif, system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "bottom";
+      ctx.fillStyle = th.accent;
+      ctx.fillText("Poles flip", fx, bfTop - 3);
+    }
+
+    /* Butterfly dots: dimmed ahead of scrubber, crisp behind scrubber */
+    for (var si = 0; si < butterflySpots.length; si++) {
+      var sp = butterflySpots[si];
+      var sx = xOf(sp.year);
+      var sy = yLat(sp.lat);
+      var revealed = sp.year <= y;
+      ctx.globalAlpha = revealed ? 0.92 : 0.16;
+      ctx.fillStyle = sp.leadIsN ? th.north : th.south;
+      ctx.beginPath();
+      ctx.arc(sx, sy, sp.size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    /* Bottom chart: Tiny TSI curve vs big Space Weather area */
+    ctx.strokeStyle = th.grid;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(padL, tsiTop, plotW, tsiH);
+
+    ctx.font = "600 10px ui-sans-serif, system-ui, sans-serif";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "bottom";
+    ctx.fillStyle = th.muted;
+    ctx.fillText("Space weather (CMEs & aurorae)", padL + 6, tsiTop - 4);
+    ctx.textAlign = "right";
+    ctx.fillStyle = th.accent;
+    ctx.fillText("Total sunlight (~0.1% ripple)", padL + plotW - 6, tsiTop - 4);
+
+    /* Space weather filled curve (0 -> 100%) */
+    ctx.beginPath();
+    ctx.moveTo(xOf(0), tsiTop + tsiH);
+    for (var xk = 0; xk <= 110; xk++) {
+      var yr = (xk / 110) * 22;
+      var a = activityAt(yr);
+      ctx.lineTo(xOf(yr), tsiTop + tsiH - a * (tsiH * 0.86));
+    }
+    ctx.lineTo(xOf(22), tsiTop + tsiH);
+    ctx.closePath();
+    ctx.fillStyle = th.isLight ? "rgba(2,132,199,0.18)" : "rgba(56,189,248,0.22)";
+    ctx.fill();
+
+    /* Tiny TSI line (intentionally modest swing inside top band so contrast is crystal clear!) */
+    ctx.beginPath();
+    for (var tk = 0; tk <= 110; tk++) {
+      var tyr = (tk / 110) * 22;
+      var ta = activityAt(tyr);
+      var ty = tsiTop + tsiH * 0.48 - ta * (tsiH * 0.14);
+      if (tk === 0) ctx.moveTo(xOf(tyr), ty);
+      else ctx.lineTo(xOf(tyr), ty);
+    }
+    ctx.strokeStyle = th.accent;
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+
+    /* Y labels on bottom band */
+    ctx.font = "600 9.5px ui-sans-serif, system-ui, sans-serif";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = th.muted;
+    ctx.fillText("High", padL - 8, tsiTop + 12);
+    ctx.fillText("Low", padL - 8, tsiTop + tsiH - 8);
+
+    /* Year ticks along bottom */
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    ctx.font = "600 10.5px ui-sans-serif, system-ui, sans-serif";
+    ctx.fillStyle = th.muted;
+    var yt = [0, 5.5, 11, 16.5, 22];
+    for (var yi = 0; yi < yt.length; yi++) {
+      var label = yt[yi] % 1 === 0 ? "Yr " + yt[yi] : "Yr " + yt[yi].toFixed(1);
+      ctx.fillText(label, xOf(yt[yi]), tsiTop + tsiH + 7);
+    }
+
+    /* Active vertical scrubber cursor */
+    var curX = xOf(y);
+    ctx.strokeStyle = th.fg;
+    ctx.lineWidth = 1.6;
+    ctx.globalAlpha = 0.85;
+    ctx.beginPath();
+    ctx.moveTo(curX, bfTop);
+    ctx.lineTo(curX, tsiTop + tsiH);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    /* Small marker dot on TSI line */
+    var curTsiY = tsiTop + tsiH * 0.48 - act * (tsiH * 0.14);
+    ctx.fillStyle = th.accent;
+    ctx.strokeStyle = th.canvasBg;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(curX, curTsiY, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  function tickHale(ts) {
+    if (!haleState.playing) return;
+    if (!haleState.lastTs) haleState.lastTs = ts;
+    var dt = Math.min((ts - haleState.lastTs) / 1000, 0.05);
+    haleState.lastTs = ts;
+    haleState.year += dt * 1.9;
+    if (haleState.year >= 22) {
+      haleState.year = 22;
+      haleState.playing = false;
+    }
+    haleSlider.value = haleState.year.toFixed(1);
+    updateHaleUI();
+    drawHale();
+    if (haleState.playing) haleState.rafId = requestAnimationFrame(tickHale);
+  }
+
+  halePlayBtn.addEventListener("click", function () {
+    if (haleState.playing) {
+      haleState.playing = false;
+      cancelAnimationFrame(haleState.rafId);
+      updateHaleUI();
+    } else {
+      if (haleState.year >= 21.9) haleState.year = 0;
+      haleState.playing = true;
+      haleState.lastTs = 0;
+      updateHaleUI();
+      haleState.rafId = requestAnimationFrame(tickHale);
+    }
+  });
+
+  haleResetBtn.addEventListener("click", function () {
+    haleState.playing = false;
+    cancelAnimationFrame(haleState.rafId);
+    haleState.year = 0;
+    haleSlider.value = "0";
+    updateHaleUI();
+    drawHale();
+  });
+
+  haleSlider.addEventListener("input", function () {
+    haleState.playing = false;
+    cancelAnimationFrame(haleState.rafId);
+    haleState.year = parseFloat(haleSlider.value) || 0;
+    updateHaleUI();
+    drawHale();
+  });
+
+  /* Resize & theme observers */
+  function redrawAll() {
+    drawTwist();
+    drawHale();
+  }
+
+  if (window.ResizeObserver) {
+    var ro = new ResizeObserver(redrawAll);
+    ro.observe(twistCanvas);
+    ro.observe(haleCanvas);
+  } else {
+    window.addEventListener("resize", redrawAll);
+  }
+
+  if (window.MutationObserver) {
+    var mo = new MutationObserver(redrawAll);
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "style", "data-theme"] });
+  }
+
+  if (window.matchMedia) {
+    var mq = window.matchMedia("(prefers-color-scheme: light)");
+    if (mq.addEventListener) mq.addEventListener("change", redrawAll);
+  }
+
+  /* Initial render (no autoplay when reduced motion is requested) */
+  updateTwistUI();
+  updateHaleUI();
+  redrawAll();
+
+  if (REDUCED_MOTION) {
+    twistState.turns = 3.2;
+    twistSlider.value = "3.2";
+    updateTwistUI();
+    drawTwist();
+  }
+})();
+</script>
+</body>
+</html>

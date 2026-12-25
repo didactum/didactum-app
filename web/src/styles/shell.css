@@ -482,7 +482,7 @@ body,
 }
 
 /* A narrow row shortens the title, never the buttons. */
-.pane-line-wrap.inline .pane-line > button {
+.pane-line-wrap.inline .pane-line > button:not([data-action='continue-next']) {
   flex: none;
 }
 
@@ -639,9 +639,16 @@ body,
   margin-top: 8px;
 }
 
-.pane-line > button,
+.pane-line > button:not([data-action='continue-next']),
 .pane-line-list-row > .icon-button {
   flex-shrink: 0;
+}
+
+/* The next step's button is its title: it gives up width before anything leaves the row. */
+.pane-line > button[data-action='continue-next'] {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-inline-size: 100%;
 }
 
 .pane-line-list {
@@ -848,7 +855,7 @@ body,
 /* Code and formulas read left to right inside any language. */
 .md code,
 .md pre,
-.dk-math {
+.dkx-math {
   direction: ltr;
   unicode-bidi: isolate;
 }
@@ -887,16 +894,16 @@ body,
 }
 
 /* Same rules as runtime/src/kit.css. */
-.dk-math {
+.dkx-math {
   font-family: 'STIX Two Math', 'Times New Roman', serif;
 }
 
-.dk-math :is(sup, sub) {
+.dkx-math :is(sup, sub) {
   font-size: 0.72em;
   line-height: 0;
 }
 
-.dk-frac {
+.dkx-frac {
   display: inline-flex;
   flex-direction: column;
   vertical-align: middle;
@@ -904,21 +911,21 @@ body,
   margin: 0 0.15em;
 }
 
-.dk-num {
+.dkx-num {
   padding: 0 0.25em;
   border-bottom: 1px solid;
 }
 
-.dk-den {
+.dkx-den {
   padding: 0 0.25em;
 }
 
-.dk-rad {
+.dkx-rad {
   padding: 0 0.15em;
   border-top: 1px solid;
 }
 
-.dk-bigop {
+.dkx-bigop {
   font-size: 1.4em;
   vertical-align: middle;
 }
@@ -1733,6 +1740,40 @@ button.tool-pill:hover {
 .board-surface {
   width: 100%;
   height: 100%;
+}
+
+/* The live board fills the pane and scrolls, where a saved page would fill the window. */
+.board-surface[data-stage-live='true'] {
+  overflow-y: auto;
+  border-radius: var(--radius-small);
+}
+
+.board-surface[data-stage-live='true'] didactum-stage {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+}
+
+.board-surface[data-stage-live='true'] .ds-shell {
+  flex: 1;
+  min-height: 0;
+}
+
+/* The app's text-field look would break the slider out of its row. */
+.board-surface[data-stage-live='true'] input[type='range'] {
+  width: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+.board-surface[data-stage-live='true'] input[type='range']:focus-visible {
+  outline: 2px solid var(--accent);
+}
+
+/* The pane's own heading already carries it. */
+.board-surface[data-stage-live='true'] .ds-title {
+  display: none;
 }
 
 .board iframe {

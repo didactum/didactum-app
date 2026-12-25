@@ -8,6 +8,8 @@ export interface Arrival {
   /** Written by a background build for `conversationId`, not asked for this instant. */
   background?: boolean;
   conversationId?: string;
+  /** The step after the board the learner just answered. */
+  next?: boolean;
 }
 
 export interface PaneFacts {

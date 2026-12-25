@@ -88,7 +88,9 @@ pub fn generic_with_layout(
     // Geometric audits over the pinned layout.
     let rects: Vec<_> = layout.rects().collect();
     for rect in &rects {
-        if rect.clips_stage() {
+        // Placed nodes may run past the square: the view fits what is drawn. Coordinates a
+        // form chose itself may not.
+        if rect.local && rect.clips_stage() {
             let (x0, y0, x1, y1) = rect.bounds();
             out.push(Finding {
                 severity: Severity::Warn,
@@ -99,13 +101,20 @@ pub fn generic_with_layout(
                 ),
             });
         }
+        if let Some(parent) = rect.inside_of.as_deref().and_then(|p| layout.get(p)) {
+            if rect.spills(parent) {
+                out.push(Finding {
+                    severity: Severity::Warn,
+                    line: 0,
+                    message: format!("\"{}\" spills out of \"{}\".", rect.id, parent.id),
+                });
+            }
+        }
     }
     for i in 0..rects.len() {
         for j in (i + 1)..rects.len() {
             let (a, b) = (rects[i], rects[j]);
-            if a.inside_of.as_deref() == Some(b.id.as_str())
-                || b.inside_of.as_deref() == Some(a.id.as_str())
-            {
+            if layout.is_inside(&a.id, &b.id) || layout.is_inside(&b.id, &a.id) {
                 continue;
             }
             let ratio = a.overlap_ratio(b);

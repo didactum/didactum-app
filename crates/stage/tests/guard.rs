@@ -580,15 +580,12 @@ fn pinned_layout_never_jumps_and_audits_overlap_and_clipping() {
     assert_eq!((pin_a.x, pin_a.y), (pin_a_after.x, pin_a_after.y), "pinned node must not jump");
     assert!(s.findings().is_empty(), "well-spaced nodes should be clean: {:?}", s.findings());
 
-    // Growing a pinned label into a neighbor keeps its center pinned and triggers the overlap audit.
-    s.feed("put a \"First Much Longer Label\"\n");
+    // A grown label keeps its top left corner and pushes what is in its way, so nothing overlaps.
+    s.feed("put a \"First Much Longer Label That Needs A Second Line Of Its Own\"\n");
     let pin_a_grown = s.layout().get("a").unwrap().clone();
-    assert_eq!((pin_a.x, pin_a.y), (pin_a_grown.x, pin_a_grown.y));
-    assert!(
-        s.findings().iter().any(|f| f.message.contains("overlaps")),
-        "label expansion into neighbor should be caught: {:?}",
-        s.findings()
-    );
+    assert!(pin_a_grown.w > pin_a.w && pin_a_grown.h > pin_a.h);
+    assert_eq!((pin_a.bounds().0, pin_a.bounds().1), (pin_a_grown.bounds().0, pin_a_grown.bounds().1));
+    assert!(s.findings().is_empty(), "growth makes room: {:?}", s.findings());
 
     // Direct overlap + out-of-bounds clipping audit.
     let mut layout = LayoutState::new();

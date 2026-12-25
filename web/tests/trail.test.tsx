@@ -80,7 +80,7 @@ function makeChat(messages: ChatMessage[]): Chat {
     prefill: vi.fn(),
     revealBetGate: vi.fn(),
     handleStageRpcOps: vi.fn(),
-    clearRpcStageOps: vi.fn(),
+    dismissLiveStage: vi.fn(),
     select: vi.fn(async () => {}),
     send: vi.fn(async () => {}),
     retry: vi.fn(async () => {}),

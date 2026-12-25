@@ -54,7 +54,7 @@ const extend: MathExtension = (name, argument, take) => {
   if (accent) return span('', argument(), accent);
   if (UPRIGHT.has(name)) {
     const takesArgument = name === 'textbf' || name === 'operatorname';
-    return span('dk-text', takesArgument ? (argument().textContent ?? '') : name);
+    return span('dkx-text', takesArgument ? (argument().textContent ?? '') : name);
   }
   const symbol = SYMBOLS.get(name);
   return symbol ? document.createTextNode(symbol) : undefined;

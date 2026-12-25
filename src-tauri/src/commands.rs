@@ -3270,7 +3270,8 @@ fn clean_arc_evidence(raw: &str) -> String {
     }
 }
 
-/// Marks the active board step in the conversation's arc as done with sanitized evidence.
+/// Marks the answered board's step in the conversation's arc as done with sanitized evidence, and
+/// names the next step when it is already made.
 fn cmd_arc_evidence(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let conversation_id = req_str(&args, "conversationId")?;
     let summary = clean_arc_evidence(opt_str(&args, "summary").unwrap_or("gate passed"));
@@ -3287,10 +3288,17 @@ fn cmd_arc_evidence(state: &Arc<AppState>, args: Value) -> Result<Value, ApiErro
             "arc": { "conversationId": conversation_id, "continue": false },
         }));
     };
-    let should_continue = if arc.mark_board_done(summary) {
+    // A board that says which it is completes only its own step.
+    let marked = match opt_str(&args, "explainerId") {
+        Some(board) => arc.mark_done(board, summary),
+        None => arc.mark_board_done(summary),
+    };
+    let mut open = None;
+    let should_continue = if marked {
         let encoded = serde_json::to_string(&arc)
             .map_err(|e| ApiError::internal(format!("failed to serialize arc: {e}")))?;
         db.set_conversation_arc(conversation_id, Some(&encoded))?;
+        open = arc.steps.iter().find(|s| s.done.is_none()).and_then(|s| s.artifact_id.clone());
         arc.may_continue().is_some()
     } else {
         false
@@ -3300,6 +3308,7 @@ fn cmd_arc_evidence(state: &Arc<AppState>, args: Value) -> Result<Value, ApiErro
         "arc": {
             "conversationId": conversation_id,
             "continue": should_continue,
+            "open": open,
         },
     }))
 }

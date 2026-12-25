@@ -251,7 +251,7 @@ function buildQuiz(host: HTMLElement, defer: (fn: Cleanup) => void): void {
     finished = false;
     sdk()?.reportStageContext?.({ missedConcepts: [] });
     let answered = 0;
-    const summary = h('div', { class: 'dk-summary', 'aria-live': 'polite' });
+    const summary = h('div', { class: 'dkx-summary', 'aria-live': 'polite' });
 
     const finish = (live: boolean) => {
       finished = true;
@@ -262,14 +262,14 @@ function buildQuiz(host: HTMLElement, defer: (fn: Cleanup) => void): void {
       const actions = [button(kitText('tryAgain'), missed.length ? 'dk-button dk-quiet' : 'dk-button', () => render(true))];
       if (missed.length) {
         actions.push(
-          button(kitText('reviewMissed'), 'dk-button dk-ask', () =>
+          button(kitText('reviewMissed'), 'dk-button dkx-ask', () =>
             ask(`Review missed quiz questions: ${missed.map((m) => m.q).join('; ')}`, { missedConcepts }),
           ),
         );
       }
       summary.append(
         h('p', {}, kitText('scored', { correct: correctCount, total: totalCount, percent: Math.round(score * 100) })),
-        h('div', { class: 'dk-row' }, ...actions),
+        h('div', { class: 'dkx-row' }, ...actions),
       );
       if (live) {
         report({
@@ -314,23 +314,23 @@ function buildQuiz(host: HTMLElement, defer: (fn: Cleanup) => void): void {
     };
 
     const blocks = questions.map((question, index) => {
-      const feedback = h('div', { class: 'dk-feedback', 'aria-live': 'polite' });
+      const feedback = h('div', { class: 'dkx-feedback', 'aria-live': 'polite' });
       feedbacks.push(feedback);
       const choices = question.options.map((option, choice) => {
-        const node = button('', 'dk-option', () => choose(index, choice, true));
+        const node = button('', 'dkx-option', () => choose(index, choice, true));
         appendRichText(node, option);
         return node;
       });
       return h(
         'div',
-        { class: 'dk-question', role: 'group', 'aria-label': kitText('question', { n: index + 1 }) },
-        rich('p', 'dk-prompt', question.q),
+        { class: 'dkx-question', role: 'group', 'aria-label': kitText('question', { n: index + 1 }) },
+        rich('p', 'dkx-prompt', question.q),
         ...choices,
         feedback,
       );
     });
     host.replaceChildren(...blocks, summary);
-    choiceSets = blocks.map((block) => qsa<HTMLButtonElement>(block, '.dk-option'));
+    choiceSets = blocks.map((block) => qsa<HTMLButtonElement>(block, '.dkx-option'));
     if (fresh) {
       picks = questions.map(() => []);
       try {
@@ -425,28 +425,28 @@ function buildFlashcards(host: HTMLElement, defer: (fn: Cleanup) => void): void 
         queue = [...cards];
         draw(true);
       });
-      host.replaceChildren(h('p', { class: 'dk-summary' }, kitText('deckComplete')), restart);
+      host.replaceChildren(h('p', { class: 'dkx-summary' }, kitText('deckComplete')), restart);
       if (focus) restart.focus();
       return;
     }
-    const face = button('', 'dk-card', flip, { 'data-side': flipped ? 'back' : 'front' });
+    const face = button('', 'dkx-card', flip, { 'data-side': flipped ? 'back' : 'front' });
     face.append(rich('span', '', flipped ? card.back : card.front));
 
-    const controls = h('div', { class: 'dk-row' });
+    const controls = h('div', { class: 'dkx-row' });
     if (flipped) {
       controls.append(
         ...RATINGS.map((rating, i) =>
-          button(kitText(rating), `dk-button dk-${rating}`, () => rate(rating), { 'aria-keyshortcuts': String(i + 1) }),
+          button(kitText(rating), `dk-button dkx-${rating}`, () => rate(rating), { 'aria-keyshortcuts': String(i + 1) }),
         ),
       );
     } else if (card.hint) {
       controls.append(
         hinted
-          ? rich('p', 'dk-hint', card.hint)
+          ? rich('p', 'dkx-hint', card.hint)
           : button(kitText('showHint'), 'dk-button dk-quiet', showHint, { 'aria-keyshortcuts': 'h' }),
       );
     }
-    host.replaceChildren(face, controls, h('p', { class: 'dk-count' }, kitText('left', { n: queue.length })));
+    host.replaceChildren(face, controls, h('p', { class: 'dkx-count' }, kitText('left', { n: queue.length })));
     if (focus) face.focus();
   };
 
@@ -489,8 +489,8 @@ function buildStepper(host: HTMLElement, defer: (fn: Cleanup) => void): void {
   let current = initial;
   const done = new Set<number>();
 
-  const title = h('h3', { class: 'dk-step-title', 'aria-live': 'polite' });
-  const dots = steps.map((step, index) => button('', 'dk-dot', () => show(index), { 'aria-label': stepTitle(step, index) }));
+  const title = h('h3', { class: 'dkx-step-title', 'aria-live': 'polite' });
+  const dots = steps.map((step, index) => button('', 'dkx-dot', () => show(index), { 'aria-label': stepTitle(step, index) }));
   const back = button(kitText('previous'), 'dk-button dk-quiet', () => show(current - 1));
   const forward = button('', 'dk-button', () => {
     if (!done.has(current)) {
@@ -517,8 +517,8 @@ function buildStepper(host: HTMLElement, defer: (fn: Cleanup) => void): void {
     forward.disabled = last && done.has(current);
   };
 
-  host.prepend(h('div', { class: 'dk-dots' }, ...dots), title);
-  host.append(h('div', { class: 'dk-row' }, back, forward));
+  host.prepend(h('div', { class: 'dkx-dots' }, ...dots), title);
+  host.append(h('div', { class: 'dkx-row' }, back, forward));
   // Arrows follow the reading direction: in RTL the right arrow goes back.
   bindKey(host, defer, (event) => {
     const target = event.target as Element;
@@ -550,14 +550,14 @@ function buildOrder(host: HTMLElement, steps: HTMLElement[]): void {
     order = savedOrder.map((i) => items[i as number]);
   }
   const persist = (solved: boolean) => store()?.set(key, { order: order.map((item) => item.i), solved });
-  const list = h('ol', { class: 'dk-order' });
-  const verdict = h('p', { class: 'dk-feedback', 'aria-live': 'polite' });
+  const list = h('ol', { class: 'dkx-order' });
+  const verdict = h('p', { class: 'dkx-feedback', 'aria-live': 'polite' });
   const draw = () => {
     list.replaceChildren(
       ...order.map((item, pos) =>
         h(
           'li',
-          { class: 'dk-order-item' },
+          { class: 'dkx-order-item' },
           h('span', {}, item.label),
           button('↑', 'dk-button dk-quiet', () => move(pos, -1), { 'aria-label': kitText('previous'), ...(pos === 0 ? { disabled: '' } : {}) }),
           button('↓', 'dk-button dk-quiet', () => move(pos, 1), { 'aria-label': kitText('next'), ...(pos === order.length - 1 ? { disabled: '' } : {}) }),
@@ -582,7 +582,7 @@ function buildOrder(host: HTMLElement, steps: HTMLElement[]): void {
       persist(true);
     }
   });
-  host.replaceChildren(list, h('div', { class: 'dk-row' }, check), verdict);
+  host.replaceChildren(list, h('div', { class: 'dkx-row' }, check), verdict);
   draw();
   if (saved?.solved === true && order.every((item, p) => item.i === p)) {
     check.disabled = true;
@@ -699,7 +699,7 @@ function buildPlot(host: HTMLElement, defer: (fn: Cleanup) => void): void {
   // `data-target="x,y"`: a point the learner steers the curve through with the sliders.
   const target = (read('target') ?? '').split(',').map(toNumber);
   const hasTarget = target.length === 2 && target.every(fin);
-  const hit = hasTarget ? svg('circle', { class: 'dk-target', r: 7 }) : null;
+  const hit = hasTarget ? svg('circle', { class: 'dkx-target', r: 7 }) : null;
   let reached = false;
   const aim = () => {
     if (!hit) return;
@@ -709,16 +709,16 @@ function buildPlot(host: HTMLElement, defer: (fn: Cleanup) => void): void {
     scope.x = tx;
     const tol = Math.abs(toNumber(read('tolerance')) || (y1 - y0) * 0.03);
     const now = Math.abs(fn(scope) - ty) <= tol;
-    hit.classList.toggle('dk-hit', now);
+    hit.classList.toggle('dkx-hit', now);
     if (now && !reached) report_progress();
     reached = now;
   };
   const report_progress = () => report({ kind: 'step_complete', step: 1, total: 1 });
   const reportParams = () => sdk()?.reportStageContext?.({ params: Object.fromEntries(parameters.map((p) => [p.name, scope[p.name]])) });
-  const hover = svg('g', { class: 'dk-hover', visibility: 'hidden' });
-  const cross = svg('line', { class: 'dk-cross', y1: 0, y2: HEIGHT });
-  const point = svg('circle', { class: 'dk-point', r: 4 });
-  const readout = svg('text', { class: 'dk-readout', y: 24 });
+  const hover = svg('g', { class: 'dkx-hover', visibility: 'hidden' });
+  const cross = svg('line', { class: 'dkx-cross', y1: 0, y2: HEIGHT });
+  const point = svg('circle', { class: 'dkx-point', r: 4 });
+  const readout = svg('text', { class: 'dkx-readout', y: 24 });
   hover.append(cross, point, readout);
   let window_ = { y0: -1, y1: 1 };
   const fmt = (v: number) => String(+v.toPrecision(4));
@@ -775,13 +775,13 @@ function buildPlot(host: HTMLElement, defer: (fn: Cleanup) => void): void {
 
     const axisY = clamp(py(0), 0, HEIGHT);
     const axisX = clamp(px(0), 0, WIDTH);
-    const axis = (x1: number, y1: number, x2: number, y2: number) => svg('line', { x1, y1, x2, y2, class: 'dk-axis' });
+    const axis = (x1: number, y1: number, x2: number, y2: number) => svg('line', { x1, y1, x2, y2, class: 'dkx-axis' });
     const label = (x: number, y: number, value: number, anchor: string) =>
-      svg('text', { x, y, class: 'dk-tick', 'text-anchor': anchor }, String(+value.toPrecision(3)));
+      svg('text', { x, y, class: 'dkx-tick', 'text-anchor': anchor }, String(+value.toPrecision(3)));
     chart.replaceChildren(
       axis(0, axisY, WIDTH, axisY),
       axis(axisX, 0, axisX, HEIGHT),
-      svg('path', { d: path, class: 'dk-curve' }),
+      svg('path', { d: path, class: 'dkx-curve' }),
       label(4, HEIGHT - 4, x0, 'start'),
       label(WIDTH - 4, HEIGHT - 4, x1, 'end'),
       label(WIDTH / 2, 12, y1, 'middle'),
@@ -802,13 +802,13 @@ function buildPlot(host: HTMLElement, defer: (fn: Cleanup) => void): void {
       draw();
       reportParams();
     });
-    return h('label', { class: 'dk-slider' }, `${p.label} = `, shown, input);
+    return h('label', { class: 'dkx-slider' }, `${p.label} = `, shown, input);
   });
 
   draw();
   observeAppearance(draw, defer);
   if (parameters.length) reportParams();
-  host.replaceChildren(h('p', { class: 'dk-count dk-formula' }, `y = ${shown}`), chart, ...sliders);
+  host.replaceChildren(h('p', { class: 'dkx-count dkx-formula' }, `y = ${shown}`), chart, ...sliders);
 };
 
 /* ---- slideshow ---- */
@@ -840,7 +840,7 @@ function buildDeck(host: HTMLElement, defer: (fn: Cleanup) => void): void {
   const title = (s: HTMLElement, k: number) =>
     s.dataset.title || text(qs(s, 'h1,h2,h3')) || kitText('step', { n: k + 1 });
 
-  const stage = h('div', { class: 'dk-stage' });
+  const stage = h('div', { class: 'dkx-stage' });
   stage.append(...slides);
   // Keep the W x H reference stage centered at exact W x H on every viewport.
   const fit = () => {
@@ -853,9 +853,9 @@ function buildDeck(host: HTMLElement, defer: (fn: Cleanup) => void): void {
     stage.style.transform = `translate(${(w - W * scale) / 2}px,${(v - H * scale) / 2}px) scale(${scale})`;
   };
   const count = h('span', { 'aria-live': 'polite' });
-  const bar = h('div', { class: 'dk-bar' });
-  const notes = h('div', { class: 'dk-notes' });
-  const grid = h('div', { class: 'dk-grid' });
+  const bar = h('div', { class: 'dkx-bar' });
+  const notes = h('div', { class: 'dkx-notes' });
+  const grid = h('div', { class: 'dkx-grid' });
   notes.hidden = grid.hidden = true;
   const icon = (glyph: string, label: string, act: () => void, cls = '') =>
     button(glyph, cls, act, { 'aria-label': label, title: label });
@@ -885,9 +885,9 @@ function buildDeck(host: HTMLElement, defer: (fn: Cleanup) => void): void {
     bar,
     h(
       'div',
-      { class: 'dk-hud' },
+      { class: 'dkx-hud' },
       count,
-      icon('✦', 'Ask Tutor about this slide', askSlide, 'dk-ask'),
+      icon('✦', 'Ask Tutor about this slide', askSlide, 'dkx-ask'),
       icon('▦', 'Overview (G)', toggleOverview),
       icon('✎', 'Notes (N)', toggleNotes),
       icon('⛶', 'Fullscreen (F)', full),
@@ -921,7 +921,7 @@ function buildDeck(host: HTMLElement, defer: (fn: Cleanup) => void): void {
     // Future builds keep their room but stay out of sight, focus and assistive tech.
     qsa(slides[at], '[data-build]').forEach((el) => {
       const on = level(el) <= step;
-      el.classList.toggle('dk-in', on);
+      el.classList.toggle('dkx-in', on);
       el.toggleAttribute('inert', !on);
       el.setAttribute('aria-hidden', String(!on));
     });
@@ -967,12 +967,12 @@ function buildDeck(host: HTMLElement, defer: (fn: Cleanup) => void): void {
         // A settled, inert copy: widgets become placeholders and ids stay unique.
         const copy = s.cloneNode(true) as HTMLElement;
         qsa(copy, 'script,[data-notes]').forEach((el) => el.remove());
-        qsa(copy, WIDGETS).forEach((el) => el.replaceWith(h('div', { class: 'dk-ph' })));
+        qsa(copy, WIDGETS).forEach((el) => el.replaceWith(h('div', { class: 'dkx-ph' })));
         qsa(copy, '[id]').forEach((el) => el.removeAttribute('id'));
         copy.classList.add('is-active');
         copy.style.cssText = `width:${W}px;transform:scale(${192 / W})`;
-        const mini = h('span', { class: 'dk-mini', style: `aspect-ratio:${W}/${H}` }, copy);
-        const thumb = button('', 'dk-thumb', () => {
+        const mini = h('span', { class: 'dkx-mini', style: `aspect-ratio:${W}/${H}` }, copy);
+        const thumb = button('', 'dkx-thumb', () => {
           overview(false);
           show(k, 0);
           host.focus({ preventScroll: true });
@@ -1055,7 +1055,7 @@ function buildPerspectives(host: HTMLElement): void {
   const tabs = panels.map((panel, i) => {
     const tid = `${uid}t${i}`;
     setAttrs(panel, { role: 'tabpanel', 'aria-labelledby': tid, id: (panel.id ||= `${uid}p${i}`) });
-    return button(attrOf(panel, 'data-label', 'data-title', 'title') || kitText('step', { n: i + 1 }), 'dk-persp-tab', () => show(i), {
+    return button(attrOf(panel, 'data-label', 'data-title', 'title') || kitText('step', { n: i + 1 }), 'dkx-persp-tab', () => show(i), {
       id: tid,
       role: 'tab',
       'aria-controls': panel.id,
@@ -1077,7 +1077,7 @@ function buildPerspectives(host: HTMLElement): void {
     }
     if (focus) tabs[current].focus();
   };
-  const bar = h('div', { class: 'dk-persp-tabs', role: 'tablist' }, ...tabs);
+  const bar = h('div', { class: 'dkx-persp-tabs', role: 'tablist' }, ...tabs);
   bar.addEventListener('keydown', (e) => {
     const n = panels.length;
     const d = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
@@ -1225,8 +1225,8 @@ function animate(
       : (opts.player ?? canvas.closest<HTMLElement>('.dk-player'));
     if (host) {
       const add = <T extends HTMLElement>(el: T): T => (host.append(el), cleanups.push(() => el.remove()), el);
-      captionEl = qs(host, '.dk-caption') ?? (captions.length ? add(h('p', { class: 'dk-caption', 'aria-live': 'polite' })) : null);
-      const bar = qs<HTMLElement>(host, '.dk-player-bar');
+      captionEl = qs(host, '.dkx-caption') ?? (captions.length ? add(h('p', { class: 'dkx-caption', 'aria-live': 'polite' })) : null);
+      const bar = qs<HTMLElement>(host, '.dkx-player-bar');
       if (bar) {
         [playBtn = null, speedBtn = null] = bar.querySelectorAll('button');
         scrubber = qs(bar, 'input');
@@ -1234,7 +1234,7 @@ function animate(
         playBtn = button('', 'dk-button dk-quiet');
         speedBtn = button('', 'dk-button dk-quiet', undefined, { 'aria-label': 'Speed' });
         scrubber = dur ? (h('input', { type: 'range', min: '0', max: String(dur), step: 'any', 'aria-label': 'Timeline' }) as HTMLInputElement) : null;
-        add(h('div', { class: 'dk-player-bar' }, ...(scrubber ? [playBtn, scrubber, speedBtn] : [playBtn, speedBtn])));
+        add(h('div', { class: 'dkx-player-bar' }, ...(scrubber ? [playBtn, scrubber, speedBtn] : [playBtn, speedBtn])));
       }
       if (playBtn) bind(playBtn, 'click', () => (playing ? pause() : play()));
       if (scrubber) bind(scrubber, 'input', () => seek(Number(scrubber!.value)));

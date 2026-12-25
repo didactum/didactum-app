@@ -81,7 +81,7 @@ describe('<didactum-stage>', () => {
     expect(firstNode?.textContent).toBe('Sun');
     const firstTransform = firstNode?.getAttribute('transform');
 
-    // Chunk 2 adds a deferred relative node (target arrives later) and an immediate node.
+    // Chunk 2 places one node beside an id that is not drawn yet, then draws it.
     port.dispatch({
       type: 'didactum:stage_ops',
       delta: {
@@ -89,10 +89,21 @@ describe('<didactum-stage>', () => {
         seq: 2,
         ir: 1,
         frame: '',
+        ops: [{ op: 'put', id: 'moon', label: 'Moon', place: { at: 'rel', rel: 'right-of', of: 'earth' } }],
+      } satisfies StageDelta,
+    });
+    const moonAtFirst = stage.querySelector('g.ds-node[data-id="moon"]')?.getAttribute('transform');
+    port.dispatch({
+      type: 'didactum:stage_ops',
+      delta: {
+        stageId: 's1',
+        seq: 3,
+        ir: 1,
+        frame: '',
         ops: [
-          { op: 'put', id: 'moon', label: 'Moon', place: { at: 'rel', rel: 'right-of', of: 'earth' } },
           { op: 'put', id: 'earth', label: 'Earth', place: { at: 'rel', rel: 'right-of', of: 'sun' } },
           { op: 'link', id: 'sun>earth', from: 'sun', to: 'earth', label: 'light' },
+          { op: 'beat', n: 1 },
         ],
       } satisfies StageDelta,
     });
@@ -100,15 +111,8 @@ describe('<didactum-stage>', () => {
     // Append-stable: exact same DOM node reference for `sun`, pinned coords untouched.
     expect(stage.querySelector('g.ds-node[data-id="sun"]')).toBe(firstNode);
     expect(firstNode?.getAttribute('transform')).toBe(firstTransform);
-
-    // Deferred node `moon` stays pinned until a `beat` op moves it.
-    const moonBeforeBeat = stage.querySelector('g.ds-node[data-id="moon"]')?.getAttribute('transform');
-    port.dispatch({
-      type: 'didactum:stage_ops',
-      delta: { stageId: 's1', seq: 3, ir: 1, frame: '', ops: [{ op: 'beat', n: 1 }] } satisfies StageDelta,
-    });
-    const moonAfterBeat = stage.querySelector('g.ds-node[data-id="moon"]')?.getAttribute('transform');
-    expect(moonAfterBeat).not.toBe(moonBeforeBeat);
+    // Nothing already on screen jumps when the missing anchor turns up.
+    expect(stage.querySelector('g.ds-node[data-id="moon"]')?.getAttribute('transform')).toBe(moonAtFirst);
     expect(stage.querySelector('g.ds-link[data-id="sun>earth"] text')?.textContent).toBe('light');
 
     // Does not clobber existing MessagePort `onmessage` handler.
@@ -702,6 +706,10 @@ describe('<didactum-stage>', () => {
     // Moving handle `bet` resolves `wait:bet` and flushes post-gate `rule`, caption, and `set bet`.
     stage1.setHandleValue('bet', 0.25);
     expect(stage1.getAttribute('data-waiting')).toBeNull();
+    // One beat at a time: the first lands at once, the next after its sentence has been read.
+    expect(stage1.querySelector('.ds-say')?.textContent).toContain('Higher slope');
+    expect(stage1.querySelector('g.ds-node[data-id="rule"]')).toBeNull();
+    vi.advanceTimersByTime(60_000);
     expect(stage1.querySelector('g.ds-node[data-id="rule"]')).not.toBeNull();
     expect(stage1.querySelector('.ds-say')?.textContent).toBe(
       'At the top, where most people point, it is not climbing at all.',
@@ -753,6 +761,7 @@ describe('<didactum-stage>', () => {
     // Finding lie `s5` resolves `wait:lie` and flushes post-gate rewrite + closing caption.
     expect(stage2.submitLieGuess('s5')).toBe('found');
     expect(stage2.getAttribute('data-waiting')).toBeNull();
+    vi.advanceTimersByTime(60_000);
     expect(stage2.querySelector('g.ds-node[data-id="s4"] text')?.textContent).toBe('(a+b)· 0 = b· 0');
     expect(stage2.querySelector('.ds-say')?.textContent).toBe('That is what one missing rule costs.');
     expect(stage2.querySelector('.ds-hunt-note')?.textContent).toContain('Reached by dividing by a - b');
@@ -886,12 +895,19 @@ describe('<didactum-stage>', () => {
       expect(stage.querySelector('.ds-say')?.textContent).toBe('Drag the handle to where the curve climbs fastest.');
     }
 
-    // Releasing fires `change` — resolves wait:bet=4.71 once, flushes FIFO, and snaps slider DOM to 0.
+    // Arrow keys move the value and fire `change` too; only Enter or Lock in answers from the keyboard.
+    slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    slider.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(stage.getAttribute('data-waiting')).toBe('bet');
+
+    // Releasing a drag resolves wait:bet=4.71 once, reveals beat by beat, and snaps slider DOM to 0.
+    slider.dispatchEvent(new Event('pointerdown', { bubbles: true }));
     slider.dispatchEvent(new Event('change', { bubbles: true }));
     const waitEmits = emitted.filter((e) => e.stage.includes('wait:bet='));
     expect(waitEmits).toHaveLength(1);
     expect(waitEmits[0].stage).toContain('wait:bet=4.71');
     expect(stage.getAttribute('data-waiting')).toBeNull();
+    vi.advanceTimersByTime(60_000);
     expect(stage.querySelector('g.ds-node[data-id="rule"]')?.textContent).toBe('cos x');
     expect(stage.querySelector('.ds-say')?.textContent).toBe(
       'At the top, where most people point, it is not climbing at all.',
@@ -904,6 +920,41 @@ describe('<didactum-stage>', () => {
     slider.value = '1.2';
     slider.dispatchEvent(new Event('change', { bubbles: true }));
     expect(emitted.filter((e) => e.stage.includes('wait:bet='))).toHaveLength(1);
+    stage.destroy();
+  });
+
+  it('locks a bet with a number, then shows every held sentence in order and reports the reveal', () => {
+    const emitted: string[] = [];
+    const stage = new DidactumStage({ muted: true, onContext: (c) => emitted.push(c.stage) });
+    document.body.append(stage);
+    stage.applyDelta({
+      stageId: 'lock',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'handle', id: 'g', param: 'g', label: 'Bet', min: -1, max: 1, value: 0 },
+        { op: 'say', text: 'Place your bet.' },
+        { op: 'gate', n: 1, wait: 'g' },
+        { op: 'say', text: 'First.' },
+        { op: 'beat', n: 2 },
+        { op: 'say', text: 'Second.' },
+        { op: 'beat', n: 3 },
+        { op: 'say', text: 'Third.' },
+      ],
+    });
+    const heard = () => [...stage.querySelectorAll('.ds-said p, .ds-say')].map((el) => el.textContent);
+    expect(stage.textContent).not.toContain('First.');
+    stage.querySelector<HTMLButtonElement>('.ds-handle-lock')!.click();
+    expect(emitted).toContain('[STAGE] beat=1 wait:g=0');
+    expect(stage.querySelector('.ds-handle-lock')).toBeNull();
+    expect(heard()).toEqual(['Place your bet.', 'First.']);
+    vi.advanceTimersByTime(1200);
+    expect(heard()).toEqual(['Place your bet.', 'First.', 'Second.']);
+    expect(emitted).not.toContain('[STAGE] reveal=done');
+    vi.advanceTimersByTime(1500);
+    expect(heard()).toEqual(['Place your bet.', 'First.', 'Second.', 'Third.']);
+    expect(emitted.at(-1)).toBe('[STAGE] reveal=done');
     stage.destroy();
   });
 

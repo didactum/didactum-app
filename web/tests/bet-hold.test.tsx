@@ -263,7 +263,12 @@ describe('ChatPane bet-hold gating', () => {
       chatApi.handleEvent({ type: 'done', conversation_id: 'c2', message_id: 'msg-tutor-stage' });
       await new Promise((r) => setTimeout(r, 40));
     });
-    // Stale rpc deltas must NOT reappear once the tutor turn drops.
+    // The board outlives its turn (the learner is still answering it), and no stale rpc delta returns.
+    expect(chatApi.liveStageOps).toEqual(tutorDeltas);
+    expect(chatApi.liveStageSource).toBe('turn:c2');
+
+    // Closing it takes it down.
+    await act(() => chatApi.dismissLiveStage?.());
     expect(chatApi.liveStageOps).toEqual([]);
     expect(chatApi.liveStageSource).toBe('');
 

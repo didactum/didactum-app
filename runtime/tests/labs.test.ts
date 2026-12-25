@@ -48,11 +48,11 @@ describe('<didactum-lab>', () => {
     part(lab, 1); // right
     part(lab, 4); // wrong, then right: counts as missed
     part(lab, 2);
-    expect(lab.querySelector('.dk-lab-memory')!.textContent).toContain('→ a');
+    expect(lab.querySelector('.dkx-lab-memory')!.textContent).toContain('→ a');
     press(lab, 'Next');
     expect(reports).toEqual([]);
     press(lab, 'Next');
-    expect(lab.querySelector('.dk-lab-out')!.textContent).toBe('4');
+    expect(lab.querySelector('.dkx-lab-out')!.textContent).toBe('4');
     expect(reports).toEqual([{ kind: 'quiz_submit', score: 0.5, correctCount: 1, totalCount: 2, missedConcepts: ['trace-idea'] }]);
   });
 
@@ -65,7 +65,7 @@ describe('<didactum-lab>', () => {
       ],
       sabotage: { part: 'sugar', with: 'sun + co2', why: 'The scarcest input limits it.' },
     });
-    const value = () => lab.querySelector('[data-part="sugar"] .dk-lab-value')!.textContent;
+    const value = () => lab.querySelector('[data-part="sugar"] .dkx-lab-value')!.textContent;
     expect(value()).toBe('2');
     press(lab, 'Fix the broken lab');
     expect(value()).toBe('8');
@@ -83,7 +83,7 @@ describe('<didactum-lab>', () => {
     expect(reports).toEqual([]);
     press(lab, 'H2O +1');
     expect(lab.textContent).toContain('Balanced');
-    expect(lab.querySelector('.dk-lab-yield')!.textContent).toBe('Limiting reactant: HClCaCl2 1 · H2O 2 · Left over: Ca(OH)2 2');
+    expect(lab.querySelector('.dkx-lab-yield')!.textContent).toBe('Limiting reactant: HClCaCl2 1 · H2O 2 · Left over: Ca(OH)2 2');
     expect(reports).toHaveLength(1);
   });
 
@@ -104,11 +104,11 @@ describe('<didactum-lab>', () => {
       target: { x: 20, y: 0, r: 1 },
       sabotage: [{ part: 'x', with: 'v/2*t' }],
     });
-    const scrub = lab.querySelector<HTMLInputElement>('.dk-lab-time')!;
+    const scrub = lab.querySelector<HTMLInputElement>('.dkx-lab-time')!;
     const reach = () => {
       scrub.value = scrub.max;
       scrub.dispatchEvent(new Event('input'));
-      return lab.querySelector('.dk-lab-readout')!.textContent;
+      return lab.querySelector('.dkx-lab-readout')!.textContent;
     };
     expect(reach()).toBe('reach 20');
     expect(lab.textContent).toContain('On target');

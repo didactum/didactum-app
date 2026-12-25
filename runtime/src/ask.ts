@@ -10,7 +10,7 @@ const sdk = (): Partial<DidactumSdk> | undefined => (window as any).Didactum;
 const ASK_MIN = 4;
 const ASK_MAX = 280;
 const ASK_DEBOUNCE_MS = 180;
-const NOT_PROSE = 'input,textarea,select,button,[contenteditable],svg,canvas,.dk-option,.dk-card';
+const NOT_PROSE = 'input,textarea,select,button,[contenteditable],svg,canvas,.dkx-option,.dkx-card';
 
 /** The heading a passage sits under: the last one before it in document order. */
 function headingBefore(node: Node): string {
@@ -51,7 +51,7 @@ function installHighlightAsk(): void {
     if (!pill) {
       pill = document.createElement('button');
       pill.type = 'button';
-      pill.className = 'dk-ask-pill';
+      pill.className = 'dkx-ask-pill';
       pill.textContent = kitText('ask');
       pill.addEventListener('click', () => {
         const context: Record<string, unknown> = { quote };

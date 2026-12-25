@@ -728,3 +728,20 @@ button.badge.due:hover {
     transition-duration: 1ms !important;
   }
 }
+
+/* A live board is the lesson runtime drawn inside the app: it reads the skin through these. */
+[data-stage-live='true'] {
+  --dk-bg: var(--canvas);
+  --dk-surface: var(--card);
+  --dk-fg: var(--ink);
+  --dk-muted: var(--ink-muted);
+  --dk-accent: var(--accent);
+  --dk-on-accent: var(--on-accent);
+  --dk-line: var(--line-strong);
+  --dk-good: var(--good);
+  --dk-bad: var(--bad);
+  --dk-font-body: var(--font-body);
+  --dk-font-display: var(--font-display);
+  --dk-radius: var(--radius-small);
+  --dk-radius-sm: var(--radius-small);
+}

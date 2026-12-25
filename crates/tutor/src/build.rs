@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::future::Future;
 
 use protocol::locale::{resolve_locale, Locale};
-use protocol::types::{ChatMessage, LearnerProfile};
+use protocol::types::{ChatMessage, LearnerProfile, SearchQuery, SearchScope};
 use protocol::TutorStreamEvent;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -47,8 +47,9 @@ pub const STEER_PREFIX: &str = "[STEER FROM TUTOR]: ";
 
 const SYSTEM: &str = "You write one study artifact for Didactum. The tutor is talking with the learner; you are not. \
 Finish by calling `make` once with the complete artifact, and write nothing else. \
-When the brief and the conversation are not enough, look first: `search_library`, `get_explainer`, `inspect_attachment`, `load_skill`. \
-Follow the brief. Where it is silent, use the conversation to judge their level. \
+Look something up (`search_library`, `get_explainer`, `inspect_attachment`, `load_skill`) only when the brief names a source or an artifact you were not given. \
+Follow the brief. Check every number, formula and answer key. Math is $...$ inside Study Kit JSON and <span class=\"math\">...</span>, without dollars, in page HTML. It must read well in light and dark, in a pane 520px wide. \
+Where the brief is silent, use the conversation to judge their level. \
 A later [STEER FROM TUTOR] message changes the brief. \
 If the brief concerns work they were set, teach the method on a different example and leave their own answer for them to find. \
 To link the artifact to another, call `link_concepts` in the same reply as `make`, with `new` as the id of the one you are making. \
@@ -76,6 +77,8 @@ pub struct BuildInput {
     pub source: Option<ExplainerReadResult>,
     pub outline: LibraryOutline,
     pub profile: Option<LearnerProfile>,
+    /// `(id, title)` of saved artifacts on the same subject, from [`related_in_library`].
+    pub related: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,6 +232,47 @@ fn push_artifact(text: &mut String, heading: &str, read: &ExplainerReadResult) {
     }
 }
 
+const MAX_RELATED: usize = 5;
+const MAX_RELATED_WORDS: usize = 4;
+
+/// Up to five saved artifacts whose text shares the most words with the title, so the builder
+/// can link to them without spending a turn on a search. A failed search only means none.
+pub async fn related_in_library(host: &dyn TutorHost, request: &BuildRequest) -> Vec<(String, String)> {
+    let mut words: Vec<&str> = request
+        .title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 4 || (!w.is_ascii() && w.chars().count() >= 2))
+        .collect();
+    // The longest words say the most about the subject; "the" and "how" never get here.
+    words.sort_by_key(|w| std::cmp::Reverse(w.chars().count()));
+    words.dedup();
+    words.truncate(MAX_RELATED_WORDS);
+
+    let skip = [request.update.as_deref(), request.source.as_deref()];
+    let mut found: Vec<(usize, String, String)> = Vec::new();
+    for word in words {
+        let query = SearchQuery {
+            q: word.to_string(),
+            scope: Some(SearchScope::Explainers),
+            limit: Some(MAX_RELATED * 2),
+            ..SearchQuery::default()
+        };
+        for hit in host.search_library(query).await.unwrap_or_default() {
+            if skip.contains(&Some(hit.id.as_str())) {
+                continue;
+            }
+            match found.iter_mut().find(|(_, id, _)| *id == hit.id) {
+                Some(seen) => seen.0 += 1,
+                None => found.push((1, hit.id, hit.title)),
+            }
+        }
+    }
+    // Stable, so equal counts keep the search's own ranking.
+    found.sort_by_key(|(count, ..)| std::cmp::Reverse(*count));
+    found.truncate(MAX_RELATED);
+    found.into_iter().map(|(_, id, title)| (id, title)).collect()
+}
+
 fn user_message(input: &BuildInput) -> ChatCompletionMessage {
     let request = &input.request;
     let mut text = String::new();
@@ -244,6 +288,12 @@ fn user_message(input: &BuildInput) -> ChatCompletionMessage {
     }
     if let Some(source) = &input.source {
         push_artifact(&mut text, "Draw it from this artifact", source);
+    }
+    if !input.related.is_empty() {
+        text.push_str("\n\n## Already in their library");
+        for (id, title) in &input.related {
+            text.push_str(&format!("\n- \u{201c}{title}\u{201d} (id {id})"));
+        }
     }
     if !request.user_text.trim().is_empty() {
         text.push_str(&format!(

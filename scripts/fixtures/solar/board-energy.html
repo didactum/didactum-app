@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Peak sunspots: brighter or dimmer?</title>
+<style>html,body{height:100%;margin:0}</style>
+</head>
+<body>
+<didactum-stage data-ir="1">
+<script type="text/x-didactum-stage">"\nscene \"Peak sunspots: brighter or dimmer?\"\nwrite prompt \"Peak sunspots: total sunlight?\"\nput spots \"Many dark sunspots\" below prompt\nput earth \"Earth sunlight\" right-of spots\nlink spots -> earth \"total energy\"\nput guess \"Bet: % change\" as:slider below spots\nset guess min:-1 max:1 start:0 feel:detent\nsay \"At solar maximum, dark sunspots crowd the Sun. Move the slider to predict how total sunlight at Earth changes, then lock in your bet.\"\nbeat wait:guess\nput faculae \"Bright faculae\" below earth\nlink faculae -> earth \"extra light\"\nsay \"The Sun actually gets slightly [brighter]{b}: total sunlight rises by about zero point one percent.\"\nwrite reveal \"Actual: about +0.1%\" below guess @b\nmark reveal circle @b\nsound rise @b\nbeat\nsay \"Dark sunspots block some light, yet bright magnetic patches called [faculae]{f} surround them and give off more than enough extra energy to outweigh the spots.\"\nmark faculae spotlight @f\nbeat\n"</script>
+<script type="application/json">[{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":1,"ir":1,"frame":"","ops":[{"op":"scene","title":"Peak sunspots: brighter or dimmer?"}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":2,"ir":1,"frame":"","ops":[{"op":"text","id":"prompt","text":"Peak sunspots: total sunlight?","place":{"at":"auto"}}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":3,"ir":1,"frame":"","ops":[{"op":"put","id":"spots","label":"Many dark sunspots","glyph":"","place":{"at":"rel","rel":"below","of":"prompt"}}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":4,"ir":1,"frame":"","ops":[{"op":"put","id":"earth","label":"Earth sunlight","glyph":"","place":{"at":"rel","rel":"right-of","of":"spots"}}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":5,"ir":1,"frame":"","ops":[{"op":"link","id":"spots>earth","from":"spots","to":"earth","label":"total energy"}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":6,"ir":1,"frame":"","ops":[{"op":"handle","id":"guess","param":"guess","min":0.0,"max":1.0,"value":0.5,"label":"Bet: % change"}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":7,"ir":1,"frame":"","ops":[{"op":"handle","id":"guess","param":"guess","min":-1.0,"max":1.0,"value":0.0,"label":"Bet: % change","feel":"detent"}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":8,"ir":1,"frame":"","ops":[{"op":"say","text":"At solar maximum, dark sunspots crowd the Sun. Move the slider to predict how total sunlight at Earth changes, then lock in your bet."}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":9,"ir":1,"frame":"","ops":[{"op":"gate","n":1,"wait":"guess"}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":10,"ir":1,"frame":"","ops":[{"op":"put","id":"faculae","label":"Bright faculae","glyph":"","place":{"at":"rel","rel":"below","of":"earth"}}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":11,"ir":1,"frame":"","ops":[{"op":"link","id":"faculae>earth","from":"faculae","to":"earth","label":"extra light"}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":12,"ir":1,"frame":"","ops":[{"op":"say","text":"The Sun actually gets slightly brighter: total sunlight rises by about zero point one percent.","anchors":{"b":{"word":"brighter","start":31,"end":39}}}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":13,"ir":1,"frame":"","ops":[{"op":"text","id":"reveal","text":"Actual: about +0.1%","place":{"at":"rel","rel":"below","of":"guess"},"at":"b"}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":14,"ir":1,"frame":"","ops":[{"op":"mark","target":"reveal","mark":"circle","at":"b"}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":15,"ir":1,"frame":"","ops":[{"op":"note","id":"sfx13","atMs":0,"durMs":350,"hz":660.0,"voice":"rise","at":"b"},{"op":"beat","n":2}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":16,"ir":1,"frame":"","ops":[{"op":"say","text":"Dark sunspots block some light, yet bright magnetic patches called faculae surround them and give off more than enough extra energy to outweigh the spots.","anchors":{"f":{"word":"faculae","start":67,"end":74}}},{"op":"mark","target":"faculae","mark":"spotlight","at":"f"},{"op":"beat","n":3}]}]</script>
+<noscript>
+<h1>Peak sunspots: brighter or dimmer?</h1>
+<p>Peak sunspots: total sunlight?</p>
+<li>Many dark sunspots</li>
+<li>Earth sunlight</li>
+<li>total energy</li>
+<li>Bet: % change</li>
+<p>At solar maximum, dark sunspots crowd the Sun. Move the slider to predict how total sunlight at Earth changes, then lock in your bet.</p>
+<li>Bright faculae</li>
+<li>extra light</li>
+<p>The Sun actually gets slightly brighter: total sunlight rises by about zero point one percent.</p>
+<p>Actual: about +0.1%</p>
+<p>Dark sunspots block some light, yet bright magnetic patches called faculae surround them and give off more than enough extra energy to outweigh the spots.</p>
+</noscript>
+</didactum-stage>
+</body>
+</html>

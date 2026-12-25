@@ -323,6 +323,7 @@ export const zhHans: Messages = {
 
   'live.ready': '已就绪：{title}',
   'live.open': '打开',
+  'live.continueTo': '继续学习《{title}》→',
   'live.opened': '已打开{title}',
   'live.newVersion': '{title}的新版本',
   'live.show': '显示',

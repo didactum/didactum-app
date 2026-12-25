@@ -589,7 +589,7 @@ async function main() {
     const runtimeCheck = await waitFor('window.Didactum & <didactum-quiz> inside OOPIF', () => cdp.eval(`(() => {
       if (!window.Didactum || !window.__DIDACTUM__) return null;
       const quiz = document.querySelector('didactum-quiz');
-      const opt = quiz?.querySelector('button.dk-option');
+      const opt = quiz?.querySelector('button.dkx-option');
       return opt ? { id: window.Didactum.id, slug: window.Didactum.slug, origin: window.origin } : null;
     })()`, frameSession));
     assert.equal(runtimeCheck.origin, 'null', 'Sandboxed OOPIF document origin MUST be opaque "null"');
@@ -622,7 +622,7 @@ async function main() {
     // Click the first (correct) answer in <didactum-quiz> and verify quiz attempt persists to SQLite!
     await cdp.eval(`(() => {
       const quiz = document.querySelector('didactum-quiz');
-      const opt = quiz.querySelector('button.dk-option');
+      const opt = quiz.querySelector('button.dkx-option');
       if (opt) opt.click();
     })()`, frameSession);
 

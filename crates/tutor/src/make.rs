@@ -164,100 +164,96 @@ async fn gate_make(
     let companion = matches!(kind, ExplainerKind::Flashcards | ExplainerKind::Cheatsheet);
     let mut gate = Gate::default();
 
-    if let Some((idx, step)) = arc.and_then(|a| a.next_unmade().map(|i| (i, &a.steps[i]))) {
+    let Some(arc_ref) = arc else {
+        if turn.new_artifacts >= 1 && !companion {
+            return refuse("One artifact answers a question. For a lesson, call plan first.".to_string());
+        }
+        return Ok(gate);
+    };
+    // A board is drawn in the reply, not made here: unless it is asked for by number, or nothing
+    // follows it, a `make` goes to the first step after it that a build can still write.
+    let next = arc_ref.next_unmade();
+    let target = next.and_then(|idx| {
+        let past_board = arc_ref.steps[idx].kind == "board"
+            && requested_step != Some(idx + 1)
+            && idx + 1 < arc_ref.steps.len();
+        if !past_board {
+            return Some(idx);
+        }
+        (idx + 1..arc_ref.steps.len()).find(|&i| {
+            let s = &arc_ref.steps[i];
+            s.kind != "board" && s.artifact_id.is_none() && s.done.is_none()
+        })
+    });
+    if let Some((idx, step)) = target.map(|i| (i, &arc_ref.steps[i])) {
         // A companion that does not stand for that step may still come beside it.
         if step.build_id.is_some() && (!companion || requested_step.is_some() || step.kind == kind.as_str()) {
             return refuse(format!("Step {} is already being built.", idx + 1));
         }
     }
-    if arc.is_none() && turn.new_artifacts >= 1 && !companion {
-        return refuse("One artifact answers a question. For a lesson, call plan first.".to_string());
-    }
-    let Some(arc_ref) = arc else {
-        return Ok(gate);
-    };
-    let next = arc_ref.next_unmade();
-    let check_prev = |expected_idx: usize| -> Option<(usize, Option<String>)> {
-        if expected_idx == 0 {
-            return None;
-        }
-        let prev = &arc_ref.steps[expected_idx - 1];
-        if prev.artifact_id.is_some() && prev.done.is_none() {
-            let need_html = prev.kind == "lesson" && !prev.passive;
-            Some((
-                expected_idx - 1,
-                if need_html { prev.artifact_id.clone() } else { None },
-            ))
-        } else {
-            None
-        }
+    let waits = |idx: usize| format!("Step {} waits until they finish step {idx}.", idx + 1);
+    let nothing_left = || match (next, target) {
+        (Some(board), None) => format!(
+            "Step {} is a board: draw it with <stage> in your reply. No other step is left to make.",
+            board + 1
+        ),
+        _ => "All steps in the plan are already made. Use `update` to revise one, or call `plan` again."
+            .to_string(),
     };
 
     if let Some(step_1based) = requested_step {
-        let Some(expected_idx) = next else {
-            return refuse(
-                "All steps in the plan are already made. Use `update` to revise one, or call `plan` again."
-                    .to_string(),
-            );
+        let Some(idx) = target else {
+            return refuse(nothing_left());
         };
-        let expected_n = expected_idx + 1;
-        if step_1based != expected_n {
-            return refuse(format!("Step {expected_n} comes first."));
+        if step_1based != idx + 1 {
+            return refuse(format!("Step {} comes first.", idx + 1));
         }
-        if let Some((prev_idx, lesson_id)) = check_prev(expected_idx) {
-            let prev_html = match lesson_id {
-                Some(id) => host.get_explainer(&id).await.ok().map(|r| r.html),
-                None => None,
-            };
-            if arc_ref.can_advance_past_passive(prev_idx, prev_html.as_deref()) {
-                gate.finishes_prev = Some(prev_idx);
-            } else {
-                return refuse(format!(
-                    "Step {expected_n} waits until they finish step {}.",
-                    expected_idx
-                ));
-            }
+        match finishes_before(host, arc_ref, idx).await {
+            Ok(finishes_prev) => gate.finishes_prev = finishes_prev,
+            Err(()) => return refuse(waits(idx)),
         }
-        gate.step = Some(expected_idx);
-    } else if let Some(expected_idx) = next {
+        gate.step = Some(idx);
+    } else if let Some(idx) = target {
         if !companion {
-            if let Some((prev_idx, lesson_id)) = check_prev(expected_idx) {
-                let prev_html = match lesson_id {
-                    Some(id) => host.get_explainer(&id).await.ok().map(|r| r.html),
-                    None => None,
-                };
-                if arc_ref.can_advance_past_passive(prev_idx, prev_html.as_deref()) {
-                    gate.finishes_prev = Some(prev_idx);
-                } else {
-                    return refuse(format!(
-                        "Step {} waits until they finish step {}.",
-                        expected_idx + 1,
-                        expected_idx
-                    ));
-                }
+            match finishes_before(host, arc_ref, idx).await {
+                Ok(finishes_prev) => gate.finishes_prev = finishes_prev,
+                Err(()) => return refuse(waits(idx)),
             }
-            gate.step = Some(expected_idx);
-        } else if arc_ref.steps[expected_idx].kind == kind.as_str() {
-            if let Some((prev_idx, lesson_id)) = check_prev(expected_idx) {
-                let prev_html = match lesson_id {
-                    Some(id) => host.get_explainer(&id).await.ok().map(|r| r.html),
-                    None => None,
-                };
-                if arc_ref.can_advance_past_passive(prev_idx, prev_html.as_deref()) {
-                    gate.finishes_prev = Some(prev_idx);
-                    gate.step = Some(expected_idx);
-                }
-            } else {
-                gate.step = Some(expected_idx);
+            gate.step = Some(idx);
+        } else if arc_ref.steps[idx].kind == kind.as_str() {
+            if let Ok(finishes_prev) = finishes_before(host, arc_ref, idx).await {
+                gate.finishes_prev = finishes_prev;
+                gate.step = Some(idx);
             }
         }
     } else if !companion {
-        return refuse(
-            "All steps in the plan are already made. Use `update` to revise one, or call `plan` again."
-                .to_string(),
-        );
+        return refuse(nothing_left());
     }
     Ok(gate)
+}
+
+/// Whether step `idx` may be made now: `Ok` with the passive step before it that this finishes.
+/// An unanswered board stays open while the next step is made.
+async fn finishes_before(host: &dyn TutorHost, arc: &Arc, idx: usize) -> Result<Option<usize>, ()> {
+    let Some(prev_idx) = idx.checked_sub(1) else {
+        return Ok(None);
+    };
+    let prev = &arc.steps[prev_idx];
+    let Some(artifact) = prev.artifact_id.as_deref().filter(|_| prev.done.is_none()) else {
+        return Ok(None);
+    };
+    let html = if prev.kind == "lesson" && !prev.passive {
+        host.get_explainer(artifact).await.ok().map(|r| r.html)
+    } else {
+        None
+    };
+    if arc.can_advance_past_passive(prev_idx, html.as_deref()) {
+        Ok(Some(prev_idx))
+    } else if prev.kind == "board" {
+        Ok(None)
+    } else {
+        Err(())
+    }
 }
 
 /// The longest brief kept with a build.
@@ -2818,5 +2814,44 @@ mod tests {
         )
         .await;
         assert!(!blocked_quiz.record.ok, "interactive quiz step must not advance passively");
+    }
+
+    #[tokio::test]
+    async fn make_never_turns_an_unmade_board_into_the_step_after_it() {
+        let notebook = json!({
+            "kind": "notebook",
+            "title": "Why brighter",
+            "cells": [{ "id": "c1", "type": "text", "text": "Faculae outshine the spots." }]
+        });
+        let plan = json!({ "goal": "Sunspots", "steps": [
+            { "purpose": "explore", "kind": "board", "title": "Bet first" },
+            { "purpose": "explain", "kind": "lesson", "title": "Why brighter" },
+            { "purpose": "practise", "kind": "notebook", "title": "Work it" }
+        ] });
+        // The step after the board is made and unfinished, then finished without closing the board.
+        for done in [None, Some("learner moved on".to_string())] {
+            let host = MockMakeHost::default();
+            let mut arc = Arc::from_plan(&plan, None).unwrap();
+            arc.mark_made(1, "les-2");
+            arc.note_learner_message();
+            arc.steps[1].done = done;
+            let mut arc = Some(arc);
+            let out = execute_make(&host, &notebook, DEFAULT_LOCALE, arc.as_mut(), &mut TurnMade::new()).await;
+            assert!(out.record.ok, "{}", out.compact_json);
+            let arc = arc.unwrap();
+            assert_eq!((arc.steps[0].kind.as_str(), &arc.steps[0].artifact_id), ("board", &None));
+            assert!(arc.steps[2].artifact_id.is_some(), "the notebook belongs to step 3");
+        }
+
+        // Nothing left that a build can write: refuse and leave the board alone.
+        let host = MockMakeHost::default();
+        let mut arc = Arc::from_plan(&plan, None).unwrap();
+        arc.mark_made(1, "les-2");
+        arc.mark_made(2, "nb-3");
+        let mut arc = Some(arc);
+        let out = execute_make(&host, &notebook, DEFAULT_LOCALE, arc.as_mut(), &mut TurnMade::new()).await;
+        assert!(!out.record.ok, "{}", out.compact_json);
+        assert_eq!(arc.unwrap().steps[0].kind, "board");
+        assert!(host.created.lock().unwrap().is_empty());
     }
 }

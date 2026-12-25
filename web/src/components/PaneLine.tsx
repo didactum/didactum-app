@@ -296,12 +296,22 @@ export function PaneLine(props: {
       </span>
       {first ? (
         <div class="pane-line">
-          <span class="pane-line-text" dir="auto">
-            {labelFor(first)}
-          </span>
-          <button type="button" class="button small" onClick={() => props.onOpen(first)}>
-            {t(first.id === props.openId ? 'live.show' : 'live.open')}
-          </button>
+          {first.next ? (
+            <button type="button" class="button small primary" data-action="continue-next" onClick={() => props.onOpen(first)}>
+              <span class="pane-line-text" dir="auto">
+                {t('live.continueTo', { title: first.title || first.slug || first.id })}
+              </span>
+            </button>
+          ) : (
+            <>
+              <span class="pane-line-text" dir="auto">
+                {labelFor(first)}
+              </span>
+              <button type="button" class="button small" onClick={() => props.onOpen(first)}>
+                {t(first.id === props.openId ? 'live.show' : 'live.open')}
+              </button>
+            </>
+          )}
           {rest.length > 0 && (
             <button
               type="button"

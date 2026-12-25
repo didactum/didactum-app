@@ -325,6 +325,7 @@ export const en = {
 
   'live.ready': 'Ready: {title}',
   'live.open': 'Open',
+  'live.continueTo': 'Continue to {title} →',
   'live.opened': 'Opened {title}',
   'live.newVersion': 'New version of {title}',
   'live.show': 'Show',
