@@ -240,8 +240,8 @@ impl Arc {
         }
     }
 
-    /// Record learner completion evidence for the step whose `artifact_id` matches. An unanswered
-    /// board before it is left behind, or the arc could never finish.
+    /// Record learner completion evidence for the step whose `artifact_id` matches. A board before
+    /// it, unanswered or never drawn, is left behind, or the arc could never finish.
     /// Returns `true` if a step matched.
     pub fn mark_done(&mut self, artifact_id: &str, evidence: impl Into<String>) -> bool {
         let evidence = evidence.into();
@@ -249,7 +249,7 @@ impl Arc {
             return false;
         };
         self.steps[idx].done = Some(evidence);
-        for board in self.steps[..idx].iter_mut().filter(|s| s.kind == "board" && s.artifact_id.is_some()) {
+        for board in self.steps[..idx].iter_mut().filter(|s| s.kind == "board") {
             board.done.get_or_insert_with(|| "learner moved on".to_string());
         }
         true
@@ -493,6 +493,23 @@ mod tests {
         arc.mark_made(3, "qz-4");
         assert!(arc.note_learner_message());
         assert!(!arc.can_advance_past_passive(3, None));
+    }
+
+    #[test]
+    fn finishing_a_later_step_closes_the_boards_skipped_before_it() {
+        let plan = json!({ "goal": "Sunspots", "steps": [
+            { "purpose": "explore", "kind": "board", "title": "Never drawn" },
+            { "purpose": "explore", "kind": "board", "title": "Drawn, unanswered" },
+            { "purpose": "explain", "kind": "lesson", "title": "Why brighter" },
+            { "purpose": "check", "kind": "board", "title": "Still to draw" }
+        ] });
+        let mut arc = Arc::from_plan(&plan, None).expect("valid arc");
+        arc.mark_made(1, "b2");
+        arc.mark_made(2, "les");
+        assert!(arc.mark_done("les", "worked through it"));
+        assert!(arc.steps[0].done.is_some() && arc.steps[1].done.is_some());
+        assert_eq!(arc.steps[3].done, None, "a later board is still to come");
+        assert_eq!(arc.next_unmade(), Some(3));
     }
 
     #[test]

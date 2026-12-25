@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { applyDeltaToState, createEmptyState, type WireOp } from '../src/stage.js';
+import { placeLinkLabel, type Point, type Rect } from '../src/stageLayout.js';
 
 declare const __dirname: string;
 
@@ -26,6 +27,57 @@ describe('board layout', () => {
     expect(Object.keys(got).sort()).toEqual(Object.keys(boxes).sort());
     for (const [id, want] of Object.entries(boxes)) {
       want.forEach((value, i) => expect(Math.abs(got[id]![i]! - value), `${id}[${i}]`).toBeLessThanOrEqual(0.5));
+    }
+  });
+});
+
+describe('link labels', () => {
+  const box = (x: number, y: number, w: number, h: number): Rect => ({ x, y, w, h });
+  const hit = (a: Rect, b: Rect) => Math.abs(a.x - b.x) < (a.w + b.w) / 2 && Math.abs(a.y - b.y) < (a.h + b.h) / 2;
+  /** Walks the segment a pixel at a time, so the check shares no geometry with the code under test. */
+  const onLine = ([x1, y1]: Point, [x2, y2]: Point, r: Rect) => {
+    const steps = Math.ceil(Math.hypot(x2 - x1, y2 - y1));
+    return Array.from({ length: steps + 1 }, (_, i) => i / steps).some(
+      (t) => hit(r, box(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, 0, 0)),
+    );
+  };
+
+  it.each([
+    {
+      name: 'a short upright arrow (Bright faculae to Earth sunlight)',
+      // The faculae box sits right under the one it points at.
+      path: [[400, 139], [400, 108]] as Point[],
+      ends: [box(400, 166, 150, 50), box(400, 75, 150, 50)] as [Rect, Rect],
+      width: 56,
+      upright: true,
+    },
+    {
+      name: 'a four-point detour',
+      path: [[122, 80], [96, 80], [96, 250], [118, 250]] as Point[],
+      ends: [box(190, 80, 132, 40), box(180, 250, 108, 20)] as [Rect, Rect],
+      width: 52,
+      upright: true,
+    },
+    {
+      name: 'a diagonal',
+      path: [[100, 100], [220, 220]] as Point[],
+      ends: [box(70, 80, 60, 40), box(260, 250, 80, 40)] as [Rect, Rect],
+      width: 72,
+      upright: false,
+    },
+  ])('keeps the words off the line and arrowhead of $name', ({ path, ends, width, upright }) => {
+    const spot = placeLinkLabel(path, width, ends, [...ends]);
+    path.slice(1).forEach((end, i) => expect(onLine(path[i]!, end, spot), `segment ${i}`).toBe(false));
+    const [px, py] = path[path.length - 2]!;
+    const [ex, ey] = path[path.length - 1]!;
+    const back = 5 / Math.hypot(ex - px, ey - py);
+    expect(hit(spot, box(ex - (ex - px) * back, ey - (ey - py) * back, 14, 14))).toBe(false);
+    ends.forEach((end) => expect(hit(spot, end)).toBe(false));
+    // Beside the long run of an upright route, not squeezed into a corner or parked above it all.
+    if (upright) {
+      const ys = path.map((p) => p[1]);
+      expect(spot.y).toBeGreaterThan(Math.min(...ys));
+      expect(spot.y).toBeLessThan(Math.max(...ys));
     }
   });
 });

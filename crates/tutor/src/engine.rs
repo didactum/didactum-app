@@ -2793,6 +2793,8 @@ async fn persist_stage_capture(
     let dir = resolve_locale(lang).dir();
     let html = stage::page::stage_html(&capture.session, &title, lang, dir);
     let summary = stage_session_summary(&capture.session, &title);
+    // A new version of a saved board never stands for another step of the plan.
+    let is_edit = capture.edit_target.is_some();
     match host
         .save_stage_session(SaveStageSessionRequest {
             edit_target: capture.edit_target,
@@ -2805,7 +2807,10 @@ async fn persist_stage_capture(
         .await
     {
         Ok(Some(res)) => {
-            if let Some(arc_ref) = arc.as_mut() {
+            let unplanned = |a: &&mut LessonArc| {
+                !is_edit && !a.steps.iter().any(|s| s.artifact_id.as_deref() == Some(res.explainer_id.as_str()))
+            };
+            if let Some(arc_ref) = arc.as_mut().filter(unplanned) {
                 if let Some(idx) = arc_ref.next_unmade() {
                     if arc_ref.steps[idx].kind == "board" {
                         if idx > 0 {

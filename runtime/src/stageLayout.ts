@@ -344,33 +344,46 @@ export function routeLink(layout: BoardLayout, from: LayoutBox, to: LayoutBox): 
 const overlaps = (a: Rect, b: Rect) => Math.abs(a.x - b.x) < (a.w + b.w) / 2 && Math.abs(a.y - b.y) < (a.h + b.h) / 2;
 
 /**
- * The first spot along the route that is clear of every box and label in `taken` and does not
- * straddle the edge of a container in `frames`: on the line, beside it, then clear of both ends.
- * With none free the label goes above everything.
+ * The first spot along the route, longest segment first, that is clear of the line, its arrowhead
+ * and every box and label in `taken`, and does not straddle the edge of a container in `frames`:
+ * beside the line, then clear of both ends. With none free the label goes above everything.
  */
 export function placeLinkLabel(path: Point[], width: number, ends: [Rect, Rect], taken: Rect[], frames: Rect[] = []): Rect {
   const w = width + 8;
   const h = 18;
   const clearance = Math.max(ends[0].h, ends[1].h) / 2 + 14;
-  const offsets: Point[] = [
-    [0, -10],
-    [w / 2 + 8, 0],
-    [-w / 2 - 8, 0],
-    [0, 12],
-    [0, -clearance],
-    [0, clearance],
-  ];
+  const segments = path.slice(1).map((end, i) => [path[i]!, end] as const);
+  const length = ([[x1, y1], [x2, y2]]: (typeof segments)[number]) => Math.hypot(x2 - x1, y2 - y1);
+  const last = segments[segments.length - 1]!;
+  const [[px, py], [ex, ey]] = last;
+  const back = 5 / (length(last) || 1);
+  const head: Rect = { x: ex - (ex - px) * back, y: ey - (ey - py) * back, w: 14, h: 14 };
   const blocked = (spot: Rect) =>
+    overlaps(head, spot) ||
+    segments.some(([a, b]) => segmentHits(a, b, spot, 2)) ||
     taken.some((o) => overlaps(o, spot)) ||
     frames.some(
       (f) => overlaps(f, spot) && (Math.abs(spot.x - f.x) > (f.w - spot.w) / 2 || Math.abs(spot.y - f.y) > (f.h - spot.h) / 2),
     );
-  for (let i = 1; i < path.length; i++) {
-    const [x1, y1] = path[i - 1]!;
-    const [x2, y2] = path[i]!;
+  for (const segment of [...segments].sort((a, b) => length(b) - length(a))) {
+    const [[x1, y1], [x2, y2]] = segment;
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const long = length(segment) || 1;
+    // Square off the line, far enough to clear it at any slope.
+    const [nx, ny] = [-dy / long, dx / long];
+    const off = (Math.abs(nx) * w + Math.abs(ny) * h) / 2 + 8;
+    const square: Point[] = [
+      [nx * off, ny * off],
+      [-nx * off, -ny * off],
+    ];
+    const offsets: Point[] =
+      Math.abs(dy) > Math.abs(dx)
+        ? [[w / 2 + 10, 0], [-w / 2 - 10, 0], [w / 2 + 18, 0], [-w / 2 - 18, 0], ...square]
+        : [[0, -12], [0, 14], [w / 2 + 10, 0], [-w / 2 - 10, 0], ...square, [0, -clearance], [0, clearance]];
     for (const t of [0.5, 0.35, 0.65, 0.2, 0.8]) {
       for (const [ox, oy] of offsets) {
-        const spot = { x: x1 + (x2 - x1) * t + ox, y: y1 + (y2 - y1) * t + oy, w, h };
+        const spot = { x: x1 + dx * t + ox, y: y1 + dy * t + oy, w, h };
         if (!blocked(spot)) return spot;
       }
     }

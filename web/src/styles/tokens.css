@@ -743,4 +743,5 @@ button.badge.due:hover {
   --dk-font-body: var(--font-body);
   --dk-font-display: var(--font-display);
   --dk-radius: var(--radius-small);
+  --dk-radius-sm: var(--radius-small);
 }

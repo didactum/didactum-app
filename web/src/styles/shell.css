@@ -482,7 +482,7 @@ body,
 }
 
 /* A narrow row shortens the title, never the buttons. */
-.pane-line-wrap.inline .pane-line > button {
+.pane-line-wrap.inline .pane-line > button:not([data-action='continue-next']) {
   flex: none;
 }
 
@@ -639,9 +639,16 @@ body,
   margin-top: 8px;
 }
 
-.pane-line > button,
+.pane-line > button:not([data-action='continue-next']),
 .pane-line-list-row > .icon-button {
   flex-shrink: 0;
+}
+
+/* The next step's button is its title: it gives up width before anything leaves the row. */
+.pane-line > button[data-action='continue-next'] {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-inline-size: 100%;
 }
 
 .pane-line-list {

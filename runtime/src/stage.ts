@@ -2619,7 +2619,7 @@ export class DidactumStage extends BASE_ELEMENT {
       const width = Math.max(420, maxX - minX);
       this._svg.setAttribute(
         'viewBox',
-        `${Math.floor((minX + maxX - width) / 2)} ${Math.floor(minY)} ${Math.ceil(width)} ${Math.ceil(maxY - minY)}`,
+        `${Math.floor((minX + maxX - width) / 2)} ${Math.floor(minY)} ${Math.ceil(width)} ${Math.ceil(maxY) - Math.floor(minY)}`,
       );
       // A small diagram grows a little in a wide window, not without limit.
       this._svg.style.maxWidth = `${Math.ceil(width * 1.25)}px`;

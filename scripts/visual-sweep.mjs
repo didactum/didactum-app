@@ -1063,6 +1063,66 @@ async function inspectLivingSheet(page, label, { expectAnimated = false, expectT
   }, { label, expectAnimated, expectTimeline });
 }
 
+/** Boxes piled on each other, and link labels on a box or an arrowhead. Runs in the page. */
+function boardCollisions() {
+  const found = [];
+  const rect = (el) => el.getBoundingClientRect();
+  const hit = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+  const within = (a, b) => a.left >= b.left && a.right <= b.right && a.top >= b.top && a.bottom <= b.bottom;
+  const boxes = [...document.querySelectorAll('.ds-node .ds-box')].map(rect);
+  if (boxes.some((a, i) => boxes.slice(i + 1).some((b) => hit(a, b) && !within(a, b) && !within(b, a)))) {
+    found.push('boxes overlap');
+  }
+  // 14x14 scene px, centred 5 px back from where each route ends.
+  const heads = [...document.querySelectorAll('.ds-link polyline')].map((line) => {
+    const points = [...line.points];
+    const end = points[points.length - 1];
+    const from = points[points.length - 2];
+    const back = 5 / (Math.hypot(end.x - from.x, end.y - from.y) || 1);
+    const to = line.getScreenCTM();
+    const at = new DOMPoint(end.x - (end.x - from.x) * back, end.y - (end.y - from.y) * back).matrixTransform(to);
+    const half = 7 * to.a;
+    return { left: at.x - half, right: at.x + half, top: at.y - half, bottom: at.y + half };
+  });
+  for (const label of document.querySelectorAll('.ds-link text')) {
+    if (!label.textContent.trim()) continue;
+    const words = rect(label);
+    // A label may sit wholly inside a container, never on a leaf box or across an edge.
+    const onBox = boxes.some(
+      (box) => hit(words, box) && !(within(words, box) && boxes.some((kid) => kid !== box && within(kid, box))),
+    );
+    if (onBox) found.push(`label "${label.textContent}" sits on a box`);
+    if (heads.some((head) => hit(words, head))) found.push(`label "${label.textContent}" sits on an arrowhead`);
+  }
+  return found;
+}
+
+/** The board as it opens, then as it stands once the bet is locked and every held beat is out. */
+async function checkBet(page, shotPath) {
+  const found = await page.evaluate(boardCollisions);
+  const lock = page.locator('.ds-handle-lock');
+  const box = await lock.boundingBox().catch(() => null);
+  if (!box || box.y + box.height > page.viewportSize().height) found.push('Lock in is not above the fold');
+  if (!box) return found;
+  await lock.click();
+  const settled = await page
+    .waitForFunction(
+      () => {
+        const [now, total] = (document.querySelector('.ds-beat')?.textContent || '').split('/').map(Number);
+        const drawn = document.querySelector('didactum-stage')?.innerHTML;
+        const seen = (window.__settle ??= { drawn: null, since: 0 });
+        if (seen.drawn !== drawn) Object.assign(seen, { drawn, since: performance.now() });
+        return total > 0 && now === total && performance.now() - seen.since > 1500;
+      },
+      null,
+      { timeout: 30000, polling: 100 },
+    )
+    .then(() => true, () => false);
+  if (!settled) found.push('the beats after the bet never settled');
+  await page.screenshot({ path: shotPath, fullPage: true });
+  return [...found, ...(await page.evaluate(boardCollisions)).map((issue) => `after the bet: ${issue}`)];
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   mkdirSync(opts.outDir, { recursive: true });
@@ -1612,7 +1672,8 @@ async function main() {
     for (const [index, theme] of ['light', 'dark'].entries()) {
       for (const name of ['lesson', 'board-faculae', 'board-energy']) {
         const label = `${31 + index}_solar_${name}_${theme}_520x800`;
-        const context = await browser.newContext({ viewport: { width: 520, height: 800 }, deviceScaleFactor: 2 });
+        // Reduced motion releases every held beat on the lock, so the finished board can be measured.
+        const context = await browser.newContext({ viewport: { width: 520, height: 800 }, deviceScaleFactor: 2, reducedMotion: 'reduce' });
         const page = await context.newPage();
         page.on('pageerror', (err) => consoleErrors.push(`${label} pageerror: ${err.message}`));
         await page.goto(`${baseUrl}/__fixture/solar/${name}.html?theme=${theme}`, { waitUntil: 'networkidle' });
@@ -1632,20 +1693,7 @@ async function main() {
                 if (document.documentElement.scrollWidth > window.innerWidth) found.push('page scrolls sideways');
                 return found;
               })
-            : await page.evaluate(() => {
-                const found = [];
-                const boxes = [...document.querySelectorAll('.ds-node .ds-box')].map((el) => el.getBoundingClientRect());
-                const within = (a, b) => a.left >= b.left && a.right <= b.right && a.top >= b.top && a.bottom <= b.bottom;
-                const piled = boxes.some((a, i) =>
-                  boxes.slice(i + 1).some(
-                    (b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom && !within(a, b) && !within(b, a),
-                  ),
-                );
-                if (piled) found.push('boxes overlap');
-                const lock = document.querySelector('.ds-handle-lock');
-                if (!lock || lock.getBoundingClientRect().bottom > window.innerHeight) found.push('Lock in is not above the fold');
-                return found;
-              });
+            : await checkBet(page, join(opts.outDir, `${label}_after_bet.png`));
         results.push({ label, present: true, viewport: { width: 520, height: 800 }, itemCount: 1, canvases: [], issues });
         await context.close();
       }
