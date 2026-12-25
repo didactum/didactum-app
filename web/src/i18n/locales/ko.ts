@@ -323,6 +323,7 @@ export const ko: Messages = {
 
   'live.ready': '준비됨: {title}',
   'live.open': '열기',
+  'live.continueTo': '{title}(으)로 계속 →',
   'live.opened': '{title} 열림',
   'live.newVersion': '{title}의 새 버전',
   'live.show': '보기',

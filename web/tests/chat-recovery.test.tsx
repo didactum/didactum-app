@@ -55,7 +55,7 @@ describe('chat math', () => {
         ].join('\n')}
       />,
     );
-    expect(root.querySelectorAll('.dk-math')).toHaveLength(3);
+    expect(root.querySelectorAll('.dkx-math')).toHaveLength(3);
     expect(root.querySelectorAll('.md-math .dk-row')).toHaveLength(2);
     expect(root.textContent).toContain('It costs $5 and $10.');
     expect(root.textContent).toContain('C:\\temp');

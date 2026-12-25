@@ -78,7 +78,7 @@ pub fn export_standalone_html(
     let injection = format!(
         "<meta charset=\"utf-8\">\n\
          <meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">\n\
-         <style data-didactum-kit>\n{safe_css}\n.dk-ask,.dk-ask-pill{{display:none!important}}\n</style>\n\
+         <style data-didactum-kit>\n{safe_css}\n.dkx-ask,.dkx-ask-pill{{display:none!important}}\n</style>\n\
          {bootstrap_tag}\n\
          <script data-didactum-kit>\n{safe_runtime_js}\n</script>\n\
          <script data-didactum-kit>\n{safe_kit_js}\n</script>{lazy}"

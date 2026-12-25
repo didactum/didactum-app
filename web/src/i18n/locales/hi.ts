@@ -323,6 +323,7 @@ export const hi: Messages = {
 
   'live.ready': 'तैयार: {title}',
   'live.open': 'खोलें',
+  'live.continueTo': '{title} पर आगे बढ़ें →',
   'live.opened': '{title} खोला गया',
   'live.newVersion': '{title} का नया संस्करण',
   'live.show': 'दिखाएँ',

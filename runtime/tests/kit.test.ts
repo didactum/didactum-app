@@ -87,15 +87,15 @@ describe('study kit', () => {
     expect(reports).toEqual([]);
     press(quiz, '5');
     // A wrong tap closes only that option and never reveals the answer.
-    expect(quiz.querySelectorAll('.dk-question')[1].querySelector('.is-correct')).toBeNull();
+    expect(quiz.querySelectorAll('.dkx-question')[1].querySelector('.is-correct')).toBeNull();
     expect(reports).toEqual([]);
     press(quiz, '4');
     expect(reports).toEqual([
       { kind: 'quiz_submit', score: 0.5, correctCount: 1, totalCount: 2, missedConcepts: ['doubling'] },
     ]);
     expect(quiz.querySelector('img')).toBeNull();
-    // Missed questions expose a compact Ask Tutor CTA right beside Try again inside .dk-summary.
-    const reviewBtn = quiz.querySelector<HTMLButtonElement>('.dk-summary .dk-ask');
+    // Missed questions expose a compact Ask Tutor CTA right beside Try again inside .dkx-summary.
+    const reviewBtn = quiz.querySelector<HTMLButtonElement>('.dkx-summary .dkx-ask');
     expect(reviewBtn?.textContent).toBe('Review missed with Tutor');
     reviewBtn!.click();
     expect(asked).toHaveLength(1);
@@ -104,13 +104,13 @@ describe('study kit', () => {
     expect(asked[0].context).toEqual({ missedConcepts: ['doubling'] });
 
     press(quiz, 'Try again');
-    expect(quiz.querySelectorAll('.is-correct, .is-wrong, .dk-summary > *')).toHaveLength(0);
+    expect(quiz.querySelectorAll('.is-correct, .is-wrong, .dkx-summary > *')).toHaveLength(0);
     expect(quiz.querySelectorAll('button:disabled')).toHaveLength(0);
     press(quiz, '2');
     expect(Object.values(stored)).toEqual([[[0], []]]);
     // Perfect score omits the Review missed button.
     press(quiz, '4');
-    expect(quiz.querySelector('.dk-summary .dk-ask')).toBeNull();
+    expect(quiz.querySelector('.dkx-summary .dkx-ask')).toBeNull();
   });
 
   it('a half-answered quiz comes back as it was and a finished one is not reported twice', () => {
@@ -123,15 +123,15 @@ describe('study kit', () => {
     press(first, '2');
 
     const resumed = mount(html);
-    const q1Buttons = [...resumed.querySelectorAll('.dk-question')[0].querySelectorAll('button')];
-    const q2Buttons = [...resumed.querySelectorAll('.dk-question')[1].querySelectorAll('button')];
+    const q1Buttons = [...resumed.querySelectorAll('.dkx-question')[0].querySelectorAll('button')];
+    const q2Buttons = [...resumed.querySelectorAll('.dkx-question')[1].querySelectorAll('button')];
     expect(q1Buttons.map((b) => [b.className, b.disabled])).toEqual([
-      ['dk-option is-correct', true],
-      ['dk-option is-wrong', true],
+      ['dkx-option is-correct', true],
+      ['dkx-option is-wrong', true],
     ]);
     expect(q2Buttons.map((b) => [b.className, b.disabled])).toEqual([
-      ['dk-option', false],
-      ['dk-option', false],
+      ['dkx-option', false],
+      ['dkx-option', false],
     ]);
     expect(reports).toEqual([]);
 
@@ -141,7 +141,7 @@ describe('study kit', () => {
     ]);
 
     const finished = mount(html);
-    expect(finished.querySelector('.dk-summary p')?.textContent).toContain('50%');
+    expect(finished.querySelector('.dkx-summary p')?.textContent).toContain('50%');
     expect(reports).toHaveLength(1);
 
     // A quiz with changed questions uses a new key and starts fresh.
@@ -166,7 +166,7 @@ describe('study kit', () => {
     const unsaved = mount(html);
     press(unsaved, '2');
     press(unsaved, '4');
-    expect(unsaved.querySelector('.dk-summary p')?.textContent).toContain('100%');
+    expect(unsaved.querySelector('.dkx-summary p')?.textContent).toContain('100%');
   });
 
   it('reveals a flashcard hint on H without flipping and rates by key after flip', () => {
@@ -175,10 +175,10 @@ describe('study kit', () => {
     );
     key(deck, '3');
     expect(reports).toEqual([]);
-    expect(deck.querySelector('.dk-hint')).toBeNull();
+    expect(deck.querySelector('.dkx-hint')).toBeNull();
     key(deck, 'h');
-    expect(deck.querySelector('.dk-hint')?.textContent).toBe('Think small');
-    expect(deck.querySelector('.dk-card')?.getAttribute('data-side')).toBe('front');
+    expect(deck.querySelector('.dkx-hint')?.textContent).toBe('Think small');
+    expect(deck.querySelector('.dkx-card')?.getAttribute('data-side')).toBe('front');
     key(deck, ' ');
     expect(deck.textContent).toContain('B1');
     key(deck, '1');
@@ -191,19 +191,19 @@ describe('study kit', () => {
     expect(deck.textContent).toContain('F1');
     // Uppercase H from idle body also reveals the hint on the returned card.
     key(document.body, 'H');
-    expect(deck.querySelector('.dk-hint')?.textContent).toBe('Think small');
+    expect(deck.querySelector('.dkx-hint')?.textContent).toBe('Think small');
   });
 
   it('order-mode stepper reports only when the learner sequences the steps correctly', () => {
     const root = mount(
       '<didactum-stepper data-mode="order"><section data-title="A">a</section><section data-title="B">b</section><section data-title="C">c</section></didactum-stepper>',
     );
-    const names = () => [...root.querySelectorAll('.dk-order-item span')].map((n) => n.textContent);
+    const names = () => [...root.querySelectorAll('.dkx-order-item span')].map((n) => n.textContent);
     expect(names()).not.toEqual(['A', 'B', 'C']);
     press(root, 'Finish');
     expect(reports).toEqual([]);
     for (let guard = 0; guard < 6 && names().join() !== 'A,B,C'; guard++) {
-      const items = [...root.querySelectorAll('.dk-order-item')];
+      const items = [...root.querySelectorAll('.dkx-order-item')];
       const wrong = names().findIndex((n, i) => n !== 'ABC'[i]);
       const from = names().indexOf('ABC'[wrong]);
       for (let k = from; k > wrong; k--) (items[k].querySelectorAll('button')[0] as HTMLButtonElement).click();
@@ -214,8 +214,8 @@ describe('study kit', () => {
     const again = mount(
       '<didactum-stepper data-mode="order"><section data-title="A">a</section><section data-title="B">b</section><section data-title="C">c</section></didactum-stepper>',
     );
-    expect([...again.querySelectorAll('.dk-order-item span')].map((n) => n.textContent)).toEqual(['A', 'B', 'C']);
-    expect(again.querySelector<HTMLButtonElement>('.dk-row button')?.disabled).toBe(true);
+    expect([...again.querySelectorAll('.dkx-order-item span')].map((n) => n.textContent)).toEqual(['A', 'B', 'C']);
+    expect(again.querySelector<HTMLButtonElement>('.dkx-row button')?.disabled).toBe(true);
   });
 
   it('solve checks numerically within tolerance and scratchpad persists ink', async () => {
@@ -226,9 +226,9 @@ describe('study kit', () => {
     input.value = '3,2';
     press(solve, 'Finish');
     expect(reports.at(-1)).toMatchObject({ kind: 'quiz_submit', score: 0, missedConcepts: ['pi'] });
-    expect(solve.querySelector('.dk-ask')?.hasAttribute('hidden')).toBe(true);
+    expect(solve.querySelector('.dkx-ask')?.hasAttribute('hidden')).toBe(true);
     for (let i = 0; i < 2; i++) press(solve, 'Finish');
-    const askBtn = solve.querySelector<HTMLButtonElement>('.dk-ask')!;
+    const askBtn = solve.querySelector<HTMLButtonElement>('.dkx-ask')!;
     expect(askBtn.hidden).toBe(false);
     askBtn.click();
     expect(asked.at(-1)?.prompt).toContain('Pi?');
@@ -316,13 +316,13 @@ describe('study kit', () => {
     };
     select(page.querySelector('#b')!);
     vi.advanceTimersByTime(200);
-    expect(document.querySelector('.dk-ask-pill')).toBeNull();
+    expect(document.querySelector('.dkx-ask-pill')).toBeNull();
     select(page.querySelector('#p')!);
-    expect(document.querySelector('.dk-ask-pill')).toBeNull();
+    expect(document.querySelector('.dkx-ask-pill')).toBeNull();
     vi.advanceTimersByTime(200);
-    document.querySelector<HTMLButtonElement>('.dk-ask-pill')!.click();
+    document.querySelector<HTMLButtonElement>('.dkx-ask-pill')!.click();
     expect(asked[0].context).toEqual({ quote: 'A wave carries energy without carrying matter.', heading: 'Waves' });
-    expect(document.querySelector('.dk-ask-pill')).toBeNull();
+    expect(document.querySelector('.dkx-ask-pill')).toBeNull();
   });
 
   it('shows broken data on the page and reports it as a fault', () => {
@@ -350,7 +350,7 @@ describe('study kit', () => {
     const plot = mount(
       `<didactum-plot data-fn="a*sin(x)" data-params='{"a":{"min":0,"max":5,"value":1}}'></didactum-plot>`,
     );
-    const curve = () => plot.querySelector('.dk-curve')!.getAttribute('d');
+    const curve = () => plot.querySelector('.dkx-curve')!.getAttribute('d');
     const before = curve();
     const slider = plot.querySelector('input')!;
     slider.value = '4';
@@ -366,7 +366,7 @@ describe('study kit', () => {
     const event = new Event('pointermove', { bubbles: true });
     Object.defineProperty(event, 'clientX', { value: 200 });
     svg.dispatchEvent(event);
-    expect(plot.querySelector('.dk-readout')!.textContent).toBe('(5, 10)');
+    expect(plot.querySelector('.dkx-readout')!.textContent).toBe('(5, 10)');
   });
 
   // The shapes real models emitted into historical Didactum blobs; every one must render, no fault.
@@ -417,7 +417,7 @@ describe('study kit', () => {
       const titles = (html: string) => {
         const stepper = mount(html);
         expect(stepper.querySelector('[role="alert"]'), html).toBeNull();
-        return stepper.querySelector('.dk-step-title')!.textContent;
+        return stepper.querySelector('.dkx-step-title')!.textContent;
       };
       expect(titles('<didactum-stepper><section data-title="One">a</section></didactum-stepper>')).toBe('One');
       expect(titles('<didactum-stepper><step title="Two">b</step><step title="Three">c</step></didactum-stepper>')).toBe('Two');
@@ -432,9 +432,9 @@ describe('study kit', () => {
         `<didactum-plot fn="Math.sin(x) ** 2 + a" params='{"a":{"min":"0","max":"3","value":"1"}}' xmin="-3" xmax="3"></didactum-plot>`,
       );
       expect(plot.querySelector('[role="alert"]')).toBeNull();
-      expect(plot.querySelector('.dk-curve')!.getAttribute('d')).not.toContain('NaN');
+      expect(plot.querySelector('.dkx-curve')!.getAttribute('d')).not.toContain('NaN');
       const flat = mount(`<didactum-plot data-fn="1" data-ymin="1" data-ymax="1"></didactum-plot>`);
-      expect(flat.querySelector('.dk-curve')!.getAttribute('d')).not.toContain('NaN');
+      expect(flat.querySelector('.dkx-curve')!.getAttribute('d')).not.toContain('NaN');
       expect(faults).toEqual([]);
     });
 
@@ -460,9 +460,9 @@ describe('study kit', () => {
         <p data-build="1">Burn one</p><p data-build="2">Burn two</p><svg viewBox="0 0 10 10"><circle id="sun" r="4"/></svg></didactum-slide>
       <didactum-slide data-slide-id="check" data-title="Check" data-layout="quiz"><didactum-quiz><script type="application/json">[{"q":"Q?","options":["a","b"],"answer":0}]</script></didactum-quiz></didactum-slide>
     </didactum-deck>`;
-    const active = (deck: Element) => deck.querySelector('.dk-stage > didactum-slide.is-active')!.getAttribute('data-slide-id');
+    const active = (deck: Element) => deck.querySelector('.dkx-stage > didactum-slide.is-active')!.getAttribute('data-slide-id');
     const shown = (deck: Element) =>
-      [...deck.querySelectorAll('.dk-stage [data-build]')].map((el) => el.classList.contains('dk-in'));
+      [...deck.querySelectorAll('.dkx-stage [data-build]')].map((el) => el.classList.contains('dkx-in'));
     const go = (name: string) => key(document.body, name);
 
     afterEach(() => history.replaceState(null, '', '#'));
@@ -493,7 +493,7 @@ describe('study kit', () => {
       expect(active(deck)).toBe('check');
       go('Home');
       expect(location.hash).toBe('#1');
-      expect(deck.querySelector('.dk-hud')!.textContent).toContain('1 / 3');
+      expect(deck.querySelector('.dkx-hud')!.textContent).toContain('1 / 3');
       expect(reports).toEqual([1, 3, 2].map((step) => ({ kind: 'step_complete', step, total: 3 })));
       expect(stored.deck).toBe(0);
     });
@@ -548,11 +548,11 @@ describe('study kit', () => {
       });
 
       window.dispatchEvent(new CustomEvent('didactum:deck_cmd', { detail: 'notes' }));
-      expect(deck.querySelector<HTMLElement>('.dk-notes')!.hidden).toBe(false);
+      expect(deck.querySelector<HTMLElement>('.dkx-notes')!.hidden).toBe(false);
       window.dispatchEvent(new CustomEvent('didactum:deck_cmd', { detail: 'overview' }));
-      expect(deck.querySelector<HTMLElement>('.dk-grid')!.hidden).toBe(false);
+      expect(deck.querySelector<HTMLElement>('.dkx-grid')!.hidden).toBe(false);
 
-      const askBtn = deck.querySelector<HTMLButtonElement>('.dk-hud .dk-ask')!;
+      const askBtn = deck.querySelector<HTMLButtonElement>('.dkx-hud .dkx-ask')!;
       expect(askBtn).not.toBeNull();
       askBtn.click();
       expect(asked).toHaveLength(1);
@@ -562,14 +562,14 @@ describe('study kit', () => {
 
     it('toggles the overview grid and notes drawer, and jumps from a thumbnail', () => {
       const deck = mount(DECK);
-      const grid = deck.querySelector<HTMLElement>('.dk-grid')!;
-      const notes = deck.querySelector<HTMLElement>('.dk-notes')!;
+      const grid = deck.querySelector<HTMLElement>('.dkx-grid')!;
+      const notes = deck.querySelector<HTMLElement>('.dkx-notes')!;
       go('n');
       expect(notes.hidden).toBe(false);
       expect(notes.textContent).toContain('Open with the launch.');
       go('g');
       expect(grid.hidden).toBe(false);
-      const thumbs = grid.querySelectorAll('.dk-thumb');
+      const thumbs = grid.querySelectorAll('.dkx-thumb');
       expect(thumbs).toHaveLength(3);
       expect(thumbs[0].getAttribute('aria-current')).toBe('true');
       // Thumbnails are settled copies: no duplicate ids, no live widgets.
@@ -579,7 +579,7 @@ describe('study kit', () => {
       go('Escape');
       expect([grid.hidden, notes.hidden]).toEqual([true, true]);
       go('G');
-      (grid.querySelectorAll('.dk-thumb')[2] as HTMLButtonElement).click();
+      (grid.querySelectorAll('.dkx-thumb')[2] as HTMLButtonElement).click();
       expect([grid.hidden, active(deck), location.hash]).toEqual([true, 'check', '#3']);
       expect(notes.textContent).toBe('\u2014');
     });
@@ -616,13 +616,13 @@ describe('study kit', () => {
 
     it('advances on plain clicks and on clicker keys, but leaves controls and held keys alone', () => {
       const deck = mount(DECK);
-      const stage = deck.querySelector('.dk-stage')!;
+      const stage = deck.querySelector('.dkx-stage')!;
       stage.querySelector('h2')!.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
       expect(active(deck)).toBe('burn');
       deck.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', repeat: true, bubbles: true }));
       expect(location.hash).toBe('#2');
       go('End');
-      const option = deck.querySelector('.dk-option') as HTMLButtonElement;
+      const option = deck.querySelector('.dkx-option') as HTMLButtonElement;
       key(option, ' ');
       option.click();
       expect(location.hash).toBe('#3');
@@ -636,7 +636,7 @@ describe('study kit', () => {
         clientHeight: { value: 480, configurable: true },
       });
       window.dispatchEvent(new Event('resize'));
-      const stage = deck.querySelector<HTMLElement>('.dk-stage')!;
+      const stage = deck.querySelector<HTMLElement>('.dkx-stage')!;
       expect(deck.style.getPropertyValue('--stage-scale')).toBe('0.5');
       expect(stage.style.width).toBe('1280px');
       expect(stage.style.transform).toBe('translate(0px,60px) scale(0.5)');
@@ -798,8 +798,8 @@ describe('study kit', () => {
         expect((ctx as any).setTransform).toHaveBeenCalledWith(2, 0, 0, 2, 0, 0);
         expect(frames[0]).toMatchObject({ t: 0, w: 400, h: 200, progress: 0, playing: true });
         expect(frames[0].colors.accent).toBe('#f7d16c');
-        expect(host.querySelector('.dk-caption')!.textContent).toBe('Launch');
-        expect(host.querySelector('.dk-player-bar input[type="range"]')).not.toBeNull();
+        expect(host.querySelector('.dkx-caption')!.textContent).toBe('Launch');
+        expect(host.querySelector('.dkx-player-bar input[type="range"]')).not.toBeNull();
 
         // Advance rAF frames and verify speed multiplier.
         stepRaf(1000);
@@ -812,31 +812,31 @@ describe('study kit', () => {
         // Seek updates state, scrubber, and synced caption.
         ctrl.seek(5);
         expect(frames[frames.length - 1]).toMatchObject({ t: 5, progress: 0.5 });
-        expect(host.querySelector('.dk-caption')!.textContent).toBe('Cruise');
+        expect(host.querySelector('.dkx-caption')!.textContent).toBe('Cruise');
         ctrl.seek(8.5);
-        expect(host.querySelector('.dk-caption')!.textContent).toBe('Orbit');
+        expect(host.querySelector('.dkx-caption')!.textContent).toBe('Orbit');
 
         // visibilitychange auto-pauses when document becomes hidden.
         const countBeforeHide = draw.mock.calls.length;
         setHidden(true);
         document.dispatchEvent(new Event('visibilitychange'));
         expect(cancelSpy).toHaveBeenCalled();
-        expect(host.querySelector<HTMLButtonElement>('.dk-player-bar button')!.getAttribute('aria-label')).toBe('Play');
+        expect(host.querySelector<HTMLButtonElement>('.dkx-player-bar button')!.getAttribute('aria-label')).toBe('Play');
         stepRaf(1200);
         expect(draw.mock.calls.length).toBe(countBeforeHide);
 
         // Manual pause/play cycle works when visible again.
         setHidden(false);
         ctrl.play();
-        expect(host.querySelector<HTMLButtonElement>('.dk-player-bar button')!.getAttribute('aria-label')).toBe('Pause');
+        expect(host.querySelector<HTMLButtonElement>('.dkx-player-bar button')!.getAttribute('aria-label')).toBe('Pause');
         ctrl.pause();
-        expect(host.querySelector<HTMLButtonElement>('.dk-player-bar button')!.getAttribute('aria-label')).toBe('Play');
+        expect(host.querySelector<HTMLButtonElement>('.dkx-player-bar button')!.getAttribute('aria-label')).toBe('Play');
 
         // destroy() removes injected controls and blocks further draws.
         const countBeforeDestroy = draw.mock.calls.length;
         ctrl.destroy();
-        expect(host.querySelector('.dk-player-bar')).toBeNull();
-        expect(host.querySelector('.dk-caption')).toBeNull();
+        expect(host.querySelector('.dkx-player-bar')).toBeNull();
+        expect(host.querySelector('.dkx-caption')).toBeNull();
         ctrl.seek(1);
         ctrl.play();
         expect(draw.mock.calls.length).toBe(countBeforeDestroy);
@@ -870,11 +870,11 @@ describe('study kit', () => {
         expect(rafSpy).not.toHaveBeenCalled();
         expect(states).toHaveLength(1);
         expect(states[0]).toMatchObject({ t: 6.5, progress: 0.65, playing: false });
-        expect(host.querySelector('.dk-caption')!.textContent).toBe('Settled');
+        expect(host.querySelector('.dkx-caption')!.textContent).toBe('Settled');
 
         ctrl.seek(1);
         expect(states[1]).toMatchObject({ t: 1, progress: 0.1, playing: false });
-        expect(host.querySelector('.dk-caption')!.textContent).toBe('Start');
+        expect(host.querySelector('.dkx-caption')!.textContent).toBe('Start');
 
         // Appearance changes repaint canvas at current time without resetting animation state.
         document.documentElement.setAttribute('data-skin', 'modern');
@@ -903,7 +903,7 @@ describe('study kit', () => {
     const render = (window as any).DidactumKit.renderMath;
     render(span);
     render(span);
-    expect(span.querySelector('.dk-frac .dk-num .dk-rad')!.textContent).toBe('Δ');
+    expect(span.querySelector('.dkx-frac .dkx-num .dkx-rad')!.textContent).toBe('Δ');
     expect(span.querySelector('sub')!.textContent).toBe('1');
     expect(span.querySelector('sup')!.textContent).toBe('2');
     expect(span.textContent).toContain('±');
@@ -1159,30 +1159,30 @@ describe('study kit', () => {
         expect(win.localStorage.getItem('csp_probe')).toBe('ok');
 
         // Interactive widgets work end-to-end inside the CSP sandbox without eval or network access
-        const quizBtn = [...doc.querySelectorAll('didactum-quiz button.dk-option')].find((b) => b.textContent === '5') as HTMLButtonElement;
+        const quizBtn = [...doc.querySelectorAll('didactum-quiz button.dkx-option')].find((b) => b.textContent === '5') as HTMLButtonElement;
         quizBtn.click();
-        expect(doc.querySelector('didactum-quiz .dk-summary')?.textContent).toContain('100%');
+        expect(doc.querySelector('didactum-quiz .dkx-summary')?.textContent).toContain('100%');
 
-        const cardBtn = doc.querySelector('didactum-flashcards .dk-card') as HTMLButtonElement;
+        const cardBtn = doc.querySelector('didactum-flashcards .dkx-card') as HTMLButtonElement;
         cardBtn.click();
-        expect(doc.querySelector('didactum-flashcards .dk-card')?.textContent).toBe('B');
+        expect(doc.querySelector('didactum-flashcards .dkx-card')?.textContent).toBe('B');
 
         const nextStepBtn = [...doc.querySelectorAll('didactum-stepper button')].find((b) => b.textContent === 'Next') as HTMLButtonElement;
         nextStepBtn.click();
-        expect(doc.querySelector('didactum-stepper .dk-step-title')?.textContent).toBe('S2');
+        expect(doc.querySelector('didactum-stepper .dkx-step-title')?.textContent).toBe('S2');
 
         const slider = doc.querySelector('didactum-plot input[type="range"]') as HTMLInputElement;
-        const curveBefore = doc.querySelector('didactum-plot .dk-curve')?.getAttribute('d');
+        const curveBefore = doc.querySelector('didactum-plot .dkx-curve')?.getAttribute('d');
         slider.value = '3';
         slider.dispatchEvent(new win.Event('input'));
-        const curveAfterSlider = doc.querySelector('didactum-plot .dk-curve')?.getAttribute('d');
+        const curveAfterSlider = doc.querySelector('didactum-plot .dkx-curve')?.getAttribute('d');
         expect(curveAfterSlider).not.toBe(curveBefore);
 
         // Live theme/skin switch repaints <didactum-plot> SVG without losing slider state.
-        const curveElBefore = doc.querySelector('didactum-plot .dk-curve');
+        const curveElBefore = doc.querySelector('didactum-plot .dkx-curve');
         doc.documentElement.setAttribute('data-skin', 'modern');
         win.dispatchEvent(new win.CustomEvent('didactum:appearance', { detail: { theme: 'dark', skin: 'modern' } }));
-        const curveElAfter = doc.querySelector('didactum-plot .dk-curve');
+        const curveElAfter = doc.querySelector('didactum-plot .dkx-curve');
         expect(curveElAfter).not.toBe(curveElBefore);
         expect(curveElAfter?.getAttribute('d')).toBe(curveAfterSlider);
         expect(slider.value).toBe('3');
@@ -1210,13 +1210,13 @@ describe('study kit', () => {
           </script>
         </didactum-flashcards>
       `);
-      const face = document.querySelector('didactum-flashcards .dk-card')!;
+      const face = document.querySelector('didactum-flashcards .dkx-card')!;
       expect(face.textContent).not.toContain('**');
       expect(face.textContent).not.toContain('`-OH`');
       expect(face.querySelector('strong')?.textContent).toBe('hydroxyl');
       expect(face.querySelector('code')?.textContent).toBe('-OH');
       expect(face.querySelector('em')).toBeNull();
-      expect(face.querySelector('.dk-math')).not.toBeNull();
+      expect(face.querySelector('.dkx-math')).not.toBeNull();
       expect(face.textContent).toContain('a*b*c = 2*3*4');
     });
   });

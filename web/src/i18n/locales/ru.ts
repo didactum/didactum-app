@@ -325,6 +325,7 @@ export const ru: Messages = {
 
   'live.ready': 'Готово: {title}',
   'live.open': 'Открыть',
+  'live.continueTo': 'Дальше: {title} →',
   'live.opened': 'Открыто: {title}',
   'live.newVersion': 'Новая версия: {title}',
   'live.show': 'Показать',

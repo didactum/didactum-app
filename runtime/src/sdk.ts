@@ -54,7 +54,7 @@ function readVisibleProse(): string {
       if (t) out += ' ' + t;
     } else if (
       n.nodeType === 1 &&
-      !(n as Element).matches?.('script,style,svg,[hidden],[inert],didactum-deck,.dk-dots,.dk-row')
+      !(n as Element).matches?.('script,style,svg,[hidden],[inert],didactum-deck,.dkx-dots,.dkx-row')
     ) {
       for (let c = n.firstChild; c && out.length < PROMPT_CHARS; c = c.nextSibling) walk(c);
     }

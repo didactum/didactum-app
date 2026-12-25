@@ -323,6 +323,7 @@ export const ja: Messages = {
 
   'live.ready': '準備完了：{title}',
   'live.open': '開く',
+  'live.continueTo': '「{title}」へ進む →',
   'live.opened': '{title}を開きました',
   'live.newVersion': '{title}の新しいバージョン',
   'live.show': '表示',

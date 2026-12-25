@@ -323,6 +323,7 @@ export const id: Messages = {
 
   'live.ready': 'Siap: {title}',
   'live.open': 'Buka',
+  'live.continueTo': 'Lanjut ke {title} →',
   'live.opened': '{title} dibuka',
   'live.newVersion': 'Versi baru {title}',
   'live.show': 'Tampilkan',

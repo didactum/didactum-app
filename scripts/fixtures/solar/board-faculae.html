@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Peak sunspots: brighter or dimmer?</title>
+<style>html,body{height:100%;margin:0}</style>
+</head>
+<body>
+<didactum-stage data-ir="1">
+<script type="text/x-didactum-stage">"\nscene \"Peak sunspots: brighter or dimmer?\"\nput sun \"Sun at maximum\"\nput spots \"Many dark sunspots\" inside sun\nput bet \"Brightness shift (%)\" as:slider start:0 min:-0.5 max:0.5 step:0.05 feel:detent below sun\nsay \"At solar maximum, dark spots cover far more of the Sun. Slide left for dimmer or right for brighter, then commit your bet.\"\nbeat wait:bet\nput faculae \"Bright magnetic faculae\" inside sun\nmark spots spotlight\nsay \"Those dark spots really do [block]{b} some sunlight.\"\nwrite readout \"Spots alone: dimmer\" below bet @b\nlink spots -> readout \"Less light\" @b\nbeat\nmark faculae spotlight\nsay \"At the same time, bright magnetic [faculae]{f} flare up around them and win the tug of war.\"\nwrite readout \"Net: +0.1% brighter\" @f\nwrite truth \"True shift: +0.1%\" right-of bet @f\nlink faculae -> readout \"More light\" @f\nsound rise @f\nbeat\nmark sun reveal\nwrite schwabe \"Sunspots: ~11 yr cycle\" right-of sun\nwrite hale \"Poles: ~22 yr flip\" below schwabe\nsay \"Peak sunspots make the Sun slightly brighter, by about a tenth of a percent. Spot counts peak about every eleven years, while the magnetic poles take roughly twenty-two years to flip back.\"\n"</script>
+<script type="application/json">[{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":1,"ir":1,"frame":"","ops":[{"op":"scene","title":"Peak sunspots: brighter or dimmer?"}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":2,"ir":1,"frame":"","ops":[{"op":"put","id":"sun","label":"Sun at maximum","glyph":"","place":{"at":"auto"}}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":3,"ir":1,"frame":"","ops":[{"op":"put","id":"spots","label":"Many dark sunspots","glyph":"","place":{"at":"rel","rel":"inside","of":"sun"}}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":4,"ir":1,"frame":"","ops":[{"op":"handle","id":"bet","param":"bet","min":-0.5,"max":0.5,"value":0.0,"label":"Brightness shift (%)","feel":"detent"}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":5,"ir":1,"frame":"","ops":[{"op":"say","text":"At solar maximum, dark spots cover far more of the Sun. Slide left for dimmer or right for brighter, then commit your bet."}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":6,"ir":1,"frame":"","ops":[{"op":"gate","n":1,"wait":"bet"}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":7,"ir":1,"frame":"","ops":[{"op":"put","id":"faculae","label":"Bright magnetic faculae","glyph":"","place":{"at":"rel","rel":"inside","of":"sun"}}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":8,"ir":1,"frame":"","ops":[{"op":"mark","target":"spots","mark":"spotlight"}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":9,"ir":1,"frame":"","ops":[{"op":"say","text":"Those dark spots really do block some sunlight.","anchors":{"b":{"word":"block","start":27,"end":32}}}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":10,"ir":1,"frame":"","ops":[{"op":"text","id":"readout","text":"Spots alone: dimmer","place":{"at":"rel","rel":"below","of":"bet"},"at":"b"}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":11,"ir":1,"frame":"","ops":[{"op":"link","id":"spots>readout","from":"spots","to":"readout","label":"Less light","at":"b"}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":12,"ir":1,"frame":"","ops":[{"op":"beat","n":2}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":13,"ir":1,"frame":"","ops":[{"op":"mark","target":"faculae","mark":"spotlight"}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":14,"ir":1,"frame":"","ops":[{"op":"say","text":"At the same time, bright magnetic faculae flare up around them and win the tug of war.","anchors":{"f":{"word":"faculae","start":34,"end":41}}}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":15,"ir":1,"frame":"","ops":[{"op":"text","id":"readout","text":"Net: +0.1% brighter","place":{"at":"auto"},"at":"f"}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":16,"ir":1,"frame":"","ops":[{"op":"text","id":"truth","text":"True shift: +0.1%","place":{"at":"rel","rel":"right-of","of":"bet"},"at":"f"}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":17,"ir":1,"frame":"","ops":[{"op":"link","id":"faculae>readout","from":"faculae","to":"readout","label":"More light","at":"f"},{"op":"note","id":"sfx15","atMs":0,"durMs":350,"hz":660.0,"voice":"rise","at":"f"},{"op":"beat","n":3}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":18,"ir":1,"frame":"","ops":[{"op":"mark","target":"sun","mark":"reveal"}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":19,"ir":1,"frame":"","ops":[{"op":"text","id":"schwabe","text":"Sunspots: ~11 yr cycle","place":{"at":"rel","rel":"right-of","of":"sun"}}]},{"stageId":"stage-5203e703-64f1-4ebc-83b4-3af775b7ca2b-ext","seq":20,"ir":1,"frame":"","ops":[{"op":"text","id":"hale","text":"Poles: ~22 yr flip","place":{"at":"rel","rel":"below","of":"schwabe"}},{"op":"say","text":"Peak sunspots make the Sun slightly brighter, by about a tenth of a percent. Spot counts peak about every eleven years, while the magnetic poles take roughly twenty-two years to flip back."}]}]</script>
+<noscript>
+<h1>Peak sunspots: brighter or dimmer?</h1>
+<li>Sun at maximum</li>
+<li>Many dark sunspots</li>
+<li>Brightness shift (%)</li>
+<p>At solar maximum, dark spots cover far more of the Sun. Slide left for dimmer or right for brighter, then commit your bet.</p>
+<li>Bright magnetic faculae</li>
+<p>Those dark spots really do block some sunlight.</p>
+<p>Net: +0.1% brighter</p>
+<li>Less light</li>
+<p>At the same time, bright magnetic faculae flare up around them and win the tug of war.</p>
+<p>True shift: +0.1%</p>
+<li>More light</li>
+<p>Sunspots: ~11 yr cycle</p>
+<p>Poles: ~22 yr flip</p>
+<p>Peak sunspots make the Sun slightly brighter, by about a tenth of a percent. Spot counts peak about every eleven years, while the magnetic poles take roughly twenty-two years to flip back.</p>
+</noscript>
+</didactum-stage>
+</body>
+</html>

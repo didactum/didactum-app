@@ -108,10 +108,10 @@ pub fn redact_findings(scene: &[(String, Op)], findings: &[Finding]) -> Vec<Find
 fn rect_to_audit_box(r: &PlacedRect) -> AuditBox {
     AuditBox::new(
         r.id.clone(),
-        f64::from(r.x - r.w * 0.5),
-        f64::from(r.y - r.h * 0.5),
-        f64::from(r.w),
-        f64::from(r.h),
+        r.x - r.w * 0.5,
+        r.y - r.h * 0.5,
+        r.w,
+        r.h,
     )
 }
 
@@ -911,7 +911,8 @@ fn render_scene_contents(
 
     let mut centers: HashMap<&str, (f32, f32)> = HashMap::new();
     for rect in layout.rects() {
-        centers.insert(rect.id.as_str(), (pad_x + rect.x * sx, pad_y + rect.y * sy));
+        let (cx, cy) = (rect.x as f32, rect.y as f32);
+        centers.insert(rect.id.as_str(), (pad_x + cx * sx, pad_y + cy * sy));
     }
 
     // Only visible marks (or marks explicitly revealed at or before beat K) highlight a node.
@@ -961,10 +962,11 @@ fn render_scene_contents(
 
     // 2. Render each positioned node with real shape + real text label (or ghost outline in onion).
     for rect in layout.rects() {
-        let x = pad_x + (rect.x - rect.w * 0.5) * sx;
-        let y = pad_y + (rect.y - rect.h * 0.5) * sy;
-        let w = (rect.w * sx).max(48.0);
-        let h = (rect.h * sy).max(24.0);
+        let (left, top, right, bottom) = rect.bounds();
+        let x = pad_x + left * sx;
+        let y = pad_y + top * sy;
+        let w = ((right - left) * sx).max(48.0);
+        let h = ((bottom - top) * sy).max(24.0);
         if let Some(ghost_color) = tint {
             out.push_str(&format!(
                 "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" rx=\"6\" fill=\"{ghost_color}\" fill-opacity=\"0.35\" stroke=\"{ghost_color}\" stroke-width=\"1.8\" stroke-dasharray=\"4,2\"/>"

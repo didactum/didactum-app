@@ -25,7 +25,7 @@ pub use answer_guard::{
 };
 pub use arc::{Arc, ArcStep};
 pub use build::{
-    builder_system_text, builder_tool_definitions, pin_args, run_external_builder_agent,
+    builder_system_text, builder_tool_definitions, pin_args, related_in_library, run_external_builder_agent,
     BuildControl, BuildError, BuildInput, BuildOutcome, LessonBuilderAgent, SaveGate,
     MAX_BUILDER_TURNS, STEER_PREFIX,
 };

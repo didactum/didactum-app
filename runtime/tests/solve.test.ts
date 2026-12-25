@@ -82,10 +82,10 @@ describe('didactum-solve symbolic grading, multi-step checkpoints, and traps', (
       </didactum-solve>
     `);
 
-    expect(solve.querySelector('.dk-count')?.textContent).toBe('Step 1 / 2');
+    expect(solve.querySelector('.dkx-count')?.textContent).toBe('Step 1 / 2');
     submit(solve, '20');
-    expect(solve.querySelector('.dk-feedback')?.textContent).toBe('Not quite.');
-    expect(solve.querySelectorAll('.dk-count')[1]?.textContent).toBe('If 2x = 20, then 2(10)+6 = 26, not 14.');
+    expect(solve.querySelector('.dkx-feedback')?.textContent).toBe('Not quite.');
+    expect(solve.querySelectorAll('.dkx-count')[1]?.textContent).toBe('If 2x = 20, then 2(10)+6 = 26, not 14.');
     expect(reports.at(-1)).toMatchObject({
       kind: 'quiz_submit',
       score: 0,
@@ -101,8 +101,8 @@ describe('didactum-solve symbolic grading, multi-step checkpoints, and traps', (
 
     submit(solve, '16/2');
     expect(reports.at(-1)).toEqual({ kind: 'step_complete', step: 1, total: 2 });
-    expect(solve.querySelector('.dk-solve-done')?.textContent).toContain('16/2 ✓');
-    expect(solve.querySelector('.dk-count')?.textContent).toBe('Step 2 / 2');
+    expect(solve.querySelector('.dkx-solve-done')?.textContent).toContain('16/2 ✓');
+    expect(solve.querySelector('.dkx-count')?.textContent).toBe('Step 2 / 2');
 
     // Reloading mid-problem keeps step 1 settled and resumes step 2.
     const resumed = mount(`
@@ -112,7 +112,7 @@ describe('didactum-solve symbolic grading, multi-step checkpoints, and traps', (
         <section data-answer="4">What is x?</section>
       </didactum-solve>
     `);
-    expect(resumed.querySelector('.dk-solve-done')?.textContent).toContain('16/2 ✓');
+    expect(resumed.querySelector('.dkx-solve-done')?.textContent).toContain('16/2 ✓');
     submit(resumed, '8/2');
     expect(reports.at(-1)).toMatchObject({ kind: 'quiz_submit', score: 1, correctCount: 1 });
     expect(resumed.querySelector('input')?.disabled).toBe(true);
@@ -123,7 +123,7 @@ describe('didactum-solve symbolic grading, multi-step checkpoints, and traps', (
       `<didactum-solve data-answer="(x + 3)^2" data-concept="binomial expansion" data-traps='{"x^2 + 9":"Try x = 1: (1+3)^2 = 16, while 1^2+9 = 10."}'>Expand (x + 3)^2</didactum-solve>`,
     );
     submit(solve, '9 + x^2');
-    expect(solve.querySelectorAll('.dk-count')[0]?.textContent).toBe('Try x = 1: (1+3)^2 = 16, while 1^2+9 = 10.');
+    expect(solve.querySelectorAll('.dkx-count')[0]?.textContent).toBe('Try x = 1: (1+3)^2 = 16, while 1^2+9 = 10.');
     expect(reports.at(-1)).toMatchObject({
       kind: 'quiz_submit',
       traps: [{ concept: 'binomial expansion', wrongBelief: 'x^2 + 9' }],
@@ -135,9 +135,9 @@ describe('didactum-solve symbolic grading, multi-step checkpoints, and traps', (
       `<didactum-solve data-concept="chain rule" data-steps='[{"prompt":"Inner u&#39;(x)?","answer":"2*x","traps":{"x":"Bring down the exponent 2."}},{"prompt":"Outer derivative at u?","answer":"6*x*(x^2+1)^2"}]'>Differentiate (x^2+1)^3</didactum-solve>`,
     );
     submit(jsonSolve, 'x');
-    expect(jsonSolve.querySelectorAll('.dk-count')[1]?.textContent).toBe('Bring down the exponent 2.');
+    expect(jsonSolve.querySelectorAll('.dkx-count')[1]?.textContent).toBe('Bring down the exponent 2.');
     submit(jsonSolve, '2x');
-    expect(jsonSolve.querySelector('.dk-solve-done')?.textContent).toContain('2x ✓');
+    expect(jsonSolve.querySelector('.dkx-solve-done')?.textContent).toContain('2x ✓');
     submit(jsonSolve, '6*x*(x^2+1)**2');
     expect(reports.at(-1)).toMatchObject({ kind: 'quiz_submit', score: 1 });
 
@@ -149,7 +149,7 @@ describe('didactum-solve symbolic grading, multi-step checkpoints, and traps', (
       </didactum-solve>
     `);
     submit(hybrid, '8');
-    expect(hybrid.querySelector('.dk-solve-done')?.textContent).toContain('8 ✓');
+    expect(hybrid.querySelector('.dkx-solve-done')?.textContent).toContain('8 ✓');
     submit(hybrid, '4');
     expect(reports.at(-1)).toMatchObject({ kind: 'quiz_submit', score: 1 });
   });

@@ -323,6 +323,7 @@ export const fr: Messages = {
 
   'live.ready': 'Prêt : {title}',
   'live.open': 'Ouvrir',
+  'live.continueTo': 'Continuer vers « {title} » →',
   'live.opened': '{title} ouvert',
   'live.newVersion': 'Nouvelle version de {title}',
   'live.show': 'Afficher',

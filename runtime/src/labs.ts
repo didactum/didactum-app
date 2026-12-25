@@ -29,33 +29,33 @@ const word = (key: string): string => ROWS[pageLocale()].split('|')[WORDS.indexO
 // Sits on the kit's `.dk-lab` card and its `--dk-*` tokens, so every skin and theme applies.
 const CSS = `
 didactum-lab svg{display:block;width:100%;height:auto;margin-inline:auto}
-svg.dk-lab-stage{max-width:40rem}
-didactum-lab .dk-stat:empty{display:none}
-didactum-lab table.dk-lab-tally{display:table;width:auto;margin:.8rem auto 0;font-variant-numeric:tabular-nums}
+svg.dkx-lab-stage{max-width:40rem}
+didactum-lab .dkx-stat:empty{display:none}
+didactum-lab table.dkx-lab-tally{display:table;width:auto;margin:.8rem auto 0;font-variant-numeric:tabular-nums}
 didactum-lab input[type=range]{width:100%;min-height:2.75rem;accent-color:var(--dk-accent)}
-.dk-lab-code,.dk-lab-stage,.dk-lab-formulas,.dk-lab-memory,.dk-lab-out,.dk-lab-species{direction:ltr;unicode-bidi:isolate}
-.dk-lab-part{min-height:2.75rem;padding:.3rem .6rem;border:1px solid transparent;border-radius:8px;background:none;color:var(--dk-fg);font:inherit;font-weight:400;text-align:start}
-.dk-lab-part:disabled{opacity:1;cursor:default}
+.dkx-lab-code,.dkx-lab-stage,.dkx-lab-formulas,.dkx-lab-memory,.dkx-lab-out,.dkx-lab-species{direction:ltr;unicode-bidi:isolate}
+.dkx-lab-part{min-height:2.75rem;padding:.3rem .6rem;border:1px solid transparent;border-radius:8px;background:none;color:var(--dk-fg);font:inherit;font-weight:400;text-align:start}
+.dkx-lab-part:disabled{opacity:1;cursor:default}
 didactum-lab[data-hunting] button[data-part]{border:1px dashed var(--dk-line);cursor:pointer}
 didactum-lab .is-wrong{text-decoration:line-through;opacity:.6}
-.dk-lab-code{display:grid;margin:0;padding:0;list-style:none;font-family:ui-monospace,monospace;font-size:.9rem}
-.dk-lab-code button{width:100%;white-space:pre-wrap;overflow-wrap:anywhere}
-.dk-lab-code [aria-current]{background:var(--dk-bg);border-inline-start:3px solid var(--dk-accent);font-weight:700}
-.dk-lab-columns{display:flex;flex-wrap:wrap;gap:1rem}
-.dk-lab-columns>*{flex:1 1 15rem;min-width:0}
-.dk-lab-memory table{display:table;width:auto;font-variant-numeric:tabular-nums}
-.dk-lab-changed td:last-child{font-weight:700;color:var(--dk-accent)}
-.dk-lab-cell{display:inline-block;min-width:2rem;padding:.2rem .4rem;border:1px solid var(--dk-line);text-align:center}
-.dk-lab-out{white-space:pre-wrap}
-.dk-lab-path{fill:none;stroke:var(--dk-muted);stroke-width:2;stroke-dasharray:4 4;vector-effect:non-scaling-stroke}
-.dk-lab-species{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:.5rem;font-size:1.2rem}
-.dk-lab-step{min-width:2.75rem;min-height:2.75rem;padding:0}
-.dk-lab-node rect{fill:var(--dk-bg);stroke:var(--dk-line)}
-didactum-lab[data-hunting] .dk-lab-node{cursor:pointer}
-didactum-lab[data-hunting] .dk-lab-node rect{stroke:var(--dk-accent);stroke-dasharray:4 3}
-.dk-lab-node text,.dk-lab-label{fill:var(--dk-fg);font-size:12px}
-.dk-lab-node .dk-lab-value{font-size:16px;font-weight:700;font-variant-numeric:tabular-nums}
-.dk-lab-edge{stroke:var(--dk-muted);fill:none}
+.dkx-lab-code{display:grid;margin:0;padding:0;list-style:none;font-family:ui-monospace,monospace;font-size:.9rem}
+.dkx-lab-code button{width:100%;white-space:pre-wrap;overflow-wrap:anywhere}
+.dkx-lab-code [aria-current]{background:var(--dk-bg);border-inline-start:3px solid var(--dk-accent);font-weight:700}
+.dkx-lab-columns{display:flex;flex-wrap:wrap;gap:1rem}
+.dkx-lab-columns>*{flex:1 1 15rem;min-width:0}
+.dkx-lab-memory table{display:table;width:auto;font-variant-numeric:tabular-nums}
+.dkx-lab-changed td:last-child{font-weight:700;color:var(--dk-accent)}
+.dkx-lab-cell{display:inline-block;min-width:2rem;padding:.2rem .4rem;border:1px solid var(--dk-line);text-align:center}
+.dkx-lab-out{white-space:pre-wrap}
+.dkx-lab-path{fill:none;stroke:var(--dk-muted);stroke-width:2;stroke-dasharray:4 4;vector-effect:non-scaling-stroke}
+.dkx-lab-species{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:.5rem;font-size:1.2rem}
+.dkx-lab-step{min-width:2.75rem;min-height:2.75rem;padding:0}
+.dkx-lab-node rect{fill:var(--dk-bg);stroke:var(--dk-line)}
+didactum-lab[data-hunting] .dkx-lab-node{cursor:pointer}
+didactum-lab[data-hunting] .dkx-lab-node rect{stroke:var(--dk-accent);stroke-dasharray:4 3}
+.dkx-lab-node text,.dkx-lab-label{fill:var(--dk-fg);font-size:12px}
+.dkx-lab-node .dkx-lab-value{font-size:16px;font-weight:700;font-variant-numeric:tabular-nums}
+.dkx-lab-edge{stroke:var(--dk-muted);fill:none}
 `;
 
 type Child = Node | string;
@@ -122,7 +122,7 @@ function slider(name: string, label: Child[], min: number, max: number, value: n
     out.textContent = fmt(Number(input.value));
     onInput(Number(input.value));
   });
-  return h('label', { class: 'dk-slider' }, ...label, ' ', out, input);
+  return h('label', { class: 'dkx-slider' }, ...label, ' ', out, input);
 }
 
 /* ---- physics ---- */
@@ -190,19 +190,19 @@ function physics({ spec, faults, saved, save, hunting, cleanup }: Context): Lab 
   const sx = (x: number) => ((x - x0) / (x1 - x0)) * W;
   const sy = (y: number) => H - ((y - y0) / (y1 - y0)) * H;
 
-  const trail = s('path', { class: 'dk-lab-path' });
-  const dot = s('circle', { class: 'dk-point', r: 7 });
+  const trail = s('path', { class: 'dkx-lab-path' });
+  const dot = s('circle', { class: 'dkx-point', r: 7 });
   const goal = target
-    ? s('ellipse', { class: 'dk-target', cx: sx(target.x), cy: sy(target.y), rx: (target.r / (x1 - x0)) * W, ry: (target.r / (y1 - y0)) * H })
+    ? s('ellipse', { class: 'dkx-target', cx: sx(target.x), cy: sy(target.y), rx: (target.r / (x1 - x0)) * W, ry: (target.r / (y1 - y0)) * H })
     : null;
-  const ground = s('line', { class: 'dk-axis', x1: 0, x2: W, y1: sy(0), y2: sy(0) });
-  const stage = s('svg', { viewBox: `0 0 ${W} ${H}`, class: 'dk-lab-stage', role: 'img', 'aria-label': `y = ${sources.get('y')}` }, ground, trail, dot);
+  const ground = s('line', { class: 'dkx-axis', x1: 0, x2: W, y1: sy(0), y2: sy(0) });
+  const stage = s('svg', { viewBox: `0 0 ${W} ${H}`, class: 'dkx-lab-stage', role: 'img', 'aria-label': `y = ${sources.get('y')}` }, ground, trail, dot);
   if (goal) stage.insertBefore(goal, trail);
 
-  const outputs = readouts.map(() => h('span', { class: 'dk-stat dk-lab-readout' }));
-  const hit = h('span', { class: 'dk-stat dk-right', 'aria-live': 'polite' });
-  const formulas = h('div', { class: 'dk-lab-formulas dk-row' });
-  const scrub = h('input', { type: 'range', class: 'dk-lab-time', min: 0, max: 1000, step: 1, value: 0, 'aria-label': 't' }) as HTMLInputElement;
+  const outputs = readouts.map(() => h('span', { class: 'dkx-stat dkx-lab-readout' }));
+  const hit = h('span', { class: 'dkx-stat dkx-right', 'aria-live': 'polite' });
+  const formulas = h('div', { class: 'dkx-lab-formulas dkx-row' });
+  const scrub = h('input', { type: 'range', class: 'dkx-lab-time', min: 0, max: 1000, step: 1, value: 0, 'aria-label': 't' }) as HTMLInputElement;
 
   const frame = () => {
     const at = point(t * length());
@@ -215,11 +215,11 @@ function physics({ spec, faults, saved, save, hunting, cleanup }: Context): Lab 
     const flight = path();
     trail.setAttribute('d', flight.map((p, i) => `${i ? 'L' : 'M'}${sx(p.x).toFixed(1)} ${sy(p.y).toFixed(1)}`).join(''));
     const onTarget = !!target && flight.some((p) => Math.hypot(p.x - target.x, p.y - target.y) <= target.r);
-    goal?.classList.toggle('dk-hit', onTarget);
+    goal?.classList.toggle('dkx-hit', onTarget);
     hit.textContent = onTarget ? word('target') : '';
     formulas.replaceChildren(
       ...[...sources].map(([part, source]) =>
-        btn(`${part} = ${fault?.part === part ? fault.with : source}`, 'dk-lab-part', undefined, { 'data-part': part, ...(hunting() ? {} : { disabled: '' }) }),
+        btn(`${part} = ${fault?.part === part ? fault.with : source}`, 'dkx-lab-part', undefined, { 'data-part': part, ...(hunting() ? {} : { disabled: '' }) }),
       ),
     );
     frame();
@@ -231,7 +231,7 @@ function physics({ spec, faults, saved, save, hunting, cleanup }: Context): Lab 
     play.textContent = '▶';
     play.setAttribute('aria-label', 'Play');
   };
-  const play = btn('▶', 'dk-button dk-lab-step', () => {
+  const play = btn('▶', 'dk-button dkx-lab-step', () => {
     if (raf) return stop();
     if (window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) {
       t = 1;
@@ -269,9 +269,9 @@ function physics({ spec, faults, saved, save, hunting, cleanup }: Context): Lab 
     'div',
     {},
     stage as unknown as HTMLElement,
-    h('div', { class: 'dk-player-bar' }, play, scrub),
+    h('div', { class: 'dkx-player-bar' }, play, scrub),
     ...sliders,
-    h('div', { class: 'dk-row' }, ...outputs, hit),
+    h('div', { class: 'dkx-row' }, ...outputs, hit),
     formulas,
   );
   draw();
@@ -317,11 +317,11 @@ function trace({ spec, faults, saved, save, grade, hunting, say }: Context): Lab
   let reported = false;
   const run = (): Step[] => fault?.steps ?? steps;
 
-  const list = h('ol', { class: 'dk-lab-code' });
-  const memory = h('div', { class: 'dk-lab-memory' });
-  const output = h('pre', { class: 'dk-lab-out' });
-  const prompt = h('p', { class: 'dk-count' });
-  const count = h('span', { class: 'dk-count' });
+  const list = h('ol', { class: 'dkx-lab-code' });
+  const memory = h('div', { class: 'dkx-lab-memory' });
+  const output = h('pre', { class: 'dkx-lab-out' });
+  const prompt = h('p', { class: 'dkx-count' });
+  const count = h('span', { class: 'dkx-count' });
   const prev = btn(kitText('previous'), 'dk-button dk-quiet', () => go(at - 1));
   const next = btn(kitText('next'), 'dk-button', () => {
     say('');
@@ -345,7 +345,7 @@ function trace({ spec, faults, saved, save, grade, hunting, say }: Context): Lab
     list.replaceChildren(
       ...code.map((text, i) => {
         const line = i + 1;
-        const button = btn(fault?.part === String(line) ? fault.with : text, 'dk-lab-part', undefined, { 'data-part': line });
+        const button = btn(fault?.part === String(line) ? fault.with : text, 'dkx-lab-part', undefined, { 'data-part': line });
         if (now?.line === line) button.setAttribute('aria-current', 'step');
         button.disabled = !hunting() && ended;
         button.addEventListener('click', () => predict(line, button));
@@ -353,13 +353,13 @@ function trace({ spec, faults, saved, save, grade, hunting, say }: Context): Lab
       }),
     );
     const rows = Object.entries(now?.vars ?? {}).map(([name, value]) =>
-      h('tr', JSON.stringify(before[name]) !== JSON.stringify(value) ? { class: 'dk-lab-changed' } : {}, h('th', {}, name), h('td', {}, show(value))),
+      h('tr', JSON.stringify(before[name]) !== JSON.stringify(value) ? { class: 'dkx-lab-changed' } : {}, h('th', {}, name), h('td', {}, show(value))),
     );
     const heap = Object.entries(now?.heap ?? {}).map(([id, value]) => {
       const cells =
         value && typeof value === 'object'
-          ? Object.entries(value).map(([k, v]) => h('span', { class: 'dk-lab-cell' }, Array.isArray(value) ? show(v) : `${k}: ${show(v)}`))
-          : [h('span', { class: 'dk-lab-cell' }, show(value))];
+          ? Object.entries(value).map(([k, v]) => h('span', { class: 'dkx-lab-cell' }, Array.isArray(value) ? show(v) : `${k}: ${show(v)}`))
+          : [h('span', { class: 'dkx-lab-cell' }, show(value))];
       return h('p', {}, `${id} `, ...cells);
     });
     memory.replaceChildren(h('strong', {}, word('memory')), h('table', {}, ...rows), ...heap);
@@ -394,8 +394,8 @@ function trace({ spec, faults, saved, save, grade, hunting, say }: Context): Lab
     'div',
     {},
     prompt,
-    h('div', { class: 'dk-lab-columns' }, list, h('div', {}, memory, output)),
-    h('div', { class: 'dk-row' }, prev, count, next),
+    h('div', { class: 'dkx-lab-columns' }, list, h('div', {}, memory, output)),
+    h('div', { class: 'dkx-row' }, prev, count, next),
   );
   draw();
   return {
@@ -458,10 +458,10 @@ function reaction({ spec, faults, saved, save, grade, hunting }: Context): Lab {
   let fault: Fault | null = null;
   let reported = false;
 
-  const equation = h('div', { class: 'dk-lab-species' });
-  const tally = h('table', { class: 'dk-lab-tally' });
-  const verdict = h('p', { class: 'dk-summary dk-right', 'aria-live': 'polite' });
-  const result = h('p', { class: 'dk-lab-yield dk-count' });
+  const equation = h('div', { class: 'dkx-lab-species' });
+  const tally = h('table', { class: 'dkx-lab-tally' });
+  const verdict = h('p', { class: 'dkx-summary dkx-right', 'aria-live': 'polite' });
+  const result = h('p', { class: 'dkx-lab-yield dkx-count' });
   const name = (f: string): string => (fault?.part === f ? fault.with : f);
 
   const draw = () => {
@@ -477,11 +477,11 @@ function reaction({ spec, faults, saved, save, grade, hunting }: Context): Lab {
         equation.querySelector<HTMLElement>(`[aria-label="${f} ${by > 0 ? '+' : ''}${by}"]`)?.focus();
       };
       const control = (by: number) => {
-        const b = btn(by > 0 ? '+' : '−', 'dk-button dk-quiet dk-lab-step', () => step(by), { 'aria-label': `${f} ${by > 0 ? '+' : ''}${by}` });
+        const b = btn(by > 0 ? '+' : '−', 'dk-button dk-quiet dkx-lab-step', () => step(by), { 'aria-label': `${f} ${by > 0 ? '+' : ''}${by}` });
         b.disabled = coef[i] + by < 1 || coef[i] + by > 12;
         return b;
       };
-      const label = btn('', 'dk-lab-part', undefined, { 'data-part': f, ...(hunting() ? {} : { disabled: '' }) });
+      const label = btn('', 'dkx-lab-part', undefined, { 'data-part': f, ...(hunting() ? {} : { disabled: '' }) });
       label.append(...pretty(name(f)));
       return h('span', {}, control(-1), h('strong', {}, ` ${coef[i]} `), control(1), label);
     };
@@ -504,7 +504,7 @@ function reaction({ spec, faults, saved, save, grade, hunting }: Context): Lab {
           {},
           h('th', {}, el),
           h('td', {}, String(a.get(el) ?? 0)),
-          h('td', { class: same ? 'dk-right' : 'dk-wrong' }, same ? '=' : '≠'),
+          h('td', { class: same ? 'dkx-right' : 'dkx-wrong' }, same ? '=' : '≠'),
           h('td', {}, String(b.get(el) ?? 0)),
         );
       }),
@@ -605,7 +605,7 @@ function nodes({ spec, faults, saved, save, hunting }: Context): Lab {
     solve();
   }
 
-  const stage = s('svg', { class: 'dk-lab-stage' });
+  const stage = s('svg', { class: 'dkx-lab-stage' });
   const draw = () => {
     const solved = solve();
     const columns: string[][] = [];
@@ -619,21 +619,21 @@ function nodes({ spec, faults, saved, save, hunting }: Context): Lab {
       (ruleOf(id)?.from ?? []).map((from) => {
         const [ax, ay] = place.get(from)!;
         const [bx, by] = place.get(id)!;
-        return s('path', { class: 'dk-lab-edge', d: `M${ax + 130} ${ay + 28}C${ax + 150} ${ay + 28} ${bx - 20} ${by + 28} ${bx} ${by + 28}m-6 -4l6 4l-6 4` });
+        return s('path', { class: 'dkx-lab-edge', d: `M${ax + 130} ${ay + 28}C${ax + 150} ${ay + 28} ${bx - 20} ${by + 28} ${bx} ${by + 28}m-6 -4l6 4l-6 4` });
       }),
     );
     const boxes = ids.map((id) => {
       const [x, y] = place.get(id)!;
       const n = byId.get(id)!;
       const value = fmt(solved.get(id)!.value);
-      const attrs: Record<string, string | number> = { class: 'dk-lab-node', 'data-part': id, transform: `translate(${x} ${y})` };
+      const attrs: Record<string, string | number> = { class: 'dkx-lab-node', 'data-part': id, transform: `translate(${x} ${y})` };
       if (hunting()) Object.assign(attrs, { role: 'button', tabindex: 0, 'aria-label': `${n.label} ${value}` });
       return s(
         'g',
         attrs,
         s('rect', { width: 130, height: 56, rx: 8 }),
         s('text', { x: 65, y: 20, 'text-anchor': 'middle' }, n.label.length > 20 ? `${n.label.slice(0, 19)}…` : n.label),
-        s('text', { class: 'dk-lab-value', x: 65, y: 43, 'text-anchor': 'middle' }, value),
+        s('text', { class: 'dkx-lab-value', x: 65, y: 43, 'text-anchor': 'middle' }, value),
       );
     });
     stage.setAttribute('viewBox', `-4 0 ${W + 8} ${H + 4}`);
@@ -641,7 +641,7 @@ function nodes({ spec, faults, saved, save, hunting }: Context): Lab {
     stage.replaceChildren(...edges, ...boxes);
   };
   const onKey = (e: KeyboardEvent) => {
-    const node = (e.target as Element).closest('.dk-lab-node');
+    const node = (e.target as Element).closest('.dkx-lab-node');
     if (!node || !hunting() || (e.key !== 'Enter' && e.key !== ' ')) return;
     e.preventDefault();
     node.dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -702,11 +702,11 @@ function mountLab(host: HTMLElement, cleanup: (fn: () => void) => void): void {
       ?.catch?.(() => {});
   };
 
-  const status = h('p', { class: 'dk-feedback dk-summary', 'aria-live': 'polite' });
+  const status = h('p', { class: 'dkx-feedback dkx-summary', 'aria-live': 'polite' });
   const say = (message: string, good?: boolean) => {
     status.textContent = message;
-    status.classList.toggle('dk-right', good === true);
-    status.classList.toggle('dk-wrong', good === false);
+    status.classList.toggle('dkx-right', good === true);
+    status.classList.toggle('dkx-wrong', good === false);
   };
   let fault: Fault | null = null;
   const lab = TYPES[type]({
@@ -757,7 +757,7 @@ function mountLab(host: HTMLElement, cleanup: (fn: () => void) => void): void {
   }
   host.classList.add('dk-lab', 'dk-wide');
   const title = spec.title ? [h('h3', {}, String(spec.title))] : [];
-  host.replaceChildren(...title, lab.body, status, ...(faults.length ? [h('div', { class: 'dk-row' }, wreck)] : []));
+  host.replaceChildren(...title, lab.body, status, ...(faults.length ? [h('div', { class: 'dkx-row' }, wreck)] : []));
 }
 
 const onReady = (fn: () => void) =>

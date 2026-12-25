@@ -603,6 +603,29 @@ async fn arc_step_follows_its_build() {
     assert_eq!(arc()["steps"][0]["build_id"], Value::Null);
 }
 
+/// Evidence that names a board answers that board's step alone, and points at the made lesson.
+#[tokio::test]
+async fn board_evidence_completes_only_its_own_step() {
+    let server = Server::start(Vec::new(), Vec::new(), false).await;
+    let dir = TestDir::new();
+    let state = open_app(&dir, &server.url).await;
+    let conv = new_chat(&state).await;
+    let arc = json!({"goal": "g", "steps": [
+        {"purpose": "explore", "kind": "board", "title": "a", "artifact_id": "board-1"},
+        {"purpose": "explain", "kind": "notebook", "title": "b", "artifact_id": "lesson-1"}
+    ]});
+    state.db().set_conversation_arc(&conv, Some(&arc.to_string())).unwrap();
+    let bet = |board: &str| json!({"conversationId": conv, "summary": "bet 3", "explainerId": board});
+
+    let other = call(&state, "arc_evidence", bet("board-2")).await;
+    assert_eq!(other["arc"]["open"], Value::Null);
+    let raw = state.db().get_conversation_arc(&conv).unwrap().unwrap();
+    assert!(!raw.contains("bet 3"), "another board's bet completed this step: {raw}");
+
+    let own = call(&state, "arc_evidence", bet("board-1")).await;
+    assert_eq!(own["arc"]["open"], "lesson-1");
+}
+
 #[tokio::test]
 async fn a_one_at_a_time_server_answers_chat_then_finishes_the_build() {
     let server = Server::start(

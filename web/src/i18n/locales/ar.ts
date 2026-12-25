@@ -325,6 +325,7 @@ export const ar: Messages = {
 
   'live.ready': 'جاهز: {title}',
   'live.open': 'فتح',
+  'live.continueTo': 'تابع إلى {title} ←',
   'live.opened': 'تم فتح {title}',
   'live.newVersion': 'نسخة جديدة من {title}',
   'live.show': 'عرض',

@@ -117,6 +117,23 @@ didactum-stage [hidden] {
   transition: stroke var(--dk-motion-fast, 120ms), fill var(--dk-motion-fast, 120ms);
 }
 
+/* A node that moves to make room is seen to move. */
+.ds-node {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: transform 180ms ease-out;
+}
+
+/* A parent reads as a ground its children sit on. */
+.ds-node-container > .ds-box {
+  fill: var(--dk-bg, #15251f);
+  stroke-width: 1.5;
+}
+
+.ds-node-container > .ds-label {
+  font-weight: 600;
+}
+
 .ds-label {
   fill: var(--dk-fg, #f5f1e8);
   font-size: 15px;
@@ -130,6 +147,7 @@ didactum-stage [hidden] {
 }
 
 .ds-edge {
+  fill: none;
   stroke: var(--dk-muted, #bcc7bd);
   stroke-width: 2;
 }
@@ -197,6 +215,25 @@ didactum-stage [hidden] {
   font-size: 0.94rem;
 }
 
+.ds-said {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0 0.65rem;
+  border-inline-start: 3px solid var(--dk-line, #3a4f46);
+  color: var(--dk-muted, #bcc7bd);
+  font-size: 0.9rem;
+}
+
+.ds-said p {
+  margin: 0;
+}
+
+/* While an answer is awaited, the slider and Lock in stay above the fold. */
+didactum-stage[data-waiting] .ds-canvas {
+  max-height: min(52dvh, 420px);
+}
+
 .ds-anchor {
   color: var(--dk-accent, #f7d16c);
   font-weight: 600;
@@ -209,8 +246,13 @@ didactum-stage [hidden] {
   gap: 0.6rem;
 }
 
+.ds-handles .ds-wait-prompt {
+  flex-basis: 100%;
+}
+
 .ds-handle {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
   font-size: 0.88rem;
@@ -318,17 +360,17 @@ didactum-stage [hidden] {
 }
 
 @keyframes ds-snap {
-  0% { transform: scale(1); }
-  35% { transform: scale(0.985); }
-  70% { transform: scale(1.012); }
-  100% { transform: scale(1); }
+  0% { scale: 1; }
+  35% { scale: 0.985; }
+  70% { scale: 1.012; }
+  100% { scale: 1; }
 }
 
 @keyframes ds-heavy {
-  0% { transform: translateY(0); }
-  35% { transform: translateY(2.5px); }
-  75% { transform: translateY(-0.8px); }
-  100% { transform: translateY(0); }
+  0% { translate: 0 0; }
+  35% { translate: 0 2.5px; }
+  75% { translate: 0 -0.8px; }
+  100% { translate: 0 0; }
 }
 
 @keyframes ds-sticky {
@@ -623,6 +665,7 @@ didactum-slide didactum-stack > .stage-stack-host {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .ds-node,
   .ds-box,
   .ds-pulse-snap,
   .ds-pulse-heavy,

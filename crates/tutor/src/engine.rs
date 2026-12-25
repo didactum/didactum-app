@@ -269,6 +269,9 @@ impl TutorEngine {
         let mut emitted_stage_ops = false;
         let mut continued_after_length = false;
         let mut retried_stage_truth = false;
+        let (mut called_plan, mut queued_any) = (false, false);
+        // The title and summary of the board this turn drew, for the brief of what follows it.
+        let mut board_note = None;
         let mut pre_stage_retry_msg_len: Option<usize> = None;
         let mut client = self.client.clone();
         let mut retried_empty = false;
@@ -486,6 +489,7 @@ impl TutorEngine {
                     stage_truth_repair = Some(details);
                 } else {
                     emitted_stage_ops = true;
+                    board_note = Some(board_digest(&capture.session));
                     saved_stage = persist_stage_capture(
                         host,
                         event_tx,
@@ -720,6 +724,9 @@ impl TutorEngine {
                 if accumulated_text.trim().is_empty() {
                     accumulated_text.clear();
                 }
+                if called_plan && !queued_any && !req.cancel.is_cancelled() {
+                    ensure_plan_builds(host, event_tx, &conv_id, &mut arc, &mut turn_made, board_note.as_ref(), &mut all_tool_records).await;
+                }
                 if let Some(arc_ref) = arc.as_mut() {
                     if arc_ref.mark_closed_if_finished() {
                         host.save_arc(arc_ref).await;
@@ -821,6 +828,8 @@ impl TutorEngine {
                 }
 
                 publish_tool_outcome(event_tx, &conv_id, &outcome, &mut all_tool_records, &mut updated_explainer_ids);
+                called_plan |= tool_name == TOOL_PLAN && outcome.record.ok;
+                queued_any |= is_queued_make(&outcome.record);
                 if is_queued_make(&outcome.record) {
                     queued_build = true;
                 } else if !(outcome.record.ok && matches!(tool_name.as_str(), TOOL_PLAN | TOOL_CANCEL_BUILD)) {
@@ -884,6 +893,9 @@ impl TutorEngine {
                 delta: note,
             });
         }
+        if called_plan && !queued_any && !req.cancel.is_cancelled() {
+            ensure_plan_builds(host, event_tx, &conv_id, &mut arc, &mut turn_made, board_note.as_ref(), &mut all_tool_records).await;
+        }
         let output = finalize_turn(
             Uuid::new_v4().to_string(),
             accumulated_text,
@@ -932,6 +944,53 @@ fn deliver(
         message_id: output.message_id.clone(),
     });
     output
+}
+
+/// A planned lesson starts building in the turn that planned it, whether or not the model asked.
+async fn ensure_plan_builds(
+    host: &dyn TutorHost,
+    event_tx: &mpsc::UnboundedSender<TutorStreamEvent>,
+    conv_id: &str,
+    arc: &mut Option<LessonArc>,
+    turn: &mut TurnMade,
+    board: Option<&(String, String)>,
+    all_tool_records: &mut Vec<ToolCallRecord>,
+) {
+    let Some(queue) = host.builds() else { return };
+    let Some(lesson) = arc.as_ref().filter(|a| !a.paused) else { return };
+    // The first step a build can write. Only boards, which the reply draws itself, may precede it.
+    let Some((idx, step)) = lesson
+        .steps
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.kind != "board" && s.artifact_id.is_none() && s.done.is_none())
+    else {
+        return;
+    };
+    if step.build_id.is_some() {
+        return;
+    }
+    let mut brief = format!("Lesson goal: {}. This step is to {}: {}.", lesson.goal, step.purpose, step.title);
+    if let Some((title, summary)) = board {
+        brief.push_str(&format!(
+            " They just met the idea on a board, \u{201c}{title}\u{201d}: {summary}. Build on it rather than repeat it."
+        ));
+    }
+    let args = json!({ "kind": step.kind, "title": step.title, "brief": brief, "step": idx + 1 });
+    let mut outcome = queue_make(host, queue, &args, arc.as_mut(), turn).await;
+    if outcome.record.ok {
+        outcome.record.id = format!("auto-make-{}", Uuid::new_v4());
+        // A queued build touches no explainer yet.
+        publish_tool_outcome(event_tx, conv_id, &outcome, all_tool_records, &mut Vec::new());
+    } else {
+        debug!(conversation_id = %conv_id, "planned step not queued: {}", outcome.compact_json);
+    }
+}
+
+fn board_digest(session: &stage::Session) -> (String, String) {
+    let title = stage_session_title(session);
+    let summary = stage_session_summary(session, &title);
+    (title, summary)
 }
 
 /// The one place a finished tool call is published: its record, the explainer it touched and
@@ -2721,6 +2780,15 @@ async fn persist_stage_capture(
     }
     // A board that waits on a gate or a hidden lie is finished by the learner, not by chat.
     let gated = session_has_bet_gate(&capture.session);
+    // Another try at the board they have not answered is its next version, not a second one.
+    if capture.edit_target.is_none() && gated {
+        capture.edit_target = arc.as_ref().and_then(|a| {
+            a.steps
+                .iter()
+                .find(|s| s.kind == "board" && s.done.is_none() && !s.passive)
+                .and_then(|s| s.artifact_id.clone())
+        });
+    }
     let title = stage_session_title(&capture.session);
     let dir = resolve_locale(lang).dir();
     let html = stage::page::stage_html(&capture.session, &title, lang, dir);
@@ -3870,6 +3938,7 @@ where
     let mut emitted_stage_ops = false;
 
     let mut saved_stage: Option<(String, bool)> = None;
+    let mut board_note = None;
     if let Some(capture) = stage_capture {
         if !capture.truth_errors.is_empty() {
             warn!(
@@ -3879,6 +3948,7 @@ where
             );
         } else {
             emitted_stage_ops = true;
+            board_note = Some(board_digest(&capture.session));
             saved_stage =
                 persist_stage_capture(host, event_tx, &conv_id, capture, locale.code, &mut arc).await;
             updated_explainer_ids.extend(saved_stage.iter().map(|(id, _)| id.clone()));
@@ -4061,6 +4131,11 @@ where
                 delta: content.clone(),
             });
         }
+    }
+
+    let planned = all_tool_records.iter().any(|r| r.name == TOOL_PLAN && r.ok);
+    if planned && !all_tool_records.iter().any(is_queued_make) && !req.cancel.is_cancelled() {
+        ensure_plan_builds(host, event_tx, &conv_id, &mut arc, &mut turn_made, board_note.as_ref(), &mut all_tool_records).await;
     }
 
     let mut output = finalize_turn(

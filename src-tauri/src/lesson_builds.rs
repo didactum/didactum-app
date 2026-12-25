@@ -743,6 +743,7 @@ async fn attempt(
             .await
             .map_err(BuildError::Server)?,
         profile: host.get_learner_profile().await.map_err(server)?,
+        related: tutor::related_in_library(&host, &request).await,
         request,
     };
 

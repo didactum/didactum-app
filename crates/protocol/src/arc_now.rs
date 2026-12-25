@@ -54,6 +54,24 @@ pub fn compute_arc_now_line(view: &ArcNowView<'_>) -> String {
             .to_string();
     }
 
+    // An unanswered board with the next step under way: never draw the board again.
+    let after_board = view.steps.windows(2).position(|pair| {
+        let [board, next] = pair else { return false };
+        board.kind == "board"
+            && board.has_artifact
+            && board.done.is_none()
+            && next.done.is_none()
+            && (next.building || next.has_artifact)
+    });
+    if let Some(idx) = after_board {
+        let next = idx + 2;
+        let state = if view.steps[idx + 1].has_artifact { "ready" } else { "being built" };
+        return format!(
+            "NOW: Step {} is on the board and step {next} is {state}. Answer what they say. If they want to go on, or the board did not work, send them to step {next}. Do not draw the board again.",
+            idx + 1
+        );
+    }
+
     if let Some(idx) = next_unmade_index(view.steps).filter(|&i| view.steps[i].building) {
         return format!(
             "NOW: Step {} is being built. Talk about the idea behind it. Make nothing new unless they ask.",

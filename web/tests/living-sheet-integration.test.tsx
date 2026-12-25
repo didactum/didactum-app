@@ -355,8 +355,8 @@ describe('<App /> LivingSheet coexistence & stage-pulse subscription', () => {
     vi.unstubAllGlobals();
   });
 
-  it('renders Op::Svg items on LivingSheet as isolated <img class="ls-op-svg" src="data:image/svg+xml,..."> without innerHTML', async () => {
-    const svgMarkup = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="24" fill="#38bdf8"/></svg>';
+  it('draws a board without a shader on the stage runtime, with its SVG sanitized', async () => {
+    const svgMarkup = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="24" fill="#38bdf8" onclick="x()"/><script>x()</script></svg>';
     await act(async () => {
       render(<App />, root);
     });
@@ -380,14 +380,11 @@ describe('<App /> LivingSheet coexistence & stage-pulse subscription', () => {
       }
     });
     await vi.waitFor(() => {
-      expect(root.querySelector('img.ls-op-svg')).not.toBeNull();
+      expect(root.querySelector('didactum-stage .ds-svg-card svg circle')).not.toBeNull();
     });
-
-    const img = root.querySelector<HTMLImageElement>('img.ls-op-svg');
-    expect(img).not.toBeNull();
-    expect(img?.getAttribute('alt')).toBe('Circle Proof');
-    expect(img?.getAttribute('src')?.startsWith('data:image/svg+xml;charset=utf-8,')).toBe(true);
-    expect(img?.getAttribute('width')).toBe('100');
-    expect(img?.getAttribute('height')).toBe('100');
+    expect(root.querySelector('section.living-sheet')).toBeNull();
+    expect(root.querySelector('section.stage h1')?.textContent).toBe('Vector Proof');
+    expect(root.querySelector('.ds-svg-card script')).toBeNull();
+    expect(root.querySelector('.ds-svg-card circle')?.hasAttribute('onclick')).toBe(false);
   });
 });

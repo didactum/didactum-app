@@ -221,9 +221,9 @@ impl Arc {
         if step.artifact_id.is_none() || step.done.is_some() || !step.learner_replied {
             return false;
         }
-        // A board's gate lives in its stage session, not in HTML, so only `passive` knows.
+        // A board never traps the lesson: once they have answered in chat, it may be left behind.
         if step.kind == "board" {
-            step.passive
+            true
         } else if html.is_some() {
             step_has_nothing_to_complete(&step.kind, html)
         } else {
@@ -240,20 +240,19 @@ impl Arc {
         }
     }
 
-    /// Record learner completion evidence for the step whose `artifact_id` matches.
+    /// Record learner completion evidence for the step whose `artifact_id` matches. An unanswered
+    /// board before it is left behind, or the arc could never finish.
     /// Returns `true` if a step matched.
     pub fn mark_done(&mut self, artifact_id: &str, evidence: impl Into<String>) -> bool {
         let evidence = evidence.into();
-        if let Some(s) = self
-            .steps
-            .iter_mut()
-            .rev()
-            .find(|s| s.artifact_id.as_deref() == Some(artifact_id))
-        {
-            s.done = Some(evidence);
-            return true;
+        let Some(idx) = self.steps.iter().rposition(|s| s.artifact_id.as_deref() == Some(artifact_id)) else {
+            return false;
+        };
+        self.steps[idx].done = Some(evidence);
+        for board in self.steps[..idx].iter_mut().filter(|s| s.kind == "board" && s.artifact_id.is_some()) {
+            board.done.get_or_insert_with(|| "learner moved on".to_string());
         }
-        false
+        true
     }
 
     /// Record learner completion evidence for the current made-but-unfinished `board` step.

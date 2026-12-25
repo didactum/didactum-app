@@ -585,15 +585,16 @@ function createMockServer() {
       return;
     }
 
-    // Compiled-kind HTML fixtures from scripts/fixtures/kinds/ with Study Kit assets injected
-    if (url.pathname.startsWith('/__fixture/kinds/')) {
-      const name = url.pathname.slice('/__fixture/kinds/'.length);
+    // Compiled-kind and real-lesson HTML fixtures with the page assets injected
+    const fixture = url.pathname.match(/^\/__fixture\/(kinds|solar)\/([^/]+)$/);
+    if (fixture) {
+      const [, folder, name] = fixture;
       if (!/^[a-z0-9-]+\.html$/.test(name)) {
         res.writeHead(400);
         res.end('Bad fixture');
         return;
       }
-      const fixturePath = join(ROOT, 'scripts', 'fixtures', 'kinds', name);
+      const fixturePath = join(ROOT, 'scripts', 'fixtures', folder, name);
       if (!existsSync(fixturePath)) {
         res.writeHead(404);
         res.end('Fixture not found');
@@ -621,10 +622,13 @@ function createMockServer() {
         '<script src="/__assets/runtime.js"></script>',
         '<script src="/__assets/kit.js"></script>',
         '<script src="/__assets/solve.js"></script>',
-      ].join('\n');
+      ];
       let html = readFileSync(fixturePath, 'utf8');
+      if (html.includes('<didactum-stage')) {
+        inject.push('<link rel="stylesheet" href="/__assets/stage.css">', '<script defer src="/__assets/stage.js"></script>');
+      }
       html = html.replace(/<html\b([^>]*)>/i, `<html$1 data-theme="${reqTheme}" data-skin="${reqSkin}">`);
-      html = html.replace(/<\/head>/i, `${inject}\n</head>`);
+      html = html.replace(/<\/head>/i, `${inject.join('\n')}\n</head>`);
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(html);
       return;
@@ -1226,7 +1230,26 @@ async function main() {
       });
       await page.waitForTimeout(500);
       await page.screenshot({ path: join(opts.outDir, '08_dark_classic_coexist_1280x800.png') });
-      results.push(await inspectLivingSheet(page, '08_dark_classic_coexist_1280x800'));
+      // A board with no shader is drawn by the lesson runtime, not the Living Sheet.
+      const boardIssues = await page.evaluate(() => {
+        const found = [];
+        const cards = [...document.querySelectorAll('didactum-stage .ds-svg-card svg')];
+        if (cards.length !== 2) found.push(`Live board shows ${cards.length} of 2 drawings`);
+        const surface = document.querySelector('[data-stage-live="true"]')?.getBoundingClientRect();
+        if (cards.some((c) => surface && c.getBoundingClientRect().right > surface.right + 1)) {
+          found.push('A drawing overflows the live board');
+        }
+        if (document.documentElement.scrollWidth > window.innerWidth + 2) found.push('Live board page scrolls sideways');
+        return found;
+      });
+      results.push({
+        label: '08_dark_classic_coexist_1280x800',
+        present: true,
+        viewport: { width: 1280, height: 800 },
+        itemCount: 2,
+        canvases: [],
+        issues: boardIssues,
+      });
 
       // Open Cmd+K Spotlight Launcher & verify crisp contrast + zero overflow
       await page.keyboard.press('Meta+k');
@@ -1411,7 +1434,7 @@ async function main() {
         const issues = [];
         const exam = document.querySelector('didactum-test');
         if (!exam) return ['didactum-test missing'];
-        if (exam.querySelector('.dk-right') || exam.querySelector('.dk-wrong')) {
+        if (exam.querySelector('.dkx-right') || exam.querySelector('.dkx-wrong')) {
           issues.push('Test revealed correctness before submit');
         }
         if (!exam.querySelector('input[type="radio"]')) issues.push('Test choice radio missing');
@@ -1432,7 +1455,7 @@ async function main() {
         await page.waitForTimeout(150);
         await page.screenshot({ path: shotPath });
       }
-      const submitBtn = page.locator('didactum-test .dk-test-foot > button').last();
+      const submitBtn = page.locator('didactum-test .dkx-test-foot > button').last();
       await submitBtn.click();
       await page.waitForTimeout(200);
       if (!captureBefore) {
@@ -1441,8 +1464,8 @@ async function main() {
       const post = await page.evaluate(() => {
         const issues = [];
         const exam = document.querySelector('didactum-test');
-        const score = exam?.querySelector('.dk-test-score')?.textContent?.trim() || '';
-        const concepts = exam?.querySelectorAll('.dk-test-concepts li').length || 0;
+        const score = exam?.querySelector('.dkx-test-score')?.textContent?.trim() || '';
+        const concepts = exam?.querySelectorAll('.dkx-test-concepts li').length || 0;
         if (!score) issues.push('Test score missing after submit');
         if (concepts < 1) issues.push('Test concept breakdown missing after submit');
         if (document.documentElement.scrollWidth > window.innerWidth + 2) {
@@ -1481,7 +1504,7 @@ async function main() {
         const issues = [];
         const deck = document.querySelector('didactum-deck');
         const active = deck?.querySelector('didactum-slide.is-active');
-        const hud = deck?.querySelector('.dk-hud');
+        const hud = deck?.querySelector('.dkx-hud');
         if (!deck || !active || !hud) issues.push('Slideshow deck did not hydrate');
         if (document.documentElement.scrollWidth > window.innerWidth + 2) {
           issues.push(`Slideshow horizontal overflow: ${document.documentElement.scrollWidth} > ${window.innerWidth}`);
@@ -1500,11 +1523,11 @@ async function main() {
       await page.locator('.rail-section.chats button.rail-item', { hasText: 'Quadratic roots intuition' }).click({ timeout: 8000 });
       await page.locator('iframe.is-ready').waitFor({ state: 'attached', timeout: 8000 });
       const quizFrame = page.frameLocator('iframe');
-      const questions = quizFrame.locator('.dk-question');
-      await questions.nth(0).locator('.dk-option').nth(0).waitFor({ state: 'visible', timeout: 8000 });
-      await questions.nth(0).locator('.dk-option').nth(0).click({ timeout: 8000 });
-      await questions.nth(1).locator('.dk-option').nth(0).click({ timeout: 8000 });
-      await questions.nth(1).locator('.dk-option').nth(1).click({ timeout: 8000 });
+      const questions = quizFrame.locator('.dkx-question');
+      await questions.nth(0).locator('.dkx-option').nth(0).waitFor({ state: 'visible', timeout: 8000 });
+      await questions.nth(0).locator('.dkx-option').nth(0).click({ timeout: 8000 });
+      await questions.nth(1).locator('.dkx-option').nth(0).click({ timeout: 8000 });
+      await questions.nth(1).locator('.dkx-option').nth(1).click({ timeout: 8000 });
 
       await page.locator('.pane-line').waitFor({ state: 'visible', timeout: 8000 });
       await page.locator('.stage-quiz-next').waitFor({ state: 'visible', timeout: 8000 });
@@ -1535,7 +1558,7 @@ async function main() {
         if (userMsgs > 1) issues.push(`Unexpected extra learner message (${userMsgs})`);
         return issues;
       });
-      const frameSummaryOk = await quizFrame.locator('.dk-summary').isVisible();
+      const frameSummaryOk = await quizFrame.locator('.dkx-summary').isVisible();
       if (!frameSummaryOk) announcedIssues.push('Quiz summary inside iframe no longer visible');
 
       results.push({
@@ -1583,6 +1606,49 @@ async function main() {
 
       await context.close();
       mock.setArcHandover(false);
+    }
+
+    // Real lessons and boards in the 520px pane: nothing squeezed, clipped or piled up.
+    for (const [index, theme] of ['light', 'dark'].entries()) {
+      for (const name of ['lesson', 'board-faculae', 'board-energy']) {
+        const label = `${31 + index}_solar_${name}_${theme}_520x800`;
+        const context = await browser.newContext({ viewport: { width: 520, height: 800 }, deviceScaleFactor: 2 });
+        const page = await context.newPage();
+        page.on('pageerror', (err) => consoleErrors.push(`${label} pageerror: ${err.message}`));
+        await page.goto(`${baseUrl}/__fixture/solar/${name}.html?theme=${theme}`, { waitUntil: 'networkidle' });
+        await page.waitForTimeout(500);
+        await page.screenshot({ path: join(opts.outDir, `${label}.png`), fullPage: true });
+        const issues =
+          name === 'lesson'
+            ? await page.evaluate(() => {
+                const width = (el) => el.getBoundingClientRect().width;
+                const narrow = [...document.querySelectorAll('h1,h2,h3,p,li')].filter(
+                  (el) => el.textContent.trim().length > 12 && width(el) > 0 && width(el) < 90,
+                ).length;
+                const tallest = Math.max(...[...document.querySelectorAll('section,.dk-card')].map((el) => el.getBoundingClientRect().height));
+                const found = [];
+                if (narrow) found.push(`${narrow} text blocks narrower than 90px`);
+                if (tallest >= 2500) found.push(`a section is ${Math.round(tallest)}px tall`);
+                if (document.documentElement.scrollWidth > window.innerWidth) found.push('page scrolls sideways');
+                return found;
+              })
+            : await page.evaluate(() => {
+                const found = [];
+                const boxes = [...document.querySelectorAll('.ds-node .ds-box')].map((el) => el.getBoundingClientRect());
+                const within = (a, b) => a.left >= b.left && a.right <= b.right && a.top >= b.top && a.bottom <= b.bottom;
+                const piled = boxes.some((a, i) =>
+                  boxes.slice(i + 1).some(
+                    (b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom && !within(a, b) && !within(b, a),
+                  ),
+                );
+                if (piled) found.push('boxes overlap');
+                const lock = document.querySelector('.ds-handle-lock');
+                if (!lock || lock.getBoundingClientRect().bottom > window.innerHeight) found.push('Lock in is not above the fold');
+                return found;
+              });
+        results.push({ label, present: true, viewport: { width: 520, height: 800 }, itemCount: 1, canvases: [], issues });
+        await context.close();
+      }
     }
   } finally {
     await browser.close();

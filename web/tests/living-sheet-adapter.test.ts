@@ -257,7 +257,8 @@ describe('adaptLiveStageOps', () => {
     ]);
     expect(twoScenes.title).toBe('Scene 2');
     expect(twoScenes.maxBeat).toBe(3);
-    expect(twoScenes.hasTimeline).toBe(true);
+    // Beats alone give the player nothing to play.
+    expect(twoScenes.hasTimeline).toBe(false);
     expect(twoScenes.liveOps.map((o) => o.id)).toEqual(['a2']);
 
     // Re-sent delta for an edited board with reordered JSON keys deduplicates without wiping prior ops/title.

@@ -91,14 +91,14 @@ describe('didactum-test exam conditions, persistence, timer, and concept breakdo
     q1Radios[0].dispatchEvent(new Event('change'));
 
     // Zero correctness signals, explanations, or model answers before submit.
-    expect(exam.querySelector('.dk-right')).toBeNull();
-    expect(exam.querySelector('.dk-wrong')).toBeNull();
+    expect(exam.querySelector('.dkx-right')).toBeNull();
+    expect(exam.querySelector('.dkx-wrong')).toBeNull();
     expect(exam.textContent).not.toContain('The slope of sin(x)');
     expect(exam.textContent).not.toContain('Every constant has derivative zero');
     expect(reports).toHaveLength(0);
 
     // Jump to Q2 via numbered strip, flag it, pick only one of two correct checkboxes (wrong).
-    const jumpButtons = () => [...exam.querySelectorAll<HTMLButtonElement>('.dk-test-jump')];
+    const jumpButtons = () => [...exam.querySelectorAll<HTMLButtonElement>('.dkx-test-jump')];
     jumpButtons()[1].click();
     const flagBtn = [...exam.querySelectorAll('button')].find((b) => b.textContent === 'Flag')!;
     flagBtn.click();
@@ -123,14 +123,14 @@ describe('didactum-test exam conditions, persistence, timer, and concept breakdo
     // Polite timer announcements at 5 min and 1 min without revealing correctness.
     vi.advanceTimersByTime(60_000);
     expect(exam.querySelector('[aria-live="polite"]')?.textContent).toContain('5 min');
-    expect(exam.querySelector('.dk-right')).toBeNull();
-    expect(exam.querySelector('.dk-wrong')).toBeNull();
+    expect(exam.querySelector('.dkx-right')).toBeNull();
+    expect(exam.querySelector('.dkx-wrong')).toBeNull();
 
     // Reloading resumes saved answers and flag state, still hiding correctness.
     const resumed = mountExam(6);
-    expect(resumed.querySelector<HTMLButtonElement>('.dk-test-jump[data-flagged="true"]')?.textContent).toBe('2');
-    expect(resumed.querySelector('.dk-right')).toBeNull();
-    expect(resumed.querySelector('.dk-wrong')).toBeNull();
+    expect(resumed.querySelector<HTMLButtonElement>('.dkx-test-jump[data-flagged="true"]')?.textContent).toBe('2');
+    expect(resumed.querySelector('.dkx-right')).toBeNull();
+    expect(resumed.querySelector('.dkx-wrong')).toBeNull();
     expect(resumed.textContent).not.toContain('The slope of sin(x)');
     expect(reports).toHaveLength(0);
 
@@ -152,8 +152,8 @@ describe('didactum-test exam conditions, persistence, timer, and concept breakdo
     });
     expect(resumed.textContent).toContain('The slope of sin(x)');
     expect(resumed.textContent).toContain('Every constant has derivative zero');
-    expect(resumed.querySelector('.dk-test-concepts')?.textContent).toContain('derivatives');
-    expect(resumed.querySelector('.dk-test-concepts')?.textContent).toContain('integrals');
+    expect(resumed.querySelector('.dkx-test-concepts')?.textContent).toContain('derivatives');
+    expect(resumed.querySelector('.dkx-test-concepts')?.textContent).toContain('integrals');
 
     // Learner self-marks short answer as right -> score & concept breakdown update.
     const markRightBtn = [...resumed.querySelectorAll('button')].find((b) => b.textContent === 'I got it')!;
@@ -171,7 +171,7 @@ describe('didactum-test exam conditions, persistence, timer, and concept breakdo
     });
 
     // Clicking review button asks tutor about missed concepts.
-    const askBtn = resumed.querySelector<HTMLButtonElement>('.dk-ask')!;
+    const askBtn = resumed.querySelector<HTMLButtonElement>('.dkx-ask')!;
     askBtn.click();
     expect(asked).toHaveLength(1);
     expect(asked[0].context).toMatchObject({ missedConcepts: ['integrals'], source: 'test' });
@@ -185,7 +185,7 @@ describe('didactum-test exam conditions, persistence, timer, and concept breakdo
       </didactum-test>
     `;
     const withMatchingH1 = document.body.querySelector('didactum-test')!;
-    expect(withMatchingH1.querySelector('.dk-test-head h2')).toBeNull();
+    expect(withMatchingH1.querySelector('.dkx-test-head h2')).toBeNull();
 
     document.body.innerHTML = `
       <header class="dk-hero"><h1>Calculus Check</h1></header>
@@ -194,7 +194,7 @@ describe('didactum-test exam conditions, persistence, timer, and concept breakdo
       </didactum-test>
     `;
     const withoutAttr = document.body.querySelector('didactum-test')!;
-    expect(withoutAttr.querySelector('.dk-test-head h2')).toBeNull();
+    expect(withoutAttr.querySelector('.dkx-test-head h2')).toBeNull();
   });
 
   it('test_exam_renders_inline_math_and_markdown_in_prompts_and_choices', () => {
@@ -214,7 +214,7 @@ describe('didactum-test exam conditions, persistence, timer, and concept breakdo
       </didactum-test>
     `;
     const exam = document.body.querySelector('didactum-test')!;
-    expect(exam.querySelectorAll('.dk-math').length).toBeGreaterThanOrEqual(4);
+    expect(exam.querySelectorAll('.dkx-math').length).toBeGreaterThanOrEqual(4);
     expect(exam.querySelector('strong')).not.toBeNull();
     const visibleText = exam.textContent ?? '';
     expect(visibleText).not.toContain('$H_0');
@@ -249,7 +249,7 @@ describe('didactum-test exam conditions, persistence, timer, and concept breakdo
     expect(exam.textContent).not.toContain('```');
 
     const pad = document.body.querySelector('didactum-scratchpad')!;
-    const promptEl = pad.querySelector('.dk-prompt');
+    const promptEl = pad.querySelector('.dkx-prompt');
     expect(promptEl).not.toBeNull();
     expect(promptEl?.textContent).toContain('Explain why α matters.');
   });
@@ -258,7 +258,7 @@ describe('didactum-test exam conditions, persistence, timer, and concept breakdo
     document.body.innerHTML = `
       <didactum-scratchpad id="pad-math" data-prompt="Explain why $\\alpha$ and **beta** matter."></didactum-scratchpad>
       <section class="dk-cell" id="legacy-cell">
-        <p>Explain why <span class="dk-math">α</span> matters.</p>
+        <p>Explain why <span class="dkx-math">α</span> matters.</p>
         <didactum-scratchpad id="pad-legacy" data-prompt="Explain why $\\alpha$ matters."></didactum-scratchpad>
       </section>
       <div class="free-lesson">
@@ -267,14 +267,14 @@ describe('didactum-test exam conditions, persistence, timer, and concept breakdo
       </div>
     `;
     await new Promise((r) => setTimeout(r, 0));
-    const prompts = document.querySelectorAll('#pad-math .dk-prompt');
+    const prompts = document.querySelectorAll('#pad-math .dkx-prompt');
     expect(prompts).toHaveLength(1);
     expect(prompts[0]?.textContent).toContain('Explain why α and beta matter.');
     expect(prompts[0]?.querySelector('strong')?.textContent).toBe('beta');
 
     // Legacy saved notebook cell already has the compiler's preceding <p>; scratchpad drops its own structurally.
-    expect(document.querySelectorAll('#pad-legacy .dk-prompt')).toHaveLength(0);
+    expect(document.querySelectorAll('#pad-legacy .dkx-prompt')).toHaveLength(0);
     // Standalone scratchpad after a normal paragraph outside .dk-cell still renders its prompt.
-    expect(document.querySelectorAll('#pad-standalone .dk-prompt')).toHaveLength(1);
+    expect(document.querySelectorAll('#pad-standalone .dkx-prompt')).toHaveLength(1);
   });
 });

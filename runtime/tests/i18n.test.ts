@@ -51,7 +51,7 @@ describe('study kit languages', () => {
       {"q":"1+1?","options":["2","3"],"answer":0}
     ]</script></didactum-quiz>`;
     const quiz = document.body.firstElementChild!;
-    expect(quiz.querySelector('.dk-question')!.getAttribute('aria-label')).toBe('السؤال 1');
+    expect(quiz.querySelector('.dkx-question')!.getAttribute('aria-label')).toBe('السؤال 1');
     [...quiz.querySelectorAll('button')].find((b) => b.textContent === '3')!.click();
     expect(quiz.textContent).toContain('ليس تمامًا.');
     [...quiz.querySelectorAll('button')].find((b) => b.textContent === '2')!.click();
@@ -64,15 +64,15 @@ describe('study kit languages', () => {
     ]</script></didactum-flashcards>`;
     const deck = document.body.firstElementChild!;
     expect(deck.textContent).toContain('残り 1 枚');
-    (deck.querySelector('.dk-card') as HTMLButtonElement).click();
-    const labels = [...deck.querySelectorAll('.dk-row button')].map((b) => b.textContent);
+    (deck.querySelector('.dkx-card') as HTMLButtonElement).click();
+    const labels = [...deck.querySelectorAll('.dkx-row button')].map((b) => b.textContent);
     expect(labels).toEqual(['もう一度', '難しい', '普通', '簡単']);
 
     document.documentElement.setAttribute('lang', 'de');
     document.body.innerHTML = '<didactum-stepper><section>a</section><section>b</section></didactum-stepper>';
     const stepper = document.body.firstElementChild!;
-    expect(stepper.querySelector('.dk-step-title')!.textContent).toBe('Schritt 1');
-    const buttons = [...stepper.querySelectorAll('.dk-row button')].map((b) => b.textContent);
+    expect(stepper.querySelector('.dkx-step-title')!.textContent).toBe('Schritt 1');
+    const buttons = [...stepper.querySelectorAll('.dkx-row button')].map((b) => b.textContent);
     expect(buttons).toEqual(['Zurück', 'Weiter']);
   });
 });

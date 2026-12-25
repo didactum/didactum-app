@@ -21,14 +21,22 @@ import {
   type StackInteractEvent,
   type StackSpec,
 } from './living-sheet/stack.js';
+import {
+  BoardLayout,
+  LINE_HEIGHT,
+  labelLines,
+  measureNode,
+  placeLinkLabel,
+  routeLink,
+  textWidth,
+  type Rect,
+} from './stageLayout.js';
 import { stageDeltaIdentity } from './stageSignature.js';
 import { parseSafeSvg, SVG_NS } from './svgSafe.js';
 
 const MSG_PREFIX = 'didactum:';
 const STAGE_W = 1000;
 const STAGE_H = 560;
-const NODE_W = 148;
-const NODE_H = 52;
 const DEFAULT_CHARS_PER_SEC = 14;
 const HAPTIC_MIN_INTERVAL_MS = 60;
 const HAPTIC_WINDOW_MS = 1000;
@@ -109,20 +117,20 @@ function formatInlineMath(raw: string): string {
 
 const STAGE_UI: Record<
   Locale,
-  { spotLie: string; reveal: string; cont: string; play: string; pause: string; step: string }
+  { spotLie: string; reveal: string; cont: string; lock: string; play: string; pause: string; step: string }
 > = {
-  en: { spotLie: 'Spot the lie on the board.', reveal: 'Reveal', cont: 'Continue', play: 'Play', pause: 'Pause', step: 'Step' },
-  es: { spotLie: 'Encuentra la afirmación falsa en el tablero.', reveal: 'Mostrar', cont: 'Continuar', play: 'Reproducir', pause: 'Pausar', step: 'Paso' },
-  'zh-Hans': { spotLie: '在画板上找出错误的那一项。', reveal: '显示答案', cont: '继续', play: '播放', pause: '暂停', step: '第' },
-  hi: { spotLie: 'बोर्ड पर गलत कथन पहचानें।', reveal: 'दिखाएँ', cont: 'आगे बढ़ें', play: 'चलाएँ', pause: 'रोकें', step: 'चरण' },
-  ar: { spotLie: 'حدّد العبارة الخاطئة على اللوح.', reveal: 'إظهار', cont: 'متابعة', play: 'تشغيل', pause: 'إيقاف مؤقت', step: 'الخطوة' },
-  fr: { spotLie: 'Repérez l’affirmation fausse sur le tableau.', reveal: 'Révéler', cont: 'Continuer', play: 'Lire', pause: 'Pause', step: 'Étape' },
-  pt: { spotLie: 'Encontre a afirmação falsa no quadro.', reveal: 'Revelar', cont: 'Continuar', play: 'Reproduzir', pause: 'Pausar', step: 'Passo' },
-  de: { spotLie: 'Finde die falsche Aussage auf der Tafel.', reveal: 'Aufdecken', cont: 'Weiter', play: 'Abspielen', pause: 'Pause', step: 'Schritt' },
-  ja: { spotLie: 'ボード上の誤りをタップしてください。', reveal: '答えを見る', cont: '続ける', play: '再生', pause: '一時停止', step: 'ステップ' },
-  ko: { spotLie: '보드에서 틀린 내용을 찾아보세요.', reveal: '정답 보기', cont: '계속', play: '재생', pause: '일시정지', step: '단계' },
-  ru: { spotLie: 'Найдите ошибку на доске.', reveal: 'Показать', cont: 'Продолжить', play: 'Играть', pause: 'Пауза', step: 'Шаг' },
-  id: { spotLie: 'Temukan pernyataan yang salah di papan.', reveal: 'Tampilkan', cont: 'Lanjut', play: 'Putar', pause: 'Jeda', step: 'Langkah' },
+  en: { spotLie: 'Spot the lie on the board.', reveal: 'Reveal', cont: 'Continue', lock: 'Lock in', play: 'Play', pause: 'Pause', step: 'Step' },
+  es: { spotLie: 'Encuentra la afirmación falsa en el tablero.', reveal: 'Mostrar', cont: 'Continuar', lock: 'Confirmar', play: 'Reproducir', pause: 'Pausar', step: 'Paso' },
+  'zh-Hans': { spotLie: '在画板上找出错误的那一项。', reveal: '显示答案', cont: '继续', lock: '确定', play: '播放', pause: '暂停', step: '第' },
+  hi: { spotLie: 'बोर्ड पर गलत कथन पहचानें।', reveal: 'दिखाएँ', cont: 'आगे बढ़ें', lock: 'पक्का करें', play: 'चलाएँ', pause: 'रोकें', step: 'चरण' },
+  ar: { spotLie: 'حدّد العبارة الخاطئة على اللوح.', reveal: 'إظهار', cont: 'متابعة', lock: 'تأكيد', play: 'تشغيل', pause: 'إيقاف مؤقت', step: 'الخطوة' },
+  fr: { spotLie: 'Repérez l’affirmation fausse sur le tableau.', reveal: 'Révéler', cont: 'Continuer', lock: 'Valider', play: 'Lire', pause: 'Pause', step: 'Étape' },
+  pt: { spotLie: 'Encontre a afirmação falsa no quadro.', reveal: 'Revelar', cont: 'Continuar', lock: 'Confirmar', play: 'Reproduzir', pause: 'Pausar', step: 'Passo' },
+  de: { spotLie: 'Finde die falsche Aussage auf der Tafel.', reveal: 'Aufdecken', cont: 'Weiter', lock: 'Festlegen', play: 'Abspielen', pause: 'Pause', step: 'Schritt' },
+  ja: { spotLie: 'ボード上の誤りをタップしてください。', reveal: '答えを見る', cont: '続ける', lock: '確定する', play: '再生', pause: '一時停止', step: 'ステップ' },
+  ko: { spotLie: '보드에서 틀린 내용을 찾아보세요.', reveal: '정답 보기', cont: '계속', lock: '확정', play: '재생', pause: '일시정지', step: '단계' },
+  ru: { spotLie: 'Найдите ошибку на доске.', reveal: 'Показать', cont: 'Продолжить', lock: 'Подтвердить', play: 'Играть', pause: 'Пауза', step: 'Шаг' },
+  id: { spotLie: 'Temukan pernyataan yang salah di papan.', reveal: 'Tampilkan', cont: 'Lanjut', lock: 'Kunci jawaban', play: 'Putar', pause: 'Jeda', step: 'Langkah' },
 };
 
 function stageUi() {
@@ -144,65 +152,6 @@ function parseSafeSvgElement(rawSvg: string, label: string, fallbackW: number, f
   if (!imported.getAttribute('role')) imported.setAttribute('role', 'img');
   if (!imported.getAttribute('aria-label') && label) imported.setAttribute('aria-label', label);
   return imported;
-}
-
-/** A label's centre and half extents, in scene units. */
-interface LabelBox {
-  x: number;
-  y: number;
-  hw: number;
-  hh: number;
-}
-
-const WIDE_CHAR_RE = /[\u1100-\u11ff\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uff60]/;
-
-/** Estimated width of a 12 px label, so live, replayed and offline sheets place it alike. */
-function edgeLabelWidth(text: string): number {
-  let width = 0;
-  for (const ch of text) width += WIDE_CHAR_RE.test(ch) ? 12 : 6.6;
-  return width;
-}
-
-function nodeBox(node: StageNode): LabelBox {
-  const box = node.kind === 'put';
-  return {
-    x: node.x,
-    y: node.y,
-    hw: box ? NODE_W / 2 : (edgeLabelWidth(formatInlineMath(node.label)) * 7) / 12,
-    hh: box ? NODE_H / 2 : 10,
-  };
-}
-
-/**
- * Beside the line (above it, or to the right of a vertical one), else on the other side, else
- * above both ends: the first spot clear of every node box and label already placed.
- */
-function placeEdgeLabel(
-  line: { x1: number; y1: number; x2: number; y2: number },
-  ends: [LabelBox, LabelBox],
-  width: number,
-  taken: LabelBox[],
-): LabelBox {
-  const dx = line.x2 - line.x1;
-  const dy = line.y2 - line.y1;
-  const len = Math.hypot(dx, dy) || 1;
-  let nx = -dy / len;
-  let ny = dx / len;
-  if (Math.abs(ny) < 0.1 ? nx < 0 : ny > 0) {
-    nx = -nx;
-    ny = -ny;
-  }
-  const off = 10 + (Math.abs(nx) * width) / 2 + Math.abs(ny) * 6;
-  const midX = (line.x1 + line.x2) / 2;
-  const midY = (line.y1 + line.y2) / 2;
-  const at = (x: number, y: number): LabelBox => ({ x, y, hw: width / 2, hh: 8 });
-  const clear = (a: LabelBox) =>
-    taken.every((b) => Math.abs(a.x - b.x) >= a.hw + b.hw || Math.abs(a.y - b.y) >= a.hh + b.hh);
-  const beside = [at(midX + nx * off, midY + ny * off), at(midX - nx * off, midY - ny * off)].find(clear);
-  if (beside) return beside;
-  const above = at(midX, Math.min(...ends.map((e) => e.y - e.hh)) - 10);
-  while (!clear(above)) above.y -= 16;
-  return above;
 }
 
 const SAFE_PATH_RE = /^[MmLlHhVvCcSsQqTtAaZz0-9.,+\-\sEe]*$/;
@@ -351,8 +300,9 @@ export interface StageNode {
   place: PlaceSpec;
   x: number;
   y: number;
+  w: number;
+  h: number;
   pinned: boolean;
-  needsRel: boolean;
   marks: string[];
   feel?: SemanticFeel;
   order: number;
@@ -462,9 +412,12 @@ export interface StageSceneState {
   binds: StageBind[];
   waits: Map<string, StageWait>;
   sayHistory: ParsedSay[];
+  /** Where the current scene's sentences start. */
+  saidFrom: number;
   params: Record<string, number>;
   missedConcepts: string[];
   nextOrder: number;
+  layout: BoardLayout;
   /** Internal lie state — `why` is NEVER written to DOM before reveal. */
   lies: Map<string, LieMeta>;
   misses: Set<string>;
@@ -1039,80 +992,65 @@ export function createEmptyState(stageId = ''): StageSceneState {
     binds: [],
     waits: new Map(),
     sayHistory: [],
+    saidFrom: 0,
     params: {},
     missedConcepts: [],
     nextOrder: 0,
+    layout: new BoardLayout(),
     lies: new Map(),
     misses: new Set(),
     hasSoundOps: false,
   };
 }
 
-function autoSlot(order: number, frameOffset: number): { x: number; y: number } {
-  const cols = 4;
-  const col = order % cols;
-  const row = Math.floor(order / cols);
-  return {
-    x: round2(140 + col * 220),
-    y: round2(110 + row * 120 + frameOffset),
-  };
-}
-
-function relOffset(of: StageNode, rel: RelKind): { x: number; y: number } {
-  switch (rel) {
-    case 'right-of':
-      return { x: round2(of.x + 244), y: of.y };
-    case 'left-of':
-      return { x: round2(of.x - 244), y: of.y };
-    case 'above':
-      return { x: of.x, y: round2(of.y - 116) };
-    case 'below':
-      return { x: of.x, y: round2(of.y + 116) };
-    case 'below-right-of':
-      return { x: round2(of.x + 244), y: round2(of.y + 116) };
-    case 'below-left-of':
-      return { x: round2(of.x - 244), y: round2(of.y + 116) };
-    case 'above-right-of':
-      return { x: round2(of.x + 244), y: round2(of.y - 116) };
-    case 'above-left-of':
-      return { x: round2(of.x - 244), y: round2(of.y - 116) };
-    case 'inside':
-      return { x: of.x, y: round2(of.y + 22) };
+/** Copies the layout's boxes onto the nodes; making room for one node may move others. */
+function settleNodes(state: StageSceneState): void {
+  for (const node of state.nodes.values()) {
+    const box = state.layout.get(node.id);
+    if (!box) continue;
+    node.x = box.x;
+    node.y = box.y;
+    node.w = box.w;
+    node.h = box.h;
   }
 }
 
-function placeNode(state: StageSceneState, place: PlaceSpec, order: number, frame: string): { x: number; y: number; needsRel: boolean } {
-  const frameIdx = [...state.frames.keys()].indexOf(frame);
-  const frameOffset = frameIdx > 0 ? frameIdx * 18 : 0;
-
-  if (place.at === 'local') {
-    return {
-      x: round2(clamp(place.x, 0, 1000) * ((STAGE_W - 140) / 1000) + 70),
-      y: round2(clamp(place.y, 0, 1000) * ((STAGE_H - 100) / 1000) + 50),
-      needsRel: false,
+function putNode(
+  state: StageSceneState,
+  kind: StageNode['kind'],
+  frame: string,
+  id: string,
+  text: unknown,
+  glyph: unknown,
+  rawPlace: unknown,
+): void {
+  const place = (rawPlace && typeof rawPlace === 'object' ? rawPlace : { at: 'auto' }) as PlaceSpec;
+  let node = state.nodes.get(id);
+  if (node) {
+    node.label = String(text ?? node.label);
+    node.glyph = typeof glyph === 'string' ? glyph : node.glyph;
+    node.frame = frame;
+  } else {
+    node = {
+      id,
+      kind,
+      frame,
+      label: String(text ?? ''),
+      glyph: typeof glyph === 'string' ? glyph : '',
+      place,
+      x: 0,
+      y: 0,
+      w: 0,
+      h: 0,
+      pinned: true,
+      marks: [],
+      order: state.nextOrder++,
     };
+    state.nodes.set(id, node);
   }
-  if (place.at === 'rel') {
-    const anchor = state.nodes.get(place.of);
-    if (anchor) return { ...relOffset(anchor, place.rel), needsRel: false };
-    return { ...autoSlot(order, frameOffset), needsRel: true };
-  }
-  return { ...autoSlot(order, frameOffset), needsRel: false };
-}
-
-function settleDeferredOnBeat(state: StageSceneState): void {
-  // Only on a `beat` op do deferred relative placements resolve — pinned nodes stay put otherwise.
-  const pending = [...state.nodes.values()].filter((n) => n.needsRel && n.place.at === 'rel');
-  for (const node of pending) {
-    if (node.place.at !== 'rel') continue;
-    const anchor = state.nodes.get(node.place.of);
-    if (anchor) {
-      const pos = relOffset(anchor, node.place.rel);
-      node.x = pos.x;
-      node.y = pos.y;
-      node.needsRel = false;
-    }
-  }
+  // Sized from the raw text, so this and `crates/stage` agree to the pixel.
+  state.layout.put(id, measureNode(node.kind, node.label), place);
+  settleNodes(state);
 }
 
 export interface ApplyOpEffects {
@@ -1153,7 +1091,9 @@ export function applyDeltaToState(state: StageSceneState, delta: StageDelta): Ap
           state.lies.clear();
           state.misses.clear();
           state.nextOrder = 0;
+          state.layout = new BoardLayout();
         }
+        state.saidFrom = state.sayHistory.length;
         if (typeof op.title === 'string') state.title = op.title;
         break;
       case 'beat':
@@ -1161,7 +1101,6 @@ export function applyDeltaToState(state: StageSceneState, delta: StageDelta): Ap
         const n = typeof op.n === 'number' && fin(op.n) ? op.n : state.beat + 1;
         state.beat = n;
         if (n > state.maxBeat) state.maxBeat = n;
-        settleDeferredOnBeat(state);
         if (typeof op.wait === 'string' && op.wait.trim()) {
           const waitId = op.wait.trim();
           const wait: StageWait = {
@@ -1183,7 +1122,12 @@ export function applyDeltaToState(state: StageSceneState, delta: StageDelta): Ap
         break;
       }
       case 'clear': {
-        for (const [id, node] of state.nodes) if (node.frame === frame) state.nodes.delete(id);
+        for (const [id, node] of state.nodes) {
+          if (node.frame !== frame) continue;
+          state.nodes.delete(id);
+          state.layout.drop(id);
+        }
+        settleNodes(state);
         for (const [id, link] of state.links) if (link.frame === frame) state.links.delete(id);
         for (const [id, h] of state.handles) if (h.frame === frame) state.handles.delete(id);
         for (const [id, s] of state.svgs) if (s.frame === frame) state.svgs.delete(id);
@@ -1195,6 +1139,8 @@ export function applyDeltaToState(state: StageSceneState, delta: StageDelta): Ap
       case 'drop': {
         const id = String(op.id ?? '');
         state.nodes.delete(id);
+        state.layout.drop(id);
+        settleNodes(state);
         state.links.delete(id);
         state.handles.delete(id);
         state.svgs.delete(id);
@@ -1215,62 +1161,13 @@ export function applyDeltaToState(state: StageSceneState, delta: StageDelta): Ap
         if (name && d) state.glyphs.set(name, { name, viewBox: vb, d });
         break;
       }
-      case 'put': {
-        const id = String(op.id ?? '');
-        if (!id) break;
-        const existing = state.nodes.get(id);
-        const place = (op.place && typeof op.place === 'object' ? op.place : { at: 'auto' }) as PlaceSpec;
-        if (existing) {
-          existing.label = String(op.label ?? existing.label);
-          existing.glyph = typeof op.glyph === 'string' ? op.glyph : existing.glyph;
-          existing.frame = frame;
-          // Keep pinned coordinates untouched while updating text/glyph in place!
-        } else {
-          const order = state.nextOrder++;
-          const pos = placeNode(state, place, order, frame);
-          state.nodes.set(id, {
-            id,
-            kind: 'put',
-            frame,
-            label: String(op.label ?? ''),
-            glyph: typeof op.glyph === 'string' ? op.glyph : '',
-            place,
-            x: pos.x,
-            y: pos.y,
-            pinned: true,
-            needsRel: pos.needsRel,
-            marks: [],
-            order,
-          });
-        }
-        break;
-      }
+      case 'put':
       case 'text': {
         const id = String(op.id ?? '');
         if (!id) break;
-        const existing = state.nodes.get(id);
-        const place = (op.place && typeof op.place === 'object' ? op.place : { at: 'auto' }) as PlaceSpec;
-        if (existing) {
-          existing.label = String(op.text ?? existing.label);
-          existing.frame = frame;
-        } else {
-          const order = state.nextOrder++;
-          const pos = placeNode(state, place, order, frame);
-          state.nodes.set(id, {
-            id,
-            kind: 'text',
-            frame,
-            label: String(op.text ?? ''),
-            glyph: '',
-            place,
-            x: pos.x,
-            y: pos.y,
-            pinned: true,
-            needsRel: pos.needsRel,
-            marks: [],
-            order,
-          });
-        }
+        const { label, text, glyph, place } = op as { label?: unknown; text?: unknown; glyph?: unknown; place?: unknown };
+        if (op.op === 'put') putNode(state, 'put', frame, id, label, glyph, place);
+        else putNode(state, 'text', frame, id, text, undefined, place);
         break;
       }
       case 'svg': {
@@ -1670,6 +1567,7 @@ export class DidactumStage extends BASE_ELEMENT {
   private _embedsEl!: HTMLElement;
   private _fieldsEl!: HTMLElement;
   private _sayEl!: HTMLElement;
+  private _saidEl!: HTMLElement;
   private _waitEl!: HTMLElement;
   private _huntEl!: HTMLElement;
   private _scrubberEl!: HTMLInputElement;
@@ -1693,7 +1591,10 @@ export class DidactumStage extends BASE_ELEMENT {
   private _hasEmbedAudio = false;
   private _audioCtx: AudioContextLike | null = null;
   private _cueUnsubs: (() => void)[] = [];
+  /** Ops a gate is holding back, then the beats still to be revealed after it. */
   private _gatedOps: StageDelta[] = [];
+  private _paceTimer: ReturnType<typeof setTimeout> | null = null;
+  private _doneTimer: ReturnType<typeof setTimeout> | null = null;
   private _audioEnabled = true;
 
   constructor(opts?: StageOptions) {
@@ -1982,6 +1883,9 @@ export class DidactumStage extends BASE_ELEMENT {
     this._seenSeq.clear();
     this._beatHashes.clear();
     this._gatedOps = [];
+    this._stopPacing();
+    this._saidEl?.replaceChildren();
+    this._saidEl?.setAttribute('hidden', '');
     this._viewBeat = null;
     this.removeAttribute('data-waiting');
     if (this._sayEl) {
@@ -2033,7 +1937,7 @@ export class DidactumStage extends BASE_ELEMENT {
   private _applyOrBuffer(delta: StageDelta): void {
     const ops = delta.ops ?? [];
     if (!ops.length) return;
-    if (this._unresolvedWait()) {
+    if (this._unresolvedWait() || this._paceTimer !== null) {
       this._gatedOps.push(delta);
       return;
     }
@@ -2051,16 +1955,59 @@ export class DidactumStage extends BASE_ELEMENT {
     this._applyImmediate(delta);
   }
 
-  private _drainGatedOps(): void {
-    if (this._unresolvedWait() || !this._gatedOps.length) return;
-    const queued = this._gatedOps.splice(0);
-    for (let i = 0; i < queued.length; i++) {
-      if (this._unresolvedWait()) {
-        this._gatedOps.push(...queued.slice(i));
+  /**
+   * Shows what a gate held back one beat at a time, each after the last sentence has had time to be
+   * read. `all` (and reduced motion) shows the rest at once.
+   */
+  private _drainGatedOps(all = false): void {
+    this._stopPacing();
+    const still = all || (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    while (!this._unresolvedWait()) {
+      const said = this._state.sayHistory.length;
+      for (const delta of this._takeBeat()) this._applyImmediate(delta);
+      const say = this._state.sayHistory.length > said ? this._state.sayHistory[this._state.sayHistory.length - 1] : undefined;
+      if (say && !all) this._speakCurrentSay();
+      if (!this._gatedOps.length) {
+        if (!this._unresolvedWait()) {
+          // Late enough that the page's context throttle keeps the learner's answer.
+          this._doneTimer = setTimeout(() => this._emitContext('[STAGE] reveal=done', {}), 200);
+        }
         return;
       }
-      this._applyOrBuffer(queued[i]!);
+      if (!still && !this._unresolvedWait()) {
+        this._paceTimer = setTimeout(() => this._drainGatedOps(), Math.max(1200, say?.durationMs ?? 0));
+        return;
+      }
     }
+  }
+
+  /** Takes the held ops up to and including the next beat. */
+  private _takeBeat(): StageDelta[] {
+    const taken: StageDelta[] = [];
+    while (this._gatedOps.length) {
+      const delta = this._gatedOps[0]!;
+      const ops = delta.ops ?? [];
+      const end = ops.findIndex((op) => op.op === 'beat' || op.op === 'gate');
+      if (end >= 0 && end < ops.length - 1) {
+        taken.push({ ...delta, ops: ops.slice(0, end + 1) });
+        this._gatedOps[0] = { ...delta, ops: ops.slice(end + 1) };
+        break;
+      }
+      taken.push(this._gatedOps.shift()!);
+      if (end >= 0) break;
+    }
+    return taken;
+  }
+
+  private _stopPacing(): void {
+    if (this._paceTimer !== null) clearTimeout(this._paceTimer);
+    if (this._doneTimer !== null) clearTimeout(this._doneTimer);
+    this._paceTimer = null;
+    this._doneTimer = null;
+  }
+
+  private _finishPacing(): void {
+    if (this._paceTimer !== null) this._drainGatedOps(true);
   }
 
   private _applyImmediate(delta: StageDelta): void {
@@ -2123,6 +2070,7 @@ export class DidactumStage extends BASE_ELEMENT {
   /** Scrubs cleanly to any recorded beat (0..maxBeat) and renders the exact replayed state. */
   scrubToBeat(beatIndex: number): string {
     if (!this._mounted) this._mountDom();
+    this._finishPacing();
     const maxBeat = this._state.maxBeat;
     const clamped = clamp(Math.round(beatIndex), 0, maxBeat);
     this._viewBeat = clamped === maxBeat ? null : clamped;
@@ -2146,11 +2094,13 @@ export class DidactumStage extends BASE_ELEMENT {
     this.clock.releaseHold(waitId);
     if (this.getAttribute('data-waiting') === waitId) this.removeAttribute('data-waiting');
     this.haptics.trigger('snap', this._waitEl);
+    this._renderHandles(this._state);
     this._renderWaitBar(this._state);
     this._emitContext(
       `[STAGE] beat=${this._state.beat} wait:${waitId}=${response.slice(0, 80)}`,
       { step: this._state.beat, stepCount: Math.max(1, this._state.maxBeat) },
     );
+    this.clock.play();
     this._drainGatedOps();
     return true;
   }
@@ -2267,6 +2217,7 @@ export class DidactumStage extends BASE_ELEMENT {
   }
 
   destroy(): void {
+    this._stopPacing();
     this._stopBeatPlayback();
     this._stopWaveformLoop();
     this._cancelSpeech();
@@ -2327,12 +2278,17 @@ export class DidactumStage extends BASE_ELEMENT {
     this._fieldsEl = htmlEl('div', { class: 'ds-fields', hidden: '' });
     this._embedsEl = htmlEl('div', { class: 'ds-embeds', hidden: '' });
     this._sayEl = htmlEl('p', { class: 'ds-say', 'aria-live': 'polite', hidden: '' });
+    this._saidEl = htmlEl('div', { class: 'ds-said', hidden: '' });
     this._huntEl = htmlEl('div', { class: 'ds-hunt', hidden: '' });
     this._waitEl = htmlEl('div', { class: 'ds-wait', role: 'region', 'aria-label': 'Check point', hidden: '' });
 
     this._barEl = htmlEl('div', { class: 'ds-bar', hidden: '' });
     this._playBtn = htmlEl('button', { type: 'button', class: 'ds-btn', 'aria-label': 'Play or pause', 'aria-pressed': 'false' }, stageUi().play);
     this._playBtn.addEventListener('click', () => {
+      if (this._paceTimer !== null) {
+        this._finishPacing();
+        this.clock.pause();
+      }
       if (this._beatTimer !== null || this.clock.playing) {
         this._stopBeatPlayback();
         this.clock.pause();
@@ -2409,7 +2365,7 @@ export class DidactumStage extends BASE_ELEMENT {
     this._barEl.append(this._playBtn, this._scrubberEl, this._beatReadoutEl, this._waveCanvasEl, this._muteBtn);
 
     const shell = htmlEl('div', { class: 'ds-shell' });
-    shell.append(this._headEl, canvasWrap, this._handlesEl, this._fieldsEl, this._embedsEl, this._sayEl, this._huntEl, this._waitEl, this._barEl);
+    shell.append(this._headEl, this._saidEl, this._sayEl, canvasWrap, this._handlesEl, this._fieldsEl, this._embedsEl, this._huntEl, this._waitEl, this._barEl);
     this.append(shell);
   }
 
@@ -2505,18 +2461,7 @@ export class DidactumStage extends BASE_ELEMENT {
           class: node.kind === 'text' ? 'ds-node ds-node-text' : 'ds-node',
           'data-id': id,
         });
-        if (node.kind === 'put') {
-          group.append(
-            svgEl('rect', {
-              class: 'ds-box',
-              x: -NODE_W / 2,
-              y: -NODE_H / 2,
-              width: NODE_W,
-              height: NODE_H,
-              rx: 10,
-            }),
-          );
-        }
+        if (node.kind === 'put') group.append(svgEl('rect', { class: 'ds-box', rx: 10 }));
         const label = svgEl('text', {
           class: 'ds-label',
           'text-anchor': 'middle',
@@ -2543,13 +2488,46 @@ export class DidactumStage extends BASE_ELEMENT {
         this._nodeEls.set(id, group);
       }
 
-      group.setAttribute('transform', `translate(${node.x} ${node.y})`);
+      // The attribute places it; the style property is what a move transitions.
+      group.setAttribute('transform', `translate(${round2(node.x)} ${round2(node.y)})`);
+      group.style.transform = `translate(${round2(node.x)}px, ${round2(node.y)}px)`;
+      const rect = group.querySelector('rect.ds-box');
+      for (const [attr, value] of [
+        ['x', -node.w / 2],
+        ['y', -node.h / 2],
+        ['width', node.w],
+        ['height', node.h],
+      ] as const) {
+        rect?.setAttribute(attr, String(round2(value)));
+      }
+      const isParent = state.layout.hasKids(id);
       const labelEl = group.querySelector('text.ds-label');
-      if (labelEl) labelEl.textContent = formatInlineMath(node.label);
+      if (labelEl) {
+        const words = formatInlineMath(node.label);
+        const lines = labelLines(node.kind, words);
+        // A parent's words sit on top of its children; a leaf's sit in the middle.
+        const first = isParent ? 24 - node.h / 2 : (-(lines.length - 1) * LINE_HEIGHT) / 2;
+        labelEl.setAttribute('y', String(round2(first)));
+        if (lines.length === 1) {
+          labelEl.textContent = lines[0]!;
+        } else {
+          let at = 0;
+          labelEl.replaceChildren(
+            ...lines.map((line, i) => {
+              const span = svgEl('tspan', { x: 0, y: round2(first + i * LINE_HEIGHT), 'dominant-baseline': 'central' });
+              // The space a line broke at stays in the node's text; a split token gets none.
+              at = words.indexOf(line, at) + line.length;
+              span.textContent = /\s/.test(words.charAt(at)) ? `${line} ` : line;
+              return span;
+            }),
+          );
+        }
+      }
 
       // Apply safe non-lie marks. NEVER expose `lie` identity before reveal!
       const lie = state.lies.get(id);
       const classes = [node.kind === 'text' ? 'ds-node ds-node-text' : 'ds-node'];
+      if (isParent) classes.push('ds-node-container');
       for (const m of node.marks) classes.push(`ds-mark-${m.replace(/[^a-z0-9_-]/gi, '')}`);
       if (hasActiveHunt) {
         classes.push('ds-huntable');
@@ -2579,12 +2557,18 @@ export class DidactumStage extends BASE_ELEMENT {
       }
     }
 
-    // Append/update links.
-    const taken = [...state.nodes.values()].map(nodeBox);
-    const labelBoxes: LabelBox[] = [];
+    // Append/update links. Labels keep off leaf boxes, parents' headings and each other, and sit
+    // wholly inside or outside a container: the box is painted over its links.
+    const frames = state.layout.all().filter((box) => state.layout.hasKids(box.id));
+    const taken: Rect[] = state.layout.all().map((box) => {
+      if (!state.layout.hasKids(box.id)) return box;
+      const head = BoardLayout.headHeight(box);
+      return { x: box.x, y: box.y - box.h / 2 + head / 2, w: box.w, h: head };
+    });
+    const extent: Rect[] = state.layout.all();
     for (const [id, link] of state.links) {
-      const from = state.nodes.get(link.from);
-      const to = state.nodes.get(link.to);
+      const from = state.layout.get(link.from);
+      const to = state.layout.get(link.to);
       if (!from || !to) continue;
       let group = this._linkEls.get(id);
       if (!group) {
@@ -2604,79 +2588,44 @@ export class DidactumStage extends BASE_ELEMENT {
         ]) {
           text.style.setProperty(prop, value);
         }
-        group.append(svgEl('line', { class: 'ds-edge', 'marker-end': `url(#${this._markerId})` }), text);
+        group.append(
+          svgEl('polyline', { class: 'ds-edge', fill: 'none', 'marker-end': `url(#${this._markerId})` }),
+          text,
+        );
         this._linkLayer.append(group);
         this._linkEls.set(id, group);
       }
-      const dx = to.x - from.x;
-      const dy = to.y - from.y;
-      const dist = Math.hypot(dx, dy) || 1;
-      const ux = dx / dist;
-      const uy = dy / dist;
-      const rectExit = (hw: number, hh: number) =>
-        Math.min(
-          Math.abs(ux) > 1e-6 ? hw / Math.abs(ux) : Infinity,
-          Math.abs(uy) > 1e-6 ? hh / Math.abs(uy) : Infinity,
-        );
-      const padFrom = from.kind === 'put' ? rectExit(NODE_W / 2, NODE_H / 2) : 14;
-      const padTo = to.kind === 'put' ? rectExit(NODE_W / 2 + 4, NODE_H / 2 + 4) : 18;
-      const x1 = dist > padFrom + padTo ? round2(from.x + ux * padFrom) : from.x;
-      const y1 = dist > padFrom + padTo ? round2(from.y + uy * padFrom) : from.y;
-      const x2 = dist > padFrom + padTo ? round2(to.x - ux * padTo) : to.x;
-      const y2 = dist > padFrom + padTo ? round2(to.y - uy * padTo) : to.y;
-      const line = group.querySelector('line')!;
-      line.setAttribute('x1', String(x1));
-      line.setAttribute('y1', String(y1));
-      line.setAttribute('x2', String(x2));
-      line.setAttribute('y2', String(y2));
+      const path = routeLink(state.layout, from, to);
+      group.querySelector('polyline')!.setAttribute('points', path.map((p) => `${round2(p[0])},${round2(p[1])}`).join(' '));
+      for (const [x, y] of path) extent.push({ x, y, w: 0, h: 0 });
       const label = group.querySelector('text')!;
       const words = formatInlineMath(link.label);
       label.textContent = words;
       if (words) {
-        const spot = placeEdgeLabel(
-          { x1, y1, x2, y2 },
-          [nodeBox(from), nodeBox(to)],
-          edgeLabelWidth(words),
-          taken,
-        );
+        const spot = placeLinkLabel(path, textWidth(words, 12), [from, to], taken, frames);
         taken.push(spot);
-        labelBoxes.push(spot);
+        extent.push(spot);
         label.setAttribute('x', String(round2(spot.x)));
         label.setAttribute('y', String(round2(spot.y)));
       }
     }
 
-    // Auto-fit SVG viewBox to rendered nodes so wide/tall diagrams never clip or shrink into a corner.
-    if (state.nodes.size > 0) {
-      let minX = Infinity;
-      let minY = Infinity;
-      let maxX = -Infinity;
-      let maxY = -Infinity;
-      for (const n of state.nodes.values()) {
-        const halfW = n.kind === 'put' ? NODE_W / 2 + 12 : Math.max(NODE_W / 2, n.label.length * 4.5);
-        const halfH = n.kind === 'put' ? NODE_H / 2 + 10 : 20;
-        if (n.x - halfW < minX) minX = n.x - halfW;
-        if (n.x + halfW > maxX) maxX = n.x + halfW;
-        if (n.y - halfH < minY) minY = n.y - halfH;
-        if (n.y + halfH > maxY) maxY = n.y + halfH;
-      }
-      for (const b of labelBoxes) {
-        minX = Math.min(minX, b.x - b.hw);
-        maxX = Math.max(maxX, b.x + b.hw);
-        minY = Math.min(minY, b.y - b.hh);
-        maxY = Math.max(maxY, b.y + b.hh);
-      }
-      const pad = state.svgs.size > 0 ? 24 : 44;
-      let vbW = Math.max(640, maxX - minX + pad * 2);
-      let vbH = Math.max(state.svgs.size > 0 ? 96 : 320, maxY - minY + pad * 2);
-      const cx = (minX + maxX) / 2;
-      const cy = (minY + maxY) / 2;
+    // Fit the drawing: every box, route and label, never narrower than a small pane.
+    if (extent.length > 0) {
+      const minX = Math.min(...extent.map((b) => b.x - b.w / 2)) - 16;
+      const maxX = Math.max(...extent.map((b) => b.x + b.w / 2)) + 16;
+      const minY = Math.min(...extent.map((b) => b.y - b.h / 2)) - 16;
+      const maxY = Math.max(...extent.map((b) => b.y + b.h / 2)) + 16;
+      const width = Math.max(420, maxX - minX);
       this._svg.setAttribute(
         'viewBox',
-        `${Math.round(cx - vbW / 2)} ${Math.round(cy - vbH / 2)} ${Math.round(vbW)} ${Math.round(vbH)}`,
+        `${Math.floor((minX + maxX - width) / 2)} ${Math.floor(minY)} ${Math.ceil(width)} ${Math.ceil(maxY - minY)}`,
       );
+      // A small diagram grows a little in a wide window, not without limit.
+      this._svg.style.maxWidth = `${Math.ceil(width * 1.25)}px`;
     } else {
       this._svg.setAttribute('viewBox', '0 0 1000 560');
+      this._svg.style.removeProperty('max-width');
     }
 
     this._renderSvgs(state);
@@ -2686,6 +2635,9 @@ export class DidactumStage extends BASE_ELEMENT {
     this._renderHuntBar(state);
     this._renderWaitBar(state);
     this._applyBinds(state);
+    const said = state.sayHistory.slice(state.saidFrom, -1);
+    this._saidEl.replaceChildren(...said.map((s) => htmlEl('p', {}, formatInlineMath(s.cleanText))));
+    this._saidEl.toggleAttribute('hidden', said.length === 0);
     if (state.sayHistory.length) {
       this._renderSay(state.sayHistory[state.sayHistory.length - 1]);
     } else {
@@ -2702,18 +2654,21 @@ export class DidactumStage extends BASE_ELEMENT {
       }
     }
     this._handlesEl.toggleAttribute('hidden', state.handles.size === 0);
+    let prompt = '';
     for (const [id, h] of state.handles) {
       let row = this._handleEls.get(id);
       if (!row) {
-        row = htmlEl('label', { class: 'ds-handle', 'data-id': id });
-        const name = htmlEl('span', { class: 'ds-handle-name' }, h.label || h.param);
+        const inputId = `${this._markerId}-h-${id}`;
+        row = htmlEl('div', { class: 'ds-handle', 'data-id': id });
+        const name = htmlEl('label', { class: 'ds-handle-name', for: inputId }, h.label || h.param);
         const input = htmlEl('input', {
+          id: inputId,
           type: 'range',
           min: String(h.min),
           max: String(h.max),
           step: String((h.max - h.min) / 100 || 0.01),
           value: String(h.value),
-        });
+        }) as HTMLInputElement;
         const readout = htmlEl('span', { class: 'ds-handle-val' }, String(h.value));
         const sync = (commit: boolean) => {
           const val = this.setHandleValue(id, Number(input.value), !commit, commit);
@@ -2721,8 +2676,21 @@ export class DidactumStage extends BASE_ELEMENT {
           input.value = String(cur);
           readout.textContent = String(cur);
         };
+        // Letting go of a drag answers. Arrow keys only move the value, until Enter or Lock in.
+        let dragged = false;
+        input.addEventListener('pointerdown', () => (dragged = true));
+        input.addEventListener('keydown', (event) => {
+          dragged = false;
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            sync(true);
+          }
+        });
         input.addEventListener('input', () => sync(false));
-        input.addEventListener('change', () => sync(true));
+        input.addEventListener('change', () => {
+          if (dragged) sync(true);
+          dragged = false;
+        });
         row.append(name, input, readout);
         this._handlesEl.append(row);
         this._handleEls.set(id, row);
@@ -2739,7 +2707,28 @@ export class DidactumStage extends BASE_ELEMENT {
         }
         if (out) out.textContent = String(h.value);
       }
+      const wait = this._handleWait(id, h.param);
+      let lock = row.querySelector<HTMLButtonElement>('.ds-handle-lock');
+      if (wait && !lock) {
+        lock = htmlEl('button', { type: 'button', class: 'ds-btn ds-handle-lock' }, stageUi().lock) as HTMLButtonElement;
+        lock.addEventListener('click', () => {
+          const value = this._state.handles.get(id)?.value;
+          if (value !== undefined) this.setHandleValue(id, value, false, true);
+        });
+        row.append(lock);
+      } else if (!wait) {
+        lock?.remove();
+      }
+      prompt ||= wait?.prompt ?? '';
     }
+    this._handlesEl.querySelector(':scope > .ds-wait-prompt')?.remove();
+    if (prompt) this._handlesEl.prepend(htmlEl('span', { class: 'ds-wait-prompt' }, prompt));
+  }
+
+  /** The open wait that answering this handle resolves. */
+  private _handleWait(id: string, param: string): StageWait | undefined {
+    const wait = this._state.waits.get(id) ?? this._state.waits.get(param);
+    return wait && !wait.resolved ? wait : undefined;
   }
 
   private _renderFields(state: StageSceneState): void {
@@ -3020,7 +3009,8 @@ export class DidactumStage extends BASE_ELEMENT {
   private _renderWaitBar(state: StageSceneState): void {
     this._waitEl.textContent = '';
     const pending = [...state.waits.values()].find((w) => !w.resolved);
-    if (!pending) {
+    // A slider answers its own wait, with Lock in beside it.
+    if (!pending || [...state.handles].some(([id, h]) => pending.id === id || pending.id === h.param)) {
       this._waitEl.setAttribute('hidden', '');
       return;
     }
