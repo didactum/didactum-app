@@ -120,4 +120,31 @@ describe('cycle and bidirectional link routing', () => {
     expect(reverse[0]![1]).toBe(reverse[1]![1]);
     expect(Math.abs(forward[0]![1] - reverse[0]![1])).toBeGreaterThanOrEqual(12);
   });
+
+  it('keeps diagonal bidirectional endpoints strictly outside both boxes and separated', () => {
+    const layout = new BoardLayout();
+    const size = { w: 148, h: 52, lines: 1 };
+    layout.put('a', size, { at: 'local', x: 0, y: 0 });
+    layout.put('b', size, { at: 'local', x: 200, y: 100 });
+    const a = layout.get('a')!;
+    const b = layout.get('b')!;
+
+    const forward = routeLink(layout, a, b, 8);
+    const reverse = routeLink(layout, b, a, 8);
+    const strictlyOutside = ([x, y]: Point, box: { x: number; y: number; w: number; h: number }) =>
+      Math.abs(x - box.x) > box.w / 2 || Math.abs(y - box.y) > box.h / 2;
+
+    expect(strictlyOutside(forward[0]!, a)).toBe(true);
+    expect(strictlyOutside(forward[1]!, b)).toBe(true);
+    expect(strictlyOutside(reverse[0]!, b)).toBe(true);
+    expect(strictlyOutside(reverse[1]!, a)).toBe(true);
+
+    // Perpendicular separation between opposing parallel lines.
+    const fdx = forward[1]![0] - forward[0]![0];
+    const fdy = forward[1]![1] - forward[0]![1];
+    const sep =
+      Math.abs(fdy * (reverse[0]![0] - forward[0]![0]) - fdx * (reverse[0]![1] - forward[0]![1])) /
+      Math.hypot(fdx, fdy);
+    expect(sep).toBeGreaterThanOrEqual(12);
+  });
 });

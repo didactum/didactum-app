@@ -7,6 +7,7 @@ import type { ChatMessage, Conversation, ExplainerDetail, Showing } from '../src
 import {
   answerCalls,
   emitLibraryChanged,
+  emitStageRpcOps,
   emitTutor,
   makeExplainer,
   openChat,
@@ -496,5 +497,102 @@ describe('App handover', () => {
     expect(root.querySelector('.pane-line')).toBeNull();
     expect(root.querySelector('button.stage-bet-hold')).toBeNull();
     expect(root.textContent).toContain('More detail after the board.');
+  });
+
+  it('dismisses an unsettled streaming board when a background lesson auto-opens', async () => {
+    await act(() => void render(<App />, root));
+    await settle();
+    await openChat(root, 'Physics Study');
+
+    await emitTutor({
+      type: 'stage_ops',
+      conversation_id: 'conv-1',
+      delta: {
+        stageId: 's-live',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [{ op: 'scene', title: 'Interim Loop' }, { op: 'gate', n: 1, wait: 'next' }],
+      },
+      bet_gate: true,
+    });
+    expect(root.querySelector('[data-stage-live="true"]')).not.toBeNull();
+
+    await emitLibraryChanged({
+      explainerId: 'exp-2',
+      slug: 'photosynthesis',
+      version: 1,
+      fresh: true,
+      title: 'Photosynthesis',
+      buildId: 'bld-live',
+      conversationId: 'conv-1',
+    });
+    await settle();
+
+    expect(root.querySelector<HTMLIFrameElement>('iframe')?.src).toBe(
+      'http://127.0.0.1:4123/s/tok-exp-2-v1/v/1/',
+    );
+    // A late delta on the dismissed turn must not take the lesson back over or keep Living Sheet alive.
+    await emitTutor({
+      type: 'stage_ops',
+      conversation_id: 'conv-1',
+      delta: {
+        stageId: 's-live',
+        seq: 2,
+        ir: 1,
+        frame: '',
+        ops: [{ op: 'put', id: 'late', label: 'Late node' }],
+      },
+    });
+    expect(root.querySelector<HTMLIFrameElement>('iframe')?.src).toBe(
+      'http://127.0.0.1:4123/s/tok-exp-2-v1/v/1/',
+    );
+    expect(root.querySelector('button[data-action="return-living-sheet"]')).toBeNull();
+
+    // Closing the finished lesson must NOT resurrect the interim board.
+    const closeBtn = root.querySelector<HTMLButtonElement>('.stage-col button[aria-label*="Close"]')!;
+    expect(closeBtn).not.toBeNull();
+    await act(() => void closeBtn.click());
+    await settle();
+    expect(root.querySelector('[data-stage-live="true"]')).toBeNull();
+  });
+
+  it('dismisses an RPC live board when a background lesson auto-opens', async () => {
+    await act(() => void render(<App />, root));
+    await settle();
+    await openChat(root, 'Physics Study');
+
+    await emitStageRpcOps({
+      delta: {
+        stageId: 's-rpc',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [{ op: 'scene', title: 'RPC Loop' }, { op: 'put', id: 'r1', label: 'Ocean' }],
+      },
+    });
+    expect(root.querySelector('[data-stage-live="true"]')).not.toBeNull();
+
+    await emitLibraryChanged({
+      explainerId: 'exp-1',
+      slug: 'gravity',
+      version: 1,
+      fresh: true,
+      title: 'Gravity & Orbits',
+      buildId: 'bld-rpc',
+      conversationId: 'conv-1',
+    });
+    await settle();
+
+    expect(root.querySelector<HTMLIFrameElement>('iframe')?.src).toBe(
+      'http://127.0.0.1:4123/s/tok-exp-1-v1/v/1/',
+    );
+    expect(root.querySelector('button[data-action="return-living-sheet"]')).toBeNull();
+
+    const closeBtn = root.querySelector<HTMLButtonElement>('.stage-col button[aria-label*="Close"]')!;
+    expect(closeBtn).not.toBeNull();
+    await act(() => void closeBtn.click());
+    await settle();
+    expect(root.querySelector('[data-stage-live="true"]')).toBeNull();
   });
 });

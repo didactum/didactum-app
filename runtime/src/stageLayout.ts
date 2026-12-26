@@ -313,6 +313,35 @@ function exitPoint(b: Rect, tx: number, ty: number, pad: number): Point {
   return [b.x + dx * k, b.y + dy * k];
 }
 
+/** Where the parallel-shifted line towards `(tx, ty)` exits `b`, `pad` px outside its expanded box. */
+function exitShifted(b: Rect, tx: number, ty: number, pad: number, nx: number, ny: number, off: number): Point | null {
+  const dx = tx - b.x;
+  const dy = ty - b.y;
+  const cx = b.x + nx * off;
+  const cy = b.y + ny * off;
+  const hx = b.w / 2 + pad;
+  const hy = b.h / 2 + pad;
+  let t0 = -Infinity;
+  let t1 = Infinity;
+  for (const [p, q] of [
+    [-dx, cx - (b.x - hx)],
+    [dx, b.x + hx - cx],
+    [-dy, cy - (b.y - hy)],
+    [dy, b.y + hy - cy],
+  ] as const) {
+    if (p === 0) {
+      if (q < 0) return null;
+      continue;
+    }
+    const r = q / p;
+    if (p < 0) t0 = Math.max(t0, r);
+    else t1 = Math.min(t1, r);
+  }
+  if (t1 < t0) return null;
+  const t = Math.min(Math.max(t1, 0), 1);
+  return [cx + t * dx, cy + t * dy];
+}
+
 /** A straight line clipped to both boxes, or around the nearer side/top/bottom when another box is in the way. */
 export function routeLink(layout: BoardLayout, from: LayoutBox, to: LayoutBox, parallelOffset = 0): Point[] {
   const own = new Set<string>();
@@ -329,22 +358,22 @@ export function routeLink(layout: BoardLayout, from: LayoutBox, to: LayoutBox, p
   const straight: Point[] = (() => {
     if (!parallelOffset) return [p0, p1];
     const len = Math.hypot(dx, dy) || 1;
+    const nx = -dy / len;
+    const ny = dx / len;
     const maxOff = Math.max(0, Math.min(from.w, from.h, to.w, to.h) / 2 - 6);
     const off = Math.sign(parallelOffset) * Math.min(Math.abs(parallelOffset), maxOff);
-    const clampAxis = (v: number, center: number, size: number) =>
-      Math.max(center - size / 2 + 6, Math.min(center + size / 2 - 6, v));
-    if (Math.abs(dx) >= Math.abs(dy)) {
-      const ny = dx / len;
-      return [
-        [p0[0], clampAxis(p0[1] + ny * off, from.y, from.h)],
-        [p1[0], clampAxis(p1[1] + ny * off, to.y, to.h)],
-      ];
-    }
-    const nx = -dy / len;
-    return [
-      [clampAxis(p0[0] + nx * off, from.x, from.w), p0[1]],
-      [clampAxis(p1[0] + nx * off, to.x, to.w), p1[1]],
-    ];
+    const shiftedStart = exitShifted(from, to.x, to.y, 2, nx, ny, off);
+    const shiftedEnd = exitShifted(to, from.x, from.y, 8, nx, ny, off);
+    if (shiftedStart && shiftedEnd) return [shiftedStart, shiftedEnd];
+    const clampAxis = (v: number, center: number, size: number) => {
+      const inset = Math.min(6, size / 2);
+      return Math.max(center - size / 2 + inset, Math.min(center + size / 2 - inset, v));
+    };
+    const shiftOnFace = (p: Point, box: LayoutBox): Point =>
+      Math.abs(p[0] - box.x) > box.w / 2
+        ? [p[0], clampAxis(p[1] + ny * off, box.y, box.h)]
+        : [clampAxis(p[0] + nx * off, box.x, box.w), p[1]];
+    return [shiftOnFace(p0, from), shiftOnFace(p1, to)];
   })();
   const inWay = blockers(straight);
   if (!inWay.length) return straight;
