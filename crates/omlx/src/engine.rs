@@ -5,7 +5,6 @@
 //! health answer.
 
 mod dade;
-mod omlx;
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -13,16 +12,34 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub use self::dade::DadeEngine;
-pub use self::omlx::OmlxEngine;
-pub use crate::installer::DetectedBinary;
 
-/// Names the engine to run, for development: `dade` or `omlx`. There is no UI setting.
-pub(crate) const ENGINE_ENV: &str = "DIDACTUM_ENGINE";
-
+/// Names the engine a server is, where its health answer tells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineKind {
-    Omlx,
     Dade,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedBinary {
+    pub path: PathBuf,
+    /// `override`, or where `dade-server` was found (`dade-vendored`, `dade-managed`, ...).
+    pub source: &'static str,
+}
+
+/// `path` if it is an executable file whose name matches case-sensitively.
+pub(crate) fn executable(path: PathBuf) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = std::fs::metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        return None;
+    }
+    let name = path.file_name()?;
+    std::fs::read_dir(path.parent()?)
+        .ok()?
+        .flatten()
+        .any(|entry| entry.file_name() == name)
+        .then_some(path)
 }
 
 const REDACTED: &str = "<redacted>";
@@ -33,18 +50,10 @@ pub struct LaunchConfig {
     pub binary: PathBuf,
     pub host: String,
     pub port: u16,
-    /// Didactum's engine folder (oMLX `--base-path`).
-    pub base_dir: PathBuf,
     pub models_dir: PathBuf,
     /// The ephemeral key the server must require.
     pub api_key: Option<String>,
-    pub offline: bool,
-    /// Consent to run model-supplied code (oMLX only; `dade` never runs any).
-    pub trust_remote_code: bool,
-    pub total_ram_gb: f64,
-    /// Output of `serve --help`, to pass only flags this oMLX build knows.
-    pub serve_help: String,
-    /// A panel folder to serve instead of `models_dir` (`dade` only).
+    /// A panel folder to serve instead of `models_dir`.
     pub panel_dir: Option<PathBuf>,
 }
 
@@ -55,13 +64,8 @@ impl fmt::Debug for LaunchConfig {
             .field("binary", &self.binary)
             .field("host", &self.host)
             .field("port", &self.port)
-            .field("base_dir", &self.base_dir)
             .field("models_dir", &self.models_dir)
             .field("api_key", &self.api_key.as_ref().map(|_| REDACTED))
-            .field("offline", &self.offline)
-            .field("trust_remote_code", &self.trust_remote_code)
-            .field("total_ram_gb", &self.total_ram_gb)
-            .field("serve_help", &self.serve_help)
             .field("panel_dir", &self.panel_dir)
             .finish()
     }
@@ -150,7 +154,6 @@ pub enum HealthProbe {
 }
 
 pub trait LocalEngine: Send + Sync {
-    fn kind(&self) -> EngineKind;
     /// The server binary, preferring Didactum's own copy under `base_dir`.
     fn detect(&self, base_dir: &Path) -> Option<DetectedBinary>;
     fn launch_spec(&self, cfg: &LaunchConfig) -> LaunchSpec;
@@ -159,23 +162,7 @@ pub trait LocalEngine: Send + Sync {
     fn parse_health(&self, status: u16, body: &[u8]) -> HealthProbe;
 }
 
-pub(crate) fn engine_for_kind(kind: EngineKind) -> &'static dyn LocalEngine {
-    match kind {
-        EngineKind::Omlx => &OmlxEngine,
-        EngineKind::Dade => &DadeEngine,
-    }
-}
-
-pub(crate) fn parse_preference(value: Option<&str>) -> Option<EngineKind> {
-    match value?.trim().to_ascii_lowercase().as_str() {
-        // `oxil` is what older development scripts say.
-        "dade" | "oxil" => Some(EngineKind::Dade),
-        "omlx" => Some(EngineKind::Omlx),
-        _ => None,
-    }
-}
-
-/// The fields of a health answer that both engines phrase alike.
+/// The fields of a ready health answer.
 pub(crate) fn health_fields(body: &serde_json::Value, model_field: &str) -> HealthProbe {
     HealthProbe::Ready {
         default_model: body[model_field]
@@ -185,7 +172,7 @@ pub(crate) fn health_fields(body: &serde_json::Value, model_field: &str) -> Heal
             .map(str::to_string),
         version: body["version"]
             .as_str()
-            .and_then(crate::installer::extract_semver),
+            .and_then(protocol::version::extract_semver),
     }
 }
 

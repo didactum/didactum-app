@@ -41,7 +41,7 @@ describe('tutor branding follows the model that is actually loaded', () => {
 describe('engine errors', () => {
   it('keeps the raw status of the local server off screen', async () => {
     const { learnerError } = await import('../src/lib/format');
-    expect(learnerError('oMLX returned HTTP 401: {"detail":"x"}')).toBe('');
-    expect(learnerError('oMLX returned HTTP 401: Unauthorized')).toBe('');
+    expect(learnerError('The model server returned HTTP 401: {"detail":"x"}')).toBe('');
+    expect(learnerError('The model server returned HTTP 401: Unauthorized')).toBe('');
   });
 });

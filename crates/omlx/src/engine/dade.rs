@@ -3,10 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use super::{
-    health_fields, DetectedBinary, EngineKind, HealthProbe, LaunchConfig, LaunchSpec, LocalEngine,
+    executable, health_fields, DetectedBinary, HealthProbe, LaunchConfig, LaunchSpec, LocalEngine,
 };
 use crate::catalog::is_qwen_3_5;
-use crate::installer::executable;
 
 const DADE_SERVER: &str = "dade-server";
 
@@ -38,10 +37,6 @@ const MODEL_TYPES: [&str; 20] = [
 pub struct DadeEngine;
 
 impl LocalEngine for DadeEngine {
-    fn kind(&self) -> EngineKind {
-        EngineKind::Dade
-    }
-
     fn detect(&self, base_dir: &Path) -> Option<DetectedBinary> {
         let exe = std::env::current_exe().ok();
         let search: Vec<PathBuf> = std::env::var_os("PATH")
@@ -67,14 +62,11 @@ impl LocalEngine for DadeEngine {
             Some(panel) => spec.arg(panel),
             None => spec.arg(&cfg.models_dir).arg("--no-load"),
         };
-        // `dade` reads `DADE_X` first and falls back to `OXIL_X`, so an inherited key is cleared
-        // or it would stand in when `cfg.api_key` is `None`.
-        spec.env_remove("OXIL_BINARY_ARCHIVE_MAX_MB")
-            .env("DADE_BINARY_ARCHIVE_MAX_MB", "256")
-            .env_remove("OXIL_API_KEY");
+        spec.env("DADE_BINARY_ARCHIVE_MAX_MB", "256");
         match &cfg.api_key {
             Some(key) => spec.env("DADE_API_KEY", key),
-            None => spec.env_remove("DADE_API_KEY"),
+            // The server reads this older name when the one above is absent.
+            None => spec.env_remove("DADE_API_KEY").env_remove("OXIL_API_KEY"),
         };
         spec
     }
@@ -88,7 +80,7 @@ impl LocalEngine for DadeEngine {
         }
     }
 
-    /// `dade` names the model `loaded_model`; an oMLX-shaped answer is read too.
+    /// `dade` names the model `loaded_model`; other servers may name a `default_model`.
     fn parse_health(&self, status: u16, body: &[u8]) -> HealthProbe {
         let body: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
         match status {

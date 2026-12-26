@@ -25,13 +25,12 @@ import type {
   KioskStatus,
   ModelCatalogItem,
   OmlxStatus,
-  OmlxUpdateInfo,
   Settings,
   UpdateChannel,
 } from '../types';
 import { CustomServerPicker } from './CustomServerPicker';
 import { Icon } from './Icons';
-import { findLocalModel, LocalModelPicker, needsEngine } from './LocalModelPicker';
+import { findLocalModel, LocalModelPicker, isUnsupported } from './LocalModelPicker';
 import { IconButton, Modal, notify, Progress } from './ui';
 
 const CHANNELS = [
@@ -69,7 +68,6 @@ export function OmlxSetupModal(props: {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [path, setPath] = useState('');
-  const [update, setUpdate] = useState<OmlxUpdateInfo | null>(null);
   const [appUpdate, setAppUpdate] = useState<AppUpdateStatus | null>(null);
   const [updateSource, setUpdateSource] = useState('');
   const [apiKey, setApiKey] = useState('');
@@ -191,15 +189,14 @@ export function OmlxSetupModal(props: {
     });
 
   const hardware = status?.hardware;
-  const installing = busy === 'install' || busy === 'uv';
+  const installing = busy === 'install';
   const managedExternally = isManagedExternally(status);
-  const updating = busy === 'update';
   const activeLocalId = findLocalModel(models ?? [], servedModel(status))?.id ?? servedModel(status);
   const [pickedModelId, setPickedModelId] = useState<string>('');
   const selectedModel =
     models?.find((m) => m.id === pickedModelId) ??
     models?.find((m) => m.id === activeLocalId) ??
-    models?.find((m) => m.installed && !needsEngine(m)) ??
+    models?.find((m) => m.installed && !isUnsupported(m)) ??
     models?.find((m) => m.recommendedForHost) ??
     models?.[0] ??
     null;
@@ -301,7 +298,7 @@ export function OmlxSetupModal(props: {
               downloading={downloadingModel}
               progress={progress}
             >
-              {selectedModel && !needsEngine(selectedModel) && (localActive && activeLocalId === selectedModel.id ? (
+              {selectedModel && !isUnsupported(selectedModel) && (localActive && activeLocalId === selectedModel.id ? (
                 <span class="found model-picker-status">
                   <Icon name="check" />
                   {t('omlx.inUse')}
@@ -576,63 +573,14 @@ export function OmlxSetupModal(props: {
 
             {status?.installed ? (
               <>
-                <div class="version-row">
-                  <p class="found">
-                    <Icon name="check" />
-                    {t('omlx.onDeviceAi')} {versionLabel(status.omlxVersion) || t('omlx.detected')}
-                  </p>
-                  {!managedExternally && !status.offlineMode && (
-                    <button
-                      type="button"
-                      class="button small"
-                      disabled={busy !== null}
-                      onClick={() =>
-                        void run('check', async () => {
-                          const info = await call<OmlxUpdateInfo>('omlx_check_update');
-                          setUpdate(info);
-                          if (!info.updateAvailable) notify(t('omlx.upToDate'));
-                        })
-                      }
-                    >
-                      {busy === 'check' ? t('common.checking') : t('omlx.checkUpdate')}
-                    </button>
-                  )}
-                </div>
+                <p class="found">
+                  <Icon name="check" />
+                  {t('omlx.onDeviceAi')} {versionLabel(status.omlxVersion) || t('omlx.detected')}
+                </p>
                 {status.baseUrl && <p class="rail-hint">{t('omlx.endpoint', { url: status.baseUrl })}</p>}
-                {!managedExternally && status.offlineMode && <p class="rail-hint">{t('omlx.offlineNoCheck')}</p>}
-                {update?.updateAvailable &&
-                  (update.managedByDidactum ? (
-                    <button
-                      type="button"
-                      class="button primary wide"
-                      disabled={busy !== null}
-                      onClick={() =>
-                        void run('update', async () => {
-                          props.onStatus(await call<OmlxStatus>('omlx_update'));
-                          setUpdate(null);
-                          notify(t('omlx.updated'));
-                        })
-                      }
-                    >
-                      <Icon name="download" size={14} />
-                      {t('omlx.updateTo', { version: versionLabel(update.latestVersion) })}
-                    </button>
-                  ) : (
-                    <p class="rail-hint">{t('omlx.updateElsewhere', { version: versionLabel(update.latestVersion) })}</p>
-                  ))}
-                {updating && bar(t('omlx.updating'))}
               </>
             ) : (
               <div class="stack">
-                {/* The app image first (precompiled Metal kernels); a Python wheel via uv if no image fits. */}
-                <button
-                  type="button"
-                  class="link"
-                  disabled={busy !== null}
-                  onClick={() => void command('uv', 'omlx_install', { method: 'uv' })}
-                >
-                  {t('omlx.installUv')}
-                </button>
                 <button
                   type="button"
                   class="link"

@@ -1,5 +1,5 @@
 //! Self-healing: downloads that survive dropped connections and server hiccups, and an
-//! oMLX supervisor that restarts a crashed server without ever overriding the user.
+//! engine supervisor that restarts a crashed server without ever overriding the user.
 
 mod common;
 
@@ -269,8 +269,8 @@ async fn a_404_fails_at_once_without_retrying() {
     assert!(started.elapsed() < Duration::from_secs(1));
 }
 
-/// Accepts only the command line Didactum sends, and answers health and model listings.
-const MOCK_OMLX: &str = r#"#!/usr/bin/env python3
+/// A `dade-server` that answers health and model listings, and records loads.
+const MOCK_DADE: &str = r#"#!/usr/bin/env python3
 import http.server, json, os, socketserver, sys, threading
 
 # Never outlive a broken test run by long.
@@ -279,10 +279,12 @@ expiry.daemon = True
 expiry.start()
 
 argv = sys.argv[1:]
-if argv[:2] != ["serve", "--headless"] or argv[2::2] != [
-        "--host", "--port", "--base-path", "--model-dir", "--memory-guard"]:
+flags = {a: b for a, b in zip(argv, argv[1:]) if a.startswith("--")}
+if "--model-dir" not in flags or "--no-ssd-cache" not in argv:
     sys.exit("unknown command line: %r" % argv)
-flags = dict(zip(argv[2::2], argv[3::2]))
+host, port = flags["--host"], int(flags["--port"])
+base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "base")
+key = os.environ["DADE_API_KEY"]
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def reply(self, status, body):
@@ -294,17 +296,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path.endswith("/load"):
-            with open(os.path.join(flags["--base-path"], "loads.log"), "a") as f:
+            with open(os.path.join(base, "loads.log"), "a") as f:
                 f.write(self.path + "\n")
             self.reply(200, {})
         else:
             self.reply(404, {})
 
     def do_GET(self):
+        if self.path == "/v1/models/status" and self.headers.get("Authorization") != "Bearer " + key:
+            return self.reply(401, {})
         if self.path == "/health":
             self.reply(200, {"status": "healthy"})
         elif self.path == "/v1/models/status":
-            self.reply(200, {"models": [{"id": "tiny", "loaded": True}]})
+            self.reply(200, {"models": [{"id": "qwen3-tiny", "loaded": True}]})
         else:
             self.reply(404, {})
 
@@ -314,13 +318,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = True
 
-Server((flags["--host"], int(flags["--port"])), Handler).serve_forever()
+Server((host, port), Handler).serve_forever()
 "#;
 
 /// Restarts at once, so the circuit breaker is what the test observes.
 fn managed(root: &Path) -> OmlxSupervisor {
-    let binary = root.join("mock-omlx");
-    script(&binary, MOCK_OMLX);
+    let binary = root.join("mock-dade");
+    script(&binary, MOCK_DADE);
     let mut config = OmlxConfig::new(root.join("base"), root.join("models"));
     config.port = 0;
     config.binary_override = Some(binary);
@@ -339,11 +343,11 @@ fn record_faults(supervisor: &OmlxSupervisor) -> Arc<Mutex<Vec<OmlxFault>>> {
     faults
 }
 
-fn omlx_pid(supervisor: &OmlxSupervisor) -> u32 {
-    supervisor.process_ids().expect("oMLX is running").1
+fn engine_pid(supervisor: &OmlxSupervisor) -> u32 {
+    supervisor.process_ids().expect("the engine is running").1
 }
 
-/// SIGKILL exactly the managed oMLX, as a crash would.
+/// SIGKILL exactly the managed engine, as a crash would.
 fn kill(pid: u32) {
     let status = std::process::Command::new("/bin/kill")
         .args(["-KILL", &pid.to_string()])
@@ -362,7 +366,7 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 
 /// Kill the server and wait until the supervisor has noticed.
 async fn crash(supervisor: &OmlxSupervisor) {
-    kill(omlx_pid(supervisor));
+    kill(engine_pid(supervisor));
     until("the crash is noticed", || !supervisor.status().running).await;
 }
 
@@ -376,11 +380,11 @@ async fn a_crashed_server_heals_three_times_then_the_circuit_opens() {
     supervisor.start().await.unwrap();
     assert_eq!(supervisor.heal_if_crashed().await, HealOutcome::Healthy);
     for attempt in 1..=3 {
-        let before = omlx_pid(&supervisor);
+        let before = engine_pid(&supervisor);
         crash(&supervisor).await;
         assert_eq!(supervisor.heal_if_crashed().await, HealOutcome::Healed { attempt });
         assert!(supervisor.status().running);
-        assert_ne!(omlx_pid(&supervisor), before);
+        assert_ne!(engine_pid(&supervisor), before);
     }
 
     crash(&supervisor).await;
@@ -420,7 +424,7 @@ async fn a_turn_right_after_a_crash_gets_a_live_server_from_one_restart() {
     });
     let faults = record_faults(&supervisor);
     supervisor.start().await.unwrap();
-    let before = omlx_pid(&supervisor);
+    let before = engine_pid(&supervisor);
     let dead = supervisor.base_url().unwrap();
 
     kill(before);
@@ -435,7 +439,7 @@ async fn a_turn_right_after_a_crash_gets_a_live_server_from_one_restart() {
         supervisor.heal_if_crashed()
     );
     assert!(ready);
-    assert_ne!(omlx_pid(&supervisor), before);
+    assert_ne!(engine_pid(&supervisor), before);
     let faults = faults.lock().unwrap().clone();
     assert!(faults.contains(&OmlxFault::SelfHealed { attempt: 1 }), "{faults:?}");
     assert!(
@@ -454,18 +458,18 @@ fn loads(root: &Path) -> String {
 async fn a_healed_server_reloads_the_model_the_learner_was_on() {
     let root = tempfile::tempdir().unwrap();
     let supervisor = managed(root.path());
-    supervisor.restore_active_model(Some("learner-model".into()));
+    supervisor.restore_active_model(Some("qwen3-learner".into()));
     assert!(supervisor.ensure_started().await.unwrap());
-    assert_eq!(loads(root.path()), "/v1/models/learner-model/load\n");
-    assert_eq!(supervisor.status().active_model.as_deref(), Some("learner-model"));
+    assert_eq!(loads(root.path()), "/v1/models/qwen3-learner/load\n");
+    assert_eq!(supervisor.status().active_model.as_deref(), Some("qwen3-learner"));
 
     crash(&supervisor).await;
     assert!(matches!(supervisor.heal_if_crashed().await, HealOutcome::Healed { .. }));
     assert_eq!(
         loads(root.path()),
-        "/v1/models/learner-model/load\n/v1/models/learner-model/load\n"
+        "/v1/models/qwen3-learner/load\n/v1/models/qwen3-learner/load\n"
     );
-    assert_eq!(supervisor.status().active_model.as_deref(), Some("learner-model"));
+    assert_eq!(supervisor.status().active_model.as_deref(), Some("qwen3-learner"));
 
     supervisor.stop().await.unwrap();
     assert!(!supervisor.ensure_started().await.unwrap(), "a user stop stays stopped");
@@ -486,9 +490,9 @@ async fn the_heal_loop_restarts_a_crash_but_never_a_server_the_user_stopped() {
             .await;
     });
 
-    let before = omlx_pid(&supervisor);
+    let before = engine_pid(&supervisor);
     kill(before);
-    until("the loop restarts oMLX", || {
+    until("the loop restarts the engine", || {
         supervisor.process_ids().is_some_and(|(_, pid)| pid != before) && supervisor.status().running
     })
     .await;
@@ -539,9 +543,9 @@ async fn crash_backoff_does_not_block_external_attach_or_is_serving_and_yields_p
     let root = tempfile::tempdir().unwrap();
     let base = root.path().join("base");
     let models = root.path().join("models");
-    let cli = base.join("oMLX.app/Contents/MacOS/omlx-cli");
+    let cli = base.join("bin/dade-server");
     std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
-    script(&cli, MOCK_OMLX);
+    script(&cli, MOCK_DADE);
 
     let ext_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ext_port = ext_listener.local_addr().unwrap().port();
@@ -561,7 +565,7 @@ async fn crash_backoff_does_not_block_external_attach_or_is_serving_and_yields_p
         .with_discovery_candidates(vec![omlx::DiscoveryCandidate {
             base_url: ext_url.clone(),
             api_keys: vec![],
-            source: "late external oMLX".into(),
+            source: "late external server".into(),
         }]);
 
     supervisor.start().await.unwrap();
@@ -571,14 +575,14 @@ async fn crash_backoff_does_not_block_external_attach_or_is_serving_and_yields_p
     let heal_task = tokio::spawn(async move { healer.heal_if_crashed().await });
     tokio::time::sleep(Duration::from_millis(80)).await;
 
-    // External oMLX appears while crash backoff sleep is pending.
+    // External engine appears while crash backoff sleep is pending.
     let ext = Scripted::serve(TcpListener::bind(("127.0.0.1", ext_port)).await.unwrap());
     ext.play("/health", [json_body(json!({"status": "healthy"}))]);
     ext.play(
         "/v1/models/status",
-        [json_body(json!({"models": [{"id": "tiny", "loaded": true}]}))],
+        [json_body(json!({"models": [{"id": "qwen3-tiny", "loaded": true}]}))],
     );
-    ext.play("/v1/models", [json_body(json!({"data": [{"id": "tiny"}]}))]);
+    ext.play("/v1/models", [json_body(json!({"data": [{"id": "qwen3-tiny"}]}))]);
 
     let status = tokio::time::timeout(Duration::from_secs(2), supervisor.refresh_health())
         .await
@@ -648,7 +652,7 @@ async fn pending_crash_backoff_cancels_promptly_on_stop_start_and_model_switch()
     assert!(supervisor.status().running);
 
     // 3. Switching models cancels pending backoff promptly without restoring the stale model.
-    supervisor.restore_active_model(Some("tiny".into()));
+    supervisor.restore_active_model(Some("qwen3-tiny".into()));
     crash(&supervisor).await;
     let h_model = tokio::spawn({
         let s = supervisor.clone();
@@ -657,7 +661,7 @@ async fn pending_crash_backoff_cancels_promptly_on_stop_start_and_model_switch()
     tokio::time::sleep(Duration::from_millis(80)).await;
     let switched = tokio::time::timeout(
         Duration::from_secs(5),
-        supervisor.set_active_model("tiny"),
+        supervisor.set_active_model("qwen3-tiny"),
     )
     .await
     .expect("set_active_model must not wait on backoff")
@@ -681,8 +685,12 @@ expiry.daemon = True
 expiry.start()
 
 argv = sys.argv[1:]
-flags = dict(zip(argv[2::2], argv[3::2]))
-base = flags["--base-path"]
+flags = {a: b for a, b in zip(argv, argv[1:]) if a.startswith("--")}
+if "--model-dir" not in flags or "--no-ssd-cache" not in argv:
+    sys.exit("unknown command line: %r" % argv)
+host, port = flags["--host"], int(flags["--port"])
+base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "base")
+key = os.environ["DADE_API_KEY"]
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def reply(self, status, body):
@@ -703,10 +711,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.reply(404, {})
 
     def do_GET(self):
+        if self.path == "/v1/models/status" and self.headers.get("Authorization") != "Bearer " + key:
+            return self.reply(401, {})
         if self.path == "/health":
             self.reply(200, {"status": "healthy"})
         elif self.path == "/v1/models/status":
-            self.reply(200, {"models": [{"id": "slow-model", "loaded": True}]})
+            self.reply(200, {"models": [{"id": "qwen3-slow", "loaded": True}]})
         else:
             self.reply(404, {})
 
@@ -716,18 +726,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = True
 
-Server((flags["--host"], int(flags["--port"])), Handler).serve_forever()
+Server((host, port), Handler).serve_forever()
 "#;
 
     let root = tempfile::tempdir().unwrap();
-    let binary = root.path().join("slow-mock-omlx");
+    let binary = root.path().join("slow-mock-dade");
     script(&binary, slow_mock);
     let mut config = OmlxConfig::new(root.path().join("base"), root.path().join("models"));
     config.port = 0;
     config.binary_override = Some(binary);
     let supervisor = OmlxSupervisor::new(config)
         .with_timeouts(Duration::from_secs(30), Duration::from_millis(500));
-    supervisor.restore_active_model(Some("slow-model".into()));
+    supervisor.restore_active_model(Some("qwen3-slow".into()));
 
     let warmer = supervisor.clone();
     let warm_task = tokio::spawn(async move { warmer.ensure_started().await });
@@ -762,7 +772,7 @@ async fn await_ready_expedites_pending_backoff_sleep_without_double_admission() 
         ..HealPolicy::default()
     });
     supervisor.start().await.unwrap();
-    let before = omlx_pid(&supervisor);
+    let before = engine_pid(&supervisor);
     crash(&supervisor).await;
 
     let healer = supervisor.clone();
@@ -776,7 +786,7 @@ async fn await_ready_expedites_pending_backoff_sleep_without_double_admission() 
     .await
     .expect("turn dispatch must not stall behind 30s backoff sleep");
     assert!(ready);
-    assert_ne!(omlx_pid(&supervisor), before);
+    assert_ne!(engine_pid(&supervisor), before);
     let outcome = tokio::time::timeout(Duration::from_secs(2), heal_task)
         .await
         .expect("expedited heal finishes promptly")

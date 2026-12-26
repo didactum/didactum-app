@@ -197,7 +197,7 @@ pub(crate) struct Request<'a> {
     pub range_from: Option<u64>,
     /// How long to wait for the response headers.
     pub timeout: Duration,
-    /// Permit plain `http://` to hosts other than loopback (a user's own oMLX).
+    /// Permit plain `http://` to hosts other than loopback (a user's own server).
     pub allow_remote_http: bool,
 }
 
@@ -217,7 +217,7 @@ impl<'a> Request<'a> {
 
 pub(crate) type Headers = http::HeaderMap;
 
-/// An oMLX server and the key it expects.
+/// A model server and the key it expects.
 #[derive(Clone)]
 pub(crate) struct Server {
     /// Scheme and authority, without `/v1`.
@@ -821,7 +821,7 @@ impl fmt::Display for OutboundError {
 
 impl std::error::Error for OutboundError {}
 
-/// Connection-pooled HTTP/1.1 + TLS client shared across oMLX, Inkling, Cast, and MCP clients.
+/// Connection-pooled HTTP/1.1 + TLS client shared across the engine, Inkling, Cast, and MCP clients.
 #[derive(Clone)]
 pub struct OutboundClient(Client<OutboundConnector, Full<Bytes>>);
 
@@ -959,21 +959,10 @@ async fn send_once(
     })
 }
 
-/// Download `url` to `destination`, resuming from `destination.part` and checking
-/// size and digest before the final name appears. `progress` receives the bytes
-/// present so far. Transient failures are retried per [`RetryPolicy::DOWNLOAD`], each
-/// retry resuming the `.part` file with `Range`.
-pub(crate) async fn download(
-    url: &str,
-    destination: &Path,
-    size: Option<u64>,
-    sha256: Option<&str>,
-    progress: &(dyn Fn(u64) + Send + Sync),
-) -> Result<()> {
-    download_with(url, destination, size, sha256, false, progress).await
-}
-
-/// `download`, optionally permitting plain `http://` to a LAN host the user named.
+/// Download `url` to `destination`, resuming from `destination.part` and checking size and
+/// digest before the final name appears. `progress` receives the bytes present so far.
+/// Transient failures are retried per [`RetryPolicy::DOWNLOAD`], each retry resuming the
+/// `.part` file with `Range`. Plain `http://` to a LAN host needs `allow_remote_http`.
 pub(crate) async fn download_with(
     url: &str,
     destination: &Path,

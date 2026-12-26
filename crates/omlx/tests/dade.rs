@@ -9,9 +9,8 @@ use common::{recorder, script, Route, Server};
 use omlx::{classify_hardware, EngineKind, OmlxConfig, OmlxSupervisor, PickerModel};
 use serde_json::{json, Value};
 
-/// Both engines in one file, told apart by the command line. `/health` says loading until
-/// `<base>/ready` exists. `MODE` is `managed`; `open`, whose model status ignores the key;
-/// or `nostatus`, which checks the key but has no model status.
+/// `/health` says loading until `<base>/ready` exists. `MODE` is `managed`; `open`, whose
+/// model status ignores the key; or `nostatus`, which checks the key but has no model status.
 const STUB: &str = r#"#!/usr/bin/env python3
 import http.server, json, os, socketserver, sys, threading
 
@@ -22,12 +21,9 @@ expiry.start()
 MODE = "@MODE@"
 base = "@BASE@"
 argv = sys.argv[1:]
-omlx = argv[:1] == ["serve"]
-if argv == ["serve", "--help"]:
-    sys.exit(0)
 flags = {a: b for a, b in zip(argv, argv[1:]) if a.startswith("--")}
 panel = flags.get("--model-dir", "").endswith("/panel")
-key = os.environ["OMLX_API_KEY" if omlx else "DADE_API_KEY"]
+key = os.environ["DADE_API_KEY"]
 loaded = set()
 
 if panel:
@@ -37,10 +33,9 @@ def log(line):
     with open(os.path.join(base, "calls.log"), "a") as f:
         f.write(line + "\n")
 
-log("start " + ("omlx" if omlx else "dade"))
-if not omlx:
-    with open(os.path.join(base, "dade.pid"), "w") as f:
-        f.write(str(os.getpid()))
+log("start dade")
+with open(os.path.join(base, "dade.pid"), "w") as f:
+    f.write(str(os.getpid()))
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def reply(self, status, body):
@@ -54,16 +49,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self.headers.get("Authorization") == "Bearer " + key
 
     def do_GET(self):
-        mode = "managed" if omlx else MODE
         status = self.path == "/v1/models/status"
         if self.path == "/health":
-            if omlx or mode != "managed" or os.path.exists(os.path.join(base, "ready")):
+            if MODE != "managed" or os.path.exists(os.path.join(base, "ready")):
                 self.reply(200, {"status": "ok", "loaded_model": "panel" if panel else None})
             else:
                 self.reply(503, {"status": "loading"})
-        elif not self.allowed() and not (status and mode == "open"):
+        elif not self.allowed() and not (status and MODE == "open"):
             self.reply(401, {})
-        elif status and mode != "nostatus":
+        elif status and MODE != "nostatus":
             ids = ["panel"] if panel else ["Qwen3-4B", "gemma-4-12b"]
             self.reply(200, {"models": [{"id": i, "loaded": i in loaded} for i in ids]})
         else:
@@ -72,7 +66,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.allowed():
             return self.reply(401, {})
-        log(("omlx " if omlx else "dade ") + self.path)
+        log("dade " + self.path)
         parts = self.path.split("/")
         if panel and parts[-1] == "load" and parts[-2] != "panel":
             return self.reply(404, {})
@@ -110,16 +104,12 @@ fn supervisor(root: &Path, mode: &str) -> OmlxSupervisor {
     let body = STUB
         .replace("@MODE@", mode)
         .replace("@BASE@", &root.join("base").display().to_string());
-    let (omlx, dade) = (root.join("stub-omlx"), root.join("dade-server"));
-    script(&omlx, &body);
+    let dade = root.join("dade-server");
     script(&dade, &body);
     let mut config = OmlxConfig::new(root.join("base"), root.join("models"));
     config.port = 0;
-    config.binary_override = Some(omlx);
-    OmlxSupervisor::new(config)
-        .with_dade_binary(dade)
-        .with_engine_preference(None)
-        .with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
+    config.binary_override = Some(dade);
+    OmlxSupervisor::new(config).with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
 }
 
 fn calls(root: &Path) -> Vec<String> {
@@ -174,7 +164,7 @@ async fn dade_runs_from_loading_through_load_and_unload_to_stopped() {
         calls(root),
         [
             "start dade",
-            // With nothing loaded every listed model is swapped out first, as with oMLX.
+            // With nothing loaded every listed model is swapped out first.
             "dade /v1/models/gemma-4-12b/unload",
             "dade /v1/models/Qwen3-4B/load",
             "dade /v1/models/Qwen3-4B/unload"
@@ -188,56 +178,6 @@ async fn dade_runs_from_loading_through_load_and_unload_to_stopped() {
 }
 
 #[tokio::test]
-async fn switching_to_a_model_dade_cannot_serve_moves_to_omlx_and_back() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    std::fs::create_dir_all(root.join("base")).unwrap();
-    std::fs::write(root.join("base/ready"), "").unwrap();
-    let supervisor = supervisor(root, "managed");
-
-    supervisor.set_active_model("Qwen3-4B").await.unwrap();
-    assert_eq!(supervisor.running_engine(), Some(EngineKind::Dade));
-    supervisor.set_active_model("gemma-4-12b").await.unwrap();
-    assert_eq!(supervisor.running_engine(), Some(EngineKind::Omlx));
-    assert_eq!(args(root)[..2], ["serve", "--headless"]);
-    supervisor.set_active_model("Qwen3-4B").await.unwrap();
-    assert_eq!(supervisor.running_engine(), Some(EngineKind::Dade));
-    supervisor.stop().await.unwrap();
-}
-
-async fn falls_back_to_omlx(mode: &str) {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let supervisor = supervisor(root, mode);
-    supervisor.restore_active_model(Some("Qwen3-4B".into()));
-
-    let status = supervisor.start().await.unwrap();
-    assert!(status.running && status.last_error.is_none(), "{status:?}");
-    assert_eq!(supervisor.running_engine(), Some(EngineKind::Omlx));
-    assert_eq!(calls(root), ["start dade", "start omlx"]);
-    assert!(
-        !alive(dade_pid(root)),
-        "the rejected server is still running"
-    );
-
-    // It is not tried again.
-    supervisor.stop().await.unwrap();
-    supervisor.start().await.unwrap();
-    assert_eq!(calls(root), ["start dade", "start omlx", "start omlx"]);
-    supervisor.stop().await.unwrap();
-}
-
-#[tokio::test]
-async fn a_build_that_lists_models_without_the_key_falls_back_to_omlx() {
-    falls_back_to_omlx("open").await;
-}
-
-#[tokio::test]
-async fn a_build_without_model_status_falls_back_to_omlx() {
-    falls_back_to_omlx("nostatus").await;
-}
-
-#[tokio::test]
 async fn status_reports_the_dade_server_that_is_running() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -245,7 +185,7 @@ async fn status_reports_the_dade_server_that_is_running() {
     std::fs::write(root.join("base/ready"), "").unwrap();
     supervisor.set_active_model("Qwen3-4B").await.unwrap();
 
-    // The model on disk changes under the server, so routing would now choose oMLX.
+    // The model on disk changes under the server to one it could not load.
     model(root, "Qwen3-4B", "gemma4");
     let status = supervisor.status();
     let binary = root.join("dade-server").display().to_string();
@@ -291,8 +231,8 @@ async fn downloading_a_qwen4_model_leaves_dade_running() {
     supervisor.stop().await.unwrap();
 }
 
-/// A Mac with `base/` and no oMLX at all.
-fn dade_only(root: &Path, mode: &str) -> OmlxSupervisor {
+/// A Mac with the engine installed in its engine folder.
+fn installed(root: &Path, mode: &str) -> OmlxSupervisor {
     model(root, "Qwen3-4B", "qwen3");
     model(root, "gemma-4-12b", "gemma4");
     std::fs::create_dir_all(root.join("base/bin")).unwrap();
@@ -302,19 +242,17 @@ fn dade_only(root: &Path, mode: &str) -> OmlxSupervisor {
     script(&root.join("base/bin/dade-server"), &body);
     let mut config = OmlxConfig::new(root.join("base"), root.join("models"));
     config.port = 0;
-    config.auto_discover = false;
-    config.binary_override = Some(root.join("no-omlx"));
-    OmlxSupervisor::new(config)
-        .with_dade_binary(root.join("base/bin/dade-server"))
-        .with_engine_preference(None)
-        .with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
+    config.binary_override = Some(root.join("base/bin/dade-server"));
+    OmlxSupervisor::new(config).with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
 }
 
+const UNSUPPORTED: &str = "Didactum Engine cannot run Gemma 4 yet; choose another model";
+
 #[tokio::test]
-async fn without_omlx_a_model_dade_cannot_run_is_refused_and_dade_stays_installed() {
+async fn a_model_the_engine_cannot_run_is_refused_and_the_running_one_stays() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let supervisor = dade_only(root, "managed");
+    let supervisor = installed(root, "managed");
     std::fs::write(root.join("base/ready"), "").unwrap();
 
     // Refused while stopped too, and the choice is not recorded.
@@ -322,14 +260,14 @@ async fn without_omlx_a_model_dade_cannot_run_is_refused_and_dade_stays_installe
         .set_active_model("gemma-4-12b")
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("install oMLX"), "{error}");
+    assert_eq!(error.to_string(), UNSUPPORTED);
     assert_eq!(supervisor.status().active_model, None);
     assert!(supervisor.process_ids().is_none());
 
     supervisor.restore_active_model(Some("gemma-4-12b".into()));
     assert!(supervisor.status().installed);
-    let error = supervisor.start().await.unwrap_err().to_string();
-    assert!(error.contains("install oMLX"), "{error}");
+    let error = supervisor.start().await.unwrap_err();
+    assert_eq!(error.to_string(), UNSUPPORTED);
 
     supervisor.set_active_model("Qwen3-4B").await.unwrap();
     let before = supervisor.process_ids();
@@ -337,54 +275,27 @@ async fn without_omlx_a_model_dade_cannot_run_is_refused_and_dade_stays_installe
         .set_active_model("gemma-4-12b")
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("install oMLX"), "{error}");
+    assert_eq!(error.to_string(), UNSUPPORTED);
     assert_eq!(supervisor.process_ids(), before);
     assert_eq!(supervisor.status().loaded_models, ["Qwen3-4B"]);
     supervisor.stop().await.unwrap();
 }
 
 #[tokio::test]
-async fn without_omlx_a_failed_start_is_tried_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let supervisor = dade_only(root, "open");
+async fn a_build_that_breaks_the_server_contract_is_stopped_and_tried_again() {
+    for mode in ["open", "nostatus"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let supervisor = installed(root, mode);
 
-    for _ in 0..2 {
-        assert!(supervisor.start().await.is_err());
-        let status = supervisor.status();
-        assert!(status.installed && !status.running, "{status:?}");
-        assert!(!alive(dade_pid(root)));
+        for _ in 0..2 {
+            assert!(supervisor.start().await.is_err(), "{mode}");
+            let status = supervisor.status();
+            assert!(status.installed && !status.running, "{mode}: {status:?}");
+            assert!(!alive(dade_pid(root)), "{mode}");
+        }
+        assert_eq!(calls(root), ["start dade", "start dade"], "{mode}");
     }
-    assert_eq!(calls(root), ["start dade", "start dade"]);
-}
-
-#[tokio::test]
-async fn an_omlx_only_model_is_not_downloaded_onto_an_dade_only_mac() {
-    let dir = tempfile::tempdir().unwrap();
-    let supervisor = dade_only(dir.path(), "managed");
-    assert!(supervisor.is_dade_only());
-    let (progress, _) = recorder();
-    let error = supervisor
-        .download_model("mlx-community/Inkling-2-Mini-oQ4e-mtp", progress)
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("install oMLX"), "{error}");
-}
-
-#[tokio::test]
-async fn asking_for_omlx_never_falls_back_to_dade() {
-    let dir = tempfile::tempdir().unwrap();
-    let supervisor =
-        dade_only(dir.path(), "managed").with_engine_preference(Some(EngineKind::Omlx));
-    assert!(!supervisor.is_dade_only());
-    let status = supervisor.status();
-    assert!(
-        !status.installed && status.binary_path.is_none(),
-        "{status:?}"
-    );
-    let error = supervisor.start().await.unwrap_err().to_string();
-    assert!(error.contains("oMLX is not installed"), "{error}");
-    assert!(calls(dir.path()).is_empty());
 }
 
 const SERVED: &str = "Qwen4-35B-A3B-oQ4e-mtp";
@@ -404,7 +315,7 @@ async fn dade_elsewhere() -> Server {
     server
 }
 
-/// A Mac with no oMLX, set up to use `server`; `dade` is wherever `base/bin` has it.
+/// A Mac set up to use `server`; its engine is whatever `base/bin` holds, if anything.
 fn attached(root: &Path, server: &Server) -> OmlxSupervisor {
     model(root, "Qwen3-4B", "qwen3");
     model(root, "gemma-4-12b", "gemma4");
@@ -413,11 +324,8 @@ fn attached(root: &Path, server: &Server) -> OmlxSupervisor {
     let mut config = OmlxConfig::new(root.join("base"), root.join("models"));
     config.port = 0;
     config.external_base_url = Some(server.url.clone());
-    config.binary_override = Some(root.join("no-omlx"));
-    OmlxSupervisor::new(config)
-        .with_dade_binary(root.join("base/bin/dade-server"))
-        .with_engine_preference(None)
-        .with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
+    config.binary_override = Some(root.join("base/bin/dade-server"));
+    OmlxSupervisor::new(config).with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
 }
 
 fn install_stub(root: &Path, at: &str) {
@@ -445,7 +353,7 @@ async fn an_on_device_pick_leaves_the_server_and_a_server_pick_returns_to_it() {
     let supervisor = attached(root, &server);
     install_stub(root, "base/bin");
     supervisor.refresh_health().await;
-    assert_eq!(row(&supervisor, "Qwen3-4B").await.needs_engine, None);
+    assert!(!row(&supervisor, "Qwen3-4B").await.unsupported);
 
     // What the server has stays there.
     supervisor.set_active_model(SERVED).await.unwrap();
@@ -478,33 +386,20 @@ async fn an_on_device_pick_leaves_the_server_and_a_server_pick_returns_to_it() {
 }
 
 #[tokio::test]
-async fn a_model_nothing_here_can_run_is_marked_and_never_blamed_on_omlx() {
+async fn a_model_the_engine_cannot_run_is_marked_and_leaves_the_server_answering() {
     let server = dade_elsewhere().await;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let supervisor = attached(root, &server).with_hf_endpoint(&server.url);
+    let supervisor = attached(root, &server);
     install_stub(root, "base/bin");
     supervisor.refresh_health().await;
 
-    let inkling = "Inkling-2-Mini-oQ4e-mtp";
-    assert_eq!(row(&supervisor, inkling).await.needs_engine, Some("oMLX"));
     let local = row(&supervisor, "gemma-4-12b").await;
-    assert!(local.item.installed, "{local:?}");
-    assert_eq!(local.needs_engine, Some("oMLX"));
+    assert!(local.item.installed && local.unsupported, "{local:?}");
 
     let error = supervisor.set_active_model("gemma-4-12b").await.unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "Didactum's engine cannot run Gemma 4 yet; choose another model or install oMLX"
-    );
+    assert_eq!(error.to_string(), UNSUPPORTED);
     assert!(supervisor.is_external());
-    // Not even fetched: an engine elsewhere cannot run it either.
-    let (progress, _) = recorder();
-    let error = supervisor
-        .download_model(&format!("mlx-community/{inkling}"), progress)
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("install oMLX"), "{error}");
     let error = supervisor.set_active_model("no-such-model").await.unwrap_err();
     assert_eq!(
         error.to_string(),
@@ -542,59 +437,6 @@ async fn choosing_a_local_model_returns_missing_engine_when_no_engine_is_here() 
         "This copy of Didactum is missing the engine that runs Qwen. Reinstall Didactum."
     );
     assert!(supervisor.is_external() && calls(root).is_empty());
-}
-
-#[tokio::test]
-async fn a_discovered_dade_is_not_mistaken_for_an_outdated_omlx() {
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().join("base");
-    let cli = base.join("oMLX.app/Contents/MacOS/omlx-cli");
-    std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
-    std::fs::write(
-        base.join("oMLX.app/Contents/Info.plist"),
-        "<plist><dict><key>CFBundleShortVersionString</key><string>0.8.6</string></dict></plist>",
-    )
-    .unwrap();
-    script(&cli, "#!/bin/sh\n");
-    let found = |engine| {
-        let config = OmlxConfig::new(&base, dir.path().join("models"));
-        OmlxSupervisor::new(config).with_discovered_server(omlx::DiscoveredServer {
-            base_url: "http://127.0.0.1:9".into(),
-            api_key: None,
-            source: "local router".into(),
-            version: Some("0.2.3".into()),
-            engine,
-        })
-    };
-    assert!(!found(Some(EngineKind::Omlx)).is_external());
-    assert!(found(Some(EngineKind::Dade)).is_external());
-}
-
-#[tokio::test]
-async fn an_unidentified_server_is_not_assumed_to_be_omlx() {
-    // A router or proxy: healthy, with nothing that says which engine is behind it.
-    let server = dade_elsewhere().await;
-    server.json("/health", json!({ "status": "ok" }));
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let supervisor = attached(root, &server).with_hf_endpoint(&server.url);
-    install_stub(root, "base/bin");
-
-    let inkling = "Inkling-2-Mini-oQ4e-mtp";
-    let repo = format!("mlx-community/{inkling}");
-    // Before the first probe and after it, only a proven oMLX would fetch this.
-    for probed in [false, true] {
-        if probed {
-            supervisor.refresh_health().await;
-        }
-        let row = row(&supervisor, inkling).await;
-        assert_eq!(row.needs_engine, Some("oMLX"), "probed={probed}");
-        let (progress, _) = recorder();
-        let error = supervisor.download_model(&repo, progress).await.unwrap_err();
-        assert!(error.to_string().contains("install oMLX"), "{error}");
-    }
-    let requests = server.requests.lock().unwrap();
-    assert!(!requests.iter().any(|r| r.starts_with("/api/models/")), "{requests:?}");
 }
 
 #[tokio::test]
@@ -671,10 +513,8 @@ async fn a_discovered_server_that_drops_during_the_return_stays_set_aside() {
     install_stub(root, "base/bin");
     let mut config = OmlxConfig::new(root.join("base"), root.join("models"));
     config.port = 0;
-    config.binary_override = Some(root.join("no-omlx"));
+    config.binary_override = Some(root.join("base/bin/dade-server"));
     let supervisor = OmlxSupervisor::new(config)
-        .with_dade_binary(root.join("base/bin/dade-server"))
-        .with_engine_preference(None)
         .with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
         .with_discovered_server(omlx::DiscoveredServer {
             base_url: server.url.clone(),
@@ -711,12 +551,9 @@ fn panel_mac(root: &Path, opted_in: bool, fitted: bool) -> OmlxSupervisor {
     install_stub(root, "base/bin");
     let mut config = OmlxConfig::new(root.join("base"), root.join("models"));
     config.port = 0;
-    config.auto_discover = false;
-    config.binary_override = Some(root.join("no-omlx"));
+    config.binary_override = Some(root.join("base/bin/dade-server"));
     let hardware = classify_hardware("arm64", "26.1", 16 << 30, Some(0), 500 << 30);
     OmlxSupervisor::with_hardware(config, hardware)
-        .with_dade_binary(root.join("base/bin/dade-server"))
-        .with_engine_preference(None)
         .with_panel(opted_in)
         .with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
 }

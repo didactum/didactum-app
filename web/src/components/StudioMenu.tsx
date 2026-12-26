@@ -25,7 +25,7 @@ import { servedModel } from '../lib/format';
 import type { AgyEffort, CastStatus, InstallProgress, ModelCatalogItem, OmlxStatus, ProfilesState, Skin, Theme } from '../types';
 import { CustomServerPicker } from './CustomServerPicker';
 import { Icon, type IconName } from './Icons';
-import { findLocalModel, LocalModelPicker, needsEngine } from './LocalModelPicker';
+import { findLocalModel, LocalModelPicker, isUnsupported } from './LocalModelPicker';
 import { profileColor } from './ProfileSwitcher';
 import { notify } from './ui';
 
@@ -249,7 +249,7 @@ function TutorPanel(props: {
     downloadingModel?.id ??
     activeLocal?.id ??
     servedModel(omlx) ??
-    localModels.find((m) => m.installed && !needsEngine(m))?.id ??
+    localModels.find((m) => m.installed && !isUnsupported(m))?.id ??
     '';
 
   return (

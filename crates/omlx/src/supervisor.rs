@@ -1,12 +1,11 @@
-//! Runs `omlx serve` (or connects to one already running) and reports its state.
+//! Runs `dade-server` (or connects to a model server already running) and reports its state.
 
-use std::cmp::Ordering;
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::os::unix::process::ExitStatusExt;
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -18,28 +17,23 @@ use protocol::constants::omlx_defaults;
 use protocol::{HardwareProfile, OmlxStatus};
 use rand::RngCore;
 
-use crate::catalog::{model_family, model_short_name, scan_models_dir, validate_model_dir, GEMMA4_FAMILY, INKLING_FAMILY, QWEN4_FAMILY, QWEN_FAMILY, is_omlx_only_entry};
+use crate::cleanup;
+use crate::catalog::{model_family, model_short_name, scan_models_dir, validate_model_dir, GEMMA4_FAMILY, INKLING_FAMILY, QWEN4_FAMILY, QWEN_FAMILY, GEMMA3_FAMILY};
 use crate::discover::{
     self, discover_running_omlx, probe_candidates, DiscoveredServer, DiscoveryCandidate,
 };
 use crate::download::{self, download_in_progress, AdminOutcome};
 use crate::engine::{
-    engine_for_kind, parse_preference, EngineKind, HealthProbe, LaunchConfig, LocalEngine,
-    ENGINE_ENV,
+    DadeEngine, DetectedBinary, EngineKind, HealthProbe, LaunchConfig, LocalEngine,
 };
-use crate::engine_routing::{check_dade_contract, Rejected, Routing};
+use crate::engine_routing::check_dade_contract;
 use crate::error::{OmlxError, Result};
 use crate::hardware::{free_disk_bytes, probe_hardware};
 use crate::http::{self, Server};
 pub use crate::http::RetryPolicy;
-use crate::bundle::swap_bundle;
-use crate::installer::{
-    cleanup_temp_app, compare_versions, detect_omlx_binary, detect_omlx_version,
-    detect_omlx_version_cached, emit, emit_error, DetectedBinary, OmlxInstaller,
-    ProgressSink,
-};
 use crate::panel::{self, PANEL_MODEL};
 use crate::process::ManagedProcess;
+use crate::progress::{emit, emit_error, ProgressSink};
 
 mod on_device;
 
@@ -257,10 +251,10 @@ const EXTERNAL_GRACE: Duration = Duration::from_secs(5);
 pub const LOG_RING_LINES: usize = 30;
 /// A raw line is cut here before it is kept; the diagnostics scrubber cuts further.
 const LOG_LINE_MAX_CHARS: usize = 1000;
-/// How much of the oMLX log tail is read when a fault is noticed.
+/// How much of the engine log tail is read when a fault is noticed.
 const LOG_TAIL_BYTES: usize = 16 * 1024;
 
-/// The newest [`LOG_RING_LINES`] lines of oMLX output and supervisor lifecycle notes, for a
+/// The newest [`LOG_RING_LINES`] lines of engine output and supervisor lifecycle notes, for a
 /// crash report. Raw: the keys this supervisor minted are masked, but everything else must go
 /// through the diagnostics scrubber before it leaves the process.
 #[derive(Debug, Default)]
@@ -354,37 +348,31 @@ fn read_log_tail(path: &Path, max_lines: usize) -> Vec<String> {
 /// Marks keys this supervisor minted, so only those are ever scrubbed from disk.
 const KEY_PREFIX: &str = "didactum-";
 const KEY_REJECTED: &str = "The on-device engine rejected the API key";
-/// What to do about it when the server is someone else's oMLX.
-pub const EXTERNAL_KEY_REJECTED: &str = "oMLX rejected the API key. Enter the key your oMLX expects in Settings \u{2192} On-Device AI \u{2192} oMLX API key; oMLX keeps it in ~/.omlx/settings.json (auth.api_key).";
-/// The same, for a connected server that is not oMLX.
-pub const SERVER_KEY_REJECTED: &str = "The connected server rejected the API key. Enter the key it expects in Settings \u{2192} On-Device AI \u{2192} oMLX API key.";
+/// What to do about it when the server is someone else's.
+pub const SERVER_KEY_REJECTED: &str = "The connected server rejected the API key. Enter the key it expects in Settings \u{2192} On-Device AI \u{2192} API key.";
 /// The longest one health refresh may take, every step included.
 const PROBE_DEADLINE: Duration = Duration::from_secs(8);
 /// Longest a startup probe stands in for new ones when no warm-up ends the window first.
 const STARTUP_WINDOW: Duration = Duration::from_secs(15);
-const SERVE_HELP_CACHE: &str = "serve-help.json";
 const MODEL_LOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-const QWEN4_MIN_OMLX_VERSION: &str = "0.8.0";
-const QWEN4_MIN_VERSION_HINT: &str =
-    "Qwen4 requires oMLX v0.8.0 or newer — click Update oMLX";
-
 #[derive(Clone)]
 pub struct OmlxConfig {
-    /// oMLX `--base-path`; also where Didactum installs its own copy of oMLX.
+    /// Didactum's engine folder: logs, the panel and any engine installed there.
     pub base_dir: PathBuf,
     pub models_dir: PathBuf,
     pub host: String,
     /// Preferred port. If it is taken (or 0) a free one is chosen.
     pub port: u16,
     pub offline_mode: bool,
+    /// Launch this `dade-server` instead of searching for one.
     pub binary_override: Option<PathBuf>,
-    /// Use this already-running oMLX instead of launching one.
+    /// Use this already-running model server instead of launching one.
     pub external_base_url: Option<String>,
     pub external_api_key: Option<String>,
     /// Human-readable description of where `external_base_url` came from
-    /// (e.g. `"local oMLX router (127.0.0.1:8094)"`).
+    /// (e.g. `"local model router (127.0.0.1:8094)"`).
     pub external_source: Option<String>,
-    /// Allow `refresh_health` to dynamically discover a running local oMLX server
+    /// Allow `refresh_health` to dynamically discover a running local model server
     /// started after Didactum launched. Defaults to `false` so hermetic tests stay isolated.
     pub auto_discover: bool,
 }
@@ -428,12 +416,8 @@ impl std::fmt::Debug for OmlxConfig {
 #[derive(Default)]
 struct State {
     process: Option<ManagedProcess>,
-    /// The engine of `process`.
-    engine: Option<EngineKind>,
     /// `process` serves the panel, which answers for no single model.
     serves_panel: bool,
-    /// A `dade-server` that would not serve, so routing passes it over.
-    rejected: Option<Rejected>,
     port: u16,
     api_key: Option<String>,
     /// External endpoint found via `try_rediscover`.
@@ -460,18 +444,16 @@ struct State {
     /// Bumped when `set_active_model` explicitly switches models, so an in-flight
     /// `reload_model` does not clobber a newer user choice.
     model_epoch: u64,
-    /// The managed server was launched with `OMLX_TRUST_REMOTE_CODE=1`.
-    trusts_remote_code: bool,
     /// When the managed server was spawned, for the uptime of a crash.
     launched_at: Option<Instant>,
     /// `start` brought a managed server up at least once, so a crash may be healed.
     ever_started: bool,
     /// The user stopped the server: the self-heal loop leaves it alone until `start`.
     stopped_by_user: bool,
-    /// Detached from an auto-discovered external oMLX in favor of Didactum's own managed engine
+    /// Detached from an external server in favor of Didactum's own managed engine
     /// (e.g. to load weights that live only in Didactum's models folder); skip rediscovery.
     prefer_managed: bool,
-    /// A key the user entered for an external oMLX. Wins over every discovered key.
+    /// A key the user entered for an external server. Wins over every discovered key.
     user_api_key: Option<String>,
 }
 
@@ -511,11 +493,9 @@ struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        // Dropping the process closes its stdin, which stops oMLX.
+        // Dropping the process closes its stdin, which stops the engine.
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
-        if state.process.take().is_some() {
-            scrub_persisted_key(&self.config.base_dir);
-        }
+        drop(state.process.take());
     }
 }
 
@@ -533,7 +513,10 @@ pub struct OmlxSupervisor {
     heal_policy: HealPolicy,
     probe_deadline: Duration,
     download_stall: Duration,
-    pub(crate) routing: Routing,
+    /// `DIDACTUM_PANEL=1`: serve a ready panel. Off because a panel takes no tool calls.
+    pub(crate) panel: bool,
+    /// Legacy engine installs have been swept for this supervisor.
+    swept: Arc<AtomicBool>,
 }
 
 /// What a health probe was asked about; callers asking the same thing share one probe.
@@ -585,11 +568,8 @@ impl OmlxSupervisor {
             download_retry: RetryPolicy::DOWNLOAD,
             metadata_retry: RetryPolicy::METADATA,
             heal_policy: HealPolicy::default(),
-            routing: Routing {
-                preference: parse_preference(std::env::var(ENGINE_ENV).ok().as_deref()),
-                dade_override: None,
-                panel: std::env::var_os("DIDACTUM_PANEL").is_some_and(|v| v == "1"),
-            },
+            panel: std::env::var_os("DIDACTUM_PANEL").is_some_and(|v| v == "1"),
+            swept: Arc::default(),
         }
     }
 
@@ -601,7 +581,7 @@ impl OmlxSupervisor {
     }
 
     /// Use a Hugging Face mirror for direct downloads.
-    /// The longest one health refresh may take, and how long oMLX's download may sit still.
+    /// The longest one health refresh may take, and how long a server's download may sit still.
     pub fn with_deadlines(mut self, probe: Duration, download_stall: Duration) -> Self {
         self.probe_deadline = probe;
         self.download_stall = download_stall;
@@ -627,7 +607,7 @@ impl OmlxSupervisor {
     }
 
     /// Startup has just probed for a running server, so health checks neither repeat that
-    /// probe nor wait on `omlx --version` until the launch warm-up ends.
+    /// probe until the launch warm-up ends.
     pub fn note_startup_probe(&self) {
         *self.startup_probed() = Some(Instant::now());
     }
@@ -651,27 +631,12 @@ impl OmlxSupervisor {
         self
     }
 
-    /// Seed an auto-discovered local oMLX server found at startup.
+    /// Seed an auto-discovered local server found at startup.
     ///
     /// Unlike `OmlxConfig::external_base_url`, a discovered server can be detached
-    /// automatically if it goes down, if the user switches to a model stored only
-    /// in Didactum's own models folder, or if Didactum has a newer managed oMLX
-    /// installed locally.
+    /// automatically if it goes down, or if the user switches to a model stored only
+    /// in Didactum's own models folder.
     pub fn with_discovered_server(self, server: DiscoveredServer) -> Self {
-        // `dade` numbers its own releases.
-        let comparable = server.engine != Some(EngineKind::Dade);
-        if let Some(managed_ver) = self.managed_binary_version().filter(|_| comparable) {
-            if is_stale_discovered_version(server.version.as_deref(), Some(&managed_ver)) {
-                tracing::info!(
-                    base_url = %server.base_url,
-                    external_version = ?server.version,
-                    managed_version = %managed_ver,
-                    "ignoring stale auto-discovered external oMLX in favor of newer Didactum-managed engine"
-                );
-                self.state().prefer_managed = true;
-                return self;
-            }
-        }
         {
             let mut state = self.state();
             if state.external_version.is_none() {
@@ -693,7 +658,7 @@ impl OmlxSupervisor {
             .unwrap_or_else(PoisonError::into_inner) = Some(observer);
     }
 
-    /// The newest oMLX log lines and lifecycle notes (at most [`LOG_RING_LINES`]), oldest
+    /// The newest engine log lines and lifecycle notes (at most [`LOG_RING_LINES`]), oldest
     /// first. Raw text: scrub it before it leaves the process.
     pub fn recent_logs(&self) -> Vec<String> {
         self.inner.log_ring.snapshot()
@@ -705,7 +670,7 @@ impl OmlxSupervisor {
     }
 
     /// Note a fault in the ring; for a crash, a timeout or an OOM, pull in the log tail first so
-    /// the observer sees what oMLX said last.
+    /// the observer sees what the engine said last.
     fn note_fault(&self, fault: OmlxFault) {
         let ring = &self.inner.log_ring;
         let name = self.fault_name();
@@ -742,12 +707,10 @@ impl OmlxSupervisor {
 
     /// The engine a fault is about: the connected server, else the one last launched.
     fn fault_name(&self) -> &'static str {
-        let external = self.is_external();
-        let state = self.state();
-        engine_name(match external {
-            true => state.external_kind,
-            false => Some(state.engine.unwrap_or(EngineKind::Omlx)),
-        })
+        match self.is_external() {
+            true => engine_name(self.state().external_kind),
+            false => engine_name(Some(EngineKind::Dade)),
+        }
     }
 
     fn report(&self, fault: OmlxFault) {
@@ -840,7 +803,7 @@ impl OmlxSupervisor {
         state.api_key.clone()
     }
 
-    /// Use `key` for an external oMLX (configured or discovered), in place of any key found
+    /// Use `key` for an external server (configured or discovered), in place of any key found
     /// on this Mac. `None` or blank goes back to discovery. A managed server keeps its own.
     /// Takes effect at the next `refresh_health`.
     pub fn set_external_api_key(&self, key: Option<String>) {
@@ -850,13 +813,13 @@ impl OmlxSupervisor {
             .filter(|k| !k.is_empty());
         if matches!(
             state.last_error.as_deref(),
-            Some(KEY_REJECTED | EXTERNAL_KEY_REJECTED | SERVER_KEY_REJECTED)
+            Some(KEY_REJECTED | SERVER_KEY_REJECTED)
         ) {
             state.last_error = None;
         }
     }
 
-    /// Whether the user entered a key for an external oMLX.
+    /// Whether the user entered a key for an external server.
     pub fn has_user_api_key(&self) -> bool {
         self.state().user_api_key.is_some()
     }
@@ -868,44 +831,8 @@ impl OmlxSupervisor {
         })
     }
 
-    fn managed_binary_version(&self) -> Option<String> {
-        let binary = self.binary()?;
-        if !matches!(binary.source, "didactum-app" | "didactum-venv" | "override") {
-            return None;
-        }
-        detect_omlx_version_cached(&binary.path).or_else(|| detect_omlx_version(&binary.path))
-    }
-
     pub(crate) fn config(&self) -> &OmlxConfig {
         &self.inner.config
-    }
-
-    pub(crate) fn is_rejected(&self, binary: &Rejected) -> bool {
-        self.state().rejected.as_ref() == Some(binary)
-    }
-
-    pub(crate) fn running_kind(&self) -> Option<EngineKind> {
-        let state = self.state();
-        state.process.as_ref().and(state.engine)
-    }
-
-    /// The parser for whatever is serving: an unidentified external server is read as oMLX.
-    fn serving_engine(&self) -> &'static dyn LocalEngine {
-        let kind = match self.external_url() {
-            Some(_) => self.state().external_kind,
-            None => self.running_kind(),
-        };
-        engine_for_kind(kind.unwrap_or(EngineKind::Omlx))
-    }
-
-    pub(crate) fn binary(&self) -> Option<DetectedBinary> {
-        match &self.inner.config.binary_override {
-            Some(path) => path.is_file().then(|| DetectedBinary {
-                path: path.clone(),
-                source: "override",
-            }),
-            None => detect_omlx_binary(&self.inner.config.base_dir),
-        }
     }
 
     /// Current state without touching the network.
@@ -913,21 +840,7 @@ impl OmlxSupervisor {
         self.reap();
         let configured_external = self.configured_external_url().is_some();
         let external = self.external_url().is_some();
-        let running_kind = self.running_kind();
-        let model = self.state().active_model.clone();
-        let (engine, binary) = match (external, running_kind) {
-            (true, _) => (None, None),
-            (false, Some(EngineKind::Omlx)) => (Some(EngineKind::Omlx), self.binary()),
-            (false, Some(EngineKind::Dade)) => (Some(EngineKind::Dade), self.dade_binary()),
-            _ => match self.select_engine(model.as_deref()) {
-                Some((engine, binary)) => (Some(engine.kind()), Some(binary)),
-                // `dade` is here even while the chosen model needs oMLX.
-                None => match self.fallback_dade() {
-                    Some(binary) => (Some(EngineKind::Dade), Some(binary)),
-                    None => (None, None),
-                },
-            },
-        };
+        let binary = (!external).then(|| self.dade_binary()).flatten();
         let base_url = self.current_url();
         let mut hardware = self.inner.hardware.clone();
         let free = free_disk_bytes(&self.inner.config.models_dir);
@@ -935,15 +848,8 @@ impl OmlxSupervisor {
 
         let state = self.state();
         let running = state.process.is_some() || state.connected;
-        let omlx_version = if external {
-            state.external_version.clone()
-        } else {
-            binary.as_ref().and_then(|b| match engine? {
-                EngineKind::Omlx => detect_omlx_version_cached(&b.path),
-                // Shipped with the app; its version is the app's.
-                EngineKind::Dade => None,
-            })
-        };
+        // The shipped engine's version is the app's.
+        let omlx_version = external.then(|| state.external_version.clone()).flatten();
         let install_source = if configured_external {
             Some(
                 self.inner
@@ -957,18 +863,7 @@ impl OmlxSupervisor {
         } else {
             binary.as_ref().map(|b| b.source.to_string())
         };
-        let last_error = state.last_error.clone().or_else(|| {
-            qwen4_version_hint(
-                external,
-                // The minimum is oMLX's; `dade` numbers its own releases.
-                omlx_version
-                    .as_deref()
-                    .filter(|_| engine != Some(EngineKind::Dade)),
-                state.active_model.as_deref(),
-                &state.loaded_models,
-                &self.inner.config.models_dir,
-            )
-        });
+        let last_error = state.last_error.clone();
         let served_model_name = state
             .active_model
             .as_ref()
@@ -1000,27 +895,25 @@ impl OmlxSupervisor {
         };
         let key = state.api_key.clone();
         let fault = Self::crash(&status, state.launched_at.take());
-        let engine = state.engine;
         state.process = None;
         state.clear_server();
-        state.last_error = Some(self.exit_report(engine, &status.to_string(), key.as_deref()));
+        state.last_error = Some(self.exit_report(&status.to_string(), key.as_deref()));
         drop(state);
-        scrub_persisted_key(&self.inner.config.base_dir);
         self.report(fault);
     }
 
     fn log_path(&self) -> PathBuf {
-        self.inner.config.base_dir.join("logs/didactum-omlx.log")
+        self.inner.config.base_dir.join("logs/didactum-engine.log")
     }
 
-    fn exit_report(&self, engine: Option<EngineKind>, status: &str, key: Option<&str>) -> String {
+    fn exit_report(&self, status: &str, key: Option<&str>) -> String {
         let log = std::fs::read(self.log_path()).unwrap_or_default();
         let log = String::from_utf8_lossy(&log[log.len().saturating_sub(2000)..]).into_owned();
         let log = match key {
             Some(key) => log.replace(key, "<api-key>"),
             None => log,
         };
-        let name = engine_name(Some(engine.unwrap_or(EngineKind::Omlx)));
+        let name = engine_name(Some(EngineKind::Dade));
         format!("{name} exited ({status}). {}", log.trim())
     }
 
@@ -1075,29 +968,39 @@ impl OmlxSupervisor {
         Ok(self.status())
     }
 
-    /// Spawn and wait for the port, falling back to oMLX when `dade` will not serve. The
-    /// caller holds the lifecycle lock.
-    async fn launch(&self, generation: u64) -> Result<()> {
-        let mut dade_failure = None;
-        loop {
-            let model = self.state().active_model.clone();
-            let Some((engine, binary)) = self.select_engine(model.as_deref()) else {
-                return Err(dade_failure.unwrap_or_else(|| match self.fallback_dade() {
-                    Some(_) => needs_omlx(model.as_deref().unwrap_or_default()),
-                    None if self.routing.preference == Some(EngineKind::Omlx) => {
-                        OmlxError::NotFound("oMLX is not installed".into())
-                    }
-                    None => OmlxError::NotFound("the on-device engine is not installed".into()),
-                }));
-            };
-            let path = binary.path.clone();
-            let error = match self.launch_engine(generation, engine, binary).await {
-                Ok(()) => return Ok(()),
-                Err(error) => error,
-            };
-            if engine.kind() != EngineKind::Dade || self.state().generation != generation {
-                return Err(error);
+    /// Free the space of engine installs that are no longer run, once, behind the caller.
+    /// Only while the current engine is here to take their place.
+    fn sweep_legacy_installs(&self) {
+        if self.dade_binary().is_none() || self.swept.swap(true, AtomicOrdering::SeqCst) {
+            return;
+        }
+        let base_dir = self.inner.config.base_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let report = cleanup::reclaim_legacy_engines(&base_dir);
+            if report.reclaimed_bytes > 0 {
+                tracing::info!(
+                    removed_entries = report.removed_entries,
+                    reclaimed_bytes = report.reclaimed_bytes,
+                    "removed legacy engine installs"
+                );
             }
+        });
+    }
+
+    /// Spawn and wait for the port. A server that will not serve is stopped. The caller
+    /// holds the lifecycle lock.
+    async fn launch(&self, generation: u64) -> Result<()> {
+        let model = self.state().active_model.clone();
+        let Some(binary) = self.engine_for(model.as_deref()) else {
+            return Err(match self.dade_binary() {
+                Some(_) => unsupported_model(model.as_deref().unwrap_or_default()),
+                None => OmlxError::NotFound("the on-device engine is not installed".into()),
+            });
+        };
+        let Err(error) = self.launch_engine(generation, binary).await else {
+            return Ok(());
+        };
+        if self.state().generation == generation {
             let process = {
                 let mut state = self.state();
                 state.clear_server();
@@ -1106,66 +1009,39 @@ impl OmlxSupervisor {
             if let Some(process) = process {
                 self.shut_down(process).await?;
             }
-            // With nothing to fall back to, the next start tries `dade` again.
-            if self.binary().is_none() {
-                return Err(error);
-            }
-            tracing::warn!(%error, "the engine would not serve; falling back to oMLX");
-            self.state().rejected = Some(Rejected::new(&path));
-            dade_failure = Some(error);
         }
+        Err(error)
     }
 
-    async fn launch_engine(
-        &self,
-        generation: u64,
-        engine: &'static dyn LocalEngine,
-        binary: DetectedBinary,
-    ) -> Result<()> {
+    async fn launch_engine(&self, generation: u64, binary: DetectedBinary) -> Result<()> {
         let config = &self.inner.config;
-        let name = engine_name(Some(engine.kind()));
+        let name = engine_name(Some(EngineKind::Dade));
         let cancelled = || OmlxError::Conflict(format!("{name} start was cancelled"));
         if self.state().generation != generation {
             return Err(cancelled());
         }
         for dir in [&config.base_dir, &config.models_dir] {
-            std::fs::create_dir_all(dir).map_err(OmlxError::io("create oMLX folders"))?;
+            std::fs::create_dir_all(dir).map_err(OmlxError::io("create engine folders"))?;
         }
-        // A previous run that was killed may have left its key behind.
-        scrub_persisted_key(&config.base_dir);
+        self.sweep_legacy_installs();
 
         let port = choose_port(&config.host, config.port)?;
         let key = new_api_key();
-        let omlx = engine.kind() == EngineKind::Omlx;
-        let trusts_remote_code = omlx && models_dir_has_qwen4(&config.models_dir);
-        let serve_help = if omlx {
-            // Up to 20 GB of dead shards: swept behind the launch, never in its way.
-            let cache_dir = config.base_dir.join("cache");
-            tokio::task::spawn_blocking(move || reclaim_legacy_safetensors_cache(&cache_dir));
-            serve_help(&binary.path, &config.base_dir.join(SERVE_HELP_CACHE)).await
-        } else {
-            String::new()
-        };
         // A learner who picked a single model gets it, not the panel.
         let picked = self.state().single_model;
-        let panel_dir = if omlx || picked {
+        let panel_dir = if picked {
             None
         } else {
             self.ready_panel().await
         };
         let serves_panel = panel_dir.is_some();
-        let command = engine
+        let command = DadeEngine
             .launch_spec(&LaunchConfig {
                 binary: binary.path,
                 host: config.host.clone(),
                 port,
-                base_dir: config.base_dir.clone(),
                 models_dir: config.models_dir.clone(),
                 api_key: Some(key.clone()),
-                offline: self.state().offline_mode,
-                trust_remote_code: trusts_remote_code,
-                total_ram_gb: self.inner.hardware.total_ram_gb,
-                serve_help,
                 panel_dir,
             })
             .command();
@@ -1178,14 +1054,12 @@ impl OmlxSupervisor {
             } else {
                 state.clear_server();
                 state.process = Some(process);
-                state.engine = Some(engine.kind());
                 state.serves_panel = serves_panel;
                 state.launched_at = Some(Instant::now());
                 state.port = port;
                 state.api_key = Some(key.clone());
                 state.loading = true;
                 state.last_error = None;
-                state.trusts_remote_code = trusts_remote_code;
                 self.inner
                     .log_ring
                     .push(&format!("[didactum] {name} launched on port {port}"));
@@ -1222,18 +1096,15 @@ impl OmlxSupervisor {
                 exit
             };
             if let Some(status) = exit {
-                scrub_persisted_key(&config.base_dir);
                 return Err(OmlxError::Unavailable(
-                    self.exit_report(Some(engine.kind()), &status.to_string(), Some(&key)),
+                    self.exit_report(&status.to_string(), Some(&key)),
                 ));
             }
             if let Some(server) = server {
                 let limit = tokio::time::Instant::now() + self.probe_deadline;
-                let (health, _) = probe(&server, engine, limit).await;
+                let (health, _) = probe(&server, limit).await;
                 if !matches!(health, HealthProbe::Down(_)) {
-                    if engine.kind() == EngineKind::Dade {
-                        check_dade_contract(&server).await?;
-                    }
+                    check_dade_contract(&server).await?;
                     self.apply(generation, &server, health, limit).await;
                     return Ok(());
                 }
@@ -1281,24 +1152,8 @@ impl OmlxSupervisor {
         } else {
             None
         };
-        // The server may have saved its settings, key included, while starting.
-        if self.external_url().is_none() {
-            scrub_persisted_key(&self.inner.config.base_dir);
-        }
-
         let configured_external = self.configured_external_url().is_some();
         let external = self.external_url().is_some();
-        let local_version = if external || self.running_kind() == Some(EngineKind::Dade) {
-            None
-        } else {
-            self.binary()
-                .and_then(|b| detect_omlx_version_cached(&b.path))
-        };
-        let managed_version = if external && !configured_external {
-            self.managed_binary_version()
-        } else {
-            None
-        };
         let mut state = self.state();
         if state.generation != generation {
             return;
@@ -1311,24 +1166,6 @@ impl OmlxSupervisor {
                 default_model,
                 version,
             } => {
-                if external
-                    && !configured_external
-                    && state.discovered.is_some()
-                    && state.external_kind != Some(EngineKind::Dade)
-                    && is_stale_discovered_version(version.as_deref(), managed_version.as_deref())
-                {
-                    tracing::info!(
-                        external_version = ?version,
-                        managed_version = ?managed_version,
-                        "detaching stale auto-discovered external oMLX in favor of newer Didactum-managed engine"
-                    );
-                    state.discovered = None;
-                    state.external_version = None;
-                    state.prefer_managed = true;
-                    state.clear_server();
-                    state.last_error = None;
-                    return;
-                }
                 health_default_model = default_model;
                 if external && version.is_some() {
                     state.external_version = version;
@@ -1361,10 +1198,9 @@ impl OmlxSupervisor {
         }
         let mut key_newly_rejected = false;
         if let Some(Ok((401 | 403, _))) = listing {
-            let rejected = match (external, state.external_kind) {
-                (false, _) => KEY_REJECTED,
-                (true, Some(EngineKind::Omlx)) => EXTERNAL_KEY_REJECTED,
-                (true, _) => SERVER_KEY_REJECTED,
+            let rejected = match external {
+                false => KEY_REJECTED,
+                true => SERVER_KEY_REJECTED,
             };
             key_newly_rejected = previous_error.as_deref() != Some(rejected);
             state.last_error = Some(rejected.into());
@@ -1408,7 +1244,11 @@ impl OmlxSupervisor {
                             .find(|m| {
                                 matches!(
                                     model_family(m),
-                                    GEMMA4_FAMILY | QWEN4_FAMILY | QWEN_FAMILY | INKLING_FAMILY
+                                    GEMMA4_FAMILY
+                                        | GEMMA3_FAMILY
+                                        | QWEN4_FAMILY
+                                        | QWEN_FAMILY
+                                        | INKLING_FAMILY
                                 )
                             })
                             .cloned()
@@ -1417,22 +1257,13 @@ impl OmlxSupervisor {
                 state.active_model = picked;
             }
         }
-        if state.last_error.is_none() {
-            state.last_error = qwen4_version_hint(
-                external,
-                local_version.as_deref(),
-                state.active_model.as_deref(),
-                &state.loaded_models,
-                &self.inner.config.models_dir,
-            );
-        }
         drop(state);
         if key_newly_rejected {
             self.report(OmlxFault::Auth401);
         }
     }
 
-    /// Dynamically probe for an already-running local oMLX server started after
+    /// Dynamically probe for an already-running local model server started after
     /// Didactum launched. Returns `true` if one was found and bound.
     pub async fn try_rediscover(&self) -> bool {
         if self.external_url().is_some()
@@ -1451,21 +1282,6 @@ impl OmlxSupervisor {
         let Some(server) = found else {
             return false;
         };
-        let comparable = server.engine != Some(EngineKind::Dade);
-        let this = self.clone();
-        let managed = tokio::task::spawn_blocking(move || this.managed_binary_version()).await;
-        if let Some(managed_ver) = managed.ok().flatten().filter(|_| comparable) {
-            if is_stale_discovered_version(server.version.as_deref(), Some(&managed_ver)) {
-                tracing::info!(
-                    base_url = %server.base_url,
-                    external_version = ?server.version,
-                    managed_version = %managed_ver,
-                    "skipping stale auto-discovered external oMLX in favor of newer Didactum-managed engine"
-                );
-                self.state().prefer_managed = true;
-                return false;
-            }
-        }
         let mut state = self.state();
         if self.configured_external_url().is_some()
             || state.discovered.is_some()
@@ -1528,21 +1344,9 @@ impl OmlxSupervisor {
         {
             let _ = timeout_at(deadline, self.try_rediscover()).await;
         }
-        if self.external_url().is_none() {
-            if let Some(binary) = self.binary() {
-                if detect_omlx_version_cached(&binary.path).is_none() {
-                    let path = binary.path;
-                    let task = tokio::task::spawn_blocking(move || detect_omlx_version(&path));
-                    // During launch the version fills in behind the caller.
-                    if !starting_up {
-                        let _ = timeout_at(deadline, task).await;
-                    }
-                }
-            }
-        }
         let generation = self.state().generation;
         if let Some(server) = self.server() {
-            let (health, kind) = probe(&server, self.serving_engine(), deadline).await;
+            let (health, kind) = probe(&server, deadline).await;
             if kind.is_some() && self.external_url().is_some() {
                 let mut state = self.state();
                 if state.generation == generation {
@@ -1586,105 +1390,12 @@ impl OmlxSupervisor {
         }
     }
 
-    /// Safely self-update a Didactum-managed `oMLX.app` using atomic download-before-stop.
-    ///
-    /// Refuses to overwrite `/Applications/oMLX.app`, PATH installs, or external servers.
-    /// Stages `<base_dir>/.oMLX.app.new` completely before stopping any running server,
-    /// swaps atomically with rollback via `.oMLX.app.old`, and restarts + re-selects the
-    /// previous active model if the server was running.
-    pub async fn update_omlx(
-        &self,
-        installer: &OmlxInstaller,
-        progress: ProgressSink,
-    ) -> Result<OmlxStatus> {
-        let result = self.perform_update_omlx(installer, &progress).await;
-        match &result {
-            Ok(_) => emit(&progress, "done", "oMLX is updated", None),
-            Err(error) => emit_error(&progress, error),
-        }
-        result
-    }
-
-    async fn perform_update_omlx(
-        &self,
-        installer: &OmlxInstaller,
-        progress: &ProgressSink,
-    ) -> Result<OmlxStatus> {
-        if self.external_url().is_some() {
-            return Err(OmlxError::Conflict(
-                "cannot update an external oMLX server; update it on its host".into(),
-            ));
-        }
-        let managed_app = self.inner.config.base_dir.join("oMLX.app");
-        let binary = self.binary().ok_or_else(|| {
-            OmlxError::Conflict("oMLX is not installed inside Didactum's data directory".into())
-        })?;
-        if binary.source != "didactum-app"
-            && !(binary.path.starts_with(&self.inner.config.base_dir) && managed_app.is_dir())
-        {
-            return Err(OmlxError::Conflict(format!(
-                "refusing to overwrite non-managed oMLX ({}); update it from its own installer",
-                binary.source
-            )));
-        }
-
-        // 1. Stage .oMLX.app.new BEFORE stopping any running server.
-        let staged = self.inner.config.base_dir.join(".oMLX.app.new");
-        installer.stage_app_dmg(&staged, true, progress).await?;
-
-        // 2. Record running state and active model.
-        let before = self.status();
-        let was_running = before.running;
-        let prev_model = before.active_model.clone();
-
-        // 3. Stop the running server so the old binary can be swapped cleanly.
-        if let Err(err) = self.stop().await {
-            cleanup_temp_app(&staged);
-            return Err(err);
-        }
-
-        // 4. Atomic swap with rollback, keeping models_dir and base_dir data untouched.
-        let backup = self.inner.config.base_dir.join(".oMLX.app.old");
-        emit(progress, "swapping", "Activating the new oMLX", None);
-        let swap = swap_bundle(&staged, &managed_app, &backup)
-            .map_err(OmlxError::io("install oMLX.app"));
-        cleanup_temp_app(&staged);
-        cleanup_temp_app(&backup);
-        swap?;
-
-        // 5. Restart if it had been running and re-select the previous model if present.
-        if was_running {
-            self.resume(prev_model).await?;
-        }
-
-        Ok(self.probe_health().await)
-    }
-
-    /// Start the server again after an update and re-select `model` if it is still there.
-    async fn resume(&self, model: Option<String>) -> Result<()> {
-        self.start().await?;
-        let Some(model) = model else {
-            return Ok(());
-        };
-        let current = self.probe_health().await;
-        let present = current.loaded_models.iter().any(|m| m == &model)
-            || scan_models_dir(&self.inner.config.models_dir)
-                .iter()
-                .any(|m| m.id == model || m.relative == model);
-        if present {
-            if let Err(err) = self.set_active_model(&model).await {
-                tracing::warn!(%err, %model, "could not re-select previous model after an engine update");
-            }
-        }
-        Ok(())
-    }
-
     /// Keeps `panel.json` in step with the installed models; its folder, when it is to be served.
     async fn ready_panel(&self) -> Option<PathBuf> {
         let hardware = self.inner.hardware.clone();
         let models_dir = self.inner.config.models_dir.clone();
         let dir = self.inner.config.base_dir.join(PANEL_MODEL);
-        let opted_in = self.routing.panel;
+        let opted_in = self.panel;
         let ram_gb = hardware.total_ram_gb;
         let task = tokio::task::spawn_blocking(move || {
             match panel::sync_dual_panel(&hardware, &models_dir, &dir) {
@@ -1705,31 +1416,12 @@ impl OmlxSupervisor {
         let result = tokio::task::spawn_blocking(move || process.shutdown(grace))
             .await
             .map_err(|e| OmlxError::Internal(format!("stop task failed: {e}")))?;
-        scrub_persisted_key(&self.inner.config.base_dir);
         result
     }
 
-    /// The offline switch is read at launch, so a running server is restarted.
+    /// Governs what Didactum itself may contact; the engine is unaffected.
     pub async fn set_offline_mode(&self, offline: bool) -> Result<OmlxStatus> {
-        let generation = self.state().generation;
-        self.signal_pending_heal_backoff(BackoffCancel::Abort);
-        let _lifecycle = self.inner.lifecycle.lock().await;
-        let restart = {
-            let mut state = self.state();
-            let changed = state.offline_mode != offline;
-            state.offline_mode = offline;
-            changed && state.process.is_some()
-        };
-        if restart {
-            self.terminate().await?;
-            if let Err(error) = self.launch(generation).await {
-                let mut state = self.state();
-                if state.generation == generation {
-                    state.last_error = Some(error.to_string());
-                }
-                return Err(error);
-            }
-        }
+        self.state().offline_mode = offline;
         Ok(self.status())
     }
 
@@ -1745,14 +1437,14 @@ impl OmlxSupervisor {
                     model = model_id,
                     status,
                     body = %body,
-                    "oMLX unload before model swap returned non-success status"
+                    "unload before model swap returned non-success status"
                 );
             }
             Err(error) => {
                 tracing::warn!(
                     model = model_id,
                     %error,
-                    "oMLX unload before model swap failed"
+                    "unload before model swap failed"
                 );
             }
         }
@@ -1854,35 +1546,16 @@ impl OmlxSupervisor {
             let external = self.external_url().is_some();
             let target = match external {
                 true => None,
-                false => self.select_engine(Some(model_id)).map(|(e, _)| e.kind()),
+                false => self.engine_for(Some(model_id)),
             };
-            let on_omlx = !external && target != Some(EngineKind::Dade);
-            if on_omlx && is_qwen4_model(model_id, &self.inner.config.models_dir) {
-                if let Some(binary) = self.binary() {
-                    let path = binary.path;
-                    let ver = tokio::task::spawn_blocking(move || detect_omlx_version(&path))
-                        .await
-                        .ok()
-                        .flatten();
-                    if ver
-                        .as_deref()
-                        .is_some_and(|v| compare_versions(v, QWEN4_MIN_OMLX_VERSION) == Ordering::Less)
-                    {
-                        let hint = QWEN4_MIN_VERSION_HINT.to_string();
-                        self.state().last_error = Some(hint.clone());
-                        return Err(OmlxError::Unavailable(hint));
-                    }
-                }
-            }
             // Refused before anything is unloaded from the server that is working.
             if !external
                 && target.is_none()
-                && self.routing.preference != Some(EngineKind::Omlx)
                 && (self.dade_binary().is_some()
                     || (models_dir_has_model(&self.inner.config.models_dir, model_id)
                         && !self.builtin_can_run(model_id)))
             {
-                return Err(needs_omlx(model_id));
+                return Err(unsupported_model(model_id));
             }
             // A panel serves only itself: relaunch on the models folder for a single model.
             if !external && model_id != PANEL_MODEL {
@@ -1900,16 +1573,6 @@ impl OmlxSupervisor {
                     self.restart_managed().await?;
                 }
             }
-            // A model the running engine was not chosen for needs the other one.
-            if let Some(target) = target {
-                if self.running_kind().is_some_and(|running| running != target) {
-                    self.state().active_model = Some(model_id.to_string());
-                    self.restart_managed().await?;
-                }
-            }
-            if on_omlx && is_qwen4_model(model_id, &self.inner.config.models_dir) {
-                self.restart_to_trust_remote_code().await?;
-            }
             if external && self.state().loaded_models.iter().any(|m| m == model_id) {
                 let mut state = self.state();
                 state.active_model = Some(model_id.to_string());
@@ -1917,7 +1580,7 @@ impl OmlxSupervisor {
                 drop(state);
                 return Ok(self.status());
             }
-            // Auto-start managed oMLX if installed and currently stopped.
+            // Auto-start the managed server if installed and currently stopped.
             if !external && !self.status().running && target.is_some() {
                 self.state().active_model = Some(model_id.to_string());
                 self.start().await?;
@@ -1944,7 +1607,7 @@ impl OmlxSupervisor {
                     others
                 };
 
-                // Swap out previously loaded models on managed oMLX before loading the new one.
+                // Swap out previously loaded models on the managed server before loading the new one.
                 if !external {
                     for other in &to_unload {
                         Self::best_effort_unload(&server, other).await;
@@ -1975,7 +1638,7 @@ impl OmlxSupervisor {
                     Err(error) => return Err(error),
                 };
                 if answer.0 == 404 {
-                    // Added after the server started: ask oMLX to rescan, re-resolve the canonical
+                    // Added after the server started: ask it to rescan, re-resolve the canonical
                     // server ID (which may include an owner prefix), and retry once.
                     let _ = server.call(Method::POST, "/admin/api/reload", None).await;
                     if let Some(resolved) = Self::resolve_server_model_id(&server, model_id).await {
@@ -1987,8 +1650,8 @@ impl OmlxSupervisor {
                         .call_within(Method::POST, &path, None, MODEL_LOAD_TIMEOUT)
                         .await?;
                 }
-                // If managed oMLX still returns 404 (e.g. /admin/api/reload required admin auth or was
-                // unsupported) while valid weights exist in Didactum's models_dir, restart managed oMLX
+                // If the managed server still returns 404 (e.g. /admin/api/reload required admin auth or was
+                // unsupported) while valid weights exist in Didactum's models_dir, restart it
                 // so it rescans models_dir on startup, then retry loading.
                 if answer.0 == 404
                     && !external
@@ -2041,9 +1704,7 @@ impl OmlxSupervisor {
                     200 => {}
                     // A `dade`, or a router in front of one, has no load route but serves what
                     // it lists.
-                    404 if external
-                        && listed
-                        && self.state().external_kind != Some(EngineKind::Omlx) => {}
+                    404 if external && listed => {}
                     404 => {
                         if external {
                             return Err(self.missing_on_server(model_id));
@@ -2110,10 +1771,8 @@ impl OmlxSupervisor {
         if !external && validate_model_dir(&local).is_ok() && !download_in_progress(&local) {
             return Ok(());
         }
-        let status = self.status();
         // `dade` does not download; Didactum fetches for it.
-        let dade = self.running_kind() == Some(EngineKind::Dade);
-        if external || (status.running && !status.offline_mode && !dade) {
+        if external {
             let server = self
                 .server()
                 .ok_or_else(|| {
@@ -2132,11 +1791,6 @@ impl OmlxSupervisor {
             }
         }
 
-        // Another oMLX can be pointed at this folder and load it; `dade` or nothing cannot.
-        let omlx_elsewhere = external && self.state().external_kind == Some(EngineKind::Omlx);
-        if is_omlx_only_entry(repo_id) && self.is_dade_only() && !omlx_elsewhere {
-            return Err(needs_omlx(name));
-        }
         let models_dir = &self.inner.config.models_dir;
         download::direct(
             &self.hf_endpoint,
@@ -2147,12 +1801,9 @@ impl OmlxSupervisor {
             &self.metadata_retry,
         )
         .await?;
-        if !external && models_dir_has_qwen4(models_dir) && self.restart_to_trust_remote_code().await? {
-            return Ok(());
-        }
         if let Some(server) = self.server().filter(|_| self.status().running) {
             if let Err(error) = server.call(Method::POST, "/admin/api/reload", None).await {
-                tracing::warn!(%error, "oMLX did not rescan its models");
+                tracing::warn!(%error, "the server did not rescan its models");
             }
         }
         Ok(())
@@ -2169,12 +1820,12 @@ impl OmlxSupervisor {
         self.state().prefer_managed
     }
 
-    /// True when bound to an externally managed oMLX server rather than Didactum's child process.
+    /// True when bound to an externally managed server rather than Didactum's child process.
     pub fn is_external(&self) -> bool {
         self.external_url().is_some()
     }
 
-    /// Query the running oMLX server for its model list and resolve `requested` against exact,
+    /// Query the running server for its model list and resolve `requested` against exact,
     /// case-insensitive, or leaf-segment (`owner/name` <-> `name`) matches.
     async fn resolve_server_model_id(server: &Server, requested: &str) -> Option<String> {
         let mut candidates: Vec<String> = Vec::new();
@@ -2196,7 +1847,7 @@ impl OmlxSupervisor {
         match_server_model_id(&candidates, requested)
     }
 
-    /// Restart a running managed oMLX process so it rescans `models_dir` on boot.
+    /// Restart a running managed server process so it rescans `models_dir` on boot.
     async fn restart_to_rescan_models(&self) -> Result<bool> {
         tracing::info!("restarting the managed server so it rescans newly downloaded models");
         self.restart_managed().await
@@ -2220,78 +1871,7 @@ impl OmlxSupervisor {
         Ok(true)
     }
 
-    /// A Qwen4 model that arrived after launch needs a server started with
-    /// `OMLX_TRUST_REMOTE_CODE=1`. Restart a running managed server that lacks it, keeping
-    /// the active model. Returns whether a restart happened.
-    async fn restart_to_trust_remote_code(&self) -> Result<bool> {
-        let generation = self.state().generation;
-        let _lifecycle = self.inner.lifecycle.lock().await;
-        let (needed, prev_active) = {
-            let state = self.state();
-            // Only oMLX runs model code; a `dade` server is left running.
-            let needed = state.process.is_some()
-                && state.engine == Some(EngineKind::Omlx)
-                && !state.trusts_remote_code
-                && models_dir_has_qwen4(&self.inner.config.models_dir);
-            (needed, state.active_model.clone())
-        };
-        if !needed {
-            return Ok(false);
-        }
-        tracing::info!("restarting oMLX so it may run the Qwen4 model code");
-        self.terminate().await?;
-        if let Err(error) = self.launch(generation).await {
-            let mut state = self.state();
-            if state.generation == generation {
-                state.last_error = Some(error.to_string());
-            }
-            return Err(error);
-        }
-        if let Some(prev) = prev_active.filter(|m| !m.is_empty()) {
-            let need_restore = {
-                let state = self.state();
-                state.generation == generation
-                    && state.active_model.as_deref() != Some(prev.as_str())
-            };
-            if need_restore {
-                if let Some(server) = self.server() {
-                    let path = format!("/v1/models/{}/load", encode_segment(&prev));
-                    match server
-                        .call_within(Method::POST, &path, None, MODEL_LOAD_TIMEOUT)
-                        .await
-                    {
-                        Ok((200, _)) => {
-                            let mut state = self.state();
-                            if state.generation == generation {
-                                state.active_model = Some(prev.clone());
-                                if !state.loaded_models.iter().any(|m| m == &prev) {
-                                    state.loaded_models.push(prev);
-                                }
-                            }
-                        }
-                        Ok((status, body)) => {
-                            tracing::warn!(
-                                model = %prev,
-                                status,
-                                body = %body,
-                                "could not reload previous active model after Qwen4 remote-code restart"
-                            );
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                model = %prev,
-                                %error,
-                                "could not reload previous active model after Qwen4 remote-code restart"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        Ok(true)
-    }
-
-    /// (watchdog pid, omlx pid) of the managed server, for diagnostics.
+    /// (watchdog pid, engine pid) of the managed server, for diagnostics.
     pub fn process_ids(&self) -> Option<(u32, u32)> {
         self.state().process.as_ref().map(ManagedProcess::pids)
     }
@@ -2350,7 +1930,7 @@ impl OmlxSupervisor {
                 state
                     .last_error
                     .clone()
-                    .unwrap_or_else(|| "oMLX did not come back after an automatic restart".into()),
+                    .unwrap_or_else(|| "the engine did not come back after an automatic restart".into()),
             )
         }
     }
@@ -2464,7 +2044,7 @@ impl OmlxSupervisor {
                         if newly {
                             tracing::warn!(
                                 restarts,
-                                "oMLX keeps crashing; automatic restarts paused"
+                                "the engine keeps crashing; automatic restarts paused"
                             );
                             self.report(OmlxFault::HealCircuitOpen { restarts });
                         }
@@ -2546,7 +2126,7 @@ impl OmlxSupervisor {
                 tracing::warn!(
                     attempt,
                     delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
-                    "oMLX crashed; restarting it"
+                    "the engine crashed; restarting it"
                 );
                 let wake_reason = tokio::select! {
                     biased;
@@ -2610,7 +2190,7 @@ impl OmlxSupervisor {
                     state.last_error = Some(why.clone());
                 }
                 drop(state);
-                tracing::warn!(attempt, "oMLX did not come back after an automatic restart");
+                tracing::warn!(attempt, "the engine did not come back after an automatic restart");
                 HealOutcome::Failed(why)
             }
         }
@@ -2676,7 +2256,9 @@ impl OmlxSupervisor {
 
     async fn warm(&self) -> Result<bool> {
         let model = self.state().active_model.clone();
-        if self.external_url().is_some() || self.select_engine(model.as_deref()).is_none() {
+        // Here as well as at launch: a Mac on a connected server never launches.
+        self.sweep_legacy_installs();
+        if self.external_url().is_some() || self.engine_for(model.as_deref()).is_none() {
             return Ok(false);
         }
         {
@@ -2728,7 +2310,7 @@ impl OmlxSupervisor {
                 return false;
             };
             let limit = tokio::time::Instant::now() + self.probe_deadline;
-            match probe(&server, self.serving_engine(), limit).await.0 {
+            match probe(&server, limit).await.0 {
                 HealthProbe::Ready {
                     default_model,
                     version,
@@ -2772,7 +2354,7 @@ impl OmlxSupervisor {
         // A crash goes through the circuit breaker; only a never-started server starts afresh.
         if self.heal_if_crashed_inner(true).await == HealOutcome::NotManaged {
             if let Err(error) = self.ensure_started().await {
-                tracing::warn!(%error, "could not start oMLX for a turn");
+                tracing::warn!(%error, "could not start the engine for a turn");
             }
         }
     }
@@ -2821,10 +2403,10 @@ impl OmlxSupervisor {
             };
             match outcome {
                 HealOutcome::Healed { attempt } => {
-                    tracing::info!(attempt, "oMLX is back after a crash");
+                    tracing::info!(attempt, "the engine is back after a crash");
                 }
-                HealOutcome::Reattached => tracing::info!("the external oMLX is back"),
-                HealOutcome::Failed(_) => tracing::debug!("oMLX self-heal did not succeed"),
+                HealOutcome::Reattached => tracing::info!("the external server is back"),
+                HealOutcome::Failed(_) => tracing::debug!("engine self-heal did not succeed"),
                 _ => {}
             }
         }
@@ -2874,7 +2456,6 @@ async fn get_by(
 
 async fn probe(
     server: &Server,
-    engine: &dyn LocalEngine,
     deadline: tokio::time::Instant,
 ) -> (HealthProbe, Option<EngineKind>) {
     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -2883,7 +2464,7 @@ async fn probe(
         .await
     {
         Ok((status, body)) => (
-            engine.parse_health(status, body.to_string().as_bytes()),
+            DadeEngine.parse_health(status, body.to_string().as_bytes()),
             discover::server_engine(&body),
         ),
         Err(error) => (HealthProbe::Down(error.to_string()), None),
@@ -2925,7 +2506,7 @@ fn models_dir_has_model(models_dir: &Path, model_id: &str) -> bool {
 }
 
 /// Collect loaded models from `/v1/models/status`. If no model is currently
-/// loaded (lazy-load oMLX servers), include non-helper available models.
+/// loaded (lazy-loading servers), include non-helper available models.
 fn extract_status_models(value: &serde_json::Value) -> Vec<String> {
     let entries = value["models"].as_array().into_iter().flatten();
     let loaded: Vec<String> = entries
@@ -2942,199 +2523,11 @@ fn extract_status_models(value: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
-fn needs_omlx(model_id: &str) -> OmlxError {
+fn unsupported_model(model_id: &str) -> OmlxError {
     OmlxError::Unavailable(format!(
-        "Didactum's engine cannot run {} yet; choose another model or install oMLX",
+        "Didactum Engine cannot run {} yet; choose another model",
         model_short_name(model_id)
     ))
-}
-
-fn qwen4_version_hint(
-    external: bool,
-    omlx_version: Option<&str>,
-    active_model: Option<&str>,
-    loaded_models: &[String],
-    models_dir: &Path,
-) -> Option<String> {
-    if external {
-        return None;
-    }
-    let version = omlx_version?;
-    if compare_versions(version, QWEN4_MIN_OMLX_VERSION) != Ordering::Less {
-        return None;
-    }
-    let qwen4_active = active_model.is_some_and(|m| is_qwen4_model(m, models_dir))
-        || loaded_models.iter().any(|m| is_qwen4_model(m, models_dir));
-    qwen4_active.then(|| QWEN4_MIN_VERSION_HINT.to_string())
-}
-
-fn is_qwen4_model(model_id: &str, models_dir: &Path) -> bool {
-    if model_family(model_id) == QWEN4_FAMILY {
-        return true;
-    }
-    scan_models_dir(models_dir).into_iter().any(|m| {
-        (m.id == model_id || m.relative == model_id)
-            && m.model_type
-                .as_deref()
-                .is_some_and(|t| model_family(t) == QWEN4_FAMILY)
-    })
-}
-
-fn models_dir_has_qwen4(models_dir: &Path) -> bool {
-    if scan_models_dir(models_dir).into_iter().any(|m| {
-        model_family(&m.id) == QWEN4_FAMILY
-            || m.model_type
-                .as_deref()
-                .is_some_and(|t| model_family(t) == QWEN4_FAMILY)
-    }) {
-        return true;
-    }
-    // Also check config.json directly (1-2 levels deep) in case weights are still partial.
-    let Ok(entries) = std::fs::read_dir(models_dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        if dir_looks_like_qwen4(&path) {
-            return true;
-        }
-        if let Ok(sub) = std::fs::read_dir(&path) {
-            for child in sub.flatten() {
-                if child.path().is_dir() && dir_looks_like_qwen4(&child.path()) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn dir_looks_like_qwen4(dir: &Path) -> bool {
-    let name_match = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| !n.starts_with('.') && model_family(n) == QWEN4_FAMILY);
-    if name_match && dir.join("config.json").is_file() {
-        return true;
-    }
-    let Ok(raw) = std::fs::read_to_string(dir.join("config.json")) else {
-        return false;
-    };
-    raw.to_ascii_lowercase().contains("qwen4")
-}
-
-/// `omlx serve --help`, or empty when it cannot be read. Kept on disk per binary path,
-/// mtime and version: a Python CLI takes seconds to print it, on every cold launch.
-async fn serve_help(binary: &Path, cache: &Path) -> String {
-    let mtime = std::fs::metadata(binary)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos().to_string());
-    // A wrapper script keeps its mtime across an upgrade of what it wraps.
-    let key = serde_json::json!([binary, mtime, detect_omlx_version_cached(binary)]);
-    let saved = std::fs::read(cache)
-        .ok()
-        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok());
-    if let Some(help) = saved
-        .filter(|saved| saved["key"] == key)
-        .and_then(|saved| saved["help"].as_str().map(str::to_string))
-    {
-        return help;
-    }
-    let mut cmd = tokio::process::Command::new(binary);
-    cmd.args(["serve", "--help"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let output = match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
-        Ok(Ok(output)) => output,
-        _ => return String::new(),
-    };
-    let help = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    // A broken install is asked again next time.
-    if output.status.success() {
-        let record = serde_json::json!({ "key": key, "help": help });
-        if let Err(error) = std::fs::write(cache, record.to_string()) {
-            tracing::debug!(%error, "could not save the oMLX flag list");
-        }
-    }
-    help
-}
-
-/// Prefix-cache flags tuned for a learner: one long system prompt and a growing
-/// conversation, so the KV prefix is reused turn after turn. Only flags this oMLX
-/// advertises are passed; an older build simply runs without them.
-pub(crate) fn learner_cache_args(help: &str, base_dir: &Path, total_ram_gb: f64) -> Vec<std::ffi::OsString> {
-    let supports = |flag: &str| {
-        help.split(|c: char| c.is_whitespace() || matches!(c, ',' | '[' | ']' | '='))
-            .any(|word| word == flag)
-    };
-    let mut args: Vec<std::ffi::OsString> = Vec::new();
-    if supports("--paged-ssd-cache-dir") {
-        args.push("--paged-ssd-cache-dir".into());
-        args.push(base_dir.join("cache").into_os_string());
-        if supports("--paged-ssd-cache-max-size") {
-            args.extend(["--paged-ssd-cache-max-size".into(), "20GB".into()]);
-        }
-    }
-    let hot = hot_cache_size(total_ram_gb);
-    if supports("--hot-cache-max-size") {
-        args.extend(["--hot-cache-max-size".into(), hot.into()]);
-        if hot != "0" && supports("--hot-cache-write-through") {
-            args.push("--hot-cache-write-through".into());
-        }
-    }
-    args
-}
-
-/// In-RAM prefix cache by host RAM: none where the model already fills memory.
-fn hot_cache_size(total_ram_gb: f64) -> &'static str {
-    match total_ram_gb {
-        gb if gb >= 47.5 => "8GB",
-        gb if gb >= 35.5 => "4GB",
-        gb if gb >= 23.5 => "2GB",
-        _ => "0",
-    }
-}
-
-/// After an upgrade to the slab SSD cache backend, remove orphaned legacy
-/// per-block `.safetensors` shards (`0/`..`f/`) so upgraded Macs do not keep
-/// up to 20 GB of unreachable prefix files on disk.
-///
-/// Only runs once `kv_slab_index.sqlite` exists, leaving legacy caches intact
-/// for users still running an older oMLX build.
-pub(crate) fn reclaim_legacy_safetensors_cache(cache_dir: &Path) {
-    if !cache_dir.join("kv_slab_index.sqlite").is_file() {
-        return;
-    }
-    for shard in [
-        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f",
-    ] {
-        let dir = cache_dir.join(shard);
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if path.is_file()
-                && (name.ends_with(".safetensors") || name.ends_with(".safetensors.tmp"))
-            {
-                let _ = std::fs::remove_file(&path);
-            }
-        }
-        let _ = std::fs::remove_dir(&dir);
-    }
 }
 
 fn choose_port(host: &str, preferred: u16) -> Result<u16> {
@@ -3161,30 +2554,6 @@ fn new_api_key() -> String {
     format!("{KEY_PREFIX}{}", hex::encode(bytes))
 }
 
-/// oMLX saves its settings with whatever key it was given in the environment.
-/// Remove ours so it never stays on disk. Other keys are left alone.
-fn scrub_persisted_key(base_dir: &Path) {
-    let path = base_dir.join("settings.json");
-    let Some(mut settings) = std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-    else {
-        return;
-    };
-    let ours = settings["auth"]["api_key"]
-        .as_str()
-        .is_some_and(|key| key.starts_with(KEY_PREFIX));
-    if !ours {
-        return;
-    }
-    settings["auth"]["api_key"] = serde_json::Value::Null;
-    if let Err(error) =
-        protocol::fs::write_json_atomic(&path, &settings, protocol::fs::JsonFileMode::Private0600)
-    {
-        tracing::warn!(%error, "could not remove the API key from oMLX settings");
-    }
-}
-
 fn encode_segment(segment: &str) -> String {
     segment
         .bytes()
@@ -3198,7 +2567,7 @@ fn encode_segment(segment: &str) -> String {
         .collect()
 }
 
-/// Extract parenthesized memory sizes like `(21.92GB)` or `(15.06 GiB)` from an oMLX 507 detail string.
+/// Extract parenthesized memory sizes like `(21.92GB)` or `(15.06 GiB)` from a server's 507 detail string.
 fn extract_parenthesized_sizes(detail: &str) -> Vec<String> {
     let mut sizes = Vec::new();
     let bytes = detail.as_bytes();
@@ -3239,18 +2608,6 @@ fn extract_parenthesized_sizes(detail: &str) -> Vec<String> {
     sizes
 }
 
-/// True when an auto-discovered external oMLX server reports a version strictly older
-/// than Didactum's own locally installed managed engine.
-pub(crate) fn is_stale_discovered_version(
-    discovered_version: Option<&str>,
-    managed_version: Option<&str>,
-) -> bool {
-    match (discovered_version, managed_version) {
-        (Some(ext), Some(managed)) => compare_versions(ext, managed) == Ordering::Less,
-        _ => false,
-    }
-}
-
 fn parse_size_gb(formatted: &str) -> Option<f64> {
     let trimmed = formatted.trim();
     if let Some(gb) = trimmed.strip_suffix(" GB") {
@@ -3262,7 +2619,7 @@ fn parse_size_gb(formatted: &str) -> Option<f64> {
     }
 }
 
-/// Translate oMLX's raw HTTP 507 memory-guard detail into a clear, jargon-free message for learners.
+/// Translate a server's raw HTTP 507 memory-guard detail into a clear, jargon-free message for learners.
 fn friendly_oom_message(model_id: &str, detail: &str) -> String {
     let display = model_id.rsplit('/').next().unwrap_or(model_id);
     let sizes = extract_parenthesized_sizes(detail);
@@ -3290,34 +2647,6 @@ fn friendly_oom_message(model_id: &str, detail: &str) -> String {
 #[cfg(test)]
 mod learner_tests {
     use super::*;
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn serve_help_is_asked_once_per_binary_across_launches() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let (binary, cache, calls) = (
-            dir.path().join("omlx"),
-            dir.path().join("help.json"),
-            dir.path().join("calls"),
-        );
-        let script = format!("#!/bin/sh\necho x >> '{}'\necho --hot-cache-max-size\n", calls.display());
-        std::fs::write(&binary, script).unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let spawned = || std::fs::read_to_string(&calls).unwrap().lines().count();
-
-        for _ in 0..2 {
-            assert!(serve_help(&binary, &cache).await.contains("--hot-cache-max-size"));
-        }
-        assert_eq!(spawned(), 1);
-
-        // An upgrade moves the mtime: ask the new binary.
-        let file = std::fs::File::options().append(true).open(&binary).unwrap();
-        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000)).unwrap();
-        drop(file);
-        serve_help(&binary, &cache).await;
-        assert_eq!(spawned(), 2);
-    }
 
     #[test]
     fn the_heal_circuit_reopens_once_the_oldest_restart_leaves_the_window() {
@@ -3361,68 +2690,6 @@ mod learner_tests {
         assert!(read_log_tail(&dir.path().join("missing.log"), 5).is_empty());
     }
 
-    const HELP: &str = "usage: omlx serve [--paged-ssd-cache-dir DIR] [--paged-ssd-cache-max-size SIZE]\n  --hot-cache-max-size SIZE\n  --hot-cache-write-through";
-
-    fn args(help: &str, ram: f64) -> Vec<String> {
-        learner_cache_args(help, Path::new("/base"), ram)
-            .into_iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect()
-    }
-
-    #[test]
-    fn learner_cache_flags_scale_with_ram_and_follow_the_help_text() {
-        assert_eq!(
-            args(HELP, 64.0),
-            [
-                "--paged-ssd-cache-dir", "/base/cache", "--paged-ssd-cache-max-size", "20GB",
-                "--hot-cache-max-size", "8GB", "--hot-cache-write-through",
-            ]
-        );
-        for (ram, hot) in [(16.0, "0"), (24.0, "2GB"), (32.0, "2GB"), (36.0, "4GB"), (48.0, "8GB"), (128.0, "8GB")] {
-            let got = args(HELP, ram);
-            let at = got.iter().position(|a| a == "--hot-cache-max-size").unwrap();
-            assert_eq!(got[at + 1], hot, "{ram} GB");
-            assert_eq!(got.contains(&"--hot-cache-write-through".to_string()), hot != "0", "{ram} GB");
-        }
-        // An oMLX that does not know the flags gets none of them, not a failed launch.
-        assert!(args("usage: omlx serve [--host HOST] [--port PORT]", 64.0).is_empty());
-        // A flag named only as a prefix of another is not support.
-        assert!(args("--hot-cache-max-size-mb N", 64.0).is_empty());
-    }
-
-    #[test]
-    fn reclaim_legacy_safetensors_cache_waits_until_slab_index_exists() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = dir.path().join("cache");
-        std::fs::create_dir_all(cache.join("0")).unwrap();
-        std::fs::create_dir_all(cache.join("a")).unwrap();
-        let legacy_a = cache.join("0/deadbeef.safetensors");
-        let legacy_tmp = cache.join("a/partial.safetensors.tmp");
-        let keep_note = cache.join("a/keep.txt");
-        std::fs::write(&legacy_a, b"old").unwrap();
-        std::fs::write(&legacy_tmp, b"tmp").unwrap();
-        std::fs::write(&keep_note, b"keep").unwrap();
-
-        // Without kv_slab_index.sqlite, older oMLX caches stay completely intact.
-        reclaim_legacy_safetensors_cache(&cache);
-        assert!(legacy_a.is_file());
-        assert!(legacy_tmp.is_file());
-
-        // Once the slab store has initialized, stale legacy shards are reclaimed.
-        let slab_index = cache.join("kv_slab_index.sqlite");
-        let slab_bin = cache.join("kv_slab.bin");
-        std::fs::write(&slab_index, b"sqlite").unwrap();
-        std::fs::write(&slab_bin, b"slab").unwrap();
-        reclaim_legacy_safetensors_cache(&cache);
-        assert!(!legacy_a.exists());
-        assert!(!legacy_tmp.exists());
-        assert!(!cache.join("0").exists());
-        assert!(keep_note.is_file());
-        assert!(slab_index.is_file());
-        assert!(slab_bin.is_file());
-    }
-
     #[test]
     fn friendly_oom_message_strips_omlx_backend_jargon() {
         let raw = "Model 'Qwen4-35B-A3B-oQ4e-mtp' (21.92GB) does not fit under the dynamic memory ceiling (15.06GB). Close other apps to free RAM (macOS and other apps leave oMLX 15.06GB of the 29.00GB static cap, and oMLX itself uses 211.38MB of that), raise memory_guard_tier (safe -> balanced -> aggressive), or use a smaller model.";
@@ -3446,16 +2713,6 @@ mod learner_tests {
             compact_msg,
             "not enough memory to load gemma-4-12B-it-MLX-4bit (needs 6.6 GB, 1.6 GB available). Close other apps or try Qwen 3.5 4B (3.1 GB)."
         );
-    }
-
-    #[test]
-    fn stale_discovered_version_compares_semver_cleanly() {
-        assert!(is_stale_discovered_version(Some("0.8.5"), Some("0.8.6.4")));
-        assert!(is_stale_discovered_version(Some("0.8.6.2"), Some("0.8.6.4")));
-        assert!(!is_stale_discovered_version(Some("0.8.6.4"), Some("0.8.6.4")));
-        assert!(!is_stale_discovered_version(Some("0.9.0"), Some("0.8.6.4")));
-        assert!(!is_stale_discovered_version(None, Some("0.8.6.4")));
-        assert!(!is_stale_discovered_version(Some("0.8.5"), None));
     }
 
     #[tokio::test]

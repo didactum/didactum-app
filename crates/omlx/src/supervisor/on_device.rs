@@ -10,10 +10,13 @@ use std::time::Duration;
 use ::http::Method;
 use protocol::{ModelCatalogItem, OmlxStatus};
 
-use super::{extract_all_status_models, models_dir_has_model, BackoffCancel, OmlxSupervisor};
+use super::{
+    extract_all_status_models, models_dir_has_model, unsupported_model, BackoffCancel,
+    OmlxSupervisor,
+};
 use crate::catalog::{
-    family_label, model_catalog_for_engine, model_family, model_short_name, GEMMA4_FAMILY,
-    INKLING_FAMILY, QWEN4_FAMILY, QWEN_FAMILY,
+    family_label, model_catalog_with_pressure, model_family, model_short_name, GEMMA3_FAMILY,
+    GEMMA4_FAMILY, INKLING_FAMILY, QWEN4_FAMILY, QWEN_FAMILY,
 };
 use crate::discover::DiscoveredServer;
 use crate::engine::EngineKind;
@@ -38,9 +41,9 @@ pub(super) struct Detached {
 pub struct PickerModel {
     #[serde(flatten)]
     pub item: ModelCatalogItem,
-    /// The engine that must be installed before this model can run.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub needs_engine: Option<&'static str>,
+    /// Nothing here can run this model.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unsupported: bool,
 }
 
 fn missing_engine(model_id: &str) -> OmlxError {
@@ -53,7 +56,6 @@ fn missing_engine(model_id: &str) -> OmlxError {
 pub(super) fn engine_name(kind: Option<EngineKind>) -> &'static str {
     match kind {
         Some(EngineKind::Dade) => "Didactum Engine",
-        Some(EngineKind::Omlx) => "oMLX",
         None => "server",
     }
 }
@@ -64,45 +66,30 @@ impl OmlxSupervisor {
         if self.is_external() {
             return engine_name(self.state().external_kind);
         }
-        let model = self.state().active_model.clone();
-        engine_name(self.running_kind().or_else(|| {
-            self.select_engine(model.as_deref())
-                .map(|(engine, _)| engine.kind())
-        }))
+        engine_name(Some(EngineKind::Dade))
     }
 
-    /// Whether the built-in engines, installed or installable by Didactum, can run `model_id`.
+    /// Whether the built-in engine can run `model_id`.
     pub(super) fn builtin_can_run(&self, model_id: &str) -> bool {
-        self.routing.preference == Some(EngineKind::Omlx)
-            || self.binary().is_some()
-            || self.dade_supports(model_id)
+        self.dade_supports(model_id)
     }
 
-    /// Whether `model_id` is on disk here and an installed engine would serve it.
+    /// Whether `model_id` is on disk here and the installed engine would serve it.
     pub(super) fn can_leave_server_for(&self, model_id: &str) -> bool {
         models_dir_has_model(&self.inner.config.models_dir, model_id)
-            && self.select_engine(Some(model_id)).is_some()
+            && self.engine_for(Some(model_id)).is_some()
     }
 
     /// Why the connected server's refusal of `model_id` is final.
     pub(super) fn missing_on_server(&self, model_id: &str) -> OmlxError {
-        let kind = self.state().external_kind;
-        let name = engine_name(kind);
-        let models_dir = &self.inner.config.models_dir;
-        if !models_dir_has_model(models_dir, model_id) {
+        let name = engine_name(self.state().external_kind);
+        if !models_dir_has_model(&self.inner.config.models_dir, model_id) {
             return OmlxError::NotFound(format!(
                 "Connected external {name} has no model named {model_id}"
             ));
         }
-        // Only another oMLX can be pointed at the folder and load what is in it.
-        if kind == Some(EngineKind::Omlx) {
-            return OmlxError::NotFound(format!(
-                "Connected external oMLX has no model named {model_id}. Weights are in Didactum's folder ({}); add that folder to your external oMLX model paths.",
-                models_dir.display()
-            ));
-        }
         if !self.builtin_can_run(model_id) {
-            return super::needs_omlx(model_id);
+            return unsupported_model(model_id);
         }
         missing_engine(model_id)
     }
@@ -258,8 +245,6 @@ impl OmlxSupervisor {
     /// not have the model and this copy of the app has lost the engine that would run it.
     pub async fn use_model(&self, model_id: &str) -> Result<OmlxStatus> {
         let no_engine = self.is_external()
-            && self.routing.preference != Some(EngineKind::Omlx)
-            && self.binary().is_none()
             && self.dade_binary().is_none()
             && models_dir_has_model(&self.inner.config.models_dir, model_id)
             && self.dade_supports(model_id);
@@ -286,27 +271,16 @@ impl OmlxSupervisor {
     ) -> Vec<PickerModel> {
         let status = self.status();
         let external = self.is_external();
-        // Another oMLX fetches its own copy of what only oMLX can run. An unidentified server
-        // may be anything, so it has to prove it is oMLX first.
-        let server_downloads = external && self.state().external_kind == Some(EngineKind::Omlx);
-        let mut models: Vec<PickerModel> = model_catalog_for_engine(
+        let mut models: Vec<PickerModel> = model_catalog_with_pressure(
             &status.hardware,
             &self.inner.config.models_dir,
             swap_used_mb,
             memory_pressure,
-            self.is_dade_only(),
         )
         .into_iter()
-        .map(|mut item| {
-            let runs = self.builtin_can_run(&item.repo_id);
-            if !runs && server_downloads {
-                item.installed = false;
-                item.local_path = None;
-            }
-            PickerModel {
-                item,
-                needs_engine: (!runs && !server_downloads).then_some("oMLX"),
-            }
+        .map(|item| PickerModel {
+            unsupported: !self.builtin_can_run(&item.repo_id),
+            item,
         })
         .collect();
 
@@ -334,7 +308,7 @@ impl OmlxSupervisor {
             // A managed engine lists every folder it sees, runnable or not.
             self.merge(&mut models, id, name, loaded, external, &vision);
         }
-        models.sort_by_key(|m| m.needs_engine.is_some());
+        models.sort_by_key(|m| m.unsupported);
         models
     }
 
@@ -375,7 +349,7 @@ impl OmlxSupervisor {
                 row.item.installed = true;
                 row.item.fit_label = label;
                 if elsewhere {
-                    row.needs_engine = None;
+                    row.unsupported = false;
                 }
             }
             None => {
@@ -395,14 +369,18 @@ impl OmlxSupervisor {
                             min_ram_gb: 0,
                             recommended_for_host: matches!(
                                 family,
-                                GEMMA4_FAMILY | QWEN_FAMILY | QWEN4_FAMILY | INKLING_FAMILY
+                                GEMMA4_FAMILY
+                                    | GEMMA3_FAMILY
+                                    | QWEN_FAMILY
+                                    | QWEN4_FAMILY
+                                    | INKLING_FAMILY
                             ),
                             short_of_ram: false,
                             fit_label: label,
                             installed: true,
                             local_path: None,
                         },
-                        needs_engine: None,
+                        unsupported: false,
                     },
                 );
             }

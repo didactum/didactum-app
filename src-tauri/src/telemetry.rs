@@ -1350,12 +1350,12 @@ impl Telemetry {
                     (Some(code), None) => format!("exit code {code}"),
                     (None, None) => "an unknown status".into(),
                 };
-                ("omlx_crash_exit", format!("oMLX exited with {how}"), uptime_s)
+                ("omlx_crash_exit", format!("Didactum Engine exited with {how}"), uptime_s)
             }
             OmlxFault::StartupTimeout => {
-                ("omlx_startup_timeout", "oMLX did not answer before the startup deadline".into(), None)
+                ("omlx_startup_timeout", "Didactum Engine did not answer before the startup deadline".into(), None)
             }
-            OmlxFault::Oom507 => ("omlx_oom_507", "oMLX ran out of memory loading a model (HTTP 507)".into(), None),
+            OmlxFault::Oom507 => ("omlx_oom_507", "Didactum Engine ran out of memory loading a model (HTTP 507)".into(), None),
             OmlxFault::Auth401
             | OmlxFault::Http(_)
             | OmlxFault::SelfHealed { .. }
@@ -1558,8 +1558,6 @@ pub fn update_source_kind(setting: Option<&str>) -> &'static str {
 /// An oMLX install source reduced to a token; discovered servers describe themselves in prose.
 pub fn omlx_source_token(source: Option<&str>) -> Option<&'static str> {
     Some(match source? {
-        "didactum-app" => "didactum-app",
-        "didactum-venv" => "didactum-venv",
         "external" => "external",
         s if s.contains("router") => "router",
         _ => "discovered",
@@ -1781,11 +1779,11 @@ mod tests {
 
         let hw = json!({
             "chip_model": "Apple M3 Pro", "ram_tier": "Compact Tier", "model_family": "inkling",
-            "omlx_source": "running oMLX (127.0.0.1:8000)", "hostname": "someones-mac",
+            "omlx_source": "running local server (127.0.0.1:8000)", "hostname": "someones-mac",
         });
         let out = sanitize(Source::Hardware, hw.as_object().unwrap()).unwrap();
         assert_eq!(Value::Object(out), json!({ "chip_model": "Apple M3 Pro", "model_family": "inkling" }));
-        assert_eq!(omlx_source_token(Some("running oMLX (127.0.0.1:8000)")), Some("discovered"));
+        assert_eq!(omlx_source_token(Some("running local server (127.0.0.1:8000)")), Some("discovered"));
     }
 
     #[tokio::test]
@@ -1986,7 +1984,7 @@ mod tests {
         assert!(!telemetry.record_omlx_crash_report(OmlxFault::Auth401, &lines), "only crashes carry logs");
         let report = &report_rows(&telemetry)[0];
         assert_eq!((report["kind"].as_str(), report["category"].as_str()), (Some("omlx_crash"), Some("omlx_crash_exit")));
-        assert_eq!(report["summary"], "oMLX exited with signal 9");
+        assert_eq!(report["summary"], "Didactum Engine exited with signal 9");
         assert_eq!((&report["uptime_s"], &report["omlx_version"]), (&json!(42), &json!("0.8.1")));
         let logs = report["log_lines"].as_array().unwrap();
         assert_eq!(logs.len(), DIAGNOSTIC_LOG_LINES);

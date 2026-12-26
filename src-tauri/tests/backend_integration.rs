@@ -1301,7 +1301,7 @@ async fn learner_profile_ipc_merges_persists_and_is_shared_with_the_tutor_host()
 }
 
 #[tokio::test]
-async fn omlx_ipc_names_the_served_model_and_gates_updates_on_offline_mode() {
+async fn omlx_ipc_names_the_served_model_and_never_updates_the_engine_itself() {
     let dir = TestDir::new("omlx-ipc");
     let (mock_url, _recorded) = spawn_mock_omlx_serving("Qwen4-35B-A3B-oQ4e-mtp").await;
     let state = init_state(&dir, Some(mock_url)).await;
@@ -1327,11 +1327,11 @@ async fn omlx_ipc_names_the_served_model_and_gates_updates_on_offline_mode() {
     let settings = dispatch_command(&state, "get_settings", json!({})).await.unwrap();
     assert_eq!(settings["activeModel"], "Qwen4-35B-A3B-oQ4e-mtp");
 
-    // Offline mode is on by default: GitHub is never contacted behind the learner's back.
-    for cmd in ["omlx_check_update", "omlx_update"] {
-        let err = dispatch_command(&state, cmd, json!({})).await.unwrap_err();
-        assert!(err.to_string().contains("Strict Offline Mode"), "{cmd}: {err}");
-    }
+    // The engine is replaced only by an app update.
+    let update = dispatch_command(&state, "omlx_check_update", json!({})).await.unwrap();
+    assert_eq!(update["updateAvailable"], false);
+    let err = dispatch_command(&state, "omlx_update", json!({})).await.unwrap_err();
+    assert!(err.to_string().contains("updates with Didactum"), "{err}");
     state.shutdown().await;
 }
 
@@ -2892,7 +2892,7 @@ mod omlx_lifecycle_matrix {
                 omlx_binary_override: Some(binary),
             })
             .await
-            .expect("init AppState with managed fake oMLX"),
+            .expect("init AppState with managed fake engine"),
         )
     }
 
@@ -2969,20 +2969,13 @@ expiry.daemon = True
 expiry.start()
 
 argv = sys.argv[1:]
-if argv[:2] == ["serve", "--help"]:
-    print("usage: omlx serve")
-    sys.exit(0)
-if argv[:2] != ["serve", "--headless"]:
+flags = {a: b for a, b in zip(argv, argv[1:]) if a.startswith("--")}
+if "--model-dir" not in flags or "--no-ssd-cache" not in argv:
     sys.exit("unexpected args: %r" % argv)
-flags = dict(zip(argv[2::2], [argv[i + 1] if i + 1 < len(argv) else "" for i in range(2, len(argv), 2)]))
-host = flags["--host"]
-port = int(flags["--port"])
-base = flags["--base-path"]
+host, port = flags["--host"], int(flags["--port"])
+base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "omlx")
 model_dir = flags["--model-dir"]
-key = os.environ["OMLX_API_KEY"]
-
-with open(os.path.join(base, "settings.json"), "w") as f:
-    json.dump({"version": 1, "auth": {"api_key": key}}, f)
+key = os.environ["DADE_API_KEY"]
 
 discovered = []
 for root_d, _, files in os.walk(model_dir):
@@ -2992,12 +2985,7 @@ for root_d, _, files in os.walk(model_dir):
 discovered.sort()
 state = {"loaded": discovered[:1]}
 with open(os.path.join(base, "launches.jsonl"), "a") as f:
-    f.write(json.dumps({
-        "pid": os.getpid(),
-        "offline": os.environ.get("HF_HUB_OFFLINE"),
-        "key": key,
-        "discovered": discovered,
-    }) + "\n")
+    f.write(json.dumps({"pid": os.getpid(), "key": key, "discovered": discovered}) + "\n")
 
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -3016,7 +3004,7 @@ class H(http.server.BaseHTTPRequestHandler):
             ready = os.path.exists(os.path.join(base, "ready"))
             if ready:
                 default_m = state["loaded"][0] if state["loaded"] else None
-                self.reply(200, {"status": "healthy", "default_model": default_m})
+                self.reply(200, {"status": "ok", "default_model": default_m})
             else:
                 self.reply(503, {"status": "loading"})
         elif not self.authed():
@@ -3069,9 +3057,9 @@ S((host, port), H).serve_forever()
     async fn scenario_1_cold_boot_from_loading_to_ready_and_serves_chat() {
         let _guard = managed_lock().lock().await;
         let dir = TestDir::new("matrix-cold-boot");
-        let bin = dir.path().join("mock-omlx");
+        let bin = dir.path().join("mock-dade");
         write_managed_script(&bin, MANAGED_LIFECYCLE_MOCK);
-        write_fake_model(&dir.path().join("models"), "lmstudio-community/gemma-4-12B-it-MLX-4bit", "gemma4");
+        write_fake_model(&dir.path().join("models"), "mlx-community/gemma-3-12b-it-4bit", "gemma3");
 
         let state = init_managed(&dir, bin).await;
         let initial = call(&state, "omlx_status", json!({})).await;
@@ -3083,23 +3071,20 @@ S((host, port), H).serve_forever()
         assert_eq!(booting["running"], true);
         assert_eq!(booting["loading"], true);
         assert!(booting["lastError"].is_null());
-        // Minted key must never stay on disk in settings.json.
-        let disk_settings = std::fs::read_to_string(dir.path().join("omlx/settings.json")).unwrap();
-        assert!(!disk_settings.contains("didactum-"), "{disk_settings}");
 
-        // Model finishes loading into memory -> healthy + Gemma 4 active + chat succeeds.
+        // Model finishes loading into memory -> healthy + Gemma 3 active + chat succeeds.
         std::fs::write(dir.path().join("omlx/ready"), "").unwrap();
         let ready = call(&state, "omlx_status", json!({})).await;
         assert_eq!(ready["running"], true);
         assert_eq!(ready["loading"], false);
-        assert_eq!(ready["activeModel"], "lmstudio-community/gemma-4-12B-it-MLX-4bit");
+        assert_eq!(ready["activeModel"], "mlx-community/gemma-3-12b-it-4bit");
 
         let models = call(&state, "omlx_models", json!({})).await;
         let gemma = models
             .as_array()
             .unwrap()
             .iter()
-            .find(|m| m["repoId"] == "lmstudio-community/gemma-4-12B-it-MLX-4bit")
+            .find(|m| m["repoId"] == "mlx-community/gemma-3-12b-it-4bit")
             .unwrap();
         assert_eq!(gemma["installed"], true);
 
@@ -3169,7 +3154,7 @@ S((host, port), H).serve_forever()
             .unwrap_err();
         assert_eq!(ctrl_err.code, protocol::ErrorCode::BadRequest, "{ctrl_err}");
 
-        // Model sitting only in Didactum's private models_dir (absent from external oMLX) surfaces actionable error.
+        // A local model neither the connected server nor the engine can run says so.
         let disjoint = dispatch_command(
             &state,
             "omlx_set_active_model",
@@ -3177,7 +3162,7 @@ S((host, port), H).serve_forever()
         )
         .await
         .unwrap_err();
-        assert!(disjoint.to_string().contains("external oMLX"), "{disjoint}");
+        assert!(disjoint.to_string().contains("cannot run missing-model"), "{disjoint}");
 
         // Chat completion 404 model mismatch surfaces clean error event without hanging.
         srv.state
@@ -3328,10 +3313,6 @@ S((host, port), H).serve_forever()
             omlx::OmlxSupervisor::new(remote_cfg).heal_if_crashed().await,
             HealOutcome::Offline
         );
-        for cmd in ["omlx_check_update", "omlx_update"] {
-            let err = dispatch_command(&ok_state, cmd, json!({})).await.unwrap_err();
-            assert!(err.to_string().contains("Strict Offline Mode"), "{cmd}: {err}");
-        }
         let upd = call(&ok_state, "app_update_check", json!({})).await;
         assert_eq!(upd["blocked"], "offline_mode");
         let cloud_err = dispatch_command(
@@ -3398,30 +3379,30 @@ S((host, port), H).serve_forever()
     }
 
     #[tokio::test]
-    async fn scenario_7_managed_restart_rotates_key_rescans_models_and_honors_offline() {
+    async fn scenario_7_managed_restart_rotates_key_and_rescans_models() {
         let _guard = managed_lock().lock().await;
         let dir = TestDir::new("matrix-restart");
-        let bin = dir.path().join("mock-omlx");
+        let bin = dir.path().join("mock-dade");
         write_managed_script(&bin, MANAGED_LIFECYCLE_MOCK);
         std::fs::create_dir_all(dir.path().join("omlx")).unwrap();
         std::fs::write(dir.path().join("omlx/ready"), "").unwrap();
         let models_dir = dir.path().join("models");
-        write_fake_model(&models_dir, "inkling-local", "inkling");
+        write_fake_model(&models_dir, "qwen3-local", "qwen3");
 
         let state = init_managed(&dir, bin).await;
         call(&state, "omlx_start", json!({})).await;
 
-        // A new model arrives on disk; `/admin/api/reload` returns 401 -> restarts managed oMLX & rotates key.
-        write_fake_model(&models_dir, "lmstudio-community/gemma-4-12B-it-MLX-4bit", "gemma4");
+        // A new model arrives on disk; `/admin/api/reload` returns 401 -> restarts the engine & rotates key.
+        write_fake_model(&models_dir, "mlx-community/gemma-3-12b-it-4bit", "gemma3");
         let switched = call(
             &state,
             "omlx_set_active_model",
-            json!({ "modelId": "gemma-4-12B-it-MLX-4bit" }),
+            json!({ "modelId": "gemma-3-12b-it-4bit" }),
         )
         .await;
-        assert_eq!(switched["activeModel"], "lmstudio-community/gemma-4-12B-it-MLX-4bit");
+        assert_eq!(switched["activeModel"], "mlx-community/gemma-3-12b-it-4bit");
 
-        // Offline toggle restarts with/without HF_HUB_OFFLINE.
+        // The offline switch leaves the engine running.
         let online = call(&state, "omlx_set_offline_mode", json!({ "offline": false })).await;
         assert_eq!(online["offlineMode"], false);
         let offline = call(&state, "omlx_set_offline_mode", json!({ "offline": true })).await;
@@ -3439,11 +3420,9 @@ S((host, port), H).serve_forever()
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(launches.len(), 5, "{launches:?}");
+        assert_eq!(launches.len(), 3, "{launches:?}");
         assert_ne!(launches[0]["pid"], launches[1]["pid"]);
         assert_ne!(launches[0]["key"], launches[1]["key"]);
-        assert_eq!(launches[2]["offline"], Value::Null);
-        assert_eq!(launches[3]["offline"], "1");
         state.shutdown().await;
     }
 

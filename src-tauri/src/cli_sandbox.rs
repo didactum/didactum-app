@@ -55,7 +55,7 @@ impl std::fmt::Display for CliChatError {
         match self {
             Self::OfflineBlocked(p) => write!(
                 f,
-                "Strict Offline Mode blocks cloud models like {}. Switch to local oMLX or turn off Strict Offline Mode.",
+                "Strict Offline Mode blocks cloud models like {}. Switch to an on-device model or turn off Strict Offline Mode.",
                 p.product()
             ),
             Self::NotInstalled(CliProvider::Agy) => {
@@ -121,7 +121,7 @@ pub const VALID_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 pub const DEFAULT_EFFORT: &str = "medium";
 
 pub const OFFLINE_FORBIDDEN_MSG: &str =
-    "Strict Offline Mode blocks cloud models. Switch to local oMLX or turn off Strict Offline Mode.";
+    "Strict Offline Mode blocks cloud models. Switch to an on-device model or turn off Strict Offline Mode.";
 
 /// Unified test-only Seatbelt bypass environment flag (never honored in production builds unless
 /// an explicit binary override env var is also configured).

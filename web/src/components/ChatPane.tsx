@@ -1058,7 +1058,7 @@ export function ChatPane(props: ChatPaneProps) {
                 <Icon name="alert" />
                 <p>
                   {t('chat.failed', { tutor: props.tutorName, error: learnerError(chat.turn.error) }).trim()}
-                  {/oMLX returned HTTP 40[13]\b/.test(chat.turn.error ?? '') && <> {t('chat.omlxKeyHint')}</>}
+                  {/model server returned HTTP 40[13]\b/.test(chat.turn.error ?? '') && <> {t('chat.omlxKeyHint')}</>}
                 </p>
                 <button type="button" class="button" onClick={() => chat.retry(activeExplainer?.id, sourcePage)}>
                   {t('common.tryAgain')}

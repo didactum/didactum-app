@@ -427,7 +427,7 @@ impl TutorEngine {
                         turn = turn + 1,
                         stripped_images = stripped,
                         error = %err,
-                        "oMLX rejected image payload with HTTP 400; retrying once text-only"
+                        "the model server rejected the image payload with HTTP 400; retrying once text-only"
                     );
                     continue;
                 }

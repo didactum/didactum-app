@@ -9,8 +9,8 @@ import { Icon } from './Icons';
 import { Progress } from './ui';
 
 /** The engine a model needs before this Mac can run it, when it cannot yet. */
-export const needsEngine = (model: ModelCatalogItem): string | undefined =>
-  (model as ModelCatalogItem & { needsEngine?: string }).needsEngine;
+export const isUnsupported = (model: ModelCatalogItem): boolean =>
+  Boolean((model as ModelCatalogItem & { unsupported?: boolean }).unsupported);
 
 const leaf = (id: string): string => id.trim().split('/').pop()!.toLowerCase();
 
@@ -34,7 +34,7 @@ export function LocalModelPicker(props: {
   const { models, status, selectedId, downloading } = props;
   const active = servedModel(status);
   const current = findLocalModel(models, active);
-  const ready = (m: ModelCatalogItem) => m.installed && !needsEngine(m);
+  const ready = (m: ModelCatalogItem) => m.installed && !isUnsupported(m);
   const installed = models.filter(ready).sort((a, b) => Number(b === current) - Number(a === current));
   const downloadable = models.filter((m) => !ready(m));
   // What the engine serves but the catalog does not list, or everything it holds before the catalog is read.
@@ -45,8 +45,7 @@ export function LocalModelPicker(props: {
 
   const label = (model: ModelCatalogItem) => {
     const parts = [model.displayName || model.shortName];
-    const engine = needsEngine(model);
-    if (engine) return [...parts, t('omlx.needsEngine', { engine })].join(' · ');
+    if (isUnsupported(model)) return [...parts, t('omlx.unsupported')].join(' · ');
     if (!model.installed && model.sizeGb > 0) parts.push(gigabytes(model.sizeGb));
     if (model.recommendedForHost) {
       if (installed.length === 0) parts.push(t('omlx.recommended'));
@@ -56,7 +55,7 @@ export function LocalModelPicker(props: {
     return parts.join(' · ');
   };
   const option = (model: ModelCatalogItem) => (
-    <option key={model.id} value={model.id} disabled={Boolean(needsEngine(model))}>
+    <option key={model.id} value={model.id} disabled={isUnsupported(model)}>
       {label(model)}
     </option>
   );

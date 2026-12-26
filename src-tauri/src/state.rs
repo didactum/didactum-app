@@ -736,7 +736,7 @@ impl AppState {
         let models_dir = config.data_dir.join("models");
         let mut omlx_cfg = OmlxConfig::new(&omlx_dir, &models_dir);
         omlx_cfg.offline_mode = offline_mode;
-        // Without an explicit override, `refresh_health` may find an oMLX that was started
+        // Without an explicit override, `refresh_health` may find a server that was started
         // after Didactum launched.
         omlx_cfg.auto_discover =
             config.external_omlx_url.is_none() && config.omlx_binary_override.is_none();
@@ -775,12 +775,9 @@ impl AppState {
             tracing::info!(
                 base_url = %found.base_url,
                 source = %found.source,
-                "discovered running local oMLX server"
+                "discovered a running local model server"
             );
-            // May run `omlx --version`.
-            omlx = tokio::task::spawn_blocking(move || omlx.with_discovered_server(found))
-                .await
-                .map_err(|e| ApiError::internal(format!("oMLX probe failed: {e}")))?;
+            omlx = omlx.with_discovered_server(found);
         }
         if discover {
             omlx.note_startup_probe();
@@ -1792,7 +1789,7 @@ impl AppState {
 
         self.builds.pause_all();
         if let Err(err) = self.omlx.stop().await {
-            tracing::warn!(error = %err, "error stopping oMLX during shutdown");
+            tracing::warn!(error = %err, "error stopping the engine during shutdown");
         }
         for db in [self.machine_db.clone(), self.db()] {
             if let Err(err) = db.checkpoint() {

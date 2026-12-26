@@ -1,4 +1,4 @@
-//! The managed `omlx` process: spawned under the parent-death watchdog.
+//! The managed engine process: spawned under the parent-death watchdog.
 
 use std::io::BufRead;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -15,12 +15,12 @@ pub(crate) struct ManagedProcess {
     /// Closing this pipe is the shutdown signal.
     stdin: Option<ChildStdin>,
     watchdog_pid: u32,
-    /// `omlx`'s pid, which is also its process group.
+    /// the engine's pid, which is also its process group.
     child_pid: i32,
 }
 
 impl ManagedProcess {
-    /// `command` carries the program, arguments and environment of `omlx`.
+    /// `command` carries the program, arguments and environment of the engine.
     pub fn spawn(command: &Command, log: &Path, grace: Duration) -> Result<Self> {
         let log_file = open_private_log(log)?;
         let ticks = (grace.as_millis() / 100).max(1);
@@ -29,7 +29,7 @@ impl ManagedProcess {
         shell
             .arg("-c")
             .arg(WATCHDOG)
-            .arg("didactum-omlx-watchdog")
+            .arg("didactum-engine-watchdog")
             .arg(log)
             .arg(ticks.to_string())
             .arg(command.get_program())
@@ -46,7 +46,7 @@ impl ManagedProcess {
             };
         }
 
-        let mut watchdog = shell.spawn().map_err(OmlxError::io("start oMLX"))?;
+        let mut watchdog = shell.spawn().map_err(OmlxError::io("start the engine"))?;
         let stdin = watchdog.stdin.take();
         let mut line = String::new();
         let read = watchdog
@@ -58,7 +58,7 @@ impl ManagedProcess {
             drop(stdin);
             let _ = watchdog.wait();
             return Err(OmlxError::Internal(
-                "the oMLX watchdog did not start".into(),
+                "the engine watchdog did not start".into(),
             ));
         };
         Ok(Self {
@@ -69,7 +69,7 @@ impl ManagedProcess {
         })
     }
 
-    /// (watchdog pid, omlx pid).
+    /// (watchdog pid, engine pid).
     pub fn pids(&self) -> (u32, u32) {
         (self.watchdog_pid, self.child_pid.unsigned_abs())
     }
@@ -78,7 +78,7 @@ impl ManagedProcess {
         self.stdin = None;
     }
 
-    /// `Some` once `omlx` and its group are gone.
+    /// `Some` once the engine and its group are gone.
     pub fn exited(&mut self) -> Option<ExitStatus> {
         let status = self.watchdog.as_mut()?.try_wait().ok().flatten()?;
         if status.signal().is_some() {
@@ -114,7 +114,7 @@ impl ManagedProcess {
         while group_alive(self.child_pid) {
             if Instant::now() >= deadline {
                 return Err(OmlxError::Internal(format!(
-                    "oMLX process group {} did not exit",
+                    "engine process group {} did not exit",
                     self.child_pid
                 )));
             }
@@ -126,7 +126,7 @@ impl ManagedProcess {
 
 impl Drop for ManagedProcess {
     fn drop(&mut self) {
-        // Closing the pipe is enough to stop oMLX; reap the watchdog off-thread
+        // Closing the pipe is enough to stop the engine; reap the watchdog off-thread
         // so dropping never blocks.
         self.stdin = None;
         if let Some(mut watchdog) = self.watchdog.take() {
@@ -162,7 +162,7 @@ fn open_private_log(path: &Path) -> Result<std::fs::File> {
         .truncate(true)
         .mode(0o600)
         .open(path)
-        .map_err(OmlxError::io("open the oMLX log"))
+        .map_err(OmlxError::io("open the engine log"))
 }
 
 #[cfg(test)]

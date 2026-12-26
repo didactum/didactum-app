@@ -19,8 +19,8 @@ and double-click **Install Didactum.command**. Release notes and checksums are o
 
 - **First-minute offline studio.** Six bundled lessons — interactive labs, a playable game, a
   16:9 slide deck, and flashcards — run out of the box on any Mac with no model download.
-- **Local tutor (8 GB+ Macs).** Pick a model in the Studio menu; Didactum sets up
-  [oMLX](https://github.com/jundot/omlx) and matches your RAM (starting with Qwen 3.5 4B at
+- **Local tutor (8 GB+ Macs).** Pick a model in the Studio menu; Didactum runs it on its built-in
+  engine and matches your RAM (starting with Qwen 3.5 4B at
   3.06 GB on 8 GB Macs). Offline Mode keeps everything on the Mac.
 - **Lessons you can use.** Ask a question, or drop in a PDF, photo, slide deck or code. Get lessons,
   quizzes, flashcards, walkthroughs and plots.
@@ -43,7 +43,7 @@ Pull requests are welcome, AI-assisted ones included. See
 
 - **Hardware testing:** Reports on **MacBook Neo** and 8–16 GB Apple Silicon Macs.
 - **More local inference engines:** Support for Ollama, `llama.cpp`, LM Studio, MLX-LM, vLLM, and
-  custom OpenAI-compatible servers alongside oMLX.
+  custom OpenAI-compatible servers alongside the built-in engine.
 
 ## Requirements
 
@@ -77,7 +77,7 @@ typecheck, `cargo clippy -D warnings`, and the Rust workspace tests. CI runs the
 | `crates/protocol` | Brand constants, shared types, validation, the strict offline CSP |
 | `crates/content` | Blob store, the loopback content server, bootstrap injection |
 | `crates/db` | SQLite knowledge base: search, review scheduling, prerequisite graph, export |
-| `crates/omlx` | Hardware probe, model catalog, oMLX installer and supervisor |
+| `crates/omlx` | Hardware probe, model catalog, engine supervisor |
 | `crates/tutor` | Native ingestion (PDFKit, Vision OCR, ImageIO), streaming client, tutor tools |
 | `runtime/` | The sandboxed explainer SDK and the Study Kit components |
 | `src-tauri/` | The Tauri v2 shell, command dispatcher and a headless server for end-to-end tests |

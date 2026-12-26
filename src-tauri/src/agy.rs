@@ -41,7 +41,7 @@ pub const ENV_AGY_BIN: &str = "DIDACTUM_AGY_BIN";
 pub const ENV_NO_SEATBELT: &str = "DIDACTUM_AGY_NO_SEATBELT";
 
 pub const OFFLINE_FORBIDDEN_MSG: &str =
-    "Strict Offline Mode blocks cloud models like agy. Switch to local oMLX or turn off Strict Offline Mode.";
+    "Strict Offline Mode blocks cloud models like agy. Switch to an on-device model or turn off Strict Offline Mode.";
 
 const MODELS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 

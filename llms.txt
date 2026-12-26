@@ -29,7 +29,7 @@ This file is the quick-reference map for AI coding agents and contributors worki
 - `crates/protocol/`: Shared API types, `ExplainerKind`, `LinkRelation`, brand constants, local control-plane IPC contract (`control.rs`), and the strict offline CSP.
 - `crates/content/`: Content-addressed local blob store and loopback HTTP content server with Study Kit bootstrap injection.
 - `crates/db/`: SQLite knowledge base, FTS5 full-text search, SM-2 spaced repetition scheduler, syllabus manager, concept prerequisite graph, canonical spoiler-stripping boundary (`spoilers.rs`), and single-file HTML export.
-- `crates/omlx/`: Apple Silicon hardware probe, benchmarked local model catalog (Gemma 4, Qwen, Inkling), oMLX installer, lifecycle supervisor, and model downloader/swapper.
+- `crates/omlx/`: Apple Silicon hardware probe, benchmarked local model catalog (Gemma, Qwen, Llama), engine lifecycle supervisor, and model downloader/swapper.
 - `crates/stage/`: Living Sheet / Stage DSL compiler, incremental `argstream` parser, layout engine, and registered `@form` packs.
 - `crates/truth/`: Pure-Rust Truth Kernel (CAS equivalence & math lie verification, numeric reactive evaluator, SI dimensional analysis, chemistry stoichiometry & SMILES verifier, physics conservation).
 - `crates/sheet-log/`: Event-sourced Living Sheet delta log, spatial island memory, distilled Tier-2 behavioral signals, and open KC graph.
