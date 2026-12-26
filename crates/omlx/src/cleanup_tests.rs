@@ -101,3 +101,21 @@ fn a_folder_that_is_not_there_is_nothing_to_do() {
     let report = reclaim_legacy_engines(&dir.path().join("missing"));
     assert_eq!(report, LegacyCleanupReport::default());
 }
+
+#[test]
+fn a_linked_engine_folder_is_not_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    let base = dir.path().join("omlx");
+    for path in ["venv/bin/omlx", "cache/oxil/slab", "bin/oxil"] {
+        file(&outside, path, 10);
+    }
+    symlink(&outside, &base).unwrap();
+
+    let report = reclaim_legacy_engines(&base);
+
+    assert_eq!(report, LegacyCleanupReport::default());
+    for path in ["venv/bin/omlx", "cache/oxil/slab", "bin/oxil"] {
+        assert!(outside.join(path).is_file(), "{path}");
+    }
+}

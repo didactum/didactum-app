@@ -25,6 +25,10 @@ pub struct LegacyCleanupReport {
 /// Remove the legacy installs under `base_dir`. A missing or busy entry is skipped.
 pub fn reclaim_legacy_engines(base_dir: &Path) -> LegacyCleanupReport {
     let mut report = LegacyCleanupReport::default();
+    // Never traverse a linked engine folder: its contents live outside Didactum's own directory.
+    if !fs::symlink_metadata(base_dir).is_ok_and(|m| m.is_dir()) {
+        return report;
+    }
     sweep(base_dir, &mut report, |name| {
         LEGACY_ENTRIES.contains(&name) || LEGACY_PREFIXES.iter().any(|p| name.starts_with(p))
     });

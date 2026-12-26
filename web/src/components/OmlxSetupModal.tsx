@@ -189,7 +189,7 @@ export function OmlxSetupModal(props: {
     });
 
   const hardware = status?.hardware;
-  const installing = busy === 'install' || busy === 'uv';
+  const installing = busy === 'install';
   const managedExternally = isManagedExternally(status);
   const activeLocalId = findLocalModel(models ?? [], servedModel(status))?.id ?? servedModel(status);
   const [pickedModelId, setPickedModelId] = useState<string>('');

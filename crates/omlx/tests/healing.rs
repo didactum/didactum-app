@@ -347,7 +347,7 @@ fn engine_pid(supervisor: &OmlxSupervisor) -> u32 {
     supervisor.process_ids().expect("the engine is running").1
 }
 
-/// SIGKILL exactly the managed the engine, as a crash would.
+/// SIGKILL exactly the managed engine, as a crash would.
 fn kill(pid: u32) {
     let status = std::process::Command::new("/bin/kill")
         .args(["-KILL", &pid.to_string()])
@@ -575,7 +575,7 @@ async fn crash_backoff_does_not_block_external_attach_or_is_serving_and_yields_p
     let heal_task = tokio::spawn(async move { healer.heal_if_crashed().await });
     tokio::time::sleep(Duration::from_millis(80)).await;
 
-    // External the engine appears while crash backoff sleep is pending.
+    // External engine appears while crash backoff sleep is pending.
     let ext = Scripted::serve(TcpListener::bind(("127.0.0.1", ext_port)).await.unwrap());
     ext.play("/health", [json_body(json!({"status": "healthy"}))]);
     ext.play(
