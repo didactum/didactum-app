@@ -39,7 +39,7 @@ fn install(models: &Path, repo: &str, gb: f64, config: &str) {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("config.json"), config).unwrap();
     let weights = std::fs::File::create(dir.join("model.safetensors")).unwrap();
-    weights.set_len((gb * 1e9) as u64).unwrap();
+    weights.set_len((gb * 1e9).round() as u64).unwrap();
 }
 
 fn read(file: &Path) -> PanelConfig {
@@ -68,48 +68,60 @@ fn each_ram_tier_has_its_own_pair_of_families() {
     assert_eq!(pair(36.0), None);
 }
 
+/// Published `.safetensors` bytes of each tier's lead and verifier.
+const PUBLISHED: [(f64, [u64; 2]); 3] = [
+    (8.0, [1_722_271_785, 1_807_496_278]),
+    (16.0, [3_034_300_695, 3_400_569_562]),
+    (24.0, [5_950_221_072, 8_028_675_248]),
+];
+
 #[test]
-fn a_16_and_24_gb_mac_get_their_pair_in_the_exact_schema() {
-    for (ram, tier) in [(16.0, 1), (24.0, 2)] {
+fn every_tier_emits_its_published_pair_in_the_exact_schema_and_it_loads() {
+    for ((ram, bytes), want) in PUBLISHED.into_iter().zip(DUAL_MODEL_TIERS) {
         let dir = tempfile::tempdir().unwrap();
         let (models, panel) = (dir.path().join("models"), dir.path().join("panel"));
-        for t in DUAL_MODEL_TIERS {
-            install(&models, t.lead, 3.06, "{}");
-            install(&models, t.verifier, 3.58, "{}");
+        for (repo, bytes) in [want.lead, want.verifier].into_iter().zip(bytes) {
+            install(&models, repo, bytes as f64 / 1e9, "{}");
+            assert!(DadeEngine.supports_model(repo, None), "{repo}");
         }
         let file = sync_dual_panel(&mac(ram), &models, &panel)
             .unwrap()
             .unwrap();
         let written = read(&file);
-        let want = DUAL_MODEL_TIERS[tier];
         let leaf = |repo: &str| repo.rsplit('/').next().unwrap().to_string();
         assert_eq!(leaves(&written), [leaf(want.lead), leaf(want.verifier)]);
         let [lead, verifier] = &written.members[..] else {
             panic!("two members");
         };
-        assert_eq!((&*lead.family_id, &*verifier.family_id), ("qwen", "gemma4"));
+        assert_ne!(lead.family_id, verifier.family_id);
+        assert_eq!(lead.family_id, "qwen");
+        assert_eq!([lead.ram_budget_bytes, verifier.ram_budget_bytes], bytes);
         assert_eq!((&*lead.host_id, lead.max_concurrent_traces), ("local", 1));
-        assert_eq!(lead.ram_budget_bytes, 3_060_000_000);
         assert_eq!(written.panel_fit, None, "no fit is invented");
 
         std::fs::write(panel.join(PANEL_FIT_FILE), "{}").unwrap();
         sync_dual_panel(&mac(ram), &models, &panel).unwrap();
         assert_eq!(read(&file).panel_fit, Some(PANEL_FIT_FILE.into()));
+        assert!(servable(&panel, ram), "{ram}");
     }
 }
 
 #[test]
-fn an_8_gb_mac_takes_only_a_pair_that_fits() {
+fn weights_over_the_ledger_ceiling_are_neither_emitted_nor_served() {
     let dir = tempfile::tempdir().unwrap();
     let (models, panel) = (dir.path().join("models"), dir.path().join("panel"));
     let tier = DUAL_MODEL_TIERS[0];
-    install(&models, tier.lead, 3.06, "{}");
-    install(&models, tier.verifier, 3.58, "{}");
-    // The published sizes of the 8 GB pair are over its budget.
+    // 3.76 GiB is all an 8 GB Mac's ledger leaves for weights.
+    install(&models, tier.lead, 3.0, "{}");
+    install(&models, tier.verifier, 1.1, "{}");
     assert_eq!(sync_dual_panel(&mac(8.0), &models, &panel).unwrap(), None);
-    install(&models, tier.verifier, 1.8, "{}");
+    install(&models, tier.verifier, 1.0, "{}");
     let file = sync_dual_panel(&mac(8.0), &models, &panel).unwrap();
     assert_eq!(read(&file.unwrap()).members.len(), 2);
+    std::fs::write(panel.join(PANEL_FIT_FILE), "{}").unwrap();
+    sync_dual_panel(&mac(8.0), &models, &panel).unwrap();
+    assert!(servable(&panel, 8.0));
+    assert!(!servable(&panel, 4.0), "the same panel on a smaller Mac");
 }
 
 #[test]
@@ -138,10 +150,10 @@ fn only_a_fitted_panel_of_models_dade_takes_is_served() {
     install(&models, tier.verifier, 5.18, routed);
     let sync = || sync_dual_panel(&mac(16.0), &models, &panel).unwrap();
     sync();
-    assert!(!servable(&panel), "no fit");
+    assert!(!servable(&panel, 16.0), "no fit");
     std::fs::write(panel.join(PANEL_FIT_FILE), "{}").unwrap();
     sync();
-    assert!(servable(&panel));
+    assert!(servable(&panel, 16.0));
     install(&models, tier.verifier, 5.18, r#"{"model_type":"gemma4"}"#);
-    assert!(!servable(&panel), "dense Gemma 4 does not load");
+    assert!(!servable(&panel, 16.0), "dense Gemma 4 does not load");
 }

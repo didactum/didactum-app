@@ -133,7 +133,8 @@ fn model_identity_helpers_and_local_qwen4_detection() {
     assert_eq!(model_family("mlx-community/Qwen4-35B-A3B-oQ4e-mtp"), "qwen4");
     assert_eq!(model_family("Qwen4-35B-A3B-oQ4e-mtp"), "qwen4");
     assert_eq!(model_family("mlx-community/Inkling-2-Mini-oQ4e-mtp"), "inkling");
-    assert_eq!(model_family("my-org/Llama-3.2-8B-4bit"), "mlx");
+    assert_eq!(model_family("my-org/Llama-3.2-8B-4bit"), "llama");
+    assert_eq!(model_family("mlx-community/gemma-3-4b-it-4bit"), "gemma3");
 
     assert_eq!(model_short_name("lmstudio-community/gemma-4-12B-it-MLX-4bit"), "Gemma 4");
     assert_eq!(model_short_name("gemma-4-12B-it-MLX-4bit"), "Gemma 4");
@@ -229,7 +230,7 @@ fn local_folders_are_validated_imported_and_marked_installed() {
 }
 
 #[test]
-fn an_dade_only_mac_is_always_recommended_one_model_dade_can_run() {
+fn a_dade_only_mac_is_always_recommended_one_model_dade_can_run() {
     let empty = tempfile::tempdir().unwrap();
     for (ram, expected) in [
         (8, "mlx-community/Qwen3.5-4B-MLX-4bit"),

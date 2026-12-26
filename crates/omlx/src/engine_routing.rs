@@ -10,6 +10,7 @@ use crate::catalog::scan_models_dir;
 use crate::engine::{engine_for_kind, DadeEngine, DetectedBinary, EngineKind, LocalEngine};
 use crate::error::{OmlxError, Result};
 use crate::http::Server;
+use crate::panel::PANEL_MODEL;
 use crate::supervisor::OmlxSupervisor;
 
 const CONTRACT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -44,6 +45,13 @@ impl OmlxSupervisor {
     #[doc(hidden)]
     pub fn with_dade_binary(mut self, path: impl Into<PathBuf>) -> Self {
         self.routing.dade_override = Some(path.into());
+        self
+    }
+
+    /// Override what `DIDACTUM_PANEL` asked for (for tests).
+    #[doc(hidden)]
+    pub fn with_panel(mut self, panel: bool) -> Self {
+        self.routing.panel = panel;
         self
     }
 
@@ -103,7 +111,8 @@ impl OmlxSupervisor {
         if self.routing.preference == Some(EngineKind::Dade) {
             return dade;
         }
-        match model.filter(|m| !m.trim().is_empty()) {
+        // The panel is not a model folder: only `dade` answers to its name.
+        match model.filter(|m| !m.trim().is_empty() && *m != PANEL_MODEL) {
             Some(model) if !self.dade_supports(model) => omlx(),
             _ => dade,
         }

@@ -9,17 +9,35 @@ use protocol::HardwareProfile;
 use serde_json::{json, Value};
 
 use crate::catalog::{dual_model_tier, model_family, scan_models_dir, LocalModel};
-use crate::catalog::{GEMMA4_FAMILY, QWEN4_FAMILY, QWEN_FAMILY};
+use crate::catalog::{GEMMA3_FAMILY, GEMMA4_FAMILY, LLAMA_FAMILY, QWEN4_FAMILY, QWEN_FAMILY};
 use crate::engine::{DadeEngine, LocalEngine};
 use crate::error::{OmlxError, Result};
 
+/// The panel folder's name, which is also the model id `dade-server` serves a panel as.
+pub(crate) const PANEL_MODEL: &str = "panel";
 pub const PANEL_FILE: &str = "panel.json";
 pub const PANEL_FIT_FILE: &str = "panel_fit.json";
-/// Share of unified memory both members' weights may take, leaving room for KV and macOS.
-const WEIGHTS_SHARE: f64 = 0.70;
+const GIB: u64 = 1 << 30;
+
+/// Bytes both members' weights may take: `dade-server`'s `ResidencyLedger` ceiling (85 % of its
+/// `default_memory_ceiling`) less room for the KV cache.
+fn weights_budget(ram_gb: f64) -> u64 {
+    let ram = (ram_gb * GIB as f64) as u64;
+    let host = match ram {
+        r if r <= 10 * GIB => (r * 70 / 100).max(4 * GIB),
+        r if r <= 20 * GIB => r.saturating_sub(5 * GIB).max(8 * GIB),
+        r if r <= 28 * GIB => r.saturating_sub(7 * GIB).max(12 * GIB),
+        r => r
+            .saturating_sub((r * 15 / 100).clamp(6 * GIB, 16 * GIB))
+            .max(8 * GIB),
+    };
+    let ceiling = host / 100 * 85;
+    // 9 %, not 10 %: the 24 GB pair is 15 MB over a 10 % reserve.
+    ceiling - (ceiling * 9 / 100).max(GIB)
+}
 
 /// Write `panel_dir/panel.json` for the host's recommended pair, or else any installed Qwen
-/// and Gemma that fit. With no such pair a stale file is removed and the answer is `None`.
+/// and Gemma or Llama that fit. With no such pair a stale file is removed and the answer is `None`.
 pub fn sync_dual_panel(
     hw: &HardwareProfile,
     models_dir: &Path,
@@ -59,9 +77,9 @@ pub fn sync_dual_panel(
     Ok(Some(file))
 }
 
-/// Whether `dade-server` can load the panel in `panel_dir`: it names a fit that is there, and
-/// every member is a model `dade` takes.
-pub(crate) fn servable(panel_dir: &Path) -> bool {
+/// Whether `dade-server` can load the panel in `panel_dir`: it names a fit that is there, every
+/// member is a model `dade` takes, and their weights fit this Mac.
+pub(crate) fn servable(panel_dir: &Path, ram_gb: f64) -> bool {
     let Ok(raw) = std::fs::read(panel_dir.join(PANEL_FILE)) else {
         return false;
     };
@@ -69,7 +87,13 @@ pub(crate) fn servable(panel_dir: &Path) -> bool {
     let fitted = panel["panel_fit"]
         .as_str()
         .is_some_and(|fit| panel_dir.join(fit).is_file());
+    let weights = panel["members"].as_array().and_then(|members| {
+        members
+            .iter()
+            .try_fold(0u64, |sum, m| sum.checked_add(m["ram_budget_bytes"].as_u64()?))
+    });
     fitted
+        && weights.is_some_and(|bytes| bytes <= weights_budget(ram_gb))
         && panel["members"].as_array().is_some_and(|members| {
             members.len() >= 2
                 && members.iter().all(|m| {
@@ -84,23 +108,26 @@ pub(crate) fn servable(panel_dir: &Path) -> bool {
 fn family_id(model: &LocalModel) -> &'static str {
     match model_family(&model.id) {
         GEMMA4_FAMILY => "gemma4",
+        GEMMA3_FAMILY => "gemma3",
+        LLAMA_FAMILY => "llama",
         QWEN4_FAMILY => "qwen4",
         _ => "qwen",
     }
 }
 
 fn pick_pair(ram_gb: f64, local: &[LocalModel]) -> Option<[&LocalModel; 2]> {
-    let budget = ram_gb * WEIGHTS_SHARE * (1u64 << 30) as f64;
-    let fits = |a: &LocalModel, b: &LocalModel| (a.size_bytes + b.size_bytes) as f64 <= budget;
+    let budget = weights_budget(ram_gb);
+    let fits = |a: &LocalModel, b: &LocalModel| a.size_bytes + b.size_bytes <= budget;
     let installed = |repo: &str| {
         let name = repo.rsplit('/').next().unwrap_or(repo);
         local
             .iter()
             .find(|m| m.id == name && (m.relative == name || m.relative == repo))
     };
+    let takes = |m: &LocalModel| DadeEngine.supports_model(&m.id, Some(&m.path));
     let recommended = dual_model_tier(ram_gb)
         .and_then(|t| Some([installed(t.lead)?, installed(t.verifier)?]))
-        .filter(|[a, b]| fits(a, b));
+        .filter(|[a, b]| fits(a, b) && takes(a) && takes(b));
     recommended.or_else(|| {
         // The largest pair that fits, Qwen leading.
         let of = |families: &'static [&str]| {
@@ -109,8 +136,10 @@ fn pick_pair(ram_gb: f64, local: &[LocalModel]) -> Option<[&LocalModel; 2]> {
                 .filter(move |m| families.contains(&model_family(&m.id)))
         };
         of(&[QWEN_FAMILY, QWEN4_FAMILY])
-            .flat_map(|q| of(&[GEMMA4_FAMILY]).map(move |g| [q, g]))
-            .filter(|[a, b]| fits(a, b))
+            .flat_map(|q| {
+                of(&[GEMMA4_FAMILY, GEMMA3_FAMILY, LLAMA_FAMILY]).map(move |g| [q, g])
+            })
+            .filter(|[a, b]| fits(a, b) && takes(a) && takes(b))
             .max_by_key(|[a, b]| a.size_bytes + b.size_bytes)
     })
 }

@@ -9,6 +9,9 @@ name: Release channels
 #   var    DIDACTUM_RELEASE_KEY_ID           default didactum-release-1
 #   var    DIDACTUM_TEAM_ID, DIDACTUM_DEVELOPER_ID
 #   secret DIDACTUM_DEVELOPER_ID_P12 (base64), DIDACTUM_DEVELOPER_ID_P12_PASSWORD
+# A native build also bundles the engine:
+#   var    DADE_RELEASE_REPO                 owner/name whose latest release carries it
+#   secret DADE_RELEASE_TOKEN                read access to that repository's releases
 on:
   workflow_run:
     workflows: [CI]
@@ -139,6 +142,29 @@ jobs:
             || { echo "::error::the signing key does not match any public key built into the app" >&2; exit 1; }
           [[ -z "$DIDACTUM_TEAM_ID" || -n "$DEVELOPER_ID" ]] \
             || { echo "::error::DIDACTUM_TEAM_ID pins a team but DIDACTUM_DEVELOPER_ID is not set" >&2; exit 1; }
+
+      - name: Fetch the engine
+        if: env.HOT_ONLY != 'true'
+        env:
+          DADE_RELEASE_REPO: ${{ vars.DADE_RELEASE_REPO }}
+          GH_TOKEN: ${{ secrets.DADE_RELEASE_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$DADE_RELEASE_REPO" ]]; then
+            [[ -n "${DADE_SERVER_BIN:-}" ]] && exit 0
+            echo "::error::a native build needs dade-server: set the DADE_RELEASE_REPO variable and DADE_RELEASE_TOKEN secret, or release from a Mac with scripts/release-local.sh" >&2
+            exit 1
+          fi
+          [[ -n "$GH_TOKEN" ]] || { echo "::error::DADE_RELEASE_TOKEN is not set" >&2; exit 1; }
+          dir="$RUNNER_TEMP/dade"
+          mkdir -p "$dir/download" "$dir/release"
+          gh release download --repo "$DADE_RELEASE_REPO" --dir "$dir/download" \
+            --pattern 'dade-*-macos-arm64.tar.gz' --pattern 'dade-*-macos-arm64.tar.gz.sha256'
+          (cd "$dir/download" && shasum -a 256 -c ./*.sha256)
+          tar -xzf "$dir"/download/*.tar.gz -C "$dir/release" --strip-components=1
+          [[ -x "$dir/release/dade-server" ]] || { echo "::error::the release has no dade-server" >&2; exit 1; }
+          echo "DADE_SERVER_BIN=$dir/release/dade-server" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2

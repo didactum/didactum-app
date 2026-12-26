@@ -41,20 +41,20 @@ pub const DUAL_MODEL_TIERS: [DualModelTier; 3] = [
     DualModelTier {
         min_ram_gb: 0.0,
         max_ram_gb: BRACKET_16,
-        lead: ULTRA_COMPACT_REPO_ID,
-        verifier: GEMMA4_E2B_REPO_ID,
+        lead: "mlx-community/Qwen3.5-2B-MLX-4bit",
+        verifier: "mlx-community/Llama-3.2-3B-Instruct-4bit",
     },
     DualModelTier {
         min_ram_gb: BRACKET_16,
         max_ram_gb: BRACKET_24,
         lead: ULTRA_COMPACT_REPO_ID,
-        verifier: GEMMA4_E4B_REPO_ID,
+        verifier: "mlx-community/gemma-3-4b-it-4bit",
     },
     DualModelTier {
         min_ram_gb: BRACKET_24,
         max_ram_gb: BRACKET_36,
         lead: "mlx-community/Qwen3.5-9B-MLX-4bit",
-        verifier: "lmstudio-community/gemma-4-12B-it-MLX-4bit",
+        verifier: "mlx-community/gemma-3-12b-it-4bit",
     },
 ];
 
@@ -69,6 +69,8 @@ pub const GEMMA4_FAMILY: &str = "gemma4";
 pub const QWEN_FAMILY: &str = "qwen";
 pub const INKLING_FAMILY: &str = "inkling";
 pub const QWEN4_FAMILY: &str = "qwen4";
+pub const GEMMA3_FAMILY: &str = "gemma3";
+pub const LLAMA_FAMILY: &str = "llama";
 
 /// True when `lower` holds `base`, an optional `-`, then `tail` (`gemma4`/`gemma-4`).
 fn has_versioned(lower: &str, base: &str, tail: &str) -> bool {
@@ -90,7 +92,8 @@ pub(crate) fn is_qwen_3_5(lower: &str) -> bool {
     })
 }
 
-/// Return the canonical model family (`"gemma4"`, `"qwen4"`, `"qwen"`, `"inkling"`, or `"mlx"`).
+/// Return the canonical model family (`"gemma4"`, `"gemma3"`, `"qwen4"`, `"qwen"`, `"llama"`,
+/// `"inkling"`, or `"mlx"`).
 pub fn model_family(model_id: &str) -> &'static str {
     let lower = model_id.to_ascii_lowercase();
     if has_versioned(&lower, "gemma", "4") {
@@ -101,6 +104,10 @@ pub fn model_family(model_id: &str) -> &'static str {
         QWEN_FAMILY
     } else if lower.contains("inkling") {
         INKLING_FAMILY
+    } else if has_versioned(&lower, "gemma", "3") {
+        GEMMA3_FAMILY
+    } else if lower.contains("llama") {
+        LLAMA_FAMILY
     } else {
         "mlx"
     }

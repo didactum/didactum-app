@@ -87,8 +87,9 @@ fn debug_output_never_holds_the_key() {
 fn dade_serves_its_families_and_leaves_the_rest_to_omlx() {
     for id in [
         "ukisai/Swift-Qwen4-35B-A3B-MLX-4bit",
-        "oxil-engine/NemoChonk-Nano-95B",
+        "mistralai/NemoChonk-Nano-95B",
         "Mistral-5-Nano",
+        "mlx-community/Mistral-7B-Instruct-v0.3-4bit",
         "meta/Muse-Glimmer-1.5-30B",
         "mlx-community/Qwen3-4B-4bit",
         "Qwen2-7B",
@@ -96,19 +97,16 @@ fn dade_serves_its_families_and_leaves_the_rest_to_omlx() {
         "gemma-3-12b",
         "gemma2-9b",
         "mlx-community/Qwen3.5-4B-MLX-4bit",
-        "mlx-community/Qwen3.5-9B-MLX-4bit",
         "Qwen3-5-4B",
         "Qwen35-4B",
         "Qwen 3 5 4B",
         "qwen3_5",
-        "qwen3_5_text",
         "qwen3_vl",
-        "gemma4",
         "gemma-4-26B-A4B-it-4bit",
-        "qwen4",
-        "mistral5",
-        "muse_glimmer",
-        "inkling2",
+        "Ouro-1.4B",
+        "DeepSeek-V4.1-Flash",
+        "deepseek_v41",
+        "DeepSeekV41",
         "Qwen3-VL-8B",
         "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
     ] {
@@ -116,10 +114,13 @@ fn dade_serves_its_families_and_leaves_the_rest_to_omlx() {
     }
     for id in [
         "google/gemma-4-12b",
+        "google/gemma-4-9b",
+        "gemma4",
         "mlx-community/gemma-4-e4b-it-4bit",
         "lmstudio-community/gemma-4-12B-it-MLX-4bit",
         "thinkingmachines/Inkling-Small",
         "mlx-community/Inkling-2-Mini-oQ4e-mtp",
+        "microsoft/Phi-4-mini",
         "Qwen3_8-27B",
         "Qwen3.8-27B-oQ4e-mtp",
         "some/other-model",
@@ -129,51 +130,85 @@ fn dade_serves_its_families_and_leaves_the_rest_to_omlx() {
 }
 
 #[test]
-fn config_json_outranks_the_name() {
+fn the_models_own_files_outrank_the_name() {
     let dir = tempfile::tempdir().unwrap();
     let check = |config: &str, id: &str| {
         std::fs::write(dir.path().join("config.json"), config).unwrap();
         DadeEngine.supports_model(id, Some(dir.path()))
     };
-    assert!(check(r#"{"model_type":"qwen4_moe"}"#, "renamed"));
-    assert!(check(r#"{"model_type":"qwen4_moe_text"}"#, "renamed"));
-    assert!(check(
-        r#"{"text_config":{"model_type":"gemma3_text"}}"#,
-        "renamed"
-    ));
-    assert!(check(
-        r#"{"model_type":"gemma4","text_config":{"enable_moe_block":true}}"#,
-        "renamed"
-    ));
+    let of = |kind: &str| format!(r#"{{"model_type":"{kind}"}}"#);
     for kind in [
+        "qwen2",
+        "qwen3",
         "qwen3_5",
         "qwen3_5_text",
         "qwen3_vl",
         "qwen3_vl_text",
-        "qwen4",
-        "mistral5",
+        "qwen4_moe",
+        "qwen4_moe_text",
+        "llama",
+        "gemma2",
+        "gemma3",
+        "gemma3_text",
+        "mistral",
         "mistral_large5",
         "muse_glimmer",
+        "muse_glimmer_text",
+        "ouro",
+        "deepseek_v41",
+    ] {
+        assert!(check(&of(kind), "renamed"), "{kind}");
+    }
+    for kind in [
+        "qwen3_5_moe",
+        "qwen4",
+        "mistral5",
         "inkling2",
+        "inkling_mm_model",
         "phi3",
         "phi4",
+        "gemma4",
+        "gemma4_text",
     ] {
-        assert!(
-            check(&format!(r#"{{"model_type":"{kind}"}}"#), "renamed"),
-            "{kind}"
-        );
+        assert!(!check(&of(kind), "Qwen3.5-4B"), "{kind}");
     }
-    for kind in ["qwen3_5_moe", "gemma4", "gemma4_text", "inkling_mm_model"] {
-        assert!(
-            !check(&format!(r#"{{"model_type":"{kind}"}}"#), "Qwen3.5-4B"),
-            "{kind}"
+    assert!(check(
+        r#"{"text_config":{"model_type":"gemma3_text"}}"#,
+        "renamed"
+    ));
+    let gemma4 = |extra: &str| {
+        let config = format!(
+            r#"{{"model_type":"gemma4","text_config":{{"enable_moe_block":true{extra}}}}}"#
         );
+        check(&config, "renamed")
+    };
+    assert!(gemma4(""));
+    assert!(gemma4(
+        r#","num_kv_shared_layers":0,"use_bidirectional_attention":"vision""#
+    ));
+    for refused in [
+        r#","hidden_size_per_layer_input":256"#,
+        r#","num_kv_shared_layers":2"#,
+        r#","use_double_wide_mlp":true"#,
+        r#","attention_bias":true"#,
+        r#","use_bidirectional_attention":"all""#,
+    ] {
+        assert!(!gemma4(refused), "{refused}");
     }
     assert!(!check(
         r#"{"model_type":"qwen3","dflash_config":{}}"#,
         "Qwen3-DFlash"
     ));
     assert!(check("{}", "Qwen3-4B"));
+
+    // Native Mistral 5 has `params.json` and no `config.json`.
+    std::fs::remove_file(dir.path().join("config.json")).unwrap();
+    let params = |body: &str| {
+        std::fs::write(dir.path().join("params.json"), body).unwrap();
+        DadeEngine.supports_model("renamed", Some(dir.path()))
+    };
+    assert!(params(r#"{"hybrid_layer_pattern":"M*-","gdp":{}}"#));
+    assert!(!params(r#"{"hybrid_layer_pattern":"M*-"}"#));
 }
 
 #[test]

@@ -38,7 +38,7 @@ use crate::installer::{
     detect_omlx_version_cached, emit, emit_error, DetectedBinary, OmlxInstaller,
     ProgressSink,
 };
-use crate::panel;
+use crate::panel::{self, PANEL_MODEL};
 use crate::process::ManagedProcess;
 
 mod on_device;
@@ -430,7 +430,9 @@ struct State {
     process: Option<ManagedProcess>,
     /// The engine of `process`.
     engine: Option<EngineKind>,
-    /// An `dade-server` that would not serve, so routing passes it over.
+    /// `process` serves the panel, which answers for no single model.
+    serves_panel: bool,
+    /// A `dade-server` that would not serve, so routing passes it over.
     rejected: Option<Rejected>,
     port: u16,
     api_key: Option<String>,
@@ -453,6 +455,8 @@ struct State {
     last_error: Option<String>,
     /// Bumped by `stop`, so work started earlier knows to give up.
     generation: u64,
+    /// A single model was picked, so later launches serve the models folder, not the panel.
+    single_model: bool,
     /// Bumped when `set_active_model` explicitly switches models, so an in-flight
     /// `reload_model` does not clobber a newer user choice.
     model_epoch: u64,
@@ -1142,7 +1146,14 @@ impl OmlxSupervisor {
         } else {
             String::new()
         };
-        let panel_dir = if omlx { None } else { self.ready_panel().await };
+        // A learner who picked a single model gets it, not the panel.
+        let picked = self.state().single_model;
+        let panel_dir = if omlx || picked {
+            None
+        } else {
+            self.ready_panel().await
+        };
+        let serves_panel = panel_dir.is_some();
         let command = engine
             .launch_spec(&LaunchConfig {
                 binary: binary.path,
@@ -1168,6 +1179,7 @@ impl OmlxSupervisor {
                 state.clear_server();
                 state.process = Some(process);
                 state.engine = Some(engine.kind());
+                state.serves_panel = serves_panel;
                 state.launched_at = Some(Instant::now());
                 state.port = port;
                 state.api_key = Some(key.clone());
@@ -1671,12 +1683,13 @@ impl OmlxSupervisor {
     async fn ready_panel(&self) -> Option<PathBuf> {
         let hardware = self.inner.hardware.clone();
         let models_dir = self.inner.config.models_dir.clone();
-        let dir = self.inner.config.base_dir.join("panel");
+        let dir = self.inner.config.base_dir.join(PANEL_MODEL);
         let opted_in = self.routing.panel;
+        let ram_gb = hardware.total_ram_gb;
         let task = tokio::task::spawn_blocking(move || {
             match panel::sync_dual_panel(&hardware, &models_dir, &dir) {
                 Ok(written) => written
-                    .filter(|_| opted_in && panel::servable(&dir))
+                    .filter(|_| opted_in && panel::servable(&dir, ram_gb))
                     .map(|_| dir),
                 Err(error) => {
                     tracing::warn!(%error, "could not prepare the model panel");
@@ -1870,6 +1883,22 @@ impl OmlxSupervisor {
                         && !self.builtin_can_run(model_id)))
             {
                 return Err(needs_omlx(model_id));
+            }
+            // A panel serves only itself: relaunch on the models folder for a single model.
+            if !external && model_id != PANEL_MODEL {
+                let leave_panel = {
+                    let mut state = self.state();
+                    state.single_model = true;
+                    state.process.is_some() && state.serves_panel
+                };
+                if leave_panel {
+                    {
+                        let mut state = self.state();
+                        state.active_model = Some(model_id.to_string());
+                        state.loaded_models.clear();
+                    }
+                    self.restart_managed().await?;
+                }
             }
             // A model the running engine was not chosen for needs the other one.
             if let Some(target) = target {

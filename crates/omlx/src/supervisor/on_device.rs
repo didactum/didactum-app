@@ -11,7 +11,10 @@ use ::http::Method;
 use protocol::{ModelCatalogItem, OmlxStatus};
 
 use super::{extract_all_status_models, models_dir_has_model, BackoffCancel, OmlxSupervisor};
-use crate::catalog::{family_label, model_catalog_for_engine, model_family, model_short_name};
+use crate::catalog::{
+    family_label, model_catalog_for_engine, model_family, model_short_name, GEMMA4_FAMILY,
+    INKLING_FAMILY, QWEN4_FAMILY, QWEN_FAMILY,
+};
 use crate::discover::DiscoveredServer;
 use crate::engine::EngineKind;
 use crate::error::{OmlxError, Result};
@@ -390,7 +393,10 @@ impl OmlxSupervisor {
                             family_label: family_label(family).to_string(),
                             size_gb: 0.0,
                             min_ram_gb: 0,
-                            recommended_for_host: family != "mlx",
+                            recommended_for_host: matches!(
+                                family,
+                                GEMMA4_FAMILY | QWEN_FAMILY | QWEN4_FAMILY | INKLING_FAMILY
+                            ),
                             short_of_ram: false,
                             fit_label: label,
                             installed: true,
