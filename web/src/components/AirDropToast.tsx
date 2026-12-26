@@ -22,12 +22,12 @@ const kindLabel = (kind: string) => t(KIND_LABEL[kind as keyof typeof KIND_LABEL
 const isApkg = (arrival: AirDropArrival) => arrival.kind === 'apkg' || /\.apkg$/i.test(arrival.filename);
 const isDeckText = (arrival: AirDropArrival) => /\.(tsv|csv)$/i.test(arrival.filename);
 
-const sizeLabel = (bytes: number): string =>
+export const sizeLabel = (bytes: number): string =>
   bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 
 const arrivalTitle = (arrival: AirDropArrival): string => arrival.title?.trim() || arrival.filename;
 
-function arrivalMeta(arrival: AirDropArrival, includeAirdrop = false): string {
+export function arrivalMeta(arrival: AirDropArrival, includeAirdrop = false): string {
   const title = arrival.title?.trim();
   const detail = title
     ? title.toLowerCase() !== arrival.filename.toLowerCase()
