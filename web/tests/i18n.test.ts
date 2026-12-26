@@ -28,6 +28,7 @@ describe('learner copy', () => {
     for (const { code } of LANGUAGES) {
       const copy = Object.values(DICTIONARIES[code]).join('\n');
       expect(copy, code).not.toMatch(/omlx|\bagy\b|\buv\b|explainer|settings\.json|auth\.api_key/i);
+      expect(copy, code).not.toMatch(/\bbet\b|\bapuesta\b|\baposta\b/i);
     }
   });
 });

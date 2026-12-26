@@ -452,7 +452,7 @@ export function LivingSheet(props: LivingSheetProps) {
           modality: ev.modality,
         });
         setLiveAnnouncement(
-          `Bet revealed on ${ev.controlId}: guess ${ev.betReveal.learnerValue}, truth ${ev.betReveal.truthValue}, gap ${ev.betReveal.gap}.`,
+          `Prediction revealed on ${ev.controlId}: guess ${ev.betReveal.learnerValue}, truth ${ev.betReveal.truthValue}, gap ${ev.betReveal.gap}.`,
         );
       }
       onControlChange?.(ev);

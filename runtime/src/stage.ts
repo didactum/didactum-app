@@ -2565,6 +2565,10 @@ export class DidactumStage extends BASE_ELEMENT {
       const head = BoardLayout.headHeight(box);
       return { x: box.x, y: box.y - box.h / 2 + head / 2, w: box.w, h: head };
     });
+    const directedPairs = new Set<string>();
+    for (const link of state.links.values()) {
+      directedPairs.add(`${link.from}\0${link.to}`);
+    }
     const extent: Rect[] = state.layout.all();
     for (const [id, link] of state.links) {
       const from = state.layout.get(link.from);
@@ -2595,7 +2599,8 @@ export class DidactumStage extends BASE_ELEMENT {
         this._linkLayer.append(group);
         this._linkEls.set(id, group);
       }
-      const path = routeLink(state.layout, from, to);
+      const hasReverse = link.from !== link.to && directedPairs.has(`${link.to}\0${link.from}`);
+      const path = routeLink(state.layout, from, to, hasReverse ? 8 : 0);
       group.querySelector('polyline')!.setAttribute('points', path.map((p) => `${round2(p[0])},${round2(p[1])}`).join(' '));
       for (const [x, y] of path) extent.push({ x, y, w: 0, h: 0 });
       const label = group.querySelector('text')!;

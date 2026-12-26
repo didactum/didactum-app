@@ -521,6 +521,9 @@ function Studio(props: StudioProps) {
       );
       const title = a.title || a.slug || a.id;
       if (decision === 'follow') {
+        if (a.background) {
+          setAfterBet(null);
+        }
         if (modeRef.current === 'graph') {
           setFromGraph(true);
         }

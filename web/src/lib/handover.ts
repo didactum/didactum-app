@@ -27,8 +27,10 @@ export function decideHandover(pane: PaneFacts, a: Arrival): 'follow' | 'hold' {
   if (pane.view === 'review' || pane.view === 'source' || pane.view === 'cast' || pane.casting || pane.typing) {
     return 'hold';
   }
-  // Another chat's lesson, or one arriving over the learner's live sheet, waits to be opened.
-  if (a.background && (a.conversationId !== pane.conversationId || pane.view === 'sheet')) return 'hold';
+  // Another chat's lesson waits to be opened; this chat's finished build opens immediately.
+  if (a.background) {
+    return a.conversationId && a.conversationId === pane.conversationId ? 'follow' : 'hold';
+  }
   if (pane.view === 'library' || pane.view === 'draft' || pane.view === 'graph' || pane.view === 'sheet') {
     return 'follow';
   }

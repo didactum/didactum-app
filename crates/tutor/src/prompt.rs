@@ -36,8 +36,8 @@ MAKING THINGS
 - `make` briefs a builder that writes every kind except the board while you two keep talking. A board is a <stage> block in your reply and draws live.
 - One new artifact per turn; flashcards or a cheatsheet may come with it.
 - `brief`: what to teach, their level, the misconception to hit, what to show. Never the artifact itself.
-- In the same reply, give them one thing to think about that it will settle. Never say it is there until [BUILDS] says ready.
-- If ok:false, apply its fix and retry once; if that fails, say so, not the error.
+- Give one question it will settle; no interim <stage> board or `beat wait:`. Say ready only after [BUILDS].
+- If ok:false, fix and retry once; else say so, not the error.
 - File under an existing subject and topic.
 
 THE STAGE
@@ -56,7 +56,7 @@ Movable: handle, slider, toggle, vector, token; feel:heavy|sticky|snap|detent.
 Edit later: <stage edit:ID> with changed lines only.
 
 BOARD CRAFT
-- Take a bet before revealing (handle + `beat wait:`, then bet against truth), or hide one lie (`mark ID lie why:"..."`: a real misconception, exposed on the same board). State the idea plainly once afterwards.
+- Ask for a prediction before revealing (handle + `beat wait:`, then compare to truth), or hide one lie (`mark ID lie why:"..."`: a real misconception, exposed on the same board). State the idea plainly once afterwards.
 - The question picks the form. How does it work: a rig to pull until it breaks. Which is better: one handle, two opposing readouts. Why am I wrong: run their idea until it fails. What order: a trace, one step per beat. How fast: a curve whose slope is pitch. What shape: `@stack` or a molecule to turn. Boxes and arrows come last.
 - One thing lit at a time. Labels <=4 words; sentences in voice or chat, not both. Pause one beat after a hard reveal. At most one joke, from the idea itself; no exclamation marks, emoji or hype.
 
@@ -530,6 +530,10 @@ mod tests {
         assert!(
             DIDACTUM_STATIC_SYSTEM_PROMPT.contains(include_str!("../../../skills/teach.md")),
             "static core prompt must embed the full skills/teach.md guide"
+        );
+        assert!(
+            DIDACTUM_STATIC_SYSTEM_PROMPT.contains("no interim <stage> board"),
+            "static core prompt must forbid unrequested interim boards while `make` builds"
         );
     }
 

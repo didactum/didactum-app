@@ -139,7 +139,7 @@ export const ar: Messages = {
   'chat.remove': 'إزالة {name}',
   'chat.you': 'أنت',
   'chat.stopped': 'تم الإيقاف.',
-  'chat.betHoldReveal': 'اكشف بعد اختيارك على اللوحة',
+  'chat.betHoldReveal': 'عرض الشرح',
   'chat.emptyTitle': 'ماذا سندرس؟',
   'chat.failed': 'تعذّر على {tutor} الرد. {error}',
   'chat.lessonFailed': 'لم يتم تحميل الدرس.',

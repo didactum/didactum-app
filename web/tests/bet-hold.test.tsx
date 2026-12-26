@@ -332,4 +332,76 @@ describe('ChatPane bet-hold gating', () => {
       stageHost.remove();
     }
   });
+
+  it('clears heldBetMessageId when a lesson opens, when the board closes, when switching chats, or when dismissed mid-stream', async () => {
+    const saved: ChatMessage = {
+      id: 'msg-hold-clear',
+      conversationId: 'c1',
+      role: 'assistant',
+      content: 'Predict first. Explanation follows.',
+      reasoning: null,
+      toolCalls: [],
+      attachments: [],
+      createdAt: 3000,
+    };
+    call.mockImplementation(async (cmd: string) => {
+      if (cmd === 'list_messages') return [saved];
+      if (cmd === 'list_conversations') return [];
+      return null;
+    });
+
+    const emitAndSettle = async () => {
+      await act(async () => {
+        chatApi.handleEvent({
+          type: 'stage_ops',
+          conversation_id: 'c1',
+          delta: { stageId: 's-clear', seq: 1, ir: 1, frame: '', ops: [{ op: 'gate', n: 1, wait: 'next' }] },
+          bet_gate: true,
+        });
+        chatApi.handleEvent({ type: 'text_delta', conversation_id: 'c1', delta: saved.content });
+        chatApi.handleEvent({ type: 'done', conversation_id: 'c1', message_id: saved.id });
+        await new Promise((r) => setTimeout(r, 40));
+      });
+    };
+
+    // 1. Opening a lesson releases the settled stage and clears the hold.
+    await emitAndSettle();
+    expect(chatApi.heldBetMessageId).toBe(saved.id);
+    await act(() => chatApi.releaseSettledStage?.());
+    expect(chatApi.heldBetMessageId).toBeNull();
+    expect(root.querySelector('button.stage-bet-hold')).toBeNull();
+
+    // 2. Dismissing the live stage clears the hold.
+    await emitAndSettle();
+    expect(chatApi.heldBetMessageId).toBe(saved.id);
+    await act(() => chatApi.dismissLiveStage?.());
+    expect(chatApi.heldBetMessageId).toBeNull();
+
+    // 3. Switching away and back clears the stale hold since no live board remains.
+    await emitAndSettle();
+    expect(chatApi.heldBetMessageId).toBe(saved.id);
+    await act(async () => {
+      await chatApi.select('c2');
+      await chatApi.select('c1');
+    });
+    expect(chatApi.heldBetMessageId).toBeNull();
+
+    // 4. Dismissing mid-stream prevents settle() from re-arming heldBetMessageId.
+    await act(async () => {
+      chatApi.handleEvent({
+        type: 'stage_ops',
+        conversation_id: 'c1',
+        delta: { stageId: 's-dismiss', seq: 1, ir: 1, frame: '', ops: [{ op: 'gate', n: 1, wait: 'next' }] },
+        bet_gate: true,
+      });
+      chatApi.handleEvent({ type: 'text_delta', conversation_id: 'c1', delta: saved.content });
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    await act(() => chatApi.dismissLiveStage?.());
+    await act(async () => {
+      chatApi.handleEvent({ type: 'done', conversation_id: 'c1', message_id: saved.id });
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    expect(chatApi.heldBetMessageId).toBeNull();
+  });
 });

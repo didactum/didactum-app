@@ -742,7 +742,7 @@ export function adaptLiveStageOps(
               op: 'bet_gate',
               betId: asString(op.betId) ?? `bet-beat-${n ?? ++autoCounter}`,
               targetControlId,
-              prompt: asString(op.prompt) ?? 'Make your bet before revealing',
+              prompt: asString(op.prompt) ?? 'Make your prediction first',
               hiddenTruth,
             });
           }

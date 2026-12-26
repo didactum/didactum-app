@@ -106,6 +106,8 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
   // A board outlives its turn: the learner is still answering it when the reply is saved.
   const [settledStage, setSettledStage] = useState<{ id: string; ops: Record<string, unknown>[] } | null>(null);
   const [dismissedStage, setDismissedStage] = useState<Record<string, unknown> | null>(null);
+  const dismissedStageRef = useRef<Record<string, unknown> | null>(null);
+  dismissedStageRef.current = dismissedStage;
   const liveStageHead = useRef<Record<string, unknown> | undefined>(undefined);
   const [draft, setDraft] = useState('');
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
@@ -260,12 +262,23 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
 
   const select = useCallback(
     async (id: string | null) => {
+      const prevId = activeRef.current;
       creating.current = null;
       activeRef.current = id;
       setActiveId(id);
       setAttachments([]);
       setRpcStageOps([]);
       setSettledStage(null);
+      setHeldBetMessages((all) => {
+        let next: Record<string, string> | null = null;
+        for (const key of [prevId, id]) {
+          if (key && key in all && !turnActive(turnsRef.current[key])) {
+            next ??= { ...all };
+            delete next[key];
+          }
+        }
+        return next ?? all;
+      });
       clearQueued();
       if (!id) {
         setFocusRequest((n) => n + 1);
@@ -319,12 +332,23 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
           const settledTurn = turnsRef.current[id];
           if (lastMsg?.role === 'assistant' && settledTurn && !turnActive(settledTurn)) {
             setMessages((all) => ({ ...all, [id]: list }));
-            // Carry an unrevealed bet/lie hold onto the settled message until `revealBetGate` fires.
-            if (settledTurn.betGateActive && !settledTurn.betGateRevealed) {
-              setHeldBetMessages((all) => ({ ...all, [id]: lastMsg.id }));
-            }
-            if (id === activeRef.current && settledTurn.stageOps?.length) {
-              setSettledStage({ id, ops: settledTurn.stageOps });
+            const keepStage =
+              id === activeRef.current &&
+              Boolean(settledTurn.stageOps?.length) &&
+              settledTurn.stageOps![0] !== dismissedStageRef.current;
+            if (keepStage) {
+              setSettledStage({ id, ops: settledTurn.stageOps! });
+              // Carry an unrevealed prediction/lie hold onto the settled message only while its board remains active.
+              if (settledTurn.betGateActive && !settledTurn.betGateRevealed) {
+                setHeldBetMessages((all) => ({ ...all, [id]: lastMsg.id }));
+              }
+            } else {
+              setHeldBetMessages((all) => {
+                if (!(id in all)) return all;
+                const next = { ...all };
+                delete next[id];
+                return next;
+              });
             }
             // A failed turn stays for its notice; what it streamed is now in the saved reply.
             if (settledTurn.status !== 'error') dropTurn(id);
@@ -668,17 +692,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
     }
   }, []);
 
-  /** The learner opened something else: a finished board gives way. */
-  const releaseSettledStage = useCallback(() => setSettledStage(null), []);
-
-  /** The learner closed the board, finished or not. */
-  const dismissLiveStage = useCallback(() => {
-    setDismissedStage(liveStageHead.current ?? null);
-    setRpcStageOps([]);
-    setSettledStage(null);
-  }, []);
-
-  /** Releases held chat prose after a learner commits on a bet/lie Stage gate or clicks reveal. */
+  /** Releases held chat prose after a learner commits on a prediction/lie Stage gate or clicks reveal. */
   const revealBetGate = useCallback(
     (conversationId?: string) => {
       const id = conversationId ?? activeRef.current;
@@ -697,6 +711,21 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
     },
     [patchTurns],
   );
+
+  /** The learner opened something else: a finished board gives way and any hold clears. */
+  const releaseSettledStage = useCallback(() => {
+    setSettledStage(null);
+    revealBetGate();
+  }, [revealBetGate]);
+
+  /** The learner closed the board, finished or not. */
+  const dismissLiveStage = useCallback(() => {
+    dismissedStageRef.current = liveStageHead.current ?? null;
+    setDismissedStage(dismissedStageRef.current);
+    setRpcStageOps([]);
+    setSettledStage(null);
+    revealBetGate();
+  }, [revealBetGate]);
 
   const activeTurn = activeId ? turns[activeId] : undefined;
   const turnStageOps = activeTurn?.stageOps?.length
@@ -717,7 +746,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
     turn: activeTurn,
     liveStageOps,
     liveStageSource,
-    heldBetMessageId: activeId ? (heldBetMessages[activeId] ?? null) : null,
+    heldBetMessageId: activeId && liveStageOps.length > 0 ? (heldBetMessages[activeId] ?? null) : null,
     draft,
     setDraft,
     attachments,
