@@ -17,6 +17,7 @@ import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
+  cpSync,
   createReadStream,
   existsSync,
   lstatSync,
@@ -24,6 +25,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -247,7 +249,8 @@ function collectSignTargets(contentsDir) {
         const lower = entry.toLowerCase();
         const isDylib = lower.endsWith('.dylib') || lower.endsWith('.so');
         const isExec = (st.mode & 0o111) !== 0;
-        if (isDylib || (isExec && isMachOBinary(full))) {
+        const isMetalLib = lower.endsWith('.metallib') && dir.includes(`${sep}MacOS`);
+        if (isDylib || isMetalLib || (isExec && isMachOBinary(full))) {
           targets.push(full);
         }
       }
@@ -312,6 +315,35 @@ function stripAndCheckReleaseBinaries(appPath) {
     console.log(`[distribute] Checking binary hygiene for ${entry}...`);
     run(process.execPath, [join('scripts', 'check-hygiene.mjs'), '--no-history', '--binary', binPath]);
   }
+}
+
+/**
+ * Copy the closed-source engine, and the `lib/` beside it when it has one, next to the app
+ * binary. A build that loads a library from the build Mac would not start on a learner's.
+ */
+export function vendorDadeServer(macosDir, env = process.env) {
+  const source = env.DADE_SERVER_BIN;
+  if (!source || !existsSync(source)) {
+    throw new Error(`Missing dade-server at '${source ?? ''}'. Set DADE_SERVER_BIN to a release build.`);
+  }
+  const real = realpathSync(source);
+  const lib = join(dirname(real), 'lib');
+  const binaries = [real];
+  if (existsSync(lib)) {
+    binaries.push(...readdirSync(lib).filter((n) => n.endsWith('.dylib')).map((n) => join(lib, n)));
+  }
+  for (const binary of binaries.filter(isMachOBinary)) {
+    const linked = execFileSync('otool', ['-L', binary], { encoding: 'utf8' });
+    const local = linked.match(/^\s+\/(?:opt|usr\/local|Users)\/\S+/m);
+    if (local) {
+      throw new Error(`${binary} is not self-contained: it loads ${local[0].trim()}`);
+    }
+  }
+  const dest = join(macosDir, 'dade-server');
+  copyFileSync(real, dest);
+  chmodSync(dest, 0o755);
+  if (existsSync(lib)) cpSync(lib, join(macosDir, 'lib'), { recursive: true, dereference: true });
+  return dest;
 }
 
 function buildAppIfNeeded(opts) {
@@ -394,6 +426,7 @@ function buildAppIfNeeded(opts) {
         }
       }
     }
+    vendorDadeServer(join(appPath, 'Contents', 'MacOS'));
     stripAndCheckReleaseBinaries(appPath);
   }
 

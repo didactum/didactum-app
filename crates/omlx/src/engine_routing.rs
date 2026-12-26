@@ -1,4 +1,4 @@
-//! Which engine the supervisor runs. There is no setting: OXIL is used when it is here, can
+//! Which engine the supervisor runs. There is no setting: `dade` is used when it is here, can
 //! serve the active model and proves it honours Didactum's server contract; else oMLX.
 
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 use ::http::Method;
 
 use crate::catalog::scan_models_dir;
-use crate::engine::{engine_for_kind, DetectedBinary, EngineKind, LocalEngine, OxilEngine};
+use crate::engine::{engine_for_kind, DadeEngine, DetectedBinary, EngineKind, LocalEngine};
 use crate::error::{OmlxError, Result};
 use crate::http::Server;
 use crate::supervisor::OmlxSupervisor;
@@ -34,14 +34,16 @@ impl Rejected {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Routing {
     pub preference: Option<EngineKind>,
-    pub oxil_override: Option<PathBuf>,
+    pub dade_override: Option<PathBuf>,
+    /// `DIDACTUM_PANEL=1`: serve a ready panel. Off because a panel takes no tool calls.
+    pub panel: bool,
 }
 
 impl OmlxSupervisor {
-    /// Use this `oxil-server` instead of searching for one (for tests).
+    /// Use this `dade-server` instead of searching for one (for tests).
     #[doc(hidden)]
-    pub fn with_oxil_binary(mut self, path: impl Into<PathBuf>) -> Self {
-        self.routing.oxil_override = Some(path.into());
+    pub fn with_dade_binary(mut self, path: impl Into<PathBuf>) -> Self {
+        self.routing.dade_override = Some(path.into());
         self
     }
 
@@ -57,30 +59,30 @@ impl OmlxSupervisor {
         self.running_kind()
     }
 
-    pub(crate) fn oxil_binary(&self) -> Option<DetectedBinary> {
+    pub(crate) fn dade_binary(&self) -> Option<DetectedBinary> {
         let config = self.config();
-        let found = match &self.routing.oxil_override {
+        let found = match &self.routing.dade_override {
             Some(path) => path.is_file().then(|| DetectedBinary {
                 path: path.clone(),
                 source: "override",
             }),
             // An explicit oMLX binary is a request for exactly that server.
             None if config.binary_override.is_some() => None,
-            None => OxilEngine.detect(&config.base_dir),
+            None => DadeEngine.detect(&config.base_dir),
         }?;
         (!self.is_rejected(&Rejected::new(&found.path))).then_some(found)
     }
 
-    /// OXIL when nothing else was picked, unless `DIDACTUM_ENGINE` asked for oMLX.
-    pub(crate) fn fallback_oxil(&self) -> Option<DetectedBinary> {
-        self.oxil_binary()
+    /// `dade` when nothing else was picked, unless `DIDACTUM_ENGINE` asked for oMLX.
+    pub(crate) fn fallback_dade(&self) -> Option<DetectedBinary> {
+        self.dade_binary()
             .filter(|_| self.routing.preference != Some(EngineKind::Omlx))
     }
 
-    /// Whether the built-in engine can only be OXIL: no oMLX here, and oMLX not asked for.
-    /// True before anything is installed too, since installing the tutor installs OXIL alone.
+    /// Whether the built-in engine can only be `dade`: no oMLX here, and oMLX not asked for.
+    /// True even with `dade` missing, since it is the only engine the app ships.
     /// A connected server does not change what runs on this Mac.
-    pub fn is_oxil_only(&self) -> bool {
+    pub fn is_dade_only(&self) -> bool {
         self.routing.preference != Some(EngineKind::Omlx) && self.binary().is_none()
     }
 
@@ -94,21 +96,20 @@ impl OmlxSupervisor {
         if self.routing.preference == Some(EngineKind::Omlx) {
             return omlx();
         }
-        let Some(oxil) = self.oxil_binary() else {
+        let Some(dade) = self.dade_binary() else {
             return omlx();
         };
-        let oxil = pick(EngineKind::Oxil, oxil);
-        if self.routing.preference == Some(EngineKind::Oxil) {
-            return oxil;
+        let dade = pick(EngineKind::Dade, dade);
+        if self.routing.preference == Some(EngineKind::Dade) {
+            return dade;
         }
         match model.filter(|m| !m.trim().is_empty()) {
-            Some(model) if self.oxil_supports(model) => oxil,
-            Some(_) => omlx(),
-            None => omlx().or(oxil),
+            Some(model) if !self.dade_supports(model) => omlx(),
+            _ => dade,
         }
     }
 
-    pub(crate) fn oxil_supports(&self, model: &str) -> bool {
+    pub(crate) fn dade_supports(&self, model: &str) -> bool {
         let models_dir = &self.config().models_dir;
         let leaf = model.rsplit('/').next().unwrap_or(model);
         let dir = scan_models_dir(models_dir)
@@ -119,13 +120,13 @@ impl OmlxSupervisor {
                     || m.id.eq_ignore_ascii_case(leaf)
             })
             .map(|m| models_dir.join(m.relative));
-        OxilEngine.supports_model(model, dir.as_deref())
+        DadeEngine.supports_model(model, dir.as_deref())
     }
 }
 
-/// An OXIL build Didactum may manage refuses keyless callers and lists models with their
+/// A build Didactum may manage refuses keyless callers and lists models with their
 /// load state. Builds without that could serve no `--no-load` model, or serve it to anyone.
-pub(crate) async fn check_oxil_contract(server: &Server) -> Result<()> {
+pub(crate) async fn check_dade_contract(server: &Server) -> Result<()> {
     let ask = |api_key| async {
         Server {
             base_url: server.base_url.clone(),
@@ -141,6 +142,6 @@ pub(crate) async fn check_oxil_contract(server: &Server) -> Result<()> {
         return Ok(());
     }
     Err(OmlxError::Unavailable(format!(
-        "this OXIL build cannot be managed by Didactum (model status answered HTTP {keyed} with the key, {keyless} without)"
+        "this engine build cannot be managed by Didactum (model status answered HTTP {keyed} with the key, {keyless} without)"
     )))
 }

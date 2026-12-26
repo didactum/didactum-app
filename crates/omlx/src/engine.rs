@@ -4,28 +4,25 @@
 //! says where its binary is, how to launch it, which models it serves and how to read its
 //! health answer.
 
+mod dade;
 mod omlx;
-mod oxil;
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub use self::dade::DadeEngine;
 pub use self::omlx::OmlxEngine;
-pub(crate) use self::oxil::{
-    detect_oxil_version, write_oxil_version, OXIL_SERVER, OXIL_VERSION_FILE,
-};
-pub use self::oxil::{OxilEngine, OXIL_RELEASES_URL};
 pub use crate::installer::DetectedBinary;
 
-/// Names the engine to run, for development: `oxil` or `omlx`. There is no UI setting.
+/// Names the engine to run, for development: `dade` or `omlx`. There is no UI setting.
 pub(crate) const ENGINE_ENV: &str = "DIDACTUM_ENGINE";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineKind {
     Omlx,
-    Oxil,
+    Dade,
 }
 
 const REDACTED: &str = "<redacted>";
@@ -42,11 +39,13 @@ pub struct LaunchConfig {
     /// The ephemeral key the server must require.
     pub api_key: Option<String>,
     pub offline: bool,
-    /// Consent to run model-supplied code (oMLX only; OXIL never runs any).
+    /// Consent to run model-supplied code (oMLX only; `dade` never runs any).
     pub trust_remote_code: bool,
     pub total_ram_gb: f64,
     /// Output of `serve --help`, to pass only flags this oMLX build knows.
     pub serve_help: String,
+    /// A panel folder to serve instead of `models_dir` (`dade` only).
+    pub panel_dir: Option<PathBuf>,
 }
 
 /// Hand-written so the key never reaches a log.
@@ -63,6 +62,7 @@ impl fmt::Debug for LaunchConfig {
             .field("trust_remote_code", &self.trust_remote_code)
             .field("total_ram_gb", &self.total_ram_gb)
             .field("serve_help", &self.serve_help)
+            .field("panel_dir", &self.panel_dir)
             .finish()
     }
 }
@@ -157,20 +157,19 @@ pub trait LocalEngine: Send + Sync {
     /// Whether this engine can serve `model_id`, stored at `model_dir` when on disk.
     fn supports_model(&self, model_id: &str, model_dir: Option<&Path>) -> bool;
     fn parse_health(&self, status: u16, body: &[u8]) -> HealthProbe;
-    /// Where its releases are published.
-    fn release_source(&self) -> &'static str;
 }
 
 pub(crate) fn engine_for_kind(kind: EngineKind) -> &'static dyn LocalEngine {
     match kind {
         EngineKind::Omlx => &OmlxEngine,
-        EngineKind::Oxil => &OxilEngine,
+        EngineKind::Dade => &DadeEngine,
     }
 }
 
 pub(crate) fn parse_preference(value: Option<&str>) -> Option<EngineKind> {
     match value?.trim().to_ascii_lowercase().as_str() {
-        "oxil" => Some(EngineKind::Oxil),
+        // `oxil` is what older development scripts say.
+        "dade" | "oxil" => Some(EngineKind::Dade),
         "omlx" => Some(EngineKind::Omlx),
         _ => None,
     }

@@ -1,3 +1,5 @@
+use std::ffi::OsString;
+
 use super::*;
 
 fn config() -> LaunchConfig {
@@ -14,44 +16,42 @@ fn config() -> LaunchConfig {
 }
 
 #[test]
-fn oxil_launch_flags_and_key() {
-    let spec = OxilEngine.launch_spec(&config());
+fn dade_launch_flags_and_key() {
+    let spec = DadeEngine.launch_spec(&config());
+    let base = [
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "4321",
+        "--kv-quant",
+        "tq4",
+        "--vision",
+        "auto",
+        "--no-ssd-cache",
+        "--model-dir",
+    ];
+    assert_eq!(spec.args[..10], base);
+    assert_eq!(spec.args[10..], ["/tmp/models", "--no-load"]);
+    let var = |name: &str, value: Option<&str>| (name.to_string(), value.map(OsString::from));
     assert_eq!(
-        spec.args,
+        spec.env,
         [
-            "--host",
-            "0.0.0.0",
-            "--port",
-            "4321",
-            "--model-dir",
-            "/tmp/models",
-            "--kv-quant",
-            "tq4",
-            "--vision",
-            "auto",
-            "--ssd-cache-dir",
-            "/tmp/base/cache/oxil",
-            "--ssd-max-gb",
-            "20",
-            "--no-load",
+            var("OXIL_BINARY_ARCHIVE_MAX_MB", None),
+            var("DADE_BINARY_ARCHIVE_MAX_MB", Some("256")),
+            var("OXIL_API_KEY", None),
+            var("DADE_API_KEY", Some("secret")),
         ]
     );
-    let wear = [
-        ("OXIL_SSD_POLICY", "eviction"),
-        ("OXIL_SSD_MIN_TOKENS", "16384"),
-        ("OXIL_SSD_WRITE_BUDGET_GB_DAY", "8"),
-    ]
-    .map(|(name, value)| (name.to_string(), Some(value.into())));
-    assert_eq!(spec.env[..3], wear);
-    assert_eq!(
-        spec.env[3..],
-        [("OXIL_API_KEY".to_string(), Some("secret".into()))]
-    );
-    let keyless = OxilEngine.launch_spec(&LaunchConfig {
+    let keyless = DadeEngine.launch_spec(&LaunchConfig {
         api_key: None,
         ..config()
     });
-    assert_eq!(keyless.env[3..], [("OXIL_API_KEY".to_string(), None)]);
+    assert_eq!(keyless.env[3], var("DADE_API_KEY", None));
+    let panel = DadeEngine.launch_spec(&LaunchConfig {
+        panel_dir: Some("/tmp/base/panel".into()),
+        ..config()
+    });
+    assert_eq!(panel.args[10..], ["/tmp/base/panel"]);
 }
 
 #[test]
@@ -67,14 +67,14 @@ fn omlx_keeps_its_own_command_line() {
     assert_eq!(env("OMLX_API_KEY"), Some(Some("secret".into())));
     assert_eq!(env("HF_HUB_OFFLINE"), Some(Some("1".into())));
     assert_eq!(env("OMLX_TRUST_REMOTE_CODE"), Some(None));
-    assert_eq!(env("OXIL_API_KEY"), None);
+    assert_eq!(env("DADE_API_KEY"), None);
 }
 
 #[test]
 fn debug_output_never_holds_the_key() {
     let shown = [
         format!("{:?}", config()),
-        format!("{:?}", OxilEngine.launch_spec(&config())),
+        format!("{:?}", DadeEngine.launch_spec(&config())),
         format!("{:?}", OmlxEngine.launch_spec(&config())),
     ];
     for text in shown {
@@ -84,7 +84,7 @@ fn debug_output_never_holds_the_key() {
 }
 
 #[test]
-fn oxil_serves_its_families_and_leaves_the_rest_to_omlx() {
+fn dade_serves_its_families_and_leaves_the_rest_to_omlx() {
     for id in [
         "ukisai/Swift-Qwen4-35B-A3B-MLX-4bit",
         "oxil-engine/NemoChonk-Nano-95B",
@@ -103,13 +103,20 @@ fn oxil_serves_its_families_and_leaves_the_rest_to_omlx() {
         "qwen3_5",
         "qwen3_5_text",
         "qwen3_vl",
+        "gemma4",
+        "gemma-4-26B-A4B-it-4bit",
+        "qwen4",
+        "mistral5",
+        "muse_glimmer",
+        "inkling2",
         "Qwen3-VL-8B",
         "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
     ] {
-        assert!(OxilEngine.supports_model(id, None), "{id}");
+        assert!(DadeEngine.supports_model(id, None), "{id}");
     }
     for id in [
         "google/gemma-4-12b",
+        "mlx-community/gemma-4-e4b-it-4bit",
         "lmstudio-community/gemma-4-12B-it-MLX-4bit",
         "thinkingmachines/Inkling-Small",
         "mlx-community/Inkling-2-Mini-oQ4e-mtp",
@@ -117,7 +124,7 @@ fn oxil_serves_its_families_and_leaves_the_rest_to_omlx() {
         "Qwen3.8-27B-oQ4e-mtp",
         "some/other-model",
     ] {
-        assert!(!OxilEngine.supports_model(id, None), "{id}");
+        assert!(!DadeEngine.supports_model(id, None), "{id}");
     }
 }
 
@@ -126,7 +133,7 @@ fn config_json_outranks_the_name() {
     let dir = tempfile::tempdir().unwrap();
     let check = |config: &str, id: &str| {
         std::fs::write(dir.path().join("config.json"), config).unwrap();
-        OxilEngine.supports_model(id, Some(dir.path()))
+        DadeEngine.supports_model(id, Some(dir.path()))
     };
     assert!(check(r#"{"model_type":"qwen4_moe"}"#, "renamed"));
     assert!(check(r#"{"model_type":"qwen4_moe_text"}"#, "renamed"));
@@ -134,13 +141,29 @@ fn config_json_outranks_the_name() {
         r#"{"text_config":{"model_type":"gemma3_text"}}"#,
         "renamed"
     ));
-    for kind in ["qwen3_5", "qwen3_5_text", "qwen3_vl", "qwen3_vl_text"] {
+    assert!(check(
+        r#"{"model_type":"gemma4","text_config":{"enable_moe_block":true}}"#,
+        "renamed"
+    ));
+    for kind in [
+        "qwen3_5",
+        "qwen3_5_text",
+        "qwen3_vl",
+        "qwen3_vl_text",
+        "qwen4",
+        "mistral5",
+        "mistral_large5",
+        "muse_glimmer",
+        "inkling2",
+        "phi3",
+        "phi4",
+    ] {
         assert!(
             check(&format!(r#"{{"model_type":"{kind}"}}"#), "renamed"),
             "{kind}"
         );
     }
-    for kind in ["qwen3_5_moe", "gemma4", "inkling_mm_model"] {
+    for kind in ["qwen3_5_moe", "gemma4", "gemma4_text", "inkling_mm_model"] {
         assert!(
             !check(&format!(r#"{{"model_type":"{kind}"}}"#), "Qwen3.5-4B"),
             "{kind}"
@@ -159,12 +182,12 @@ fn each_engine_reads_health() {
         default_model: Some(model.into()),
         version: Some("0.2.3".into()),
     };
-    let oxil = br#"{"status":"ok","version":"0.2.3","loaded_model":"a"}"#;
-    assert_eq!(OxilEngine.parse_health(200, oxil), ready("a"));
+    let dade = br#"{"status":"ok","version":"0.2.3","loaded_model":"a"}"#;
+    assert_eq!(DadeEngine.parse_health(200, dade), ready("a"));
     let omlx = br#"{"status":"healthy","version":"0.2.3","default_model":"b"}"#;
-    assert_eq!(OxilEngine.parse_health(200, omlx), ready("b"));
+    assert_eq!(DadeEngine.parse_health(200, omlx), ready("b"));
     assert_eq!(OmlxEngine.parse_health(200, omlx), ready("b"));
-    for engine in [&OmlxEngine as &dyn LocalEngine, &OxilEngine] {
+    for engine in [&OmlxEngine as &dyn LocalEngine, &DadeEngine] {
         assert_eq!(
             engine.parse_health(503, br#"{"status":"loading"}"#),
             HealthProbe::Loading
@@ -177,16 +200,13 @@ fn each_engine_reads_health() {
             engine.parse_health(500, b""),
             HealthProbe::Down(_)
         ));
-        assert!(engine
-            .release_source()
-            .starts_with("https://api.github.com/repos/masterfasa/"));
     }
-    assert_eq!(OxilEngine.release_source(), OXIL_RELEASES_URL);
 }
 
 #[test]
 fn preference_comes_from_the_variable_only_when_it_names_an_engine() {
-    assert_eq!(parse_preference(Some(" OXIL ")), Some(EngineKind::Oxil));
+    assert_eq!(parse_preference(Some(" DADE ")), Some(EngineKind::Dade));
+    assert_eq!(parse_preference(Some("oxil")), Some(EngineKind::Dade));
     assert_eq!(parse_preference(Some("omlx")), Some(EngineKind::Omlx));
     assert_eq!(parse_preference(Some("x")), None);
     assert_eq!(parse_preference(None), None);

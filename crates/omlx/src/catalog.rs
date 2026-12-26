@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 use protocol::{HardwareProfile, ModelCatalogItem};
 
-use crate::engine::{LocalEngine, OxilEngine};
+use crate::engine::{DadeEngine, LocalEngine};
 use crate::error::{OmlxError, Result};
 use crate::hardware::{free_disk_bytes, TIER_BALANCED, TIER_COMPACT, TIER_HIGH, TIER_UNSUPPORTED};
 
@@ -24,6 +24,46 @@ const BRACKET_48: f64 = 47.5;
 pub const COMPACT_HIGH_SWAP_MB: u64 = 2048;
 /// Repo id of the ultra-compact 4-bit VLM recommended for 8 GB Macs and swap-constrained 16 GB Macs.
 pub const ULTRA_COMPACT_REPO_ID: &str = "mlx-community/Qwen3.5-4B-MLX-4bit";
+
+pub const GEMMA4_E2B_REPO_ID: &str = "mlx-community/gemma-4-e2b-it-4bit";
+pub const GEMMA4_E4B_REPO_ID: &str = "mlx-community/gemma-4-e4b-it-4bit";
+
+/// Two model families for one RAM bracket (GiB, `[min, max)`): one leads, one checks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DualModelTier {
+    pub min_ram_gb: f64,
+    pub max_ram_gb: f64,
+    pub lead: &'static str,
+    pub verifier: &'static str,
+}
+
+pub const DUAL_MODEL_TIERS: [DualModelTier; 3] = [
+    DualModelTier {
+        min_ram_gb: 0.0,
+        max_ram_gb: BRACKET_16,
+        lead: ULTRA_COMPACT_REPO_ID,
+        verifier: GEMMA4_E2B_REPO_ID,
+    },
+    DualModelTier {
+        min_ram_gb: BRACKET_16,
+        max_ram_gb: BRACKET_24,
+        lead: ULTRA_COMPACT_REPO_ID,
+        verifier: GEMMA4_E4B_REPO_ID,
+    },
+    DualModelTier {
+        min_ram_gb: BRACKET_24,
+        max_ram_gb: BRACKET_36,
+        lead: "mlx-community/Qwen3.5-9B-MLX-4bit",
+        verifier: "lmstudio-community/gemma-4-12B-it-MLX-4bit",
+    },
+];
+
+/// The pair for a Mac with `total_ram_gb`; `None` from 36 GB, where one large model serves.
+pub fn dual_model_tier(total_ram_gb: f64) -> Option<&'static DualModelTier> {
+    DUAL_MODEL_TIERS
+        .iter()
+        .find(|t| total_ram_gb >= t.min_ram_gb && total_ram_gb < t.max_ram_gb)
+}
 
 pub const GEMMA4_FAMILY: &str = "gemma4";
 pub const QWEN_FAMILY: &str = "qwen";
@@ -113,8 +153,9 @@ pub struct CatalogEntry {
     pub max_recommend_ram_gb: f64,
 }
 
-/// Repository ids and sizes were checked against huggingface.co on 2026-11-29 / 2026-12-12.
-pub const INKLING_CATALOG: [CatalogEntry; 7] = [
+/// Repository ids and sizes were checked against huggingface.co on 2026-11-29, 2026-12-12 and
+/// 2026-12-26.
+pub const INKLING_CATALOG: [CatalogEntry; 9] = [
     CatalogEntry {
         tier: TIER_COMPACT,
         family: QWEN_FAMILY,
@@ -141,6 +182,26 @@ pub const INKLING_CATALOG: [CatalogEntry; 7] = [
         repo_id: "mlx-community/Qwen3.5-9B-MLX-4bit",
         display_name: "Qwen 3.5 9B · Compact (4-bit)",
         size_gb: 5.98,
+        min_ram_gb: 16,
+        min_recommend_ram_gb: 0.0,
+        max_recommend_ram_gb: 0.0,
+    },
+    CatalogEntry {
+        tier: TIER_COMPACT,
+        family: GEMMA4_FAMILY,
+        repo_id: GEMMA4_E2B_REPO_ID,
+        display_name: "Gemma 4 E2B · Compact (4-bit)",
+        size_gb: 3.58,
+        min_ram_gb: 8,
+        min_recommend_ram_gb: 0.0,
+        max_recommend_ram_gb: 0.0,
+    },
+    CatalogEntry {
+        tier: TIER_COMPACT,
+        family: GEMMA4_FAMILY,
+        repo_id: GEMMA4_E4B_REPO_ID,
+        display_name: "Gemma 4 E4B · Compact (4-bit)",
+        size_gb: 5.18,
         min_ram_gb: 16,
         min_recommend_ram_gb: 0.0,
         max_recommend_ram_gb: 0.0,
@@ -219,15 +280,15 @@ pub fn model_catalog_with_pressure(
     model_catalog_for_engine(hw, models_dir, swap_used_mb, memory_pressure, false)
 }
 
-/// [`model_catalog_with_pressure`] for the engine this host has. With `oxil_only` the one
-/// recommendation is always a model OXIL can run, and the catalog models it cannot run say
+/// [`model_catalog_with_pressure`] for the engine this host has. With `dade_only` the one
+/// recommendation is always a model `dade` can run, and the catalog models it cannot run say
 /// they need oMLX.
 pub fn model_catalog_for_engine(
     hw: &HardwareProfile,
     models_dir: &Path,
     swap_used_mb: Option<u64>,
     memory_pressure: Option<&str>,
-    oxil_only: bool,
+    dade_only: bool,
 ) -> Vec<ModelCatalogItem> {
     let mut local = scan_models_dir(models_dir);
     let mut items = Vec::with_capacity(INKLING_CATALOG.len() + local.len());
@@ -237,7 +298,7 @@ pub fn model_catalog_for_engine(
             || m.relative == "lmstudio-community/gemma-4-12B-it-MLX-4bit"
     });
     // An installed Gemma 4 keeps its place only where an engine can run it.
-    let prefer_ultra_compact = compact_constrained && (oxil_only || !gemma4_installed);
+    let prefer_ultra_compact = compact_constrained && (dade_only || !gemma4_installed);
 
     for entry in INKLING_CATALOG {
         let name = entry.repo_id.rsplit('/').next().unwrap_or(entry.repo_id);
@@ -298,13 +359,13 @@ pub fn model_catalog_for_engine(
         );
         items.push(item);
     }
-    if oxil_only && hw.tier != TIER_UNSUPPORTED {
-        restrict_to_oxil(hw, &mut items, swap_used_mb, memory_pressure);
+    if dade_only && hw.tier != TIER_UNSUPPORTED {
+        restrict_to_dade(hw, &mut items, swap_used_mb, memory_pressure);
     }
     items
 }
 
-fn restrict_to_oxil(
+fn restrict_to_dade(
     hw: &HardwareProfile,
     items: &mut [ModelCatalogItem],
     swap_used_mb: Option<u64>,
@@ -312,7 +373,7 @@ fn restrict_to_oxil(
 ) {
     let runs = |item: &ModelCatalogItem| {
         let dir = item.local_path.as_deref().map(Path::new);
-        OxilEngine.supports_model(&item.repo_id, dir)
+        DadeEngine.supports_model(&item.repo_id, dir)
     };
     let in_catalog =
         |item: &ModelCatalogItem| INKLING_CATALOG.iter().any(|e| e.repo_id == item.repo_id);
@@ -348,13 +409,13 @@ fn restrict_to_oxil(
     }
 }
 
-/// Whether `repo_id` is a catalog model OXIL cannot run, so fetching it without oMLX
+/// Whether `repo_id` is a catalog model `dade` cannot run, so fetching it without oMLX
 /// would only waste the download.
 pub(crate) fn is_omlx_only_entry(repo_id: &str) -> bool {
     INKLING_CATALOG
         .iter()
         .any(|e| e.repo_id.eq_ignore_ascii_case(repo_id))
-        && !OxilEngine.supports_model(repo_id, None)
+        && !DadeEngine.supports_model(repo_id, None)
 }
 
 fn is_compact_memory_constrained(

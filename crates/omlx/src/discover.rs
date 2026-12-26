@@ -429,11 +429,11 @@ async fn probe_omlx_endpoint(server: &Server) -> Option<(Option<String>, Option<
     None
 }
 
-/// Which engine a `/health` answer comes from: OXIL names `loaded_model`; oMLX says
+/// Which engine a `/health` answer comes from: `dade` names `loaded_model`; oMLX says
 /// `healthy` or names its default model or engine pool.
 pub(crate) fn server_engine(body: &Value) -> Option<EngineKind> {
     if body.get("loaded_model").is_some() {
-        Some(EngineKind::Oxil)
+        Some(EngineKind::Dade)
     } else if body.get("engine_pool").is_some()
         || body.get("default_model").is_some()
         || body.get("status").and_then(Value::as_str) == Some("healthy")

@@ -1,4 +1,4 @@
-//! OXIL (`masterfasa/oxil`): the native Rust/Metal engine.
+//! `dade`: Didactum's own engine, shipped signed inside the app bundle. Nothing is downloaded.
 
 use std::path::{Path, PathBuf};
 
@@ -8,42 +8,13 @@ use super::{
 use crate::catalog::is_qwen_3_5;
 use crate::installer::executable;
 
-pub const OXIL_RELEASES_URL: &str = "https://api.github.com/repos/masterfasa/oxil/releases/latest";
-pub(crate) const OXIL_SERVER: &str = "oxil-server";
-/// Beside a managed `oxil-server`: the release tag it was installed from.
-pub(crate) const OXIL_VERSION_FILE: &str = ".oxil-version";
+const DADE_SERVER: &str = "dade-server";
 
-/// The release a Didactum-installed `binary` came from. Nothing is run to find out.
-/// `None` once the binary no longer has the size and modification time it was recorded with.
-pub(crate) fn detect_oxil_version(binary: &Path) -> Option<String> {
-    let record = std::fs::read_to_string(binary.with_file_name(OXIL_VERSION_FILE)).ok()?;
-    let (version, stamp) = record.split_once('\n')?;
-    let current = binary_stamp(binary).ok()?;
-    Some(version.trim().to_string()).filter(|v| !v.is_empty() && stamp.trim() == current)
-}
-
-/// Record that `binary`, as it is now, came from release `version`. Written aside and renamed
-/// so a reader never sees half a record.
-pub(crate) fn write_oxil_version(binary: &Path, version: &str) -> std::io::Result<()> {
-    let record = format!("{version}\n{}\n", binary_stamp(binary)?);
-    let file = binary.with_file_name(OXIL_VERSION_FILE);
-    let temp = binary.with_file_name(format!("{OXIL_VERSION_FILE}.tmp"));
-    std::fs::write(&temp, record)?;
-    std::fs::rename(&temp, &file)
-}
-
-/// Size and modification time, enough to tell that a binary was replaced.
-fn binary_stamp(binary: &Path) -> std::io::Result<String> {
-    let meta = std::fs::metadata(binary)?;
-    let modified = meta
-        .modified()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(std::io::Error::other)?;
-    Ok(format!("{} {}", meta.len(), modified.as_nanos()))
-}
-
-/// `config.json` `model_type`s OXIL has kernels for.
-const MODEL_TYPES: [&str; 18] = [
+/// `config.json` `model_type`s `dade` takes.
+const MODEL_TYPES: [&str; 23] = [
+    "gemma4",
+    "gemma4_text",
+    "inkling2",
     "qwen3_5",
     "qwen3_5_text",
     "qwen3_vl",
@@ -62,14 +33,19 @@ const MODEL_TYPES: [&str; 18] = [
     "gemma3",
     "gemma3_text",
     "mistral",
+    "phi3",
+    "phi4",
 ];
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct OxilEngine;
+/// Gemma 4 sizes without the routed-expert block, which `dade`'s loader refuses.
+const DENSE_GEMMA4: [&str; 4] = ["e2b", "e4b", "12b", "31b"];
 
-impl LocalEngine for OxilEngine {
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DadeEngine;
+
+impl LocalEngine for DadeEngine {
     fn kind(&self) -> EngineKind {
-        EngineKind::Oxil
+        EngineKind::Dade
     }
 
     fn detect(&self, base_dir: &Path) -> Option<DetectedBinary> {
@@ -80,8 +56,8 @@ impl LocalEngine for OxilEngine {
         detect_in(
             base_dir,
             exe.as_deref().and_then(Path::parent),
+            std::env::var_os("DADE_SERVER_BIN").map(PathBuf::from),
             dirs::home_dir().as_deref(),
-            Path::new("/opt/homebrew/bin"),
             &search,
         )
     }
@@ -90,19 +66,20 @@ impl LocalEngine for OxilEngine {
         let mut spec = LaunchSpec::new(&cfg.binary);
         spec.args(["--host", &cfg.host, "--port"])
             .arg(cfg.port.to_string())
-            .arg("--model-dir")
-            .arg(&cfg.models_dir)
-            .args(["--kv-quant", "tq4", "--vision", "auto", "--ssd-cache-dir"])
-            // Apart from oMLX's cache: the two on-disk formats differ.
-            .arg(cfg.base_dir.join("cache/oxil"))
-            .args(["--ssd-max-gb", "20", "--no-load"]);
-        // Spare the SSD: write only on eviction, only long prefixes, within a daily budget.
-        spec.env("OXIL_SSD_POLICY", "eviction")
-            .env("OXIL_SSD_MIN_TOKENS", "16384")
-            .env("OXIL_SSD_WRITE_BUDGET_GB_DAY", "8");
+            .args(["--kv-quant", "tq4", "--vision", "auto", "--no-ssd-cache"])
+            .arg("--model-dir");
+        match &cfg.panel_dir {
+            // A panel loads its members at startup.
+            Some(panel) => spec.arg(panel),
+            None => spec.arg(&cfg.models_dir).arg("--no-load"),
+        };
+        // `dade` reads a `DADE_X` only when `OXIL_X` is unset, so an inherited one must go.
+        spec.env_remove("OXIL_BINARY_ARCHIVE_MAX_MB")
+            .env("DADE_BINARY_ARCHIVE_MAX_MB", "256")
+            .env_remove("OXIL_API_KEY");
         match &cfg.api_key {
-            Some(key) => spec.env("OXIL_API_KEY", key),
-            None => spec.env_remove("OXIL_API_KEY"),
+            Some(key) => spec.env("DADE_API_KEY", key),
+            None => spec.env_remove("DADE_API_KEY"),
         };
         spec
     }
@@ -110,46 +87,50 @@ impl LocalEngine for OxilEngine {
     /// `config.json` decides when it names a `model_type`; otherwise the model's name does.
     fn supports_model(&self, model_id: &str, model_dir: Option<&Path>) -> bool {
         match model_dir.and_then(declared_type) {
-            Some(kind) => MODEL_TYPES.contains(&kind.as_str()),
+            Some((kind, routed)) => {
+                MODEL_TYPES.contains(&kind.as_str()) && (routed || !kind.starts_with("gemma4"))
+            }
             None => supports_name(model_id),
         }
     }
 
-    /// OXIL names the model `loaded_model`; an oMLX-shaped answer is read too.
+    /// `dade` names the model `loaded_model`; an oMLX-shaped answer is read too.
     fn parse_health(&self, status: u16, body: &[u8]) -> HealthProbe {
         let body: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
         match status {
             200 | 503 if body["status"] == "loading" => HealthProbe::Loading,
             200 if body.get("loaded_model").is_some() => health_fields(&body, "loaded_model"),
             200 => health_fields(&body, "default_model"),
-            _ => HealthProbe::Down(format!("OXIL health check answered HTTP {status}")),
+            _ => HealthProbe::Down(format!("engine health check answered HTTP {status}")),
         }
-    }
-
-    fn release_source(&self) -> &'static str {
-        OXIL_RELEASES_URL
     }
 }
 
-/// The `model_type` of the folder's `config.json`; a drafter is not a servable model.
-fn declared_type(dir: &Path) -> Option<String> {
+/// The `model_type` of the folder's `config.json`, and whether it has a routed-expert block;
+/// a drafter is not a servable model.
+fn declared_type(dir: &Path) -> Option<(String, bool)> {
     let raw = std::fs::read(dir.join("config.json")).ok()?;
     let config: serde_json::Value = serde_json::from_slice(&raw).ok()?;
     if config.get("dflash_config").is_some() {
-        return Some("dflash".into());
+        return Some(("dflash".into(), false));
     }
-    config["model_type"]
+    let text = config.get("text_config").unwrap_or(&config);
+    let routed = text["enable_moe_block"].as_bool().unwrap_or(false);
+    let kind = config["model_type"]
         .as_str()
-        .or_else(|| config["text_config"]["model_type"].as_str())
-        .map(str::to_ascii_lowercase)
+        .or_else(|| config["text_config"]["model_type"].as_str())?;
+    Some((kind.to_ascii_lowercase(), routed))
 }
 
 fn supports_name(model_id: &str) -> bool {
     let leaf = model_id.rsplit('/').next().unwrap_or(model_id);
     let lower = leaf.to_ascii_lowercase().replace(' ', "-");
+    if MODEL_TYPES.contains(&lower.as_str()) {
+        return true;
+    }
     let name: String = lower.chars().filter(|c| !matches!(c, '-' | ' ')).collect();
-    if ["gemma4", "inkling"].iter().any(|n| name.contains(n)) {
-        return false;
+    if name.contains("gemma4") {
+        return !DENSE_GEMMA4.iter().any(|size| name.contains(size));
     }
     // `Qwen3-5` and `Qwen35` are 3.5 too, which only the hyphenated name can tell from a size.
     if is_qwen_3_5(&lower) {
@@ -181,24 +162,25 @@ fn supports_name(model_id: &str) -> bool {
 fn detect_in(
     base_dir: &Path,
     exe_dir: Option<&Path>,
+    explicit: Option<PathBuf>,
     home: Option<&Path>,
-    homebrew: &Path,
     search: &[PathBuf],
 ) -> Option<DetectedBinary> {
-    let at = |dir: Option<PathBuf>, source| {
+    let found = |path: PathBuf, source| {
         Some(DetectedBinary {
-            path: executable(dir?.join(OXIL_SERVER))?,
+            path: executable(path)?,
             source,
         })
     };
-    at(Some(base_dir.join("bin")), "oxil-managed")
-        .or_else(|| at(exe_dir.map(Path::to_path_buf), "oxil-bundled"))
-        .or_else(|| at(home.map(|h| h.join(".local/bin")), "oxil-user"))
-        .or_else(|| at(Some(homebrew.to_path_buf()), "oxil-homebrew"))
+    let at = |dir: Option<PathBuf>, source| found(dir?.join(DADE_SERVER), source);
+    at(exe_dir.map(Path::to_path_buf), "dade-vendored")
+        .or_else(|| at(Some(base_dir.join("bin")), "dade-managed"))
+        .or_else(|| found(explicit?, "dade-override"))
+        .or_else(|| at(home.map(|h| h.join(".local/bin")), "dade-user"))
         .or_else(|| {
             search
                 .iter()
-                .find_map(|dir| at(Some(dir.clone()), "oxil-path"))
+                .find_map(|dir| at(Some(dir.clone()), "dade-path"))
         })
 }
 
@@ -207,44 +189,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detection_order_is_managed_bundled_user_homebrew_path() {
+    fn the_sidecar_beside_the_app_wins_then_managed_then_developer_builds() {
         use std::os::unix::fs::PermissionsExt;
 
         let root = tempfile::tempdir().unwrap();
         let r = |p: &str| root.path().join(p);
         let dirs = [
-            r("base/bin"),
             r("App/MacOS"),
+            r("base/bin"),
+            r("env"),
             r("home/.local/bin"),
-            r("brew"),
             r("path"),
         ];
         for dir in &dirs {
             std::fs::create_dir_all(dir).unwrap();
-            let binary = dir.join(OXIL_SERVER);
+            let binary = dir.join(DADE_SERVER);
             std::fs::write(&binary, "#!/bin/sh\n").unwrap();
             std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let find = || {
             detect_in(
                 &r("base"),
-                Some(&dirs[1]),
+                Some(&dirs[0]),
+                Some(dirs[2].join(DADE_SERVER)),
                 Some(&r("home")),
-                &dirs[3],
                 &dirs[4..],
             )
         };
         let sources = [
-            "oxil-managed",
-            "oxil-bundled",
-            "oxil-user",
-            "oxil-homebrew",
-            "oxil-path",
+            "dade-vendored",
+            "dade-managed",
+            "dade-override",
+            "dade-user",
+            "dade-path",
         ];
         for (dir, source) in dirs.iter().zip(sources) {
             let found = find().unwrap();
-            assert_eq!((found.source, found.path), (source, dir.join(OXIL_SERVER)));
-            std::fs::remove_file(dir.join(OXIL_SERVER)).unwrap();
+            assert_eq!((found.source, found.path), (source, dir.join(DADE_SERVER)));
+            std::fs::remove_file(dir.join(DADE_SERVER)).unwrap();
         }
         assert_eq!(find(), None);
     }
