@@ -1443,6 +1443,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Done","usa
 "#,
         );
 
+        std::env::set_var(ENV_CLAUDE_NO_SEATBELT, "1");
         let cancel = CancelToken::new();
         let mut drafts = Vec::new();
         let resp = stream_claude_chat_events(
