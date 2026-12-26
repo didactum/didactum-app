@@ -5,10 +5,11 @@ use std::time::Duration;
 use base64::Engine as _;
 use protocol::constants::files::FileKind;
 use db::{AppendMessageInput, DbError, OrganizeExplainerInput, SaveAttachmentInput};
-use omlx::{OmlxInstaller, OxilInstaller, ProgressSink};
+use omlx::engine::LocalEngine;
+use omlx::{DadeEngine, OmlxInstaller, ProgressSink};
 use protocol::{
     ApiError, Difficulty, ErrorCode, ExplainerKind, FlashcardRating, ModelCatalogItem, OmlxStatus,
-    SearchQuery, SearchScope, ToolCallRecord, TrailOrigin, TutorStreamEvent,
+    OmlxUpdateInfo, SearchQuery, SearchScope, ToolCallRecord, TrailOrigin, TutorStreamEvent,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -738,10 +739,15 @@ async fn cmd_omlx_install(state: &Arc<AppState>, args: Value) -> Result<Value, A
 
     let sink = make_progress_sink(state);
 
-    // OXIL is the engine; oMLX is installed only when asked for by name.
+    // The engine ships inside the app; oMLX is installed only when asked for by name.
     match method {
-        None | Some("oxil") => {
-            OxilInstaller::new(&state.omlx_dir).install(sink).await?;
+        None | Some("dade") => {
+            if DadeEngine.detect(&state.omlx_dir).is_none() {
+                return Err(omlx::OmlxError::NotFound(
+                    "This copy of Didactum is missing its engine. Reinstall Didactum.".into(),
+                )
+                .into());
+            }
         }
         Some("dmg") => {
             OmlxInstaller::new(&state.omlx_dir)
@@ -755,7 +761,7 @@ async fn cmd_omlx_install(state: &Arc<AppState>, args: Value) -> Result<Value, A
         }
         Some(other) => {
             return Err(ApiError::bad_request(format!(
-                "invalid install method '{other}'; expected 'oxil', 'dmg' or 'uv'"
+                "invalid install method '{other}'; expected 'dade', 'dmg' or 'uv'"
             )));
         }
     }
@@ -835,11 +841,7 @@ async fn cmd_omlx_set_offline_mode(state: &Arc<AppState>, args: Value) -> Result
 
 async fn cmd_omlx_set_active_model(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let model_id = req_str(&args, "modelId")?.to_string();
-    let installer = OxilInstaller::new(&state.omlx_dir);
-    let status = state
-        .omlx
-        .use_model(&model_id, &installer, make_progress_sink(state))
-        .await?;
+    let status = state.omlx.use_model(&model_id).await?;
     off_state(state, move |s| {
         s.set_setting("active_model", &Value::String(model_id))
     })
@@ -886,10 +888,16 @@ async fn cmd_omlx_check_update(state: &Arc<AppState>) -> Result<Value, ApiError>
         .as_deref()
         .is_some_and(|p| Path::new(p).starts_with(&state.omlx_dir));
     let version = status.omlx_version.as_deref();
-    let info = if runs_oxil(&status) {
-        OxilInstaller::new(&state.omlx_dir)
-            .check_update(version, managed_by_didactum)
-            .await?
+    let info = if runs_dade(&status) {
+        // It is replaced only by an app update.
+        OmlxUpdateInfo {
+            installed_version: version.map(str::to_string),
+            latest_version: None,
+            update_available: false,
+            release_url: None,
+            release_notes: None,
+            managed_by_didactum: false,
+        }
     } else {
         OmlxInstaller::new(&state.omlx_dir)
             .check_update(version, managed_by_didactum)
@@ -898,12 +906,12 @@ async fn cmd_omlx_check_update(state: &Arc<AppState>) -> Result<Value, ApiError>
     to_json(info)
 }
 
-/// Whether the engine in use (running, or next to run) is an `oxil-server`, ours or not.
-fn runs_oxil(status: &OmlxStatus) -> bool {
+/// Whether the engine in use (running, or next to run) is a `dade-server`, ours or not.
+fn runs_dade(status: &OmlxStatus) -> bool {
     status
         .binary_path
         .as_deref()
-        .is_some_and(|p| Path::new(p).file_name() == Some("oxil-server".as_ref()))
+        .is_some_and(|p| Path::new(p).file_name() == Some("dade-server".as_ref()))
 }
 
 async fn cmd_omlx_update(state: &Arc<AppState>) -> Result<Value, ApiError> {
@@ -913,24 +921,14 @@ async fn cmd_omlx_update(state: &Arc<AppState>) -> Result<Value, ApiError> {
             "Turn off Strict Offline Mode to check GitHub for engine updates.",
         ));
     }
-    let sink = make_progress_sink(state);
-    let status = if runs_oxil(&current) {
-        let managed = current
-            .binary_path
-            .as_deref()
-            .is_some_and(|p| Path::new(p).starts_with(&state.omlx_dir));
-        if !managed {
-            return Err(omlx::OmlxError::Conflict(
-                "this OXIL was not installed by Didactum; update it where you installed it".into(),
-            )
-            .into());
-        }
-        let installer = OxilInstaller::new(&state.omlx_dir);
-        state.omlx.update_oxil(&installer, sink).await?
-    } else {
-        let installer = OmlxInstaller::new(&state.omlx_dir);
-        state.omlx.update_omlx(&installer, sink).await?
-    };
+    if runs_dade(&current) {
+        return Err(omlx::OmlxError::Conflict("The engine updates with Didactum.".into()).into());
+    }
+    let installer = OmlxInstaller::new(&state.omlx_dir);
+    let status = state
+        .omlx
+        .update_omlx(&installer, make_progress_sink(state))
+        .await?;
     state.emit(AppEvent::OmlxStatus(status.clone()));
     to_json(status)
 }

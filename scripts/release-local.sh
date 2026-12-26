@@ -23,6 +23,7 @@ build() {
   [[ -z "$(git status --porcelain)" ]] || die "the checkout is not clean"
   [[ "$(node -v)" == v22.* ]] || die "Node 22 is required, found $(node -v)"
   seq="$(date +%s)"
+  [[ -x "${DADE_SERVER_BIN:-}" ]] || die "set DADE_SERVER_BIN to a release build of dade-server"
   case "$channel" in
     nightly)
       base="$(node -p "require('./src-tauri/tauri.conf.json').version.split('-')[0]")"
@@ -54,6 +55,7 @@ build() {
   node scripts/distribute-local.mjs --dist --out dist/first
   local app=target/release/bundle/macos/Didactum.app bin
   for bin in "$app"/Contents/MacOS/*; do
+    [[ -f "$bin" ]] || continue
     local min_os; min_os="$(xcrun vtool -show-build "$bin" | awk '/minos/{print $2; exit}')"
     xcrun vtool -set-build-version macos "$min_os" "$APP_SDK" -replace -output "$bin.sdk" "$bin"
     chmod +x "$bin.sdk"; mv "$bin.sdk" "$bin"
@@ -64,6 +66,7 @@ build() {
     --notes "$notes" ${min[@]+"${min[@]}"}
   codesign --verify --deep --strict "$app"
   for bin in "$app"/Contents/MacOS/*; do
+    [[ -f "$bin" ]] || continue
     [[ "$(xcrun vtool -show-build "$bin" | awk '/sdk/{print $2; exit}')" == "$APP_SDK" ]] || die "$bin does not report SDK $APP_SDK"
   done
   git rev-parse HEAD > dist/commit

@@ -1,0 +1,103 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { vendorDadeServer } from './distribute-local.mjs';
+
+const skip = process.platform !== 'darwin' && 'needs cc and otool';
+const host = (...parts) => ['', ...parts].join('/');
+
+/** An engine build folder and an empty app bundle. */
+function fixture() {
+  const root = mkdtempSync(join(tmpdir(), 'vendor-dade-'));
+  const build = join(root, 'build');
+  const macos = join(root, 'Didactum.app', 'Contents', 'MacOS');
+  mkdirSync(join(build, 'lib'), { recursive: true });
+  mkdirSync(macos, { recursive: true });
+  writeFileSync(join(root, 'lib.c'), 'int answer(void) { return 42; }\n');
+  writeFileSync(join(root, 'main.c'), 'int answer(void); int main(void) { return answer() != 42; }\n');
+  writeFileSync(join(root, 'alone.c'), 'int main(void) { return 0; }\n');
+  return { root, build, macos, bin: join(build, 'dade-server') };
+}
+
+const cc = (args) => execFileSync('cc', args, { stdio: 'pipe' });
+
+/** `dade-server` linked to `lib/<at>`, which is known by `installName`. */
+function engine({ root, build, bin }, { installName, rpaths = [], at = 'libanswer.dylib' }) {
+  const dylib = join(build, 'lib', at);
+  mkdirSync(join(dylib, '..'), { recursive: true });
+  cc(['-dynamiclib', join(root, 'lib.c'), '-install_name', installName, '-o', dylib]);
+  cc([join(root, 'main.c'), dylib, ...rpaths.map((r) => `-Wl,-rpath,${r}`), '-o', bin]);
+  return { DADE_SERVER_BIN: bin };
+}
+
+test('a missing DADE_SERVER_BIN is refused', { skip }, () => {
+  const { macos, bin } = fixture();
+  assert.throws(() => vendorDadeServer(macos, {}), /Missing dade-server/);
+  assert.throws(() => vendorDadeServer(macos, { DADE_SERVER_BIN: bin }), /Missing dade-server/);
+});
+
+test('a library loaded from the build Mac is refused', { skip }, () => {
+  const f = fixture();
+  const env = engine(f, { installName: host('opt', 'x', 'libanswer.dylib') });
+  assert.throws(() => vendorDadeServer(f.macos, env), /not self-contained.*opt/);
+  assert.equal(existsSync(join(f.macos, 'dade-server')), false);
+});
+
+test('a host LC_RPATH is refused, in the binary and in a nested library', { skip }, () => {
+  for (const dir of [host('opt', 'x'), host('usr', 'local', 'lib'), host('Users', 'someone')]) {
+    const f = fixture();
+    const env = engine(f, {
+      installName: '@rpath/libanswer.dylib',
+      rpaths: ['@loader_path/lib', dir],
+    });
+    assert.throws(() => vendorDadeServer(f.macos, env), /not self-contained/, dir);
+  }
+  const f = fixture();
+  const env = engine(f, { installName: '@rpath/libanswer.dylib', rpaths: ['@loader_path/lib'] });
+  mkdirSync(join(f.build, 'lib', 'deep'));
+  cc(['-dynamiclib', join(f.root, 'lib.c'), `-Wl,-rpath,${host('opt', 'x')}`,
+    '-o', join(f.build, 'lib', 'deep', 'libdeep.dylib')]);
+  assert.throws(() => vendorDadeServer(f.macos, env), /libdeep\.dylib is not self-contained/);
+});
+
+test('an @rpath name no bundled file answers is refused', { skip }, () => {
+  // No rpath at all, one that leaves the bundle, and a name at a path the file is not at.
+  for (const [installName, rpaths] of [
+    ['@rpath/libanswer.dylib', []],
+    ['@rpath/libanswer.dylib', ['@loader_path/../../..']],
+    ['@rpath/sub/libanswer.dylib', ['@loader_path/lib']],
+  ]) {
+    const f = fixture();
+    const env = engine(f, { installName, rpaths });
+    assert.throws(() => vendorDadeServer(f.macos, env), /no bundled file resolves/, installName);
+    assert.equal(existsSync(join(f.macos, 'dade-server')), false);
+  }
+});
+
+test('a self-contained build lands where its rpath looks, and runs', { skip }, () => {
+  for (const [rpath, dir] of [
+    ['@loader_path/lib', 'MacOS/lib'],
+    ['@loader_path/../lib', 'lib'],
+    ['@executable_path/../Frameworks', 'Frameworks'],
+  ]) {
+    const f = fixture();
+    const env = engine(f, { installName: '@rpath/libanswer.dylib', rpaths: [rpath] });
+    writeFileSync(join(f.build, 'lib', 'mlx.metallib'), 'kernels');
+    const dest = vendorDadeServer(f.macos, env);
+    const lib = join(f.macos, '..', dir);
+    assert.ok(existsSync(join(lib, 'libanswer.dylib')), dir);
+    assert.equal(readFileSync(join(lib, 'mlx.metallib'), 'utf8'), 'kernels');
+    // Unsigned data may sit only in a folder `codesign` does not treat as code.
+    assert.equal(lstatSync(join(lib, 'mlx.metallib')).isSymbolicLink(), dir !== 'lib');
+    execFileSync(dest);
+  }
+});
+
+test('a build with no lib folder is taken as it is', { skip }, () => {
+  const f = fixture();
+  cc([join(f.root, 'alone.c'), '-o', f.bin]);
+  execFileSync(vendorDadeServer(f.macos, { DADE_SERVER_BIN: f.bin }));
+});

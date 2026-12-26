@@ -1,11 +1,11 @@
-//! oMLX: the Python engine, and the fallback for models OXIL does not serve yet.
+//! oMLX: the Python engine, and the fallback for models `dade` does not serve.
 
 use std::path::Path;
 
 use super::{
     health_fields, DetectedBinary, EngineKind, HealthProbe, LaunchConfig, LaunchSpec, LocalEngine,
 };
-use crate::installer::{detect_omlx_binary, OMLX_RELEASES_URL};
+use crate::installer::detect_omlx_binary;
 use crate::supervisor::learner_cache_args;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -78,9 +78,5 @@ impl LocalEngine for OmlxEngine {
             503 if body["status"] == "loading" => HealthProbe::Loading,
             _ => HealthProbe::Down(format!("oMLX health check answered HTTP {status}")),
         }
-    }
-
-    fn release_source(&self) -> &'static str {
-        OMLX_RELEASES_URL
     }
 }

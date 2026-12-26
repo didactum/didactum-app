@@ -3,7 +3,7 @@ use std::path::Path;
 use omlx::engine::LocalEngine;
 use omlx::{
     classify_hardware, import_local_model_dir, model_catalog, model_catalog_for_engine,
-    model_catalog_with_pressure, model_family, model_short_name, OmlxError, OxilEngine,
+    model_catalog_with_pressure, model_family, model_short_name, DadeEngine, OmlxError,
 };
 
 const GIB: u64 = 1 << 30;
@@ -24,7 +24,7 @@ fn every_ram_bracket_recommends_exactly_one_model() {
     ] {
         let hw = classify_hardware("arm64", "26.1", ram * GIB, Some(0), 500 * GIB);
         let catalog = model_catalog(&hw, empty.path());
-        assert_eq!(catalog.len(), 7, "catalog must expose all 7 models");
+        assert_eq!(catalog.len(), 9, "catalog must expose all 9 models");
         let recommended: Vec<String> = catalog
             .iter()
             .filter(|m| m.recommended_for_host)
@@ -133,7 +133,8 @@ fn model_identity_helpers_and_local_qwen4_detection() {
     assert_eq!(model_family("mlx-community/Qwen4-35B-A3B-oQ4e-mtp"), "qwen4");
     assert_eq!(model_family("Qwen4-35B-A3B-oQ4e-mtp"), "qwen4");
     assert_eq!(model_family("mlx-community/Inkling-2-Mini-oQ4e-mtp"), "inkling");
-    assert_eq!(model_family("my-org/Llama-3.2-8B-4bit"), "mlx");
+    assert_eq!(model_family("my-org/Llama-3.2-8B-4bit"), "llama");
+    assert_eq!(model_family("mlx-community/gemma-3-4b-it-4bit"), "gemma3");
 
     assert_eq!(model_short_name("lmstudio-community/gemma-4-12B-it-MLX-4bit"), "Gemma 4");
     assert_eq!(model_short_name("gemma-4-12B-it-MLX-4bit"), "Gemma 4");
@@ -229,7 +230,7 @@ fn local_folders_are_validated_imported_and_marked_installed() {
 }
 
 #[test]
-fn an_oxil_only_mac_is_always_recommended_one_model_oxil_can_run() {
+fn a_dade_only_mac_is_always_recommended_one_model_dade_can_run() {
     let empty = tempfile::tempdir().unwrap();
     for (ram, expected) in [
         (8, "mlx-community/Qwen3.5-4B-MLX-4bit"),
@@ -245,16 +246,16 @@ fn an_oxil_only_mac_is_always_recommended_one_model_oxil_can_run() {
         assert_eq!(recommended.len(), 1, "{ram} GB");
         assert_eq!(recommended[0].repo_id, expected, "{ram} GB");
         assert_eq!(recommended[0].fit_label, "Recommended for your Mac");
-        assert!(OxilEngine.supports_model(&recommended[0].id, None));
+        assert!(DadeEngine.supports_model(&recommended[0].id, None));
         for m in &catalog {
-            let runs = OxilEngine.supports_model(&m.repo_id, None);
+            let runs = DadeEngine.supports_model(&m.repo_id, None);
             assert_eq!(m.fit_label == "Requires oMLX", !runs, "{} {ram} GB", m.id);
         }
     }
 }
 
 #[test]
-fn an_installed_model_oxil_cannot_run_is_not_recommended_there() {
+fn an_installed_model_dade_cannot_run_is_not_recommended_there() {
     let dir = tempfile::tempdir().unwrap();
     let models = dir.path().join("models");
     let gemma = models.join("gemma-4-12B-it-MLX-4bit");

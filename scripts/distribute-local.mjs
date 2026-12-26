@@ -17,6 +17,7 @@ import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
+  cpSync,
   createReadStream,
   existsSync,
   lstatSync,
@@ -24,6 +25,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -247,7 +249,8 @@ function collectSignTargets(contentsDir) {
         const lower = entry.toLowerCase();
         const isDylib = lower.endsWith('.dylib') || lower.endsWith('.so');
         const isExec = (st.mode & 0o111) !== 0;
-        if (isDylib || (isExec && isMachOBinary(full))) {
+        // Data such as `.metallib` is sealed by the bundle signature, never signed itself.
+        if ((isDylib || isExec) && isMachOBinary(full)) {
           targets.push(full);
         }
       }
@@ -300,6 +303,10 @@ export function buildReleaseRustflags(env = process.env, rootDir = ROOT, homeDir
 function stripAndCheckReleaseBinaries(appPath) {
   const macosDir = join(appPath, 'Contents', 'MacOS');
   if (!existsSync(macosDir)) return;
+  const check = (path) => {
+    console.log(`[distribute] Checking binary hygiene for ${relative(appPath, path)}...`);
+    run(process.execPath, [join('scripts', 'check-hygiene.mjs'), '--no-history', '--binary', path]);
+  };
   for (const entry of readdirSync(macosDir)) {
     const binPath = join(macosDir, entry);
     const st = lstatSync(binPath);
@@ -309,9 +316,133 @@ function stripAndCheckReleaseBinaries(appPath) {
     } catch {
       // Already stripped by rustc `-C strip=symbols`.
     }
-    console.log(`[distribute] Checking binary hygiene for ${entry}...`);
-    run(process.execPath, [join('scripts', 'check-hygiene.mjs'), '--no-history', '--binary', binPath]);
+    check(binPath);
   }
+  for (const dir of [join('MacOS', 'lib'), 'lib', 'Frameworks']) {
+    filesUnder(join(appPath, 'Contents', dir))
+      .filter((path) => path.endsWith('.dylib'))
+      .forEach(check);
+  }
+}
+
+const HOST_PATH = /^\/(opt|usr\/local|Users)\//;
+const DYLIB_COMMANDS = /^LC_(LOAD|LOAD_WEAK|LAZY_LOAD|LOAD_UPWARD|REEXPORT)_DYLIB$/;
+
+/** Every file under `dir`, following links. */
+function filesUnder(dir) {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).flatMap((name) => {
+    const full = join(dir, name);
+    return statSync(full).isDirectory() ? filesUnder(full) : [full];
+  });
+}
+
+/** What a Mach-O file asks `dyld` for. Throws when any of it lives only on the build Mac. */
+function loadCommands(binary) {
+  const rpaths = [];
+  const deps = [];
+  let command = '';
+  for (const line of execFileSync('otool', ['-l', binary], { encoding: 'utf8' }).split('\n')) {
+    command = /^\s+cmd (\S+)/.exec(line)?.[1] ?? command;
+    const value = /^\s+(?:name|path) (.+) \(offset \d+\)$/.exec(line)?.[1];
+    if (!value) continue;
+    if (command === 'LC_RPATH') rpaths.push(value);
+    else if (DYLIB_COMMANDS.test(command)) deps.push(value);
+  }
+  // `otool -L` adds the library's own install name; its unindented lines name the file read.
+  const linked = execFileSync('otool', ['-L', binary], { encoding: 'utf8' })
+    .split('\n')
+    .filter((line) => /^\s/.test(line))
+    .map((line) => line.trim());
+  const local = [...rpaths, ...deps, ...linked].find((path) => HOST_PATH.test(path));
+  if (local) throw new Error(`${binary} is not self-contained: it names ${local}`);
+  return { rpaths, deps };
+}
+
+/** `path` with a leading `@loader_path` or `@executable_path` made real; null for any other. */
+function anchored(path, loaderDir, exeDir) {
+  const match = /^@(loader|executable)_path(\/.*)?$/.exec(path);
+  return match ? join(match[1] === 'loader' ? loaderDir : exeDir, match[2] ?? '') : null;
+}
+
+/** The first load command in `images` that no bundled file answers, or null when all resolve. */
+function unresolvedDependency(images, bundled, exeDir) {
+  const exe = images[0];
+  for (const image of images) {
+    const searched = [image, exe].flatMap((owner) =>
+      owner.rpaths.map((rpath) => anchored(rpath, dirname(owner.dest), exeDir)),
+    );
+    for (const dep of image.deps) {
+      if (/^\/(usr\/lib|System)\//.test(dep)) continue;
+      const candidates = dep.startsWith('@rpath/')
+        ? searched.filter(Boolean).map((dir) => join(dir, dep.slice('@rpath/'.length)))
+        : [anchored(dep, dirname(image.dest), exeDir)];
+      if (!candidates.some((path) => bundled.has(path))) return `${image.source} loads ${dep}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Copy the closed-source engine next to the app binary, and the `lib/` beside it to wherever
+ * its `LC_RPATH` looks. A build that loads anything the bundle lacks would not start on a
+ * learner's Mac, so it fails here.
+ */
+export function vendorDadeServer(macosDir, env = process.env) {
+  const source = env.DADE_SERVER_BIN;
+  if (!source || !existsSync(source)) {
+    throw new Error(`Missing dade-server at '${source ?? ''}'. Set DADE_SERVER_BIN to a release build.`);
+  }
+  const real = realpathSync(source);
+  const lib = join(dirname(real), 'lib');
+  const libFiles = filesUnder(lib).map((path) => ({
+    source: path,
+    rel: relative(lib, path),
+    machO: isMachOBinary(path),
+  }));
+  const contents = dirname(macosDir);
+  const dest = join(macosDir, 'dade-server');
+  const exe = { source: real, dest, ...loadCommands(real) };
+  const libraries = libFiles
+    .filter((file) => file.machO)
+    .map((file) => ({ ...file, ...loadCommands(file.source) }));
+
+  const libDirs = [
+    ...exe.rpaths.map((rpath) => anchored(rpath, macosDir, macosDir)),
+    join(macosDir, 'lib'),
+    join(contents, 'lib'),
+    join(contents, 'Frameworks'),
+  ].filter((dir) => dir?.startsWith(`${contents}${sep}`) && dir !== macosDir);
+  let unresolved;
+  const libDir = libDirs.find((dir) => {
+    const images = [exe, ...libraries.map((file) => ({ ...file, dest: join(dir, file.rel) }))];
+    const bundled = new Set([dest, ...libFiles.map((file) => join(dir, file.rel))]);
+    const missing = unresolvedDependency(images, bundled, macosDir);
+    unresolved ??= missing;
+    return !missing;
+  });
+  if (!libDir) {
+    throw new Error(`dade-server would not start from the bundle: ${unresolved}, which no bundled file resolves.`);
+  }
+
+  copyFileSync(real, dest);
+  chmodSync(dest, 0o755);
+  for (const file of libFiles) {
+    const target = join(libDir, file.rel);
+    mkdirSync(dirname(target), { recursive: true });
+    rmSync(target, { force: true });
+    // `codesign` takes unsigned data (`mlx.metallib`) only outside the code folders, so it
+    // lives in Resources with a link where the library looks for it.
+    if (!file.machO && libDir !== join(contents, 'lib')) {
+      const data = join(contents, 'Resources', 'dade-lib', file.rel);
+      mkdirSync(dirname(data), { recursive: true });
+      copyFileSync(file.source, data);
+      symlinkSync(relative(dirname(target), data), target);
+    } else {
+      copyFileSync(file.source, target);
+    }
+  }
+  return dest;
 }
 
 function buildAppIfNeeded(opts) {
@@ -394,6 +525,7 @@ function buildAppIfNeeded(opts) {
         }
       }
     }
+    vendorDadeServer(join(appPath, 'Contents', 'MacOS'));
     stripAndCheckReleaseBinaries(appPath);
   }
 

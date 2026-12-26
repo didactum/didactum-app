@@ -34,6 +34,7 @@ gate() {
   trap 'echo "GATE FAILED at: $step" >&2' ERR
   run "build assets"   node scripts/build-assets.mjs
   run "hygiene"        node scripts/check-hygiene.mjs
+  run "release script tests" node --test scripts/distribute-local.test.mjs
   run "runtime typecheck" bash -c 'cd runtime && npm run typecheck'
   run "runtime tests"  bash -c 'cd runtime && npm test'
   run "web typecheck"  bash -c 'cd web && npm run typecheck'

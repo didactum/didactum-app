@@ -11,13 +11,14 @@ use ::http::Method;
 use protocol::{ModelCatalogItem, OmlxStatus};
 
 use super::{extract_all_status_models, models_dir_has_model, BackoffCancel, OmlxSupervisor};
-use crate::catalog::{family_label, model_catalog_for_engine, model_family, model_short_name};
+use crate::catalog::{
+    family_label, model_catalog_for_engine, model_family, model_short_name, GEMMA4_FAMILY,
+    INKLING_FAMILY, QWEN4_FAMILY, QWEN_FAMILY,
+};
 use crate::discover::DiscoveredServer;
 use crate::engine::EngineKind;
 use crate::error::{OmlxError, Result};
 use crate::http::{self, Server};
-use crate::installer::ProgressSink;
-use crate::oxil_installer::OxilInstaller;
 
 const SET_ASIDE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Holds the on-device model the learner chose over a connected server, across launches.
@@ -42,9 +43,16 @@ pub struct PickerModel {
     pub needs_engine: Option<&'static str>,
 }
 
+fn missing_engine(model_id: &str) -> OmlxError {
+    OmlxError::Unavailable(format!(
+        "This copy of Didactum is missing the engine that runs {}. Reinstall Didactum.",
+        model_short_name(model_id)
+    ))
+}
+
 pub(super) fn engine_name(kind: Option<EngineKind>) -> &'static str {
     match kind {
-        Some(EngineKind::Oxil) => "OXIL",
+        Some(EngineKind::Dade) => "Didactum Engine",
         Some(EngineKind::Omlx) => "oMLX",
         None => "server",
     }
@@ -67,7 +75,7 @@ impl OmlxSupervisor {
     pub(super) fn builtin_can_run(&self, model_id: &str) -> bool {
         self.routing.preference == Some(EngineKind::Omlx)
             || self.binary().is_some()
-            || self.oxil_supports(model_id)
+            || self.dade_supports(model_id)
     }
 
     /// Whether `model_id` is on disk here and an installed engine would serve it.
@@ -96,10 +104,7 @@ impl OmlxSupervisor {
         if !self.builtin_can_run(model_id) {
             return super::needs_omlx(model_id);
         }
-        OmlxError::Unavailable(format!(
-            "{} runs on OXIL, which is not installed on this Mac",
-            model_short_name(model_id)
-        ))
+        missing_engine(model_id)
     }
 
     /// Stop using the connected server, so the built-in engine takes over. Nothing on that
@@ -249,34 +254,22 @@ impl OmlxSupervisor {
             && self.can_leave_server_for(&model)
     }
 
-    /// The learner asked to use `model_id` on this Mac. Installs OXIL first when the connected
-    /// server does not have the model and no built-in engine is here to run it.
-    pub async fn use_model(
-        &self,
-        model_id: &str,
-        installer: &OxilInstaller,
-        progress: ProgressSink,
-    ) -> Result<OmlxStatus> {
+    /// The learner asked to use `model_id` on this Mac. Says why when the connected server does
+    /// not have the model and this copy of the app has lost the engine that would run it.
+    pub async fn use_model(&self, model_id: &str) -> Result<OmlxStatus> {
         let no_engine = self.is_external()
             && self.routing.preference != Some(EngineKind::Omlx)
             && self.binary().is_none()
-            && self.oxil_binary().is_none()
+            && self.dade_binary().is_none()
             && models_dir_has_model(&self.inner.config.models_dir, model_id)
-            && self.oxil_supports(model_id);
+            && self.dade_supports(model_id);
         if no_engine {
-            let server = self.server();
-            let served = match &server {
+            let served = match &self.server() {
                 Some(server) => Self::resolve_server_model_id(server, model_id).await,
                 None => None,
             };
             if served.is_none() {
-                if self.state().offline_mode {
-                    return Err(OmlxError::Unavailable(format!(
-                        "{} runs on OXIL, which is not installed. Turn off Strict Offline Mode so Didactum can download it, then choose Use again.",
-                        model_short_name(model_id)
-                    )));
-                }
-                installer.install(progress).await?;
+                return Err(missing_engine(model_id));
             }
         }
         self.set_active_model(model_id).await
@@ -301,7 +294,7 @@ impl OmlxSupervisor {
             &self.inner.config.models_dir,
             swap_used_mb,
             memory_pressure,
-            self.is_oxil_only(),
+            self.is_dade_only(),
         )
         .into_iter()
         .map(|mut item| {
@@ -400,7 +393,10 @@ impl OmlxSupervisor {
                             family_label: family_label(family).to_string(),
                             size_gb: 0.0,
                             min_ram_gb: 0,
-                            recommended_for_host: family != "mlx",
+                            recommended_for_host: matches!(
+                                family,
+                                GEMMA4_FAMILY | QWEN_FAMILY | QWEN4_FAMILY | INKLING_FAMILY
+                            ),
                             short_of_ram: false,
                             fit_label: label,
                             installed: true,
@@ -429,7 +425,7 @@ mod tests {
         let supervisor = OmlxSupervisor::new(config);
         {
             let mut state = supervisor.state();
-            state.external_kind = Some(EngineKind::Oxil);
+            state.external_kind = Some(EngineKind::Dade);
             state.external_version = Some("0.2.3".into());
         }
 
@@ -449,7 +445,7 @@ mod tests {
 
         let state = supervisor.state();
         let server = &state.detached.as_ref().expect("set aside").server;
-        assert_eq!(server.engine, Some(EngineKind::Oxil));
+        assert_eq!(server.engine, Some(EngineKind::Dade));
         assert_eq!(server.version.as_deref(), Some("0.2.3"));
     }
 }

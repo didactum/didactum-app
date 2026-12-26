@@ -24,10 +24,10 @@ use crate::discover::{
 };
 use crate::download::{self, download_in_progress, AdminOutcome};
 use crate::engine::{
-    detect_oxil_version, engine_for_kind, parse_preference, EngineKind, HealthProbe, LaunchConfig,
-    LocalEngine, ENGINE_ENV, OXIL_SERVER,
+    engine_for_kind, parse_preference, EngineKind, HealthProbe, LaunchConfig, LocalEngine,
+    ENGINE_ENV,
 };
-use crate::engine_routing::{check_oxil_contract, Rejected, Routing};
+use crate::engine_routing::{check_dade_contract, Rejected, Routing};
 use crate::error::{OmlxError, Result};
 use crate::hardware::{free_disk_bytes, probe_hardware};
 use crate::http::{self, Server};
@@ -38,7 +38,7 @@ use crate::installer::{
     detect_omlx_version_cached, emit, emit_error, DetectedBinary, OmlxInstaller,
     ProgressSink,
 };
-use crate::oxil_installer::OxilInstaller;
+use crate::panel::{self, PANEL_MODEL};
 use crate::process::ManagedProcess;
 
 mod on_device;
@@ -430,7 +430,9 @@ struct State {
     process: Option<ManagedProcess>,
     /// The engine of `process`.
     engine: Option<EngineKind>,
-    /// An `oxil-server` that would not serve, so routing passes it over.
+    /// `process` serves the panel, which answers for no single model.
+    serves_panel: bool,
+    /// A `dade-server` that would not serve, so routing passes it over.
     rejected: Option<Rejected>,
     port: u16,
     api_key: Option<String>,
@@ -453,6 +455,8 @@ struct State {
     last_error: Option<String>,
     /// Bumped by `stop`, so work started earlier knows to give up.
     generation: u64,
+    /// A single model was picked, so later launches serve the models folder, not the panel.
+    single_model: bool,
     /// Bumped when `set_active_model` explicitly switches models, so an in-flight
     /// `reload_model` does not clobber a newer user choice.
     model_epoch: u64,
@@ -583,7 +587,8 @@ impl OmlxSupervisor {
             heal_policy: HealPolicy::default(),
             routing: Routing {
                 preference: parse_preference(std::env::var(ENGINE_ENV).ok().as_deref()),
-                oxil_override: None,
+                dade_override: None,
+                panel: std::env::var_os("DIDACTUM_PANEL").is_some_and(|v| v == "1"),
             },
         }
     }
@@ -653,8 +658,8 @@ impl OmlxSupervisor {
     /// in Didactum's own models folder, or if Didactum has a newer managed oMLX
     /// installed locally.
     pub fn with_discovered_server(self, server: DiscoveredServer) -> Self {
-        // OXIL numbers its own releases.
-        let comparable = server.engine != Some(EngineKind::Oxil);
+        // `dade` numbers its own releases.
+        let comparable = server.engine != Some(EngineKind::Dade);
         if let Some(managed_ver) = self.managed_binary_version().filter(|_| comparable) {
             if is_stale_discovered_version(server.version.as_deref(), Some(&managed_ver)) {
                 tracing::info!(
@@ -913,12 +918,12 @@ impl OmlxSupervisor {
         let (engine, binary) = match (external, running_kind) {
             (true, _) => (None, None),
             (false, Some(EngineKind::Omlx)) => (Some(EngineKind::Omlx), self.binary()),
-            (false, Some(EngineKind::Oxil)) => (Some(EngineKind::Oxil), self.oxil_binary()),
+            (false, Some(EngineKind::Dade)) => (Some(EngineKind::Dade), self.dade_binary()),
             _ => match self.select_engine(model.as_deref()) {
                 Some((engine, binary)) => (Some(engine.kind()), Some(binary)),
-                // OXIL is installed even while the chosen model needs oMLX.
-                None => match self.fallback_oxil() {
-                    Some(binary) => (Some(EngineKind::Oxil), Some(binary)),
+                // `dade` is here even while the chosen model needs oMLX.
+                None => match self.fallback_dade() {
+                    Some(binary) => (Some(EngineKind::Dade), Some(binary)),
                     None => (None, None),
                 },
             },
@@ -935,7 +940,8 @@ impl OmlxSupervisor {
         } else {
             binary.as_ref().and_then(|b| match engine? {
                 EngineKind::Omlx => detect_omlx_version_cached(&b.path),
-                EngineKind::Oxil => detect_oxil_version(&b.path),
+                // Shipped with the app; its version is the app's.
+                EngineKind::Dade => None,
             })
         };
         let install_source = if configured_external {
@@ -954,10 +960,10 @@ impl OmlxSupervisor {
         let last_error = state.last_error.clone().or_else(|| {
             qwen4_version_hint(
                 external,
-                // The minimum is oMLX's; OXIL numbers its own releases.
+                // The minimum is oMLX's; `dade` numbers its own releases.
                 omlx_version
                     .as_deref()
-                    .filter(|_| engine != Some(EngineKind::Oxil)),
+                    .filter(|_| engine != Some(EngineKind::Dade)),
                 state.active_model.as_deref(),
                 &state.loaded_models,
                 &self.inner.config.models_dir,
@@ -1069,14 +1075,14 @@ impl OmlxSupervisor {
         Ok(self.status())
     }
 
-    /// Spawn and wait for the port, falling back to oMLX when OXIL will not serve. The
+    /// Spawn and wait for the port, falling back to oMLX when `dade` will not serve. The
     /// caller holds the lifecycle lock.
     async fn launch(&self, generation: u64) -> Result<()> {
-        let mut oxil_failure = None;
+        let mut dade_failure = None;
         loop {
             let model = self.state().active_model.clone();
             let Some((engine, binary)) = self.select_engine(model.as_deref()) else {
-                return Err(oxil_failure.unwrap_or_else(|| match self.fallback_oxil() {
+                return Err(dade_failure.unwrap_or_else(|| match self.fallback_dade() {
                     Some(_) => needs_omlx(model.as_deref().unwrap_or_default()),
                     None if self.routing.preference == Some(EngineKind::Omlx) => {
                         OmlxError::NotFound("oMLX is not installed".into())
@@ -1089,7 +1095,7 @@ impl OmlxSupervisor {
                 Ok(()) => return Ok(()),
                 Err(error) => error,
             };
-            if engine.kind() != EngineKind::Oxil || self.state().generation != generation {
+            if engine.kind() != EngineKind::Dade || self.state().generation != generation {
                 return Err(error);
             }
             let process = {
@@ -1100,13 +1106,13 @@ impl OmlxSupervisor {
             if let Some(process) = process {
                 self.shut_down(process).await?;
             }
-            // With nothing to fall back to, the next start tries OXIL again.
+            // With nothing to fall back to, the next start tries `dade` again.
             if self.binary().is_none() {
                 return Err(error);
             }
-            tracing::warn!(%error, "OXIL would not serve; falling back to oMLX");
+            tracing::warn!(%error, "the engine would not serve; falling back to oMLX");
             self.state().rejected = Some(Rejected::new(&path));
-            oxil_failure = Some(error);
+            dade_failure = Some(error);
         }
     }
 
@@ -1140,6 +1146,14 @@ impl OmlxSupervisor {
         } else {
             String::new()
         };
+        // A learner who picked a single model gets it, not the panel.
+        let picked = self.state().single_model;
+        let panel_dir = if omlx || picked {
+            None
+        } else {
+            self.ready_panel().await
+        };
+        let serves_panel = panel_dir.is_some();
         let command = engine
             .launch_spec(&LaunchConfig {
                 binary: binary.path,
@@ -1152,6 +1166,7 @@ impl OmlxSupervisor {
                 trust_remote_code: trusts_remote_code,
                 total_ram_gb: self.inner.hardware.total_ram_gb,
                 serve_help,
+                panel_dir,
             })
             .command();
 
@@ -1164,6 +1179,7 @@ impl OmlxSupervisor {
                 state.clear_server();
                 state.process = Some(process);
                 state.engine = Some(engine.kind());
+                state.serves_panel = serves_panel;
                 state.launched_at = Some(Instant::now());
                 state.port = port;
                 state.api_key = Some(key.clone());
@@ -1215,8 +1231,8 @@ impl OmlxSupervisor {
                 let limit = tokio::time::Instant::now() + self.probe_deadline;
                 let (health, _) = probe(&server, engine, limit).await;
                 if !matches!(health, HealthProbe::Down(_)) {
-                    if engine.kind() == EngineKind::Oxil {
-                        check_oxil_contract(&server).await?;
+                    if engine.kind() == EngineKind::Dade {
+                        check_dade_contract(&server).await?;
                     }
                     self.apply(generation, &server, health, limit).await;
                     return Ok(());
@@ -1272,7 +1288,7 @@ impl OmlxSupervisor {
 
         let configured_external = self.configured_external_url().is_some();
         let external = self.external_url().is_some();
-        let local_version = if external || self.running_kind() == Some(EngineKind::Oxil) {
+        let local_version = if external || self.running_kind() == Some(EngineKind::Dade) {
             None
         } else {
             self.binary()
@@ -1298,7 +1314,7 @@ impl OmlxSupervisor {
                 if external
                     && !configured_external
                     && state.discovered.is_some()
-                    && state.external_kind != Some(EngineKind::Oxil)
+                    && state.external_kind != Some(EngineKind::Dade)
                     && is_stale_discovered_version(version.as_deref(), managed_version.as_deref())
                 {
                     tracing::info!(
@@ -1435,7 +1451,7 @@ impl OmlxSupervisor {
         let Some(server) = found else {
             return false;
         };
-        let comparable = server.engine != Some(EngineKind::Oxil);
+        let comparable = server.engine != Some(EngineKind::Dade);
         let this = self.clone();
         let managed = tokio::task::spawn_blocking(move || this.managed_binary_version()).await;
         if let Some(managed_ver) = managed.ok().flatten().filter(|_| comparable) {
@@ -1663,61 +1679,25 @@ impl OmlxSupervisor {
         Ok(())
     }
 
-    /// Update a Didactum-managed `oxil-server`: download, verify and `--check-mlx` while the
-    /// old one still serves, then stop, swap with rollback, restart and re-select the model.
-    pub async fn update_oxil(
-        &self,
-        installer: &OxilInstaller,
-        progress: ProgressSink,
-    ) -> Result<OmlxStatus> {
-        let result = self.perform_update_oxil(installer, &progress).await;
-        match &result {
-            Ok(_) => emit(&progress, "done", "OXIL is updated", None),
-            Err(error) => emit_error(&progress, error),
-        }
-        result
-    }
-
-    async fn perform_update_oxil(
-        &self,
-        installer: &OxilInstaller,
-        progress: &ProgressSink,
-    ) -> Result<OmlxStatus> {
-        if self.external_url().is_some() {
-            return Err(OmlxError::Conflict(
-                "cannot update an external server; update it on its host".into(),
-            ));
-        }
-        if !installer.base_dir.join("bin").join(OXIL_SERVER).is_file() {
-            return Err(OmlxError::Conflict(
-                "OXIL is not installed inside Didactum's data directory".into(),
-            ));
-        }
-        let staged = installer.stage(progress).await?;
-
-        // An oMLX server that is running stays up: the swap does not touch it.
-        let was_running = self.running_kind() == Some(EngineKind::Oxil);
-        let prev_model = self.state().active_model.clone();
-        if was_running {
-            self.stop().await?;
-        }
-        emit(progress, "swapping", "Activating the new OXIL", None);
-        let swapped = installer.activate(staged);
-        // A failed swap left the old server in place; bring it back either way.
-        if was_running {
-            if let Err(error) = self.resume(prev_model).await {
-                // The swap error is the cause; do not let the restart hide it.
-                return match swapped {
-                    Ok(_) => Err(error),
-                    Err(swap) => {
-                        tracing::error!(%error, "could not restart OXIL after a failed update");
-                        Err(swap)
-                    }
-                };
+    /// Keeps `panel.json` in step with the installed models; its folder, when it is to be served.
+    async fn ready_panel(&self) -> Option<PathBuf> {
+        let hardware = self.inner.hardware.clone();
+        let models_dir = self.inner.config.models_dir.clone();
+        let dir = self.inner.config.base_dir.join(PANEL_MODEL);
+        let opted_in = self.routing.panel;
+        let ram_gb = hardware.total_ram_gb;
+        let task = tokio::task::spawn_blocking(move || {
+            match panel::sync_dual_panel(&hardware, &models_dir, &dir) {
+                Ok(written) => written
+                    .filter(|_| opted_in && panel::servable(&dir, ram_gb))
+                    .map(|_| dir),
+                Err(error) => {
+                    tracing::warn!(%error, "could not prepare the model panel");
+                    None
+                }
             }
-        }
-        swapped?;
-        Ok(self.probe_health().await)
+        });
+        task.await.ok().flatten()
     }
 
     async fn shut_down(&self, process: ManagedProcess) -> Result<()> {
@@ -1876,7 +1856,7 @@ impl OmlxSupervisor {
                 true => None,
                 false => self.select_engine(Some(model_id)).map(|(e, _)| e.kind()),
             };
-            let on_omlx = !external && target != Some(EngineKind::Oxil);
+            let on_omlx = !external && target != Some(EngineKind::Dade);
             if on_omlx && is_qwen4_model(model_id, &self.inner.config.models_dir) {
                 if let Some(binary) = self.binary() {
                     let path = binary.path;
@@ -1898,11 +1878,27 @@ impl OmlxSupervisor {
             if !external
                 && target.is_none()
                 && self.routing.preference != Some(EngineKind::Omlx)
-                && (self.oxil_binary().is_some()
+                && (self.dade_binary().is_some()
                     || (models_dir_has_model(&self.inner.config.models_dir, model_id)
                         && !self.builtin_can_run(model_id)))
             {
                 return Err(needs_omlx(model_id));
+            }
+            // A panel serves only itself: relaunch on the models folder for a single model.
+            if !external && model_id != PANEL_MODEL {
+                let leave_panel = {
+                    let mut state = self.state();
+                    state.single_model = true;
+                    state.process.is_some() && state.serves_panel
+                };
+                if leave_panel {
+                    {
+                        let mut state = self.state();
+                        state.active_model = Some(model_id.to_string());
+                        state.loaded_models.clear();
+                    }
+                    self.restart_managed().await?;
+                }
             }
             // A model the running engine was not chosen for needs the other one.
             if let Some(target) = target {
@@ -2043,7 +2039,7 @@ impl OmlxSupervisor {
                     .unwrap_or("no detail");
                 match status {
                     200 => {}
-                    // An OXIL, or a router in front of one, has no load route but serves what
+                    // A `dade`, or a router in front of one, has no load route but serves what
                     // it lists.
                     404 if external
                         && listed
@@ -2115,9 +2111,9 @@ impl OmlxSupervisor {
             return Ok(());
         }
         let status = self.status();
-        // OXIL does not download; Didactum fetches for it.
-        let oxil = self.running_kind() == Some(EngineKind::Oxil);
-        if external || (status.running && !status.offline_mode && !oxil) {
+        // `dade` does not download; Didactum fetches for it.
+        let dade = self.running_kind() == Some(EngineKind::Dade);
+        if external || (status.running && !status.offline_mode && !dade) {
             let server = self
                 .server()
                 .ok_or_else(|| {
@@ -2136,9 +2132,9 @@ impl OmlxSupervisor {
             }
         }
 
-        // Another oMLX can be pointed at this folder and load it; OXIL or nothing cannot.
+        // Another oMLX can be pointed at this folder and load it; `dade` or nothing cannot.
         let omlx_elsewhere = external && self.state().external_kind == Some(EngineKind::Omlx);
-        if is_omlx_only_entry(repo_id) && self.is_oxil_only() && !omlx_elsewhere {
+        if is_omlx_only_entry(repo_id) && self.is_dade_only() && !omlx_elsewhere {
             return Err(needs_omlx(name));
         }
         let models_dir = &self.inner.config.models_dir;
@@ -2232,7 +2228,7 @@ impl OmlxSupervisor {
         let _lifecycle = self.inner.lifecycle.lock().await;
         let (needed, prev_active) = {
             let state = self.state();
-            // Only oMLX runs model code; an OXIL server is left running.
+            // Only oMLX runs model code; a `dade` server is left running.
             let needed = state.process.is_some()
                 && state.engine == Some(EngineKind::Omlx)
                 && !state.trusts_remote_code
@@ -2948,7 +2944,7 @@ fn extract_status_models(value: &serde_json::Value) -> Vec<String> {
 
 fn needs_omlx(model_id: &str) -> OmlxError {
     OmlxError::Unavailable(format!(
-        "OXIL cannot run {} yet; choose another model or install oMLX",
+        "Didactum's engine cannot run {} yet; choose another model or install oMLX",
         model_short_name(model_id)
     ))
 }
