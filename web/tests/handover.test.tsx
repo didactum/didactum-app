@@ -7,6 +7,7 @@ import type { ChatMessage, Conversation, ExplainerDetail, Showing } from '../src
 import {
   answerCalls,
   emitLibraryChanged,
+  emitStageRpcOps,
   emitTutor,
   makeExplainer,
   openChat,
@@ -59,7 +60,14 @@ describe('decideHandover', () => {
       ['typing in pane', { view: 'library', openId: null, openSlug: null, typing: true }, { fromTurn: true }, 'hold'],
       ['this chat’s background build', { view: 'library', conversationId: 'c1' }, { background: true, conversationId: 'c1', fromTurn: false }, 'follow'],
       ['another chat’s background build', { view: 'library', conversationId: 'c2' }, { background: true, conversationId: 'c1', fromTurn: false }, 'hold'],
-      ['a build over the live sheet', { view: 'sheet', conversationId: 'c1' }, { background: true, conversationId: 'c1', fromTurn: false }, 'hold'],
+      ['a build over the live sheet', { view: 'sheet', conversationId: 'c1' }, { background: true, conversationId: 'c1', fromTurn: false }, 'follow'],
+      ['a build over an untouched stage board', { view: 'stage', inUse: false, conversationId: 'c1' }, { background: true, conversationId: 'c1', fromTurn: false }, 'follow'],
+      ['a build over a clicked stage board', { view: 'stage', inUse: true, conversationId: 'c1' }, { background: true, conversationId: 'c1', fromTurn: false }, 'follow'],
+      ['a build while typing in a stage input', { view: 'stage', typing: true, conversationId: 'c1' }, { background: true, conversationId: 'c1', fromTurn: false }, 'hold'],
+      ['a build while casting', { view: 'sheet', casting: true, conversationId: 'c1' }, { background: true, conversationId: 'c1', fromTurn: false }, 'hold'],
+      ['a build while in review', { view: 'review', conversationId: 'c1' }, { background: true, conversationId: 'c1', fromTurn: false }, 'hold'],
+      ['a build while viewing a source', { view: 'source', conversationId: 'c1' }, { background: true, conversationId: 'c1', fromTurn: false }, 'hold'],
+      ['a build with missing conversationId', { view: 'sheet', conversationId: 'c1' }, { background: true, conversationId: undefined, fromTurn: false }, 'hold'],
       ['second artifact of one turn', { view: 'stage', inUse: false, followedInTurn: 'exp-1' }, { fromTurn: true }, 'hold'],
       ['newer version of an untouched lesson', { view: 'stage', inUse: false }, { id: 'exp-1', slug: 'gravity', version: 2, fromTurn: false }, 'follow'],
       ['newer version of a touched lesson', { view: 'stage', inUse: true }, { id: 'exp-1', slug: 'gravity', version: 2, fromTurn: true }, 'hold'],
@@ -406,5 +414,185 @@ describe('App handover', () => {
       'http://127.0.0.1:4123/s/tok-exp-1-v3/v/3/',
     );
     expect(root.querySelector('.pane-line')).toBeNull();
+  });
+
+  it('auto-opens a finished background lesson over an active interim board and clears any held button', async () => {
+    const assistantMsg: ChatMessage = {
+      id: 'm-interim',
+      conversationId: 'conv-1',
+      role: 'assistant',
+      content: 'We will trace the loop. More detail after the board.',
+      reasoning: null,
+      toolCalls: [],
+      attachments: [],
+      createdAt: 2,
+    };
+    answerCalls({
+      list_explainers: () => [...explainersDb.values()],
+      list_conversations: () => [
+        { id: 'conv-1', title: 'Physics Study', subjectId: null, activeExplainerId: null, messageCount: 2, createdAt: 1, updatedAt: 2 },
+      ],
+      list_conversation_trail: () => [],
+      list_messages: (args) => (args.conversationId === 'conv-1' ? [assistantMsg] : []),
+      get_explainer: (args) => {
+        const found = findExplainer(args.idOrSlug);
+        if (!found) throw Object.assign(new Error('not found'), { code: 'not_found' });
+        return found;
+      },
+      open_explainer_showing: (args) => {
+        const found = findExplainer(args.idOrSlug);
+        if (!found) throw new Error(`unknown explainer ${args.idOrSlug}`);
+        return makeShowing(found, typeof args.version === 'number' ? args.version : found.currentVersion);
+      },
+    });
+
+    await act(() => void render(<App />, root));
+    await settle();
+    await openChat(root, 'Physics Study');
+
+    // Emit an interim stage board with a wait gate and settle the turn.
+    await emitTutor({
+      type: 'stage_ops',
+      conversation_id: 'conv-1',
+      delta: {
+        stageId: 's-interim',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [{ op: 'scene', title: 'Hydrogen cycle' }, { op: 'gate', n: 1, wait: 'next' }],
+      },
+      bet_gate: true,
+    });
+    await emitTutor({
+      type: 'text_delta',
+      conversation_id: 'conv-1',
+      delta: assistantMsg.content,
+    });
+    await emitTutor({ type: 'done', conversation_id: 'conv-1', message_id: 'm-interim' });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    await settle();
+
+    // Hold button is active while the interim board is open and shows non-gambling copy.
+    const holdBtn = root.querySelector('button.stage-bet-hold');
+    expect(holdBtn).not.toBeNull();
+    expect(holdBtn!.textContent).toBe('Show explanation');
+
+    // Background lesson build for the active conversation completes -> opens automatically and clears hold.
+    await emitLibraryChanged({
+      explainerId: 'exp-2',
+      slug: 'photosynthesis',
+      version: 1,
+      fresh: true,
+      title: 'Photosynthesis',
+      buildId: 'bld-1',
+      conversationId: 'conv-1',
+    });
+    await settle();
+
+    expect(root.querySelector<HTMLIFrameElement>('iframe')?.src).toBe(
+      'http://127.0.0.1:4123/s/tok-exp-2-v1/v/1/',
+    );
+    expect(root.querySelector('.pane-line')).toBeNull();
+    expect(root.querySelector('button.stage-bet-hold')).toBeNull();
+    expect(root.textContent).toContain('More detail after the board.');
+  });
+
+  it('dismisses an unsettled streaming board when a background lesson auto-opens', async () => {
+    await act(() => void render(<App />, root));
+    await settle();
+    await openChat(root, 'Physics Study');
+
+    await emitTutor({
+      type: 'stage_ops',
+      conversation_id: 'conv-1',
+      delta: {
+        stageId: 's-live',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [{ op: 'scene', title: 'Interim Loop' }, { op: 'gate', n: 1, wait: 'next' }],
+      },
+      bet_gate: true,
+    });
+    expect(root.querySelector('[data-stage-live="true"]')).not.toBeNull();
+
+    await emitLibraryChanged({
+      explainerId: 'exp-2',
+      slug: 'photosynthesis',
+      version: 1,
+      fresh: true,
+      title: 'Photosynthesis',
+      buildId: 'bld-live',
+      conversationId: 'conv-1',
+    });
+    await settle();
+
+    expect(root.querySelector<HTMLIFrameElement>('iframe')?.src).toBe(
+      'http://127.0.0.1:4123/s/tok-exp-2-v1/v/1/',
+    );
+    // A late delta on the dismissed turn must not take the lesson back over or keep Living Sheet alive.
+    await emitTutor({
+      type: 'stage_ops',
+      conversation_id: 'conv-1',
+      delta: {
+        stageId: 's-live',
+        seq: 2,
+        ir: 1,
+        frame: '',
+        ops: [{ op: 'put', id: 'late', label: 'Late node' }],
+      },
+    });
+    expect(root.querySelector<HTMLIFrameElement>('iframe')?.src).toBe(
+      'http://127.0.0.1:4123/s/tok-exp-2-v1/v/1/',
+    );
+    expect(root.querySelector('button[data-action="return-living-sheet"]')).toBeNull();
+
+    // Closing the finished lesson must NOT resurrect the interim board.
+    const closeBtn = root.querySelector<HTMLButtonElement>('.stage-col button[aria-label*="Close"]')!;
+    expect(closeBtn).not.toBeNull();
+    await act(() => void closeBtn.click());
+    await settle();
+    expect(root.querySelector('[data-stage-live="true"]')).toBeNull();
+  });
+
+  it('dismisses an RPC live board when a background lesson auto-opens', async () => {
+    await act(() => void render(<App />, root));
+    await settle();
+    await openChat(root, 'Physics Study');
+
+    await emitStageRpcOps({
+      delta: {
+        stageId: 's-rpc',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [{ op: 'scene', title: 'RPC Loop' }, { op: 'put', id: 'r1', label: 'Ocean' }],
+      },
+    });
+    expect(root.querySelector('[data-stage-live="true"]')).not.toBeNull();
+
+    await emitLibraryChanged({
+      explainerId: 'exp-1',
+      slug: 'gravity',
+      version: 1,
+      fresh: true,
+      title: 'Gravity & Orbits',
+      buildId: 'bld-rpc',
+      conversationId: 'conv-1',
+    });
+    await settle();
+
+    expect(root.querySelector<HTMLIFrameElement>('iframe')?.src).toBe(
+      'http://127.0.0.1:4123/s/tok-exp-1-v1/v/1/',
+    );
+    expect(root.querySelector('button[data-action="return-living-sheet"]')).toBeNull();
+
+    const closeBtn = root.querySelector<HTMLButtonElement>('.stage-col button[aria-label*="Close"]')!;
+    expect(closeBtn).not.toBeNull();
+    await act(() => void closeBtn.click());
+    await settle();
+    expect(root.querySelector('[data-stage-live="true"]')).toBeNull();
   });
 });

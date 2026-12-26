@@ -142,6 +142,24 @@ describe('adaptLiveStageOps', () => {
     expect(cleared.liveOps.map((o) => o.id)).toEqual(['fresh']);
   });
 
+  it('uses prediction wording rather than gambling phrasing on beat wait:bet fallback prompts', () => {
+    const res = adaptLiveStageOps([
+      {
+        stageId: 'sheet-predict',
+        ops: [
+          { op: 'handle', id: 'temp', label: 'Temp', min: 0, max: 100, value: 20 },
+          { op: 'beat', n: 1, wait: 'bet', target: 'temp', answer: 60 },
+        ],
+      },
+    ]);
+    const gate = res.controlOps.find((o) => o.op === 'bet_gate');
+    expect(gate).toBeDefined();
+    if (gate && gate.op === 'bet_gate') {
+      expect(gate.prompt).toBe('Make your prediction first');
+      expect(gate.prompt).not.toMatch(/\bbet\b/i);
+    }
+  });
+
   it('produces safe data:image/svg+xml;charset=utf-8 URI for Op::Svg and rejects non-<svg markup', () => {
     const svgMarkup = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="20"/></svg>';
     const res = adaptLiveStageOps([

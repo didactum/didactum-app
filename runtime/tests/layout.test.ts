@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { applyDeltaToState, createEmptyState, type WireOp } from '../src/stage.js';
-import { placeLinkLabel, type Point, type Rect } from '../src/stageLayout.js';
+import { BoardLayout, placeLinkLabel, routeLink, type Point, type Rect } from '../src/stageLayout.js';
 
 declare const __dirname: string;
 
@@ -79,5 +79,72 @@ describe('link labels', () => {
       expect(spot.y).toBeGreaterThan(Math.min(...ys));
       expect(spot.y).toBeLessThan(Math.max(...ys));
     }
+  });
+});
+
+describe('cycle and bidirectional link routing', () => {
+  it('routes a 4-node horizontal cycle return edge clear of intermediate nodes', () => {
+    const layout = new BoardLayout();
+    const size = { w: 148, h: 52, lines: 1 };
+    layout.put('ocean', size, { at: 'auto' });
+    layout.put('air', size, { at: 'rel', rel: 'right-of', of: 'ocean' });
+    layout.put('living', size, { at: 'rel', rel: 'right-of', of: 'air' });
+    layout.put('ground', size, { at: 'rel', rel: 'right-of', of: 'living' });
+    const ocean = layout.get('ocean')!;
+    const air = layout.get('air')!;
+    const living = layout.get('living')!;
+    const ground = layout.get('ground')!;
+    expect(ocean.y).toBe(ground.y);
+
+    const path = routeLink(layout, ground, ocean);
+    expect(path.length).toBe(4);
+    const detourY = path[1]![1];
+    expect(path[2]![1]).toBe(detourY);
+    expect(
+      detourY > Math.max(air.y + air.h / 2, living.y + living.h / 2) ||
+        detourY < Math.min(air.y - air.h / 2, living.y - living.h / 2),
+    ).toBe(true);
+  });
+
+  it('separates opposing bidirectional links into distinct parallel lanes', () => {
+    const layout = new BoardLayout();
+    const size = { w: 148, h: 52, lines: 1 };
+    layout.put('ocean', size, { at: 'auto' });
+    layout.put('air', size, { at: 'rel', rel: 'right-of', of: 'ocean' });
+    const ocean = layout.get('ocean')!;
+    const air = layout.get('air')!;
+
+    const forward = routeLink(layout, ocean, air, 8);
+    const reverse = routeLink(layout, air, ocean, 8);
+    expect(forward[0]![1]).toBe(forward[1]![1]);
+    expect(reverse[0]![1]).toBe(reverse[1]![1]);
+    expect(Math.abs(forward[0]![1] - reverse[0]![1])).toBeGreaterThanOrEqual(12);
+  });
+
+  it('keeps diagonal bidirectional endpoints strictly outside both boxes and separated', () => {
+    const layout = new BoardLayout();
+    const size = { w: 148, h: 52, lines: 1 };
+    layout.put('a', size, { at: 'local', x: 0, y: 0 });
+    layout.put('b', size, { at: 'local', x: 200, y: 100 });
+    const a = layout.get('a')!;
+    const b = layout.get('b')!;
+
+    const forward = routeLink(layout, a, b, 8);
+    const reverse = routeLink(layout, b, a, 8);
+    const strictlyOutside = ([x, y]: Point, box: { x: number; y: number; w: number; h: number }) =>
+      Math.abs(x - box.x) > box.w / 2 || Math.abs(y - box.y) > box.h / 2;
+
+    expect(strictlyOutside(forward[0]!, a)).toBe(true);
+    expect(strictlyOutside(forward[1]!, b)).toBe(true);
+    expect(strictlyOutside(reverse[0]!, b)).toBe(true);
+    expect(strictlyOutside(reverse[1]!, a)).toBe(true);
+
+    // Perpendicular separation between opposing parallel lines.
+    const fdx = forward[1]![0] - forward[0]![0];
+    const fdy = forward[1]![1] - forward[0]![1];
+    const sep =
+      Math.abs(fdy * (reverse[0]![0] - forward[0]![0]) - fdx * (reverse[0]![1] - forward[0]![1])) /
+      Math.hypot(fdx, fdy);
+    expect(sep).toBeGreaterThanOrEqual(12);
   });
 });

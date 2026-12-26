@@ -521,6 +521,10 @@ function Studio(props: StudioProps) {
       );
       const title = a.title || a.slug || a.id;
       if (decision === 'follow') {
+        if (a.background) {
+          setAfterBet(null);
+          chat.dismissLiveStage?.();
+        }
         if (modeRef.current === 'graph') {
           setFromGraph(true);
         }
@@ -538,7 +542,7 @@ function Studio(props: StudioProps) {
         setAfterBet((prev) => prev && { ...prev, next: a });
       }
     },
-    [announcePane, openExplainer],
+    [announcePane, chat.dismissLiveStage, openExplainer],
   );
 
   const handleFrameVersion = useCallback((id: string, slug: string, loadedVersion: number) => {

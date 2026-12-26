@@ -221,6 +221,13 @@ export async function emitTutor(event: unknown): Promise<void> {
   await settle();
 }
 
+export async function emitStageRpcOps(event: { delta: Record<string, unknown>; betGate?: boolean }): Promise<void> {
+  await act(async () => {
+    for (const sub of [...subscribers]) sub.stageRpcOps?.(event);
+  });
+  await settle();
+}
+
 export async function emitLibraryChanged(payload: LibraryChanged): Promise<void> {
   await act(async () => {
     for (const sub of [...subscribers]) sub.libraryChanged?.(payload);

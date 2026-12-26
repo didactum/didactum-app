@@ -635,7 +635,7 @@ export class ControlSurface {
         'data-role': 'commit-bet',
         hidden: '',
       },
-      'Lock bet',
+      'Lock prediction',
     );
 
     let pointerActive = false;
@@ -801,7 +801,7 @@ export class ControlSurface {
         revealLayer.removeAttribute('hidden');
         ghostEl.style.left = `${betPct.toFixed(2)}%`;
         ghostEl.setAttribute('data-bet-value', formatNum(reveal.learnerValue));
-        ghostEl.textContent = `Bet ${formatNum(reveal.learnerValue)}`;
+        ghostEl.textContent = `Prediction ${formatNum(reveal.learnerValue)}`;
 
         truthEl.style.left = `${truthPct.toFixed(2)}%`;
         truthEl.setAttribute('data-truth-value', formatNum(reveal.truthValue));

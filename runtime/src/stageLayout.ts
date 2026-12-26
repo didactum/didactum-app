@@ -313,8 +313,37 @@ function exitPoint(b: Rect, tx: number, ty: number, pad: number): Point {
   return [b.x + dx * k, b.y + dy * k];
 }
 
-/** A straight line clipped to both boxes, or around the nearer side when another box is in the way. */
-export function routeLink(layout: BoardLayout, from: LayoutBox, to: LayoutBox): Point[] {
+/** Where the parallel-shifted line towards `(tx, ty)` exits `b`, `pad` px outside its expanded box. */
+function exitShifted(b: Rect, tx: number, ty: number, pad: number, nx: number, ny: number, off: number): Point | null {
+  const dx = tx - b.x;
+  const dy = ty - b.y;
+  const cx = b.x + nx * off;
+  const cy = b.y + ny * off;
+  const hx = b.w / 2 + pad;
+  const hy = b.h / 2 + pad;
+  let t0 = -Infinity;
+  let t1 = Infinity;
+  for (const [p, q] of [
+    [-dx, cx - (b.x - hx)],
+    [dx, b.x + hx - cx],
+    [-dy, cy - (b.y - hy)],
+    [dy, b.y + hy - cy],
+  ] as const) {
+    if (p === 0) {
+      if (q < 0) return null;
+      continue;
+    }
+    const r = q / p;
+    if (p < 0) t0 = Math.max(t0, r);
+    else t1 = Math.min(t1, r);
+  }
+  if (t1 < t0) return null;
+  const t = Math.min(Math.max(t1, 0), 1);
+  return [cx + t * dx, cy + t * dy];
+}
+
+/** A straight line clipped to both boxes, or around the nearer side/top/bottom when another box is in the way. */
+export function routeLink(layout: BoardLayout, from: LayoutBox, to: LayoutBox, parallelOffset = 0): Point[] {
   const own = new Set<string>();
   for (const end of [from, to]) {
     for (let b: LayoutBox | undefined = end; b; b = b.parent ? layout.get(b.parent) : undefined) own.add(b.id);
@@ -322,23 +351,69 @@ export function routeLink(layout: BoardLayout, from: LayoutBox, to: LayoutBox): 
   const boxes = layout.all();
   const blockers = (path: Point[]) =>
     boxes.filter((o) => !own.has(o.id) && path.some((s, i) => i > 0 && segmentHits(path[i - 1]!, s, o)));
-  const straight: Point[] = [exitPoint(from, to.x, to.y, 2), exitPoint(to, from.x, from.y, 8)];
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const p0 = exitPoint(from, to.x, to.y, 2);
+  const p1 = exitPoint(to, from.x, from.y, 8);
+  const straight: Point[] = (() => {
+    if (!parallelOffset) return [p0, p1];
+    const len = Math.hypot(dx, dy) || 1;
+    const nx = -dy / len;
+    const ny = dx / len;
+    const maxOff = Math.max(0, Math.min(from.w, from.h, to.w, to.h) / 2 - 6);
+    const off = Math.sign(parallelOffset) * Math.min(Math.abs(parallelOffset), maxOff);
+    const shiftedStart = exitShifted(from, to.x, to.y, 2, nx, ny, off);
+    const shiftedEnd = exitShifted(to, from.x, from.y, 8, nx, ny, off);
+    if (shiftedStart && shiftedEnd) return [shiftedStart, shiftedEnd];
+    const clampAxis = (v: number, center: number, size: number) => {
+      const inset = Math.min(6, size / 2);
+      return Math.max(center - size / 2 + inset, Math.min(center + size / 2 - inset, v));
+    };
+    const shiftOnFace = (p: Point, box: LayoutBox): Point =>
+      Math.abs(p[0] - box.x) > box.w / 2
+        ? [p[0], clampAxis(p[1] + ny * off, box.y, box.h)]
+        : [clampAxis(p[0] + nx * off, box.x, box.w), p[1]];
+    return [shiftOnFace(p0, from), shiftOnFace(p1, to)];
+  })();
   const inWay = blockers(straight);
   if (!inWay.length) return straight;
   const near = [from, to, ...boxes.filter((o) => own.has(o.id) || inWay.includes(o))];
-  const sides = [1, -1].map((side) => {
-    const x =
-      side > 0 ? Math.max(...near.map((o) => o.x + o.w / 2)) + 22 : Math.min(...near.map((o) => o.x - o.w / 2)) - 22;
-    const path: Point[] = [
-      [from.x + side * (from.w / 2 + 2), from.y],
-      [x, from.y],
-      [x, to.y],
-      [to.x + side * (to.w / 2 + 8), to.y],
-    ];
-    return { path, hits: blockers(path).length, length: Math.abs(x - from.x) + Math.abs(x - to.x) };
-  });
-  sides.sort((a, b) => a.hits - b.hits || a.length - b.length);
-  return sides[0]!.hits < inWay.length ? sides[0]!.path : straight;
+  // For opposing long detours, prefer opposite sides so reverse cycle arrows do not stack.
+  const sideOrder = parallelOffset && (dx || dy) < 0 ? [-1, 1] : [1, -1];
+  const detours = [
+    ...sideOrder.map((side) => {
+      const x =
+        side > 0 ? Math.max(...near.map((o) => o.x + o.w / 2)) + 22 : Math.min(...near.map((o) => o.x - o.w / 2)) - 22;
+      const path: Point[] = [
+        [from.x + side * (from.w / 2 + 2), from.y],
+        [x, from.y],
+        [x, to.y],
+        [to.x + side * (to.w / 2 + 8), to.y],
+      ];
+      return {
+        path,
+        hits: blockers(path).length,
+        length: Math.abs(x - from.x) + Math.abs(x - to.x) + Math.abs(dy),
+      };
+    }),
+    ...sideOrder.map((side) => {
+      const y =
+        side > 0 ? Math.max(...near.map((o) => o.y + o.h / 2)) + 26 : Math.min(...near.map((o) => o.y - o.h / 2)) - 26;
+      const path: Point[] = [
+        [from.x, from.y + side * (from.h / 2 + 2)],
+        [from.x, y],
+        [to.x, y],
+        [to.x, to.y + side * (to.h / 2 + 8)],
+      ];
+      return {
+        path,
+        hits: blockers(path).length,
+        length: Math.abs(y - from.y) + Math.abs(y - to.y) + Math.abs(dx),
+      };
+    }),
+  ];
+  detours.sort((a, b) => a.hits - b.hits || a.length - b.length);
+  return detours[0]!.hits < inWay.length ? detours[0]!.path : straight;
 }
 
 const overlaps = (a: Rect, b: Rect) => Math.abs(a.x - b.x) < (a.w + b.w) / 2 && Math.abs(a.y - b.y) < (a.h + b.h) / 2;
