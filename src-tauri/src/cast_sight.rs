@@ -2385,7 +2385,7 @@ pub(crate) async fn analyze_via_omlx(
                 tracing::warn!(
                     model = %model,
                     error = %err,
-                    "oMLX rejected Cast Sight image with HTTP 400; switching Sight to OCR text-only fallback"
+                    "the model server rejected the Cast Sight image with HTTP 400; switching Sight to OCR text-only fallback"
                 );
                 tutor::mark_text_only_endpoint(&base_url, &model);
             }

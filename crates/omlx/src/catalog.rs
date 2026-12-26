@@ -1,6 +1,6 @@
-//! RAM-tiered Inkling catalog and the local model folder scanner.
+//! RAM-tiered model catalog and the local model folder scanner.
 //!
-//! A model's `id` is its folder name, which is also the model id oMLX serves it
+//! A model's `id` is its folder name, which is also the model id the engine serves it
 //! under, so catalog ids can be passed straight to the inference API.
 
 use std::collections::HashSet;
@@ -8,7 +8,6 @@ use std::path::{Component, Path, PathBuf};
 
 use protocol::{HardwareProfile, ModelCatalogItem};
 
-use crate::engine::{DadeEngine, LocalEngine};
 use crate::error::{OmlxError, Result};
 use crate::hardware::{free_disk_bytes, TIER_BALANCED, TIER_COMPACT, TIER_HIGH, TIER_UNSUPPORTED};
 
@@ -24,9 +23,6 @@ const BRACKET_48: f64 = 47.5;
 pub const COMPACT_HIGH_SWAP_MB: u64 = 2048;
 /// Repo id of the ultra-compact 4-bit VLM recommended for 8 GB Macs and swap-constrained 16 GB Macs.
 pub const ULTRA_COMPACT_REPO_ID: &str = "mlx-community/Qwen3.5-4B-MLX-4bit";
-
-pub const GEMMA4_E2B_REPO_ID: &str = "mlx-community/gemma-4-e2b-it-4bit";
-pub const GEMMA4_E4B_REPO_ID: &str = "mlx-community/gemma-4-e4b-it-4bit";
 
 /// Two model families for one RAM bracket (GiB, `[min, max)`): one leads, one checks.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -118,6 +114,8 @@ pub fn model_family(model_id: &str) -> &'static str {
 pub fn model_short_name(model_id: &str) -> String {
     match model_family(model_id) {
         GEMMA4_FAMILY => "Gemma 4".to_string(),
+        GEMMA3_FAMILY => "Gemma 3".to_string(),
+        LLAMA_FAMILY => "Llama".to_string(),
         QWEN4_FAMILY => "Qwen4".to_string(),
         QWEN_FAMILY if is_qwen_3_5(&model_id.to_ascii_lowercase()) => "Qwen 3.5".to_string(),
         QWEN_FAMILY => "Qwen".to_string(),
@@ -138,6 +136,8 @@ pub fn model_short_name(model_id: &str) -> String {
 pub fn family_label(family: &str) -> &'static str {
     match family {
         GEMMA4_FAMILY => "Gemma 4",
+        GEMMA3_FAMILY => "Gemma 3",
+        LLAMA_FAMILY => "Llama",
         QWEN_FAMILY => "Qwen",
         QWEN4_FAMILY => "Qwen4",
         INKLING_FAMILY => "Inkling",
@@ -160,9 +160,9 @@ pub struct CatalogEntry {
     pub max_recommend_ram_gb: f64,
 }
 
-/// Repository ids and sizes were checked against huggingface.co on 2026-11-29, 2026-12-12 and
-/// 2026-12-26.
-pub const INKLING_CATALOG: [CatalogEntry; 9] = [
+/// Repository ids and sizes were checked against huggingface.co on 2026-12-26. `dade-server`
+/// loads every one of them.
+pub const INKLING_CATALOG: [CatalogEntry; 8] = [
     CatalogEntry {
         tier: TIER_COMPACT,
         family: QWEN_FAMILY,
@@ -175,13 +175,23 @@ pub const INKLING_CATALOG: [CatalogEntry; 9] = [
     },
     CatalogEntry {
         tier: TIER_COMPACT,
-        family: GEMMA4_FAMILY,
-        repo_id: "lmstudio-community/gemma-4-12B-it-MLX-4bit",
-        display_name: "Gemma 4 12B · Compact (4-bit)",
-        size_gb: 6.77,
-        min_ram_gb: 16,
-        min_recommend_ram_gb: BRACKET_16,
-        max_recommend_ram_gb: BRACKET_24,
+        family: QWEN_FAMILY,
+        repo_id: "mlx-community/Qwen3.5-2B-MLX-4bit",
+        display_name: "Qwen 3.5 2B · Panel (4-bit)",
+        size_gb: 1.75,
+        min_ram_gb: 8,
+        min_recommend_ram_gb: 0.0,
+        max_recommend_ram_gb: 0.0,
+    },
+    CatalogEntry {
+        tier: TIER_COMPACT,
+        family: LLAMA_FAMILY,
+        repo_id: "mlx-community/Llama-3.2-3B-Instruct-4bit",
+        display_name: "Llama 3.2 3B · Panel (4-bit)",
+        size_gb: 1.82,
+        min_ram_gb: 8,
+        min_recommend_ram_gb: 0.0,
+        max_recommend_ram_gb: 0.0,
     },
     CatalogEntry {
         tier: TIER_COMPACT,
@@ -190,56 +200,36 @@ pub const INKLING_CATALOG: [CatalogEntry; 9] = [
         display_name: "Qwen 3.5 9B · Compact (4-bit)",
         size_gb: 5.98,
         min_ram_gb: 16,
-        min_recommend_ram_gb: 0.0,
-        max_recommend_ram_gb: 0.0,
+        min_recommend_ram_gb: BRACKET_16,
+        max_recommend_ram_gb: BRACKET_24,
     },
     CatalogEntry {
         tier: TIER_COMPACT,
-        family: GEMMA4_FAMILY,
-        repo_id: GEMMA4_E2B_REPO_ID,
-        display_name: "Gemma 4 E2B · Compact (4-bit)",
-        size_gb: 3.58,
+        family: GEMMA3_FAMILY,
+        repo_id: "mlx-community/gemma-3-4b-it-4bit",
+        display_name: "Gemma 3 4B · Panel (4-bit)",
+        size_gb: 3.44,
         min_ram_gb: 8,
         min_recommend_ram_gb: 0.0,
         max_recommend_ram_gb: 0.0,
     },
     CatalogEntry {
-        tier: TIER_COMPACT,
-        family: GEMMA4_FAMILY,
-        repo_id: GEMMA4_E4B_REPO_ID,
-        display_name: "Gemma 4 E4B · Compact (4-bit)",
-        size_gb: 5.18,
-        min_ram_gb: 16,
-        min_recommend_ram_gb: 0.0,
-        max_recommend_ram_gb: 0.0,
-    },
-    CatalogEntry {
-        tier: TIER_COMPACT,
-        family: INKLING_FAMILY,
-        repo_id: "mlx-community/Inkling-2-Mini-oQ2.5e-mtp",
-        display_name: "Inkling 2 Mini · Compact (2.5-bit)",
-        size_gb: 11.6,
-        min_ram_gb: 16,
-        min_recommend_ram_gb: 0.0,
-        max_recommend_ram_gb: 0.0,
-    },
-    CatalogEntry {
         tier: TIER_BALANCED,
-        family: INKLING_FAMILY,
-        repo_id: "mlx-community/Inkling-2-Mini-oQ4e-mtp",
-        display_name: "Inkling 2 Mini · Balanced (4-bit)",
-        size_gb: 16.9,
-        min_ram_gb: 24,
+        family: GEMMA3_FAMILY,
+        repo_id: "mlx-community/gemma-3-12b-it-4bit",
+        display_name: "Gemma 3 12B · Balanced (4-bit)",
+        size_gb: 8.07,
+        min_ram_gb: 16,
         min_recommend_ram_gb: BRACKET_24,
         max_recommend_ram_gb: BRACKET_36,
     },
     CatalogEntry {
         tier: TIER_HIGH,
-        family: INKLING_FAMILY,
-        repo_id: "lmstudio-community/Inkling-2-Mini-MLX-6bit",
-        display_name: "Inkling 2 Mini · High precision (6-bit)",
-        size_gb: 17.7,
-        min_ram_gb: 36,
+        family: GEMMA4_FAMILY,
+        repo_id: "mlx-community/gemma-4-26b-a4b-it-4bit",
+        display_name: "Gemma 4 26B-A4B · High precision (4-bit)",
+        size_gb: 15.37,
+        min_ram_gb: 24,
         min_recommend_ram_gb: BRACKET_36,
         max_recommend_ram_gb: BRACKET_48,
     },
@@ -248,7 +238,7 @@ pub const INKLING_CATALOG: [CatalogEntry; 9] = [
         family: QWEN4_FAMILY,
         repo_id: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
         display_name: "Qwen4 35B-A3B · High-Capacity VLM (4-bit)",
-        size_gb: 35.2,
+        size_gb: 35.22,
         min_ram_gb: 48,
         min_recommend_ram_gb: BRACKET_48,
         max_recommend_ram_gb: f64::INFINITY,
@@ -276,37 +266,17 @@ pub fn model_catalog(hw: &HardwareProfile, models_dir: &Path) -> Vec<ModelCatalo
 /// Catalog entries annotated with live macOS swap / memory-pressure awareness.
 ///
 /// On a 16 GB compact Mac experiencing heavy swap usage (`>= 2 GiB`) or non-normal
-/// memory pressure, 6+ GB models routinely trip oMLX's dynamic memory guard (HTTP 507)
-/// on load; warn before download and steer unloaded hosts toward Qwen 3.5 4B (3.1 GB).
+/// memory pressure, 6+ GB models routinely fail to load (HTTP 507); warn before download and
+/// steer unloaded hosts toward Qwen 3.5 4B (3.1 GB).
 pub fn model_catalog_with_pressure(
     hw: &HardwareProfile,
     models_dir: &Path,
     swap_used_mb: Option<u64>,
     memory_pressure: Option<&str>,
 ) -> Vec<ModelCatalogItem> {
-    model_catalog_for_engine(hw, models_dir, swap_used_mb, memory_pressure, false)
-}
-
-/// [`model_catalog_with_pressure`] for the engine this host has. With `dade_only` the one
-/// recommendation is always a model `dade` can run, and the catalog models it cannot run say
-/// they need oMLX.
-pub fn model_catalog_for_engine(
-    hw: &HardwareProfile,
-    models_dir: &Path,
-    swap_used_mb: Option<u64>,
-    memory_pressure: Option<&str>,
-    dade_only: bool,
-) -> Vec<ModelCatalogItem> {
     let mut local = scan_models_dir(models_dir);
     let mut items = Vec::with_capacity(INKLING_CATALOG.len() + local.len());
     let compact_constrained = is_compact_memory_constrained(hw, swap_used_mb, memory_pressure);
-    let gemma4_installed = local.iter().any(|m| {
-        m.id == "gemma-4-12B-it-MLX-4bit"
-            || m.relative == "lmstudio-community/gemma-4-12B-it-MLX-4bit"
-    });
-    // An installed Gemma 4 keeps its place only where an engine can run it.
-    let prefer_ultra_compact = compact_constrained && (dade_only || !gemma4_installed);
-
     for entry in INKLING_CATALOG {
         let name = entry.repo_id.rsplit('/').next().unwrap_or(entry.repo_id);
         let found = local
@@ -315,7 +285,7 @@ pub fn model_catalog_for_engine(
             .map(|index| local.remove(index));
         let recommended = if hw.tier == TIER_UNSUPPORTED {
             false
-        } else if prefer_ultra_compact {
+        } else if compact_constrained {
             entry.repo_id == ULTRA_COMPACT_REPO_ID
         } else {
             entry.max_recommend_ram_gb > entry.min_recommend_ram_gb
@@ -349,7 +319,7 @@ pub fn model_catalog_for_engine(
     }
 
     for model in local {
-        // oMLX serves one model per id; a second folder with the same name is unreachable.
+        // The engine serves one model per id; a second folder with the same name is unreachable.
         if items.iter().any(|item| item.id == model.id) {
             continue;
         }
@@ -366,63 +336,7 @@ pub fn model_catalog_for_engine(
         );
         items.push(item);
     }
-    if dade_only && hw.tier != TIER_UNSUPPORTED {
-        restrict_to_dade(hw, &mut items, swap_used_mb, memory_pressure);
-    }
     items
-}
-
-fn restrict_to_dade(
-    hw: &HardwareProfile,
-    items: &mut [ModelCatalogItem],
-    swap_used_mb: Option<u64>,
-    memory_pressure: Option<&str>,
-) {
-    let runs = |item: &ModelCatalogItem| {
-        let dir = item.local_path.as_deref().map(Path::new);
-        DadeEngine.supports_model(&item.repo_id, dir)
-    };
-    let in_catalog =
-        |item: &ModelCatalogItem| INKLING_CATALOG.iter().any(|e| e.repo_id == item.repo_id);
-
-    let stranded = items.iter().any(|m| m.recommended_for_host && !runs(m));
-    if stranded {
-        let largest = items
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| in_catalog(m) && !m.short_of_ram && runs(m))
-            .max_by(|(_, a), (_, b)| a.size_gb.total_cmp(&b.size_gb))
-            .map(|(index, _)| index);
-        for (index, item) in items.iter_mut().enumerate() {
-            let recommended = Some(index) == largest;
-            if item.recommended_for_host != recommended {
-                item.recommended_for_host = recommended;
-                item.fit_label = fit_label(
-                    hw,
-                    item.size_gb,
-                    item.min_ram_gb,
-                    recommended,
-                    item.installed,
-                    swap_used_mb,
-                    memory_pressure,
-                );
-            }
-        }
-    }
-    for item in items.iter_mut() {
-        if !item.installed && !runs(item) {
-            item.fit_label = "Requires oMLX".to_string();
-        }
-    }
-}
-
-/// Whether `repo_id` is a catalog model `dade` cannot run, so fetching it without oMLX
-/// would only waste the download.
-pub(crate) fn is_omlx_only_entry(repo_id: &str) -> bool {
-    INKLING_CATALOG
-        .iter()
-        .any(|e| e.repo_id.eq_ignore_ascii_case(repo_id))
-        && !DadeEngine.supports_model(repo_id, None)
 }
 
 fn is_compact_memory_constrained(
@@ -442,7 +356,8 @@ fn local_item(model: &LocalModel) -> ModelCatalogItem {
     let size_gb = (model.size_bytes as f64 / 1e9 * 100.0).round() / 100.0;
     let min_ram_gb = (model.size_bytes as f64 / (1u64 << 30) as f64 / 0.65).ceil() as u32;
     let family = match model_family(&model.id) {
-        f @ (GEMMA4_FAMILY | QWEN_FAMILY | QWEN4_FAMILY | INKLING_FAMILY) => f.to_string(),
+        f @ (GEMMA4_FAMILY | GEMMA3_FAMILY | LLAMA_FAMILY | QWEN_FAMILY | QWEN4_FAMILY
+        | INKLING_FAMILY) => f.to_string(),
         _ => match model
             .model_type
             .as_deref()
@@ -518,7 +433,7 @@ fn fit_label(
 }
 
 /// Complete model folders, one or two levels deep (`name/` or `org/name/`),
-/// matching how oMLX discovers them. Hidden folders (partial work) are skipped.
+/// matching how the engine discovers them. Hidden folders (partial work) are skipped.
 pub fn scan_models_dir(models_dir: &Path) -> Vec<LocalModel> {
     let mut found = Vec::new();
     for entry in visible_dirs(models_dir) {

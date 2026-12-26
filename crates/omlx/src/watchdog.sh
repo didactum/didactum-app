@@ -1,4 +1,4 @@
-# Parent-death watchdog for `omlx serve`. Run as:
+# Parent-death watchdog for the engine. Run as:
 #   /bin/sh -c "$(this file)" NAME LOG GRACE_TICKS COMMAND [ARGS...]
 #
 # stdin is a pipe held open by Didactum and never written to. It reaches EOF when

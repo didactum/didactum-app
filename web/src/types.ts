@@ -541,15 +541,6 @@ export interface OmlxStatus {
   lastError: string | null;
 }
 
-export interface OmlxUpdateInfo {
-  installedVersion: string | null;
-  latestVersion: string | null;
-  updateAvailable: boolean;
-  releaseUrl: string | null;
-  releaseNotes: string | null;
-  managedByDidactum: boolean;
-}
-
 export interface KioskStatus {
   active: boolean;
   hasPassword: boolean;

@@ -9,9 +9,9 @@ We keep the technical bar clear and the pull-request process relaxed: **you do n
 If you are looking for somewhere to jump in, these are our biggest community priorities:
 
 1. **Hardware & Model Testing (especially MacBook Neo & 8–16 GB Macs):**
-   - Try Didactum with Gemma 4 12B, Qwen 3.5 9B, or Inkling on MacBook Neo, M1/M2/M3/M4 Macs, and share memory footprint, tokens/sec, and any rough edges in an issue or discussion.
+   - Try Didactum with Gemma 4 26B, Qwen 3.5 9B, or Gemma 3 on MacBook Neo, M1/M2/M3/M4 Macs, and share memory footprint, tokens/sec, and any rough edges in an issue or discussion.
 2. **Additional Local Inference Engines:**
-   - Didactum ships with first-class [oMLX](https://github.com/jundot/omlx) support, and the tutor client already speaks standard OpenAI-compatible SSE + tool calling (`crates/tutor/src/client.rs`).
+   - Didactum ships with a built-in engine, and the tutor client already speaks standard OpenAI-compatible SSE + tool calling (`crates/tutor/src/client.rs`).
    - We would love PRs adding auto-discovery and model management for **Ollama**, **llama.cpp (`llama-server`)**, **LM Studio**, **MLX-LM**, **vLLM**, or custom OpenAI-compatible endpoints.
 3. **Interactive Study Kit & Translations:**
    - New offline-first interactive learning widgets in `runtime/`, syllabus packs, or refinements across our 12 supported languages (`web/src/i18n/locales/`).
@@ -37,7 +37,7 @@ npm run dev              # launch Didactum in development
 | `crates/protocol` | Shared types, brand constants, validation, strict offline CSP |
 | `crates/content` | Local blob store, loopback content server, bootstrap injection |
 | `crates/db` | SQLite knowledge base, FTS5 search, SM-2 spaced repetition, concept graph |
-| `crates/omlx` | Hardware probe, model catalog, oMLX installer & supervisor |
+| `crates/omlx` | Hardware probe, model catalog, engine supervisor |
 | `crates/tutor` | PDFKit / Apple Vision OCR / ImageIO ingestion, OpenAI SSE client, tutor tools, HTML sanitizer |
 | `crates/airplay-bridge` | Isolated AirPlay screen-mirroring sidecar (separate Cargo workspace) |
 | `runtime/` | Sandboxed Study Kit JS/CSS (`<= 22,250 B` gzip budget) |

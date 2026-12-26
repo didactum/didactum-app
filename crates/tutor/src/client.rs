@@ -612,7 +612,7 @@ fn serialize_request_body_with_ordered_tools(
     Ok(base)
 }
 
-const HTTP_STATUS_PREFIX: &str = "oMLX returned HTTP ";
+const HTTP_STATUS_PREFIX: &str = "The model server returned HTTP ";
 const ERROR_BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_STREAM_ERROR_CHARS: usize = 500;
 /// The one timeout that is not silence: keepalives arrived, output did not.

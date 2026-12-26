@@ -1,8 +1,9 @@
-//! Everything Didactum needs to run Inkling locally through oMLX: hardware probe,
-//! model catalog, installer, process supervisor and model downloads.
+//! Everything Didactum needs to run a model on this Mac: hardware probe, model catalog,
+//! engine process supervisor and model downloads. Also connects to model servers elsewhere.
 
 pub mod bundle;
 pub mod catalog;
+pub mod cleanup;
 pub mod discover;
 mod download;
 pub mod engine;
@@ -10,32 +11,28 @@ mod engine_routing;
 pub mod error;
 pub mod hardware;
 pub mod http;
-pub mod installer;
 pub mod panel;
 mod process;
+mod progress;
 pub mod remote;
 pub mod supervisor;
 
 pub use catalog::{
-    dual_model_tier, family_label, import_local_model_dir, model_catalog, model_catalog_for_engine,
-    model_catalog_with_pressure, model_family, model_short_name, DualModelTier, DUAL_MODEL_TIERS,
+    dual_model_tier, family_label, import_local_model_dir, model_catalog, model_catalog_with_pressure, model_family, model_short_name, DualModelTier, DUAL_MODEL_TIERS,
 };
+pub use cleanup::{reclaim_legacy_engines, LegacyCleanupReport};
 pub use discover::{
     api_keys_in_home, discover_local_engines, discover_running_omlx, env_configured_server,
     is_loopback_url, local_api_keys, probe_candidates, probe_local_engines, probe_openai_models,
     DiscoveredServer, DiscoveryCandidate, LocalEngine, LocalEngineKind,
 };
-pub use engine::{DadeEngine, EngineKind, OmlxEngine};
+pub use engine::{DadeEngine, DetectedBinary, EngineKind};
 pub use error::{OmlxError, Result};
 pub use hardware::{classify_hardware, memory_pressure, probe_hardware, swap_used_mb};
 pub use http::{post_json, PostOutcome};
-pub use installer::{
-    compare_versions, detect_omlx_binary, detect_omlx_version, DetectedBinary, OmlxInstaller,
-    ProgressSink,
-};
 pub use panel::sync_dual_panel;
+pub use progress::ProgressSink;
 pub use supervisor::{
-    FaultObserver, LogRing, OmlxConfig, OmlxFault, OmlxSupervisor, PickerModel, EXTERNAL_KEY_REJECTED,
+    FaultObserver, LogRing, OmlxConfig, OmlxFault, OmlxSupervisor, PickerModel, LOG_RING_LINES,
     SERVER_KEY_REJECTED,
-    LOG_RING_LINES,
 };

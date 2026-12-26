@@ -1,4 +1,4 @@
-//! Model downloads: through a running oMLX's admin API, or directly from
+//! Model downloads: through a connected server's admin API, or directly from
 //! Hugging Face over plain HTTPS (what `HF_HUB_DISABLE_XET=1` gives you).
 
 use std::future::Future;
@@ -13,11 +13,11 @@ use crate::catalog::validate_model_dir;
 use crate::error::{OmlxError, Result};
 use crate::hardware::free_disk_bytes;
 use crate::http::{self, Failure, RetryPolicy, Server};
-use crate::installer::{byte_progress, emit, ProgressSink};
+use crate::progress::{byte_progress, emit, ProgressSink};
 
 pub(crate) const HF_ENDPOINT: &str = "https://huggingface.co";
 
-/// How long oMLX's download task may go without a new byte before it is given up on.
+/// How long a server's download task may go without a new byte before it is given up on.
 pub(crate) const STALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Every page of a repository listing together, retries included.
@@ -135,7 +135,7 @@ pub(crate) async fn direct(
     std::fs::rename(&staging, &destination).map_err(OmlxError::io("finish download"))
 }
 
-/// oMLX (through `huggingface_hub`) marks files it has not finished writing.
+/// A server using `huggingface_hub` marks files it has not finished writing.
 pub(crate) fn download_in_progress(model_dir: &Path) -> bool {
     std::fs::read_dir(model_dir.join(".cache/huggingface/download"))
         .into_iter()
@@ -246,10 +246,10 @@ async fn list_files(
     }
     if !files.iter().any(|f| f.path.ends_with(".safetensors")) {
         return Err(OmlxError::InvalidInput(format!(
-            "{repo_id} has no safetensors weights, so oMLX cannot run it"
+            "{repo_id} has no safetensors weights, so Didactum Engine cannot run it"
         )));
     }
-    // Skip duplicate weights in formats oMLX never reads.
+    // Skip duplicate weights in formats the engine never reads.
     files.retain(|f| {
         let extension = PathBuf::from(&f.path);
         !matches!(
@@ -278,7 +278,7 @@ pub(crate) enum AdminOutcome {
     Unsupported(String),
 }
 
-/// Ask oMLX to download, then follow its task until it finishes. A task that reports no
+/// Ask the server to download, then follow its task until it finishes. A task that reports no
 /// new bytes for `stall`, or vanishes, is cancelled and handed back to the caller.
 pub(crate) async fn through_server(
     server: &Server,
@@ -302,7 +302,7 @@ pub(crate) async fn through_server(
         }
         Ok((status, value)) => {
             return Err(OmlxError::Unavailable(format!(
-                "oMLX refused the download (HTTP {status}): {}",
+                "the server refused the download (HTTP {status}): {}",
                 value["detail"].as_str().unwrap_or("no detail")
             )))
         }
@@ -372,14 +372,14 @@ pub(crate) async fn through_server(
     }
 }
 
-/// Best effort: stop oMLX writing into a folder that is about to be resumed directly.
+/// Best effort: stop the server writing into a folder that is about to be resumed directly.
 async fn cancel(server: &Server, task_id: Option<&str>) {
     let Some(id) = task_id.filter(|id| id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) else {
         return;
     };
     let path = format!("/admin/api/hf/cancel/{id}");
     if let Err(error) = server.call(Method::POST, &path, None).await {
-        tracing::warn!(%error, "oMLX did not cancel the download");
+        tracing::warn!(%error, "the server did not cancel the download");
     }
 }
 

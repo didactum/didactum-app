@@ -6,9 +6,9 @@ use base64::Engine as _;
 use protocol::constants::files::FileKind;
 use db::{AppendMessageInput, DbError, OrganizeExplainerInput, SaveAttachmentInput};
 use omlx::engine::LocalEngine;
-use omlx::{DadeEngine, OmlxInstaller, ProgressSink};
+use omlx::{DadeEngine, ProgressSink};
 use protocol::{
-    ApiError, Difficulty, ErrorCode, ExplainerKind, FlashcardRating, ModelCatalogItem, OmlxStatus,
+    ApiError, Difficulty, ErrorCode, ExplainerKind, FlashcardRating, ModelCatalogItem,
     OmlxUpdateInfo, SearchQuery, SearchScope, ToolCallRecord, TrailOrigin, TutorStreamEvent,
 };
 use serde::Deserialize;
@@ -92,7 +92,7 @@ pub async fn dispatch_command(
         "omlx_set_active_model" => cmd_omlx_set_active_model(state, args).await,
         "omlx_set_api_key" => cmd_omlx_set_api_key(state, args).await,
         "omlx_check_update" => cmd_omlx_check_update(state).await,
-        "omlx_update" => cmd_omlx_update(state).await,
+        "omlx_update" => cmd_omlx_update().await,
 
         "agy_status" => cmd_agy_status(state).await,
         "agy_refresh_models" => cmd_agy_refresh_models(state).await,
@@ -693,7 +693,7 @@ async fn cmd_update_settings(state: &Arc<AppState>, args: Value) -> Result<Value
     off_state(state, |s| to_json(s.get_settings()?)).await
 }
 
-/* ---------------- oMLX ---------------- */
+/* ---------------- on-device engine ---------------- */
 
 fn make_progress_sink(state: &Arc<AppState>) -> ProgressSink {
     let tx = state.event_tx.clone();
@@ -731,39 +731,22 @@ async fn cmd_omlx_models(state: &Arc<AppState>) -> Result<Value, ApiError> {
 }
 
 async fn cmd_omlx_install(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    // The engine ships inside the app, so there is nothing to fetch: only check it is there.
     let method = args
         .get("method")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-
-    let sink = make_progress_sink(state);
-
-    // The engine ships inside the app; oMLX is installed only when asked for by name.
-    match method {
-        None | Some("dade") => {
-            if DadeEngine.detect(&state.omlx_dir).is_none() {
-                return Err(omlx::OmlxError::NotFound(
-                    "This copy of Didactum is missing its engine. Reinstall Didactum.".into(),
-                )
-                .into());
-            }
-        }
-        Some("dmg") => {
-            OmlxInstaller::new(&state.omlx_dir)
-                .install_dmg(sink)
-                .await?;
-        }
-        Some("uv") => {
-            OmlxInstaller::new(&state.omlx_dir)
-                .install_via_uv(sink)
-                .await?;
-        }
-        Some(other) => {
-            return Err(ApiError::bad_request(format!(
-                "invalid install method '{other}'; expected 'dade', 'dmg' or 'uv'"
-            )));
-        }
+    if let Some(other) = method.filter(|m| *m != "dade") {
+        return Err(ApiError::bad_request(format!(
+            "invalid install method '{other}'; expected 'dade'"
+        )));
+    }
+    if DadeEngine.detect(&state.omlx_dir).is_none() {
+        return Err(omlx::OmlxError::NotFound(
+            "This copy of Didactum is missing its engine. Reinstall Didactum.".into(),
+        )
+        .into());
     }
 
     let status = state.omlx.refresh_health().await;
@@ -850,13 +833,13 @@ async fn cmd_omlx_set_active_model(state: &Arc<AppState>, args: Value) -> Result
     to_json(status)
 }
 
-/// The key for an oMLX someone else runs (oMLX.app). Saved machine-wide, never echoed back,
+/// The key for a model server someone else runs. Saved machine-wide, never echoed back,
 /// and an educator's call in Kiosk Mode: a wrong key cuts the tutor off.
 async fn cmd_omlx_set_api_key(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     if state.kiosk.is_active() {
         return Err(ApiError::new(
             ErrorCode::Forbidden,
-            "Unlock Kiosk Mode to change the oMLX API key.",
+            "Unlock Kiosk Mode to change the API key.",
         ));
     }
     let key = match args.get("apiKey") {
@@ -875,62 +858,20 @@ async fn cmd_omlx_set_api_key(state: &Arc<AppState>, args: Value) -> Result<Valu
     to_json(status)
 }
 
-const OFFLINE_UPDATE_HINT: &str = "Turn off Strict Offline Mode to check GitHub for engine updates.";
-
+/// The engine is replaced only by an app update.
 async fn cmd_omlx_check_update(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    let status = state.omlx.status();
-    if status.offline_mode {
-        return Err(ApiError::bad_request(OFFLINE_UPDATE_HINT));
-    }
-    // Only an engine that lives inside Didactum's own data directory can be replaced by Didactum.
-    let managed_by_didactum = status
-        .binary_path
-        .as_deref()
-        .is_some_and(|p| Path::new(p).starts_with(&state.omlx_dir));
-    let version = status.omlx_version.as_deref();
-    let info = if runs_dade(&status) {
-        // It is replaced only by an app update.
-        OmlxUpdateInfo {
-            installed_version: version.map(str::to_string),
-            latest_version: None,
-            update_available: false,
-            release_url: None,
-            release_notes: None,
-            managed_by_didactum: false,
-        }
-    } else {
-        OmlxInstaller::new(&state.omlx_dir)
-            .check_update(version, managed_by_didactum)
-            .await?
-    };
-    to_json(info)
+    to_json(OmlxUpdateInfo {
+        installed_version: state.omlx.status().omlx_version,
+        latest_version: None,
+        update_available: false,
+        release_url: None,
+        release_notes: None,
+        managed_by_didactum: false,
+    })
 }
 
-/// Whether the engine in use (running, or next to run) is a `dade-server`, ours or not.
-fn runs_dade(status: &OmlxStatus) -> bool {
-    status
-        .binary_path
-        .as_deref()
-        .is_some_and(|p| Path::new(p).file_name() == Some("dade-server".as_ref()))
-}
-
-async fn cmd_omlx_update(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    let current = state.omlx.status();
-    if current.offline_mode {
-        return Err(ApiError::bad_request(
-            "Turn off Strict Offline Mode to check GitHub for engine updates.",
-        ));
-    }
-    if runs_dade(&current) {
-        return Err(omlx::OmlxError::Conflict("The engine updates with Didactum.".into()).into());
-    }
-    let installer = OmlxInstaller::new(&state.omlx_dir);
-    let status = state
-        .omlx
-        .update_omlx(&installer, make_progress_sink(state))
-        .await?;
-    state.emit(AppEvent::OmlxStatus(status.clone()));
-    to_json(status)
+async fn cmd_omlx_update() -> Result<Value, ApiError> {
+    Err(omlx::OmlxError::Conflict("The engine updates with Didactum.".into()).into())
 }
 
 /* ---------------- app updates ---------------- */
@@ -2122,9 +2063,9 @@ async fn cmd_app_update_set_source(state: &Arc<AppState>, args: Value) -> Result
 }
 
 /// 15 s after launch, then every four hours (plus up to 20 minutes of jitter, so a
-/// classroom of Macs does not ask at once), stage a newer build if one is published,
-/// and look for a newer oMLX while no lesson is being generated. Nothing pops up: a
-/// learner sees at most a quiet pill, and failures stay in the log and the status.
+/// classroom of Macs does not ask at once), stage a newer build if one is published.
+/// Nothing pops up: a learner sees at most a quiet pill, and failures stay in the log and
+/// the status.
 pub async fn stage_updates_in_background(state: Arc<AppState>) {
     tokio::time::sleep(std::time::Duration::from_secs(15)).await;
     loop {
@@ -2133,20 +2074,8 @@ pub async fn stage_updates_in_background(state: Arc<AppState>) {
                 tracing::info!(error = %error, "background update check");
             }
         }
-        if !state.is_busy() {
-            quietly_check_omlx(&state).await;
-        }
         let jitter = u64::from(uuid::Uuid::new_v4().as_u128() as u16) % (20 * 60);
         tokio::time::sleep(std::time::Duration::from_secs(4 * 60 * 60 + jitter)).await;
-    }
-}
-
-/// Look for a newer oMLX that Didactum manages, and only log it: replacing the engine
-/// stays an educator's choice in Settings, so an inference is never cut off.
-async fn quietly_check_omlx(state: &Arc<AppState>) {
-    match cmd_omlx_check_update(state).await {
-        Ok(info) => tracing::debug!(info = %info, "background oMLX update check"),
-        Err(error) => tracing::debug!(error = %error, "background oMLX update check"),
     }
 }
 
@@ -5000,7 +4929,7 @@ async fn resolve_omlx_backend(state: &Arc<AppState>) -> Result<EngineBackend, Ap
     }
     let base_url = state.omlx.base_url().ok_or_else(|| {
         ApiError::unavailable(
-            "oMLX is not running. Start oMLX or configure DIDACTUM_OMLX_URL before chatting.",
+            "Didactum Engine is not running. Start it or configure DIDACTUM_OMLX_URL before chatting.",
         )
     })?;
     let api_key = state.omlx.api_key().unwrap_or_default();
@@ -6617,11 +6546,11 @@ fn decode_base64_payload(input: &str) -> Result<Vec<u8>, ApiError> {
         .map_err(|e| ApiError::bad_request(format!("invalid base64 payload: {e}")))
 }
 
-/// The model a turn runs on ([`AppState::resolve_active_model`]), or a clear "start oMLX" error.
+/// The model a turn runs on ([`AppState::resolve_active_model`]), or a clear "start it" error.
 fn resolve_active_model(state: &Arc<AppState>) -> Result<String, ApiError> {
     state
         .resolve_active_model()
-        .ok_or_else(|| ApiError::unavailable("No local model is loaded in oMLX yet."))
+        .ok_or_else(|| ApiError::unavailable("No local model is loaded yet."))
 }
 
 const ATTACHMENT_RECOVERY_CONCURRENCY: usize = 4;

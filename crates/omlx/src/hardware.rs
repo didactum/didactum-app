@@ -11,10 +11,10 @@ use protocol::HardwareProfile;
 pub const TIER_COMPACT: &str = "compact";
 pub const TIER_BALANCED: &str = "balanced";
 pub const TIER_HIGH: &str = "high";
-/// Not Apple Silicon, or a macOS older than oMLX supports.
+/// Not Apple Silicon, or a macOS older than the engine supports.
 pub const TIER_UNSUPPORTED: &str = "unsupported";
 
-/// Oldest macOS major release oMLX runs on.
+/// Oldest macOS major release the engine runs on.
 pub const MIN_MACOS_MAJOR: u32 = 15;
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;

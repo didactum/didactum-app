@@ -407,7 +407,7 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     expect(outsideInputs).toEqual([]);
   });
 
-  it('puts Install via uv and Detect again inside Advanced when oMLX is not installed', async () => {
+  it('keeps Detect again inside Advanced when the engine is not installed', async () => {
     const status = baseStatus({
       installed: false,
       installSource: null,
@@ -439,10 +439,8 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
 
     const mainText = mainViewTextExcludingDetails(root);
     expect(mainText).toContain('Install on-device AI');
-    expect(mainText).not.toMatch(/uv/i);
     expect(mainText).not.toMatch(/detect again/i);
 
-    expect(details.textContent).toMatch(/another install method/i);
     expect(details.textContent).toMatch(/detect again/i);
   });
 

@@ -1494,16 +1494,6 @@ dialog::backdrop {
   gap: 12px;
 }
 
-/* ---- local AI: updates ---- */
-
-.version-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
-}
-
 .glitch-text {
   display: flex;
   align-items: baseline;

@@ -7,10 +7,8 @@ fn config() -> LaunchConfig {
         binary: "/x/server".into(),
         host: "0.0.0.0".into(),
         port: 4321,
-        base_dir: "/tmp/base".into(),
         models_dir: "/tmp/models".into(),
         api_key: Some("secret".into()),
-        offline: true,
         ..LaunchConfig::default()
     }
 }
@@ -32,21 +30,22 @@ fn dade_launch_flags_and_key() {
     ];
     assert_eq!(spec.args[..10], base);
     assert_eq!(spec.args[10..], ["/tmp/models", "--no-load"]);
-    let var = |name: &str, value: Option<&str>| (name.to_string(), value.map(OsString::from));
+    let var = |name: &str, value: &str| (name.to_string(), Some(OsString::from(value)));
     assert_eq!(
         spec.env,
         [
-            var("OXIL_BINARY_ARCHIVE_MAX_MB", None),
-            var("DADE_BINARY_ARCHIVE_MAX_MB", Some("256")),
-            var("OXIL_API_KEY", None),
-            var("DADE_API_KEY", Some("secret")),
+            var("DADE_BINARY_ARCHIVE_MAX_MB", "256"),
+            var("DADE_API_KEY", "secret"),
         ]
     );
     let keyless = DadeEngine.launch_spec(&LaunchConfig {
         api_key: None,
         ..config()
     });
-    assert_eq!(keyless.env[3], var("DADE_API_KEY", None));
+    // Without a key of its own, no inherited one may stand in.
+    assert_eq!(keyless.env[1], ("DADE_API_KEY".to_string(), None));
+    assert!(keyless.env[1..].iter().all(|(_, value)| value.is_none()));
+    assert_eq!(keyless.env.len(), 3);
     let panel = DadeEngine.launch_spec(&LaunchConfig {
         panel_dir: Some("/tmp/base/panel".into()),
         ..config()
@@ -55,27 +54,10 @@ fn dade_launch_flags_and_key() {
 }
 
 #[test]
-fn omlx_keeps_its_own_command_line() {
-    let spec = OmlxEngine.launch_spec(&config());
-    assert_eq!(spec.args[..4], ["serve", "--headless", "--host", "0.0.0.0"]);
-    let env = |name: &str| {
-        spec.env
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.clone())
-    };
-    assert_eq!(env("OMLX_API_KEY"), Some(Some("secret".into())));
-    assert_eq!(env("HF_HUB_OFFLINE"), Some(Some("1".into())));
-    assert_eq!(env("OMLX_TRUST_REMOTE_CODE"), Some(None));
-    assert_eq!(env("DADE_API_KEY"), None);
-}
-
-#[test]
 fn debug_output_never_holds_the_key() {
     let shown = [
         format!("{:?}", config()),
         format!("{:?}", DadeEngine.launch_spec(&config())),
-        format!("{:?}", OmlxEngine.launch_spec(&config())),
     ];
     for text in shown {
         assert!(!text.contains("secret"), "{text}");
@@ -84,7 +66,7 @@ fn debug_output_never_holds_the_key() {
 }
 
 #[test]
-fn dade_serves_its_families_and_leaves_the_rest_to_omlx() {
+fn dade_serves_its_families_and_no_others() {
     for id in [
         "ukisai/Swift-Qwen4-35B-A3B-MLX-4bit",
         "mistralai/NemoChonk-Nano-95B",
@@ -212,37 +194,23 @@ fn the_models_own_files_outrank_the_name() {
 }
 
 #[test]
-fn each_engine_reads_health() {
+fn health_answers_are_read() {
     let ready = |model: &str| HealthProbe::Ready {
         default_model: Some(model.into()),
         version: Some("0.2.3".into()),
     };
     let dade = br#"{"status":"ok","version":"0.2.3","loaded_model":"a"}"#;
     assert_eq!(DadeEngine.parse_health(200, dade), ready("a"));
-    let omlx = br#"{"status":"healthy","version":"0.2.3","default_model":"b"}"#;
-    assert_eq!(DadeEngine.parse_health(200, omlx), ready("b"));
-    assert_eq!(OmlxEngine.parse_health(200, omlx), ready("b"));
-    for engine in [&OmlxEngine as &dyn LocalEngine, &DadeEngine] {
-        assert_eq!(
-            engine.parse_health(503, br#"{"status":"loading"}"#),
-            HealthProbe::Loading
-        );
+    let other = br#"{"status":"healthy","version":"0.2.3","default_model":"b"}"#;
+    assert_eq!(DadeEngine.parse_health(200, other), ready("b"));
+    assert_eq!(
+        DadeEngine.parse_health(503, br#"{"status":"loading"}"#),
+        HealthProbe::Loading
+    );
+    for (status, body) in [(503, &b"busy"[..]), (500, b"")] {
         assert!(matches!(
-            engine.parse_health(503, b"busy"),
-            HealthProbe::Down(_)
-        ));
-        assert!(matches!(
-            engine.parse_health(500, b""),
+            DadeEngine.parse_health(status, body),
             HealthProbe::Down(_)
         ));
     }
-}
-
-#[test]
-fn preference_comes_from_the_variable_only_when_it_names_an_engine() {
-    assert_eq!(parse_preference(Some(" DADE ")), Some(EngineKind::Dade));
-    assert_eq!(parse_preference(Some("oxil")), Some(EngineKind::Dade));
-    assert_eq!(parse_preference(Some("omlx")), Some(EngineKind::Omlx));
-    assert_eq!(parse_preference(Some("x")), None);
-    assert_eq!(parse_preference(None), None);
 }

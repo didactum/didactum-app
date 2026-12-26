@@ -128,7 +128,7 @@ pub fn write_ephemeral_mcp_config(
 }
 
 pub const OFFLINE_FORBIDDEN_MSG: &str =
-    "Strict Offline Mode blocks cloud models like Claude Code. Switch to local oMLX or turn off Strict Offline Mode.";
+    "Strict Offline Mode blocks cloud models like Claude Code. Switch to an on-device model or turn off Strict Offline Mode.";
 
 const VERSION_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_TUTOR_SYSTEM_PROMPT: &str =

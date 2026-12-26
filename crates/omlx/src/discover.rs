@@ -1,8 +1,8 @@
-//! Auto-discovery of an already-running local oMLX server or cluster router.
+//! Auto-discovery of an already-running model server or cluster router.
 //!
 //! Checks explicit environment variables first, then probes well-known loopback
-//! ports so Didactum uses an existing oMLX + Inkling installation instead of
-//! prompting the user to install or re-download weights.
+//! ports so Didactum uses a server that is already there instead of prompting the
+//! user to download weights again.
 
 use std::path::Path;
 use std::time::Duration;
@@ -87,10 +87,10 @@ pub async fn discover_running_omlx() -> Option<DiscoveredServer> {
         source: format!("{what} (127.0.0.1:{port})"),
     };
     let mut candidates = vec![
-        candidate(8094, "local oMLX router"),
-        candidate(8000, "running oMLX"),
-        candidate(8092, "running oMLX"),
-        candidate(18420, "running oMLX"),
+        candidate(8094, "local model router"),
+        candidate(8000, "running local server"),
+        candidate(8092, "running local server"),
+        candidate(18420, "running local server"),
     ];
     // Preserve order and avoid duplicate URLs.
     candidates.dedup_by(|a, b| a.base_url == b.base_url);
@@ -239,7 +239,7 @@ async fn probe_candidate(
         base_url: base_url.clone(),
         api_key: candidate.api_keys.first().cloned(),
     };
-    let (version, engine) = timeout_at(deadline, probe_omlx_endpoint(&server))
+    let (version, engine) = timeout_at(deadline, probe_model_endpoint(&server))
         .await
         .ok()
         .flatten()?;
@@ -377,7 +377,7 @@ fn normalize_base_url(raw: &str) -> String {
 /// Verify that an HTTP server on a candidate port actually speaks the oMLX /
 /// OpenAI models protocol (prevents false positives on unrelated local dev servers).
 /// When recognized, returns the `/health` version string and engine, if it gives them.
-async fn probe_omlx_endpoint(server: &Server) -> Option<(Option<String>, Option<EngineKind>)> {
+async fn probe_model_endpoint(server: &Server) -> Option<(Option<String>, Option<EngineKind>)> {
     let mut checked_openai_models = false;
     // 1. Check `/health` first (fast and exposes `engine_pool` / `default_model` / `loading` / `version`).
     if let Ok((status, body)) = server
@@ -387,9 +387,9 @@ async fn probe_omlx_endpoint(server: &Server) -> Option<(Option<String>, Option<
         let version = body
             .get("version")
             .and_then(Value::as_str)
-            .and_then(crate::installer::extract_semver);
+            .and_then(protocol::version::extract_semver);
         let engine = server_engine(&body);
-        if is_omlx_health(status, &body) {
+        if is_server_health(status, &body) {
             return Some((version, engine));
         }
         // A generic `{ "status": "ok" }` might be another service; confirm via `/v1/models`.
@@ -429,22 +429,12 @@ async fn probe_omlx_endpoint(server: &Server) -> Option<(Option<String>, Option<
     None
 }
 
-/// Which engine a `/health` answer comes from: `dade` names `loaded_model`; oMLX says
-/// `healthy` or names its default model or engine pool.
+/// `dade` names the `loaded_model` in its `/health` answer.
 pub(crate) fn server_engine(body: &Value) -> Option<EngineKind> {
-    if body.get("loaded_model").is_some() {
-        Some(EngineKind::Dade)
-    } else if body.get("engine_pool").is_some()
-        || body.get("default_model").is_some()
-        || body.get("status").and_then(Value::as_str) == Some("healthy")
-    {
-        Some(EngineKind::Omlx)
-    } else {
-        None
-    }
+    body.get("loaded_model").map(|_| EngineKind::Dade)
 }
 
-fn is_omlx_health(status: u16, body: &Value) -> bool {
+fn is_server_health(status: u16, body: &Value) -> bool {
     if status == 503 && body.get("status").and_then(Value::as_str) == Some("loading") {
         return true;
     }
@@ -527,14 +517,14 @@ mod tests {
             DiscoveryCandidate {
                 base_url: format!("http://127.0.0.1:{omlx_port}"),
                 api_keys: Vec::new(),
-                source: "local oMLX router".to_string(),
+                source: "local model router".to_string(),
             },
         ])
         .await
         .expect("must discover oMLX server");
 
         assert_eq!(found.base_url, format!("http://127.0.0.1:{omlx_port}"));
-        assert_eq!(found.source, "local oMLX router");
+        assert_eq!(found.source, "local model router");
     }
 
     #[tokio::test]
