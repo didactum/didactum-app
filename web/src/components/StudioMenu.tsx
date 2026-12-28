@@ -5,7 +5,7 @@
 
 import type { ComponentChildren } from 'preact';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
-import { call, errorText, refreshAgyModels } from '../api';
+import { call, errorText } from '../api';
 import { useAppUpdate } from '../hooks/useAppUpdate';
 import { LANGUAGES, type Locale, type MessageKey, t, useLocale } from '../i18n';
 import {
@@ -16,17 +16,15 @@ import {
   effortsFor,
   engineSummary,
   type Engines,
-  fetchEngines,
   installedProviders,
-  type Provider,
   type Selection,
 } from '../lib/engines';
-import { servedModel } from '../lib/format';
-import type { AgyEffort, CastStatus, InstallProgress, ModelCatalogItem, OmlxStatus, ProfilesState, Skin, Theme } from '../types';
-import { CustomServerPicker } from './CustomServerPicker';
+import { servedModel, tierLabel, tierOf } from '../lib/format';
+import type { AgyEffort, CastStatus, InstallProgress, ModelCatalogItem, OmlxStatus, ProfilesState, Theme } from '../types';
 import { Icon, type IconName } from './Icons';
-import { findLocalModel, LocalModelPicker, isUnsupported } from './LocalModelPicker';
+import { findLocalModel, LocalModelPicker, runnable } from './LocalModelPicker';
 import { profileColor } from './ProfileSwitcher';
+import { hasTiers, ProviderSwitch, TierPicker, TutorDownload } from './TierPicker';
 import { notify } from './ui';
 
 export interface StudioMenuProps {
@@ -35,7 +33,6 @@ export interface StudioMenuProps {
   omlx: OmlxStatus | null;
   progress?: InstallProgress | null;
   theme: Theme;
-  skin?: Skin;
   /** Kiosk Mode is on: everything here still works; only Settings & Updates waits for the educator. */
   locked: boolean;
   /** Kiosk Mode is available on this Mac (its status has loaded). */
@@ -45,7 +42,6 @@ export interface StudioMenuProps {
   onEngines: (next: Engines) => void;
   onOmlx?: (next: OmlxStatus) => void;
   onTheme: (theme: Theme) => void;
-  onSkin?: (skin: Skin) => void;
   onLanguage: (locale: Locale) => void;
   onSwitchLearner: () => void;
   onLearningProfile: () => void;
@@ -63,8 +59,6 @@ const FOCUSABLE = 'button:not(:disabled), select:not(:disabled), [tabindex="0"]'
 
 const effortLabel = (effort: AgyEffort, short = false): string =>
   t((short && effort === 'medium' ? 'engine.effort.mediumShort' : `engine.effort.${effort}`) as MessageKey);
-
-const PROVIDER_LABEL: Record<Provider, MessageKey> = { omlx: 'engine.localShort', agy: 'engine.agy', claude: 'engine.claude', custom: 'engine.custom' };
 
 /** `Leo` -> `L`; a name that starts with an emoji or a non-Latin letter keeps its first character. */
 const initial = (name: string): string => [...name.trim()][0]?.toLocaleUpperCase() ?? '';
@@ -109,7 +103,7 @@ function Row(props: {
   );
 }
 
-/** Provider, model and effort. Only CLIs installed on this Mac appear; Kiosk Mode never hides them. */
+/** This Mac's four tiers, or a cloud tutor's model and effort. Kiosk Mode never hides them. */
 function TutorPanel(props: {
   engines: Engines | null;
   omlx: OmlxStatus | null;
@@ -121,24 +115,24 @@ function TutorPanel(props: {
 }) {
   const { engines, omlx } = props;
   const [busy, setBusy] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [localModels, setLocalModels] = useState<ModelCatalogItem[]>([]);
-  const [downloadingModel, setDownloadingModel] = useState<ModelCatalogItem | null>(null);
+  const [localModels, setLocalModels] = useState<ModelCatalogItem[] | null>(null);
+  /** What the running download is for, as the learner chose it. */
+  const [downloading, setDownloading] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const providers = installedProviders(engines);
   const cli = activeCli(engines);
   const offline = engines?.offlineMode ?? omlx?.offlineMode ?? false;
-  const custom = engines?.custom ?? null;
-  const [customOpen, setCustomOpen] = useState(false);
-  const customActive = engines?.provider === 'custom';
-  const showCustom = Boolean(custom) && (customActive || customOpen);
-  const localShown = (!cli || offline) && !showCustom;
+  const localShown = !cli || offline;
 
   /** Re-reads the list; `false` when there was nothing to replace it with. */
   const loadModels = async (): Promise<boolean> => {
     const items = await call<ModelCatalogItem[]>('omlx_models').catch(() => null);
-    if (!mountedRef.current || !Array.isArray(items) || items.length === 0) return false;
-    setLocalModels(items.filter((m): m is ModelCatalogItem => Boolean(m && typeof m.id === 'string')));
+    if (!mountedRef.current) return false;
+    if (!Array.isArray(items) || items.length === 0) {
+      setLocalModels((prev) => prev ?? []);
+      return false;
+    }
+    setLocalModels(runnable(items.filter((m): m is ModelCatalogItem => Boolean(m && typeof m.id === 'string'))));
     return true;
   };
 
@@ -177,21 +171,20 @@ function TutorPanel(props: {
     }
   };
 
-  const chooseLocalModel = async (modelId: string) => {
-    if (busy || !modelId) return;
-    const picked = localModels.find((m) => m.id === modelId);
-    const needsDownload = Boolean(picked && !picked.installed);
+  const chooseLocalModel = async (picked: ModelCatalogItem, download: string) => {
+    if (busy) return;
     setBusy(true);
-    if (needsDownload && picked) setDownloadingModel(picked);
+    if (!picked.installed) setDownloading(download);
     try {
       await activateLocalModel({
-        modelId,
+        modelId: picked.id,
         model: picked,
         engines,
+        installed: omlx?.installed,
         onAfterDownload: async (targetId) => {
-          if (!(await loadModels()) && mountedRef.current && picked) {
+          if (!(await loadModels()) && mountedRef.current) {
             setLocalModels((prev) =>
-              prev.map((m) => (m.id === picked.id || m.id === targetId ? { ...m, id: targetId, installed: true } : m)),
+              (prev ?? []).map((m) => (m.id === picked.id || m.id === targetId ? { ...m, id: targetId, installed: true } : m)),
             );
           }
         },
@@ -204,35 +197,9 @@ function TutorPanel(props: {
       notify(errorText(error), 'bad');
     } finally {
       if (mountedRef.current) {
-        setDownloadingModel(null);
+        setDownloading(null);
         setBusy(false);
       }
-    }
-  };
-
-  const startLocalEngine = async () => {
-    if (busy) return;
-    setBusy(true);
-    try {
-      const nextStatus = await call<OmlxStatus>('omlx_start');
-      if (nextStatus) props.onOmlx?.(nextStatus);
-    } catch (error) {
-      notify(errorText(error), 'bad');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const refresh = async () => {
-    if (refreshing || !engines) return;
-    setRefreshing(true);
-    try {
-      await refreshAgyModels();
-      props.onEngines((await fetchEngines()) ?? engines);
-    } catch (error) {
-      notify(errorText(error), 'bad');
-    } finally {
-      setRefreshing(false);
     }
   };
 
@@ -244,36 +211,11 @@ function TutorPanel(props: {
   const supported = cli ? effortsFor(cli, cli.model) : [];
   const provider = (engines?.provider ?? 'omlx') as CliProvider;
 
-  const activeLocal = findLocalModel(localModels, servedModel(omlx));
-  const selectedLocalModel =
-    downloadingModel?.id ??
-    activeLocal?.id ??
-    servedModel(omlx) ??
-    localModels.find((m) => m.installed && !isUnsupported(m))?.id ??
-    '';
+  const activeId = localShown && engines?.provider !== 'custom' ? servedModel(omlx) : null;
 
   return (
     <div class="studio-tutor" id="studio-tutor-panel">
-      {engines && (providers.length > 0 || custom) && (
-        <div class="segmented studio-providers" role="group" aria-label={t('engine.title')}>
-          {(['omlx', ...providers, ...(custom ? (['custom'] as const) : [])] as Provider[]).map((p) => (
-            <button
-              key={p}
-              type="button"
-              aria-pressed={(showCustom ? 'custom' : cli && !offline ? engines.provider : 'omlx') === p}
-              disabled={busy || (p !== 'omlx' && p !== 'custom' && offline)}
-              title={p !== 'omlx' && p !== 'custom' && offline ? t('engine.offlineBlocked') : undefined}
-              onClick={() => {
-                if (p === 'custom') return setCustomOpen(true);
-                setCustomOpen(false);
-                void choose({ provider: p });
-              }}
-            >
-              {t(PROVIDER_LABEL[p])}
-            </button>
-          ))}
-        </div>
-      )}
+      <ProviderSwitch engines={engines} offline={offline} busy={busy} onPick={(p) => void choose({ provider: p })} />
 
       {offline && providers.length > 0 && (
         <p class="studio-note">
@@ -287,37 +229,27 @@ function TutorPanel(props: {
         </p>
       )}
 
-      {localShown && (
-        <LocalModelPicker
-          labelled
-          models={localModels}
-          status={omlx}
-          selectedId={selectedLocalModel}
-          disabled={busy}
-          onPick={(id) => void chooseLocalModel(id)}
-          downloading={downloadingModel}
-          progress={props.progress}
-        />
-      )}
-
-      {localShown && omlx?.installed && !omlx.running && !omlx.loading && (
-        <div class="studio-field" data-testid="studio-local-start">
-          <span class="studio-note">{t('ai.stopped')}</span>
-          <button
-            type="button"
-            class="button small primary"
-            data-action="start-omlx"
+      {localShown &&
+        localModels &&
+        (hasTiers(localModels) ? (
+          <TierPicker
+            models={localModels}
+            selected={tierOf(findLocalModel(localModels, activeId))}
             disabled={busy}
-            onClick={() => void startLocalEngine()}
-          >
-            {t('omlx.startEngine')}
-          </button>
-        </div>
-      )}
+            onPick={(tier, model) => void chooseLocalModel(model, t('tier.downloading', { tier: tierLabel(tier) }))}
+          />
+        ) : (
+          <LocalModelPicker
+            models={localModels}
+            status={omlx}
+            activeId={activeId}
+            disabled={busy}
+            onPick={(model) => void chooseLocalModel(model, t('omlx.downloadingModel', { name: model.displayName }))}
+          />
+        ))}
+      {downloading && <TutorDownload label={downloading} progress={props.progress} />}
 
-      {showCustom && custom && <CustomServerPicker custom={custom} busy={busy} onUse={(next) => void choose(next)} />}
-
-      {cli && !offline && !showCustom && (
+      {cli && !offline && (
         <>
           <div class="studio-field">
             <span class="studio-field-label" id="studio-model-label">
@@ -351,18 +283,6 @@ function TutorPanel(props: {
                 </select>
                 <Icon name="down" size={13} />
               </span>
-            )}
-            {provider === 'agy' && (
-              <button
-                type="button"
-                class="icon-button studio-refresh"
-                aria-label={t('engine.refresh')}
-                title={t('engine.refresh')}
-                disabled={refreshing}
-                onClick={() => void refresh()}
-              >
-                <Icon name="reload" size={13} />
-              </button>
             )}
           </div>
 
@@ -542,7 +462,7 @@ export function StudioMenu(props: StudioMenuProps) {
           </div>
 
           <div class="studio-group" role="group" aria-label={t('studio.aiTutor')}>
-            {providers.length > 0 || Boolean(props.omlx?.installed) || Boolean(props.engines?.custom) ? (
+            {providers.length > 0 || Boolean(props.omlx?.installed) ? (
               <>
                 <button
                   type="button"
@@ -619,24 +539,6 @@ export function StudioMenu(props: StudioMenuProps) {
               >
                 <Icon name="moon" size={14} />
               </button>
-            </div>
-            <div class="segmented studio-skin" role="group" aria-label={t('studio.skin')}>
-              {(
-                [
-                  ['classic', 'studio.skinClassic'],
-                  ['modern', 'studio.skinModern'],
-                  ['minimalist', 'studio.skinMinimalist'],
-                ] as const
-              ).map(([id, labelKey]) => (
-                <button
-                  key={id}
-                  type="button"
-                  aria-pressed={(props.skin ?? 'classic') === id}
-                  onClick={() => props.onSkin?.(id)}
-                >
-                  <span class="ellipsis">{t(labelKey)}</span>
-                </button>
-              ))}
             </div>
           </div>
 

@@ -11,6 +11,7 @@ import { setLocale } from '../src/i18n';
 import { applySkin, storedSkin } from '../src/lib/prefs';
 import {
   clampEffort,
+  cliThinking,
   detectUnified,
   type Engines,
   fetchEngines,
@@ -20,7 +21,8 @@ import {
   selectionArgs,
   tutorName,
 } from '../src/lib/engines';
-import type { AgyStatus, CastStatus, KioskStatus, ModelCatalogItem, OmlxStatus, ProfilesState } from '../src/types';
+import type { AgyStatus, CastStatus, KioskStatus, OmlxStatus, ProfilesState } from '../src/types';
+import { PLUMBING, tutorModels } from './tutorModels';
 
 const call = vi.hoisted(() => vi.fn());
 const subscribers = vi.hoisted(() => [] as Array<Record<string, ((payload: unknown) => void) | undefined>>);
@@ -222,6 +224,7 @@ function backend(options: { agy?: AgyStatus; unified?: ReturnType<typeof unified
         return { state: 'up_to_date', currentVersion: '0.1.2' };
       case 'app_update_resume':
         return { conversationId: null };
+      case 'omlx_models':
       case 'list_subjects_tree':
       case 'list_conversations':
       case 'list_explainers':
@@ -425,13 +428,11 @@ const props = (overrides: Partial<StudioMenuProps> = {}): StudioMenuProps => ({
   engines: fromAgyStatus(notInstalled()),
   omlx: omlx(),
   theme: 'dark',
-  skin: 'classic',
   locked: false,
   kioskAvailable: true,
   collapsed: false,
   onEngines: vi.fn(),
   onTheme: vi.fn(),
-  onSkin: vi.fn(),
   onLanguage: vi.fn(),
   onSwitchLearner: vi.fn(),
   onLearningProfile: vi.fn(),
@@ -461,6 +462,8 @@ const openTutor = async () => {
 };
 
 const providerButtons = () => buttons(root.querySelector('.studio-providers')!).map((b) => b.textContent);
+const tier = (name: string) => menu()!.querySelector<HTMLButtonElement>(`[data-tier="${name}"]`)!;
+const tierTexts = () => buttons(menu()!.querySelector('.tier-picker')!).map((b) => b.textContent);
 const effortButtons = () => buttons(root.querySelector('.studio-efforts')!);
 
 describe('the Studio menu', () => {
@@ -475,9 +478,6 @@ describe('the Studio menu', () => {
     expect(action('ai-tutor')!.textContent).toContain('AI Tutor');
     expect(layer.querySelector<HTMLSelectElement>('select[aria-label="Language"]')!.options).toHaveLength(12);
     expect(layer.querySelector('.studio-theme [aria-pressed="true"]')!.getAttribute('aria-label')).toBe('Switch to Chalkboard Dark');
-    const skinButtons = buttons(layer.querySelector('.studio-skin')!);
-    expect(skinButtons.map((b) => b.textContent?.trim())).toEqual(['Classic', 'Modern', 'Minimalist']);
-    expect(skinButtons.find((b) => b.getAttribute('aria-pressed') === 'true')?.textContent?.trim()).toBe('Classic');
     expect(action('kiosk')!.textContent).toContain('Kiosk Mode');
     expect(action('kiosk')!.textContent).toContain('⌘⇧L');
     expect(action('share')!.textContent).toBe('Share Didactum (AirDrop)');
@@ -509,11 +509,6 @@ describe('the Studio menu', () => {
     await click(button(/Switch to Parchment Light/, menu()!));
     expect(p.onTheme).toHaveBeenCalledWith('light');
 
-    await click(button(/^Modern$/, menu()!.querySelector('.studio-skin')!));
-    expect(p.onSkin).toHaveBeenCalledWith('modern');
-    await click(button(/^Minimalist$/, menu()!.querySelector('.studio-skin')!));
-    expect(p.onSkin).toHaveBeenCalledWith('minimalist');
-
     const language = menu()!.querySelector<HTMLSelectElement>('select[aria-label="Language"]')!;
     language.value = 'ar';
     await act(() => void language.dispatchEvent(new Event('change', { bubbles: true })));
@@ -534,65 +529,15 @@ describe('the Studio menu', () => {
     await openMenu({ omlx: omlx({ installed: false, running: false, activeModel: null, loadedModels: [] }) });
     const staticRow = action('ai-tutor')!;
     expect(staticRow.tagName).toBe('DIV');
-    expect(staticRow.textContent).toContain('Setup Local AI');
+    expect(staticRow.textContent).toContain('Set up your tutor');
   });
 
   it('never locks out agy after switching to Local and allows swapping local models then returning to agy', async () => {
-    const installedCatalog = [
-      {
-        id: 'gemma-4-12B-it-MLX-4bit',
-        displayName: 'Gemma 4 12B · Compact (4-bit)',
-        repoId: 'lmstudio-community/gemma-4-12B-it-MLX-4bit',
-        family: 'gemma4',
-        shortName: 'Gemma 4',
-        familyLabel: 'Gemma 4',
-        sizeGb: 6.77,
-        minRamGb: 16,
-        supportsVision: true,
-        recommendedForHost: true,
-        shortOfRam: false,
-        fitLabel: 'Recommended for your Mac',
-        installed: true,
-        localPath: '/models/gemma-4-12B-it-MLX-4bit',
-      },
-      {
-        id: 'Qwen3.5-9B-MLX-4bit',
-        displayName: 'Qwen 3.5 9B · Compact (4-bit)',
-        repoId: 'mlx-community/Qwen3.5-9B-MLX-4bit',
-        family: 'qwen',
-        shortName: 'Qwen 3.5',
-        familyLabel: 'Qwen',
-        sizeGb: 5.98,
-        minRamGb: 16,
-        supportsVision: true,
-        recommendedForHost: false,
-        shortOfRam: false,
-        fitLabel: 'Fits comfortably',
-        installed: true,
-        localPath: '/models/Qwen3.5-9B-MLX-4bit',
-      },
-      {
-        id: 'Inkling-2-Mini-oQ2.5e-mtp',
-        displayName: 'Inkling 2 Mini · Compact (2.5-bit)',
-        repoId: 'mlx-community/Inkling-2-Mini-oQ2.5e-mtp',
-        family: 'inkling',
-        shortName: 'Inkling',
-        familyLabel: 'Inkling',
-        sizeGb: 11.6,
-        minRamGb: 16,
-        supportsVision: true,
-        recommendedForHost: false,
-        shortOfRam: false,
-        fitLabel: 'Fits comfortably',
-        installed: true,
-        localPath: '/models/Inkling-2-Mini-oQ2.5e-mtp',
-      },
-    ];
-
+    const installedCatalog = tutorModels().map((m) => ({ ...m, installed: true }));
     let currentEngines: Engines = fromAgyStatus(agyStatus());
     let currentOmlx: OmlxStatus = omlx({
-      activeModel: 'gemma-4-12B-it-MLX-4bit',
-      loadedModels: ['gemma-4-12B-it-MLX-4bit'],
+      activeModel: 'mlx-community/Qwen3.5-9B-MLX-4bit',
+      loadedModels: ['mlx-community/Qwen3.5-9B-MLX-4bit'],
     });
     const onOmlx = vi.fn((next: OmlxStatus) => {
       currentOmlx = next;
@@ -657,25 +602,21 @@ describe('the Studio menu', () => {
     expect(currentEngines.agy?.installed).toBe(true);
     await rerender();
 
-    // 2. agy button MUST remain visible & clickable, AND installed local models appear in <select>.
+    // 2. agy stays visible and clickable, beside this Mac's own tiers.
     expect(providerButtons()).toEqual(['Local', 'Antigravity']);
     const agyBtn = buttons(root.querySelector('.studio-providers')!).find((b) => b.textContent === 'Antigravity')!;
     expect(agyBtn.disabled).toBe(false);
-    const localSelect = menu()!.querySelector<HTMLSelectElement>('.model-picker select')!;
-    expect(localSelect).not.toBeNull();
-    expect([...localSelect.options].map((o) => o.textContent)).toEqual([
-      'Gemma 4 12B · Compact (4-bit)',
-      'Qwen 3.5 9B · Compact (4-bit)',
-      'Inkling 2 Mini · Compact (2.5-bit)',
-    ]);
+    expect(tierTexts()).toEqual(['Fast', 'Balanced', 'Smart', 'GeniusNeeds 32 GB']);
+    // The engine reports the served model with its owner.
+    expect(tier('balanced').getAttribute('aria-pressed')).toBe('true');
 
-    // 3. Swap local model to Qwen 3.5 9B.
-    localSelect.value = 'Qwen3.5-9B-MLX-4bit';
-    await act(() => void localSelect.dispatchEvent(new Event('change', { bubbles: true })));
+    // 3. Move to another tier already on this Mac.
+    await click(tier('smart'));
     await flush();
-    expect(call).toHaveBeenCalledWith('omlx_set_active_model', { modelId: 'Qwen3.5-9B-MLX-4bit' });
-    expect(onOmlx).toHaveBeenCalledWith(expect.objectContaining({ activeModel: 'Qwen3.5-9B-MLX-4bit' }));
+    expect(call).toHaveBeenCalledWith('omlx_set_active_model', { modelId: 'gemma-3-12b-it-4bit' });
+    expect(call).not.toHaveBeenCalledWith('omlx_download_model', expect.anything());
     await rerender();
+    expect(tier('smart').getAttribute('aria-pressed')).toBe('true');
 
     // 4. Click agy right afterward -> switches cleanly back to agy!
     await click(button(/^Antigravity$/, root.querySelector('.studio-providers')!));
@@ -775,10 +716,6 @@ describe('the Studio menu', () => {
     expect(action('settings')!.hasAttribute('disabled')).toBe(true);
     expect(action('settings')!.title).toBe('Unlock Kiosk Mode to change settings');
 
-    await click(button(/^Modern$/, menu()!.querySelector('.studio-skin')!));
-    expect(p.onSkin).toHaveBeenCalledWith('modern');
-    expect(call).not.toHaveBeenCalledWith('kiosk_disable', expect.anything());
-
     await openTutor();
 
     call.mockResolvedValueOnce(agyStatus({ agyModel: 'gemini-4-neon-low', agyEffort: 'low' }));
@@ -862,168 +799,55 @@ describe('the Studio menu', () => {
     expect(document.activeElement).toBe(trigger());
   });
 
-  it('shows installed and benchmarked downloadable models in one dropdown and downloads + auto-switches on select', async () => {
-    const mixedCatalog: ModelCatalogItem[] = [
-      {
-        id: 'Inkling-2-Mini-oQ4e-mtp',
-        displayName: 'Inkling 2 Mini · Balanced (4-bit)',
-        repoId: 'mlx-community/Inkling-2-Mini-oQ4e-mtp',
-        family: 'inkling',
-        shortName: 'Inkling',
-        familyLabel: 'Inkling',
-        sizeGb: 16.9,
-        minRamGb: 24,
-        supportsVision: true,
-        recommendedForHost: true,
-        shortOfRam: false,
-        fitLabel: 'Loaded & ready on oMLX',
-        installed: true,
-        localPath: '/models/Inkling-2-Mini-oQ4e-mtp',
-      },
-      {
-        id: 'gemma-4-12B-it-MLX-4bit',
-        displayName: 'Gemma 4 12B · Compact (4-bit)',
-        repoId: 'lmstudio-community/gemma-4-12B-it-MLX-4bit',
-        family: 'gemma4',
-        shortName: 'Gemma 4',
-        familyLabel: 'Gemma 4',
-        sizeGb: 6.77,
-        minRamGb: 16,
-        supportsVision: true,
-        recommendedForHost: false,
-        shortOfRam: false,
-        fitLabel: 'Fits comfortably',
-        installed: false,
-        localPath: null,
-      },
-      {
-        id: 'Qwen3.5-9B-MLX-4bit',
-        displayName: 'Qwen 3.5 9B · Compact (4-bit)',
-        repoId: 'mlx-community/Qwen3.5-9B-MLX-4bit',
-        family: 'qwen',
-        shortName: 'Qwen 3.5',
-        familyLabel: 'Qwen',
-        sizeGb: 5.98,
-        minRamGb: 16,
-        supportsVision: true,
-        recommendedForHost: false,
-        shortOfRam: false,
-        fitLabel: 'Fits comfortably',
-        installed: false,
-        localPath: null,
-      },
-      {
-        id: 'Inkling-2-Mini-oQ2.5e-mtp',
-        displayName: 'Inkling 2 Mini · Compact (2.5-bit)',
-        repoId: 'mlx-community/Inkling-2-Mini-oQ2.5e-mtp',
-        family: 'inkling',
-        shortName: 'Inkling',
-        familyLabel: 'Inkling',
-        sizeGb: 11.6,
-        minRamGb: 16,
-        supportsVision: true,
-        recommendedForHost: false,
-        shortOfRam: false,
-        fitLabel: 'Fits comfortably',
-        installed: false,
-        localPath: null,
-      },
-    ];
-
-    let resolveDownload!: (value: ModelCatalogItem) => void;
-    let downloadedGemma = false;
-    const onOmlx = vi.fn();
+  it('offers four tiers and no plumbing, then downloads and switches in one tap', async () => {
+    let finish!: () => void;
+    let downloaded = false;
     call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'app_update_status') return { state: 'up_to_date', currentVersion: '0.4.2' };
-      if (cmd === 'omlx_models') {
-        return mixedCatalog.map((m) =>
-          downloadedGemma && m.id === 'gemma-4-12B-it-MLX-4bit' ? { ...m, installed: true } : m,
-        );
-      }
+      if (cmd === 'omlx_models') return tutorModels().map((m) => (downloaded && m.tier === 'fast' ? { ...m, installed: true } : m));
       if (cmd === 'omlx_download_model') {
-        return new Promise<ModelCatalogItem>((resolve) => {
-          resolveDownload = (item) => {
-            downloadedGemma = true;
-            resolve(item);
-          };
-        });
+        await new Promise<void>((resolve) => (finish = resolve));
+        downloaded = true;
+        return { ...tutorModels()[0]!, installed: true };
       }
-      if (cmd === 'omlx_set_active_model') {
-        const modelId = String(args?.modelId ?? '');
-        return omlx({ activeModel: modelId, loadedModels: [modelId] });
-      }
+      if (cmd === 'omlx_set_active_model') return omlx({ activeModel: String(args?.modelId), loadedModels: [String(args?.modelId)] });
       return null;
     });
-
-    const liveProgress = {
-      stage: 'downloading',
-      message: 'Downloading Gemma 4 12B',
-      percent: 42,
-      bytesDone: 42,
-      bytesTotal: 100,
-      done: false,
-      error: null,
-    };
-
+    const custom = { url: null, model: null, keySet: false, reachable: false, models: [], discovered: [] };
+    const onOmlx = vi.fn();
+    // Asleep, with a server of the learner's own available: neither puts a control here.
     await openMenu({
-      engines: fromAgyStatus(notInstalled()),
-      omlx: omlx({ activeModel: 'Inkling-2-Mini-oQ4e-mtp', loadedModels: ['Inkling-2-Mini-oQ4e-mtp'] }),
-      progress: liveProgress,
+      engines: { ...fromAgyStatus(notInstalled())!, custom },
+      omlx: omlx({ running: false, activeModel: 'Qwen3.5-9B-MLX-4bit', loadedModels: [], servedModelName: null }),
+      progress: { stage: 'download', message: 'org/repo', percent: 42, bytesDone: 42, bytesTotal: 100, done: false, error: null },
       onOmlx,
     });
     await openTutor();
+    expect(tierTexts()).toEqual(['Fast~3.1 GB', 'Balanced', 'Smart~8.1 GB', 'GeniusNeeds 32 GB']);
+    expect(tier('genius').disabled).toBe(true);
+    expect(menu()!.textContent).not.toMatch(PLUMBING);
+    expect(menu()!.querySelector('input, .model-picker, .studio-efforts, .studio-providers')).toBeNull();
 
-    const localSelect = menu()!.querySelector<HTMLSelectElement>('.model-picker select')!;
-    expect(localSelect).not.toBeNull();
-    const groups = [...localSelect.querySelectorAll('optgroup')];
-    expect(groups.map((g) => g.label)).toEqual(['Ready', 'Gemma 4', 'Qwen', 'Inkling']);
-    const optionTexts = [...localSelect.options].map((o) => o.textContent);
-    expect(optionTexts).toEqual([
-      'Inkling 2 Mini · Balanced (4-bit)',
-      'Gemma 4 12B · Compact (4-bit) · 6.8 GB',
-      'Qwen 3.5 9B · Compact (4-bit) · 6 GB',
-      'Inkling 2 Mini · Compact (2.5-bit) · 11.6 GB',
-    ]);
+    await click(tier('fast'));
+    expect(call).toHaveBeenCalledWith('omlx_download_model', { repoId: 'mlx-community/Qwen3.5-4B-MLX-4bit' });
+    expect(menu()!.querySelector('[data-testid="model-progress"]')!.textContent).toBe('Downloading Fast Tutor · 42%');
 
-    // Selecting an uninstalled model starts omlx_download_model and renders inline progress.
-    localSelect.value = 'gemma-4-12B-it-MLX-4bit';
-    await act(() => void localSelect.dispatchEvent(new Event('change', { bubbles: true })));
-    await flush(2);
-    expect(call).toHaveBeenCalledWith('omlx_download_model', {
-      repoId: 'lmstudio-community/gemma-4-12B-it-MLX-4bit',
-    });
-    const prog = menu()!.querySelector('[data-testid="model-progress"]');
-    expect(prog).not.toBeNull();
-    expect(prog!.textContent).toContain('42%');
-
-    // Completing the download automatically activates the downloaded model.
-    await act(async () => {
-      resolveDownload({ ...mixedCatalog[1]!, installed: true });
-    });
+    await act(async () => finish());
     await flush(6);
-    expect(call).toHaveBeenCalledWith('omlx_set_active_model', { modelId: 'gemma-4-12B-it-MLX-4bit' });
-    expect(onOmlx).toHaveBeenCalledWith(expect.objectContaining({ activeModel: 'gemma-4-12B-it-MLX-4bit' }));
+    // Activating a model also starts a sleeping engine.
+    expect(call).toHaveBeenCalledWith('omlx_set_active_model', { modelId: 'Qwen3.5-4B-MLX-4bit' });
+    expect(onOmlx).toHaveBeenCalledWith(expect.objectContaining({ activeModel: 'Qwen3.5-4B-MLX-4bit' }));
+    expect(tierTexts()[0]).toBe('Fast');
   });
 
-  it('offers a 1-click Start button when local oMLX is installed but stopped', async () => {
-    const onOmlx = vi.fn();
-    call.mockImplementation(async (cmd: string) => {
-      if (cmd === 'app_update_status') return { state: 'up_to_date', currentVersion: '0.4.2' };
-      if (cmd === 'omlx_models') return [];
-      if (cmd === 'omlx_start') return omlx({ running: true, loading: false });
-      return null;
-    });
-    await openMenu({
-      engines: fromAgyStatus(notInstalled()),
-      omlx: omlx({ installed: true, running: false, loading: false }),
-      onOmlx,
-    });
+  it('lists models by name when an older app sends no tiers', async () => {
+    call.mockImplementation(async (cmd: string) =>
+      cmd === 'omlx_models' ? tutorModels().map(({ tier: _, tierPicks: __, fit: ___, ...m }) => m) : null,
+    );
+    await openMenu();
     await openTutor();
-    const startBtn = action('start-omlx');
-    expect(startBtn).not.toBeNull();
-    await click(startBtn);
-    expect(call).toHaveBeenCalledWith('omlx_start');
-    expect(onOmlx).toHaveBeenCalledWith(expect.objectContaining({ running: true }));
+    expect(menu()!.querySelector('.tier-picker')).toBeNull();
+    expect(menu()!.querySelectorAll('.model-row').length).toBeGreaterThan(1);
   });
 
   it('never renders cramped #studio-cast-card and opens Cast cleanly via the single row', async () => {
@@ -1077,64 +901,14 @@ describe('the Studio menu', () => {
     expect(action('settings')!.textContent).toContain('الإعدادات والتحديثات');
     expect(menu()!.style.insetInlineStart).toMatch(/px$/);
   });
+});
 
-  it('keeps the active local model selected even when owner-prefixed or external and shows RAM requirements on oversized models', async () => {
-    const catalog: ModelCatalogItem[] = [
-      {
-        id: 'gemma-4-12B-it-MLX-4bit',
-        displayName: 'Gemma 4 12B · Compact (4-bit)',
-        repoId: 'lmstudio-community/gemma-4-12B-it-MLX-4bit',
-        family: 'gemma4',
-        shortName: 'Gemma 4',
-        familyLabel: 'Gemma 4',
-        sizeGb: 6.77,
-        minRamGb: 16,
-        supportsVision: true,
-        recommendedForHost: false,
-        shortOfRam: false,
-        fitLabel: 'Fits comfortably',
-        installed: true,
-        localPath: '/models/gemma-4-12B-it-MLX-4bit',
-      },
-      {
-        id: 'Qwen4-35B-A3B-oQ4e-mtp',
-        displayName: 'Qwen4 35B-A3B · High-Capacity VLM (4-bit)',
-        repoId: 'mlx-community/Qwen4-35B-A3B-oQ4e-mtp',
-        family: 'qwen4',
-        shortName: 'Qwen4',
-        familyLabel: 'Qwen4',
-        sizeGb: 35.2,
-        minRamGb: 48,
-        supportsVision: true,
-        recommendedForHost: false,
-        shortOfRam: true,
-        fitLabel: 'Needs 48 GB RAM',
-        installed: true,
-        localPath: '/models/Qwen4-35B-A3B-oQ4e-mtp',
-      },
-    ];
-    call.mockImplementation(async (cmd: string) => {
-      if (cmd === 'app_update_status') return { state: 'up_to_date', currentVersion: '0.4.10' };
-      if (cmd === 'omlx_models') return catalog;
-      return null;
-    });
-    await openMenu({
-      engines: fromAgyStatus(notInstalled()),
-      omlx: omlx({
-        running: true,
-        loading: false,
-        activeModel: 'Inkling-2-Mini-4bit',
-        loadedModels: ['Inkling-2-Mini-4bit'],
-      }),
-    });
-    await openTutor();
-    const localSelect = menu()!.querySelector<HTMLSelectElement>('.model-picker select')!;
-    expect(localSelect).not.toBeNull();
-    // Must show the actually-active Inkling model rather than falling back to Gemma 4 12B.
-    expect(localSelect.value).toBe('Inkling-2-Mini-4bit');
-    const optionTexts = [...localSelect.options].map((o) => o.textContent);
-    expect(optionTexts[0]).toBe('Inkling');
-    expect(optionTexts).toContain('Qwen4 35B-A3B · High-Capacity VLM (4-bit) · Needs 48 GB RAM');
+describe('the Think chip on a cloud tutor', () => {
+  it('moves between its standard and its deep effort', () => {
+    const at = (agyEffort: 'medium' | 'xhigh') => cliThinking(fromAgyStatus(agyStatus({ agyModel: `gemini-4-neon-${agyEffort}`, agyEffort })));
+    expect(at('medium')).toEqual({ on: false, next: 'high' });
+    expect(at('xhigh')).toEqual({ on: true, next: 'medium' });
+    expect(cliThinking(fromAgyStatus(notInstalled()))).toBeNull();
   });
 });
 
@@ -1249,7 +1023,8 @@ describe('studio skin persistence and flash-guard', () => {
       expect(storedSkin()).toBe('modern');
 
       await click(trigger());
-      await click(button(/^Minimalist$/, menu()!.querySelector('.studio-skin')!));
+      await click(action('settings'));
+      await click(button(/^Minimalist$/, root.querySelector('dialog')!));
       expect(call).toHaveBeenCalledWith('update_settings', { skin: 'minimalist' });
       expect(document.documentElement.dataset.skin).toBe('minimalist');
       expect(storedSkin()).toBe('minimalist');

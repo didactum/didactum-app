@@ -1,5 +1,5 @@
 import { getLocale, t, tn } from '../i18n';
-import type { Difficulty, ExplainerKind, ExplainerSummary, OmlxStatus, SearchQuery } from '../types';
+import type { Difficulty, ExplainerKind, ExplainerSummary, ModelCatalogItem, ModelTier, OmlxStatus, SearchQuery } from '../types';
 
 export const EXPLAINER_KINDS: readonly ExplainerKind[] = [
   'lesson',
@@ -77,19 +77,34 @@ export interface ModelGroup<T> {
   models: T[];
 }
 
-const FAMILY_ORDER = ['gemma4', 'qwen', 'qwen4', 'inkling'];
+const FAMILIES = ['Gemma', 'Inkling', 'Mistral', 'Qwen', 'Muse Glimmer'];
 
-/** Catalog models grouped by family: Gemma 4, Qwen, Qwen4, Inkling, then anything else. */
-export function groupModelsByFamily<T extends { family: string; familyLabel: string }>(models: T[]): ModelGroup<T>[] {
-  const by = new Map<string, ModelGroup<T>>();
-  for (const model of models) {
-    const family = model.familyLabel ? model.family : 'mlx';
-    const group = by.get(family) ?? { family, label: model.familyLabel || t('ai.otherModels'), models: [] };
-    group.models.push(model);
-    by.set(family, group);
-  }
-  const rank = (family: string) => (FAMILY_ORDER.includes(family) ? FAMILY_ORDER.indexOf(family) : FAMILY_ORDER.length);
-  return [...by.values()].sort((a, b) => rank(a.family) - rank(b.family));
+/** Models grouped into the five families, then whatever else is on this Mac. */
+export function groupModelsByFamily<T extends { familyLabel: string }>(models: T[]): ModelGroup<T>[] {
+  // An older app labels releases apart (`Gemma 4`, `Qwen4`).
+  const familyOf = (model: T) => FAMILIES.find((name) => model.familyLabel.startsWith(name)) ?? '';
+  return [...FAMILIES, '']
+    .map((family) => ({ family, label: family || t('ai.otherModels'), models: models.filter((m) => familyOf(m) === family) }))
+    .filter((group) => group.models.length > 0);
+}
+
+export const TIERS: ModelTier[] = ['fast', 'balanced', 'smart', 'genius'];
+
+export const tierLabel = (tier: ModelTier): string => t(`tier.${tier}`);
+
+/** The model a tier means on this Mac. */
+export const tierPick = (models: ModelCatalogItem[], tier: ModelTier): ModelCatalogItem | undefined =>
+  models.find((m) => m.tierPicks?.includes(tier));
+
+/** The tier a model answers as. One standing in for two answers as the higher. */
+export const tierOf = (model: ModelCatalogItem | null | undefined): ModelTier | null =>
+  model?.tierPicks?.at(-1) ?? model?.tier ?? null;
+
+/** `Great fit`, `Tight on 16 GB` or `Needs 24 GB`; empty when an older app does not say. */
+export function fitText(model: ModelCatalogItem, hostGb: number | undefined): string {
+  if (model.shortOfRam || model.fit === 'needs') return t('model.needs', { size: gigabytes(model.minRamGb) });
+  if (model.fit === 'tight') return hostGb ? t('model.tight', { size: gigabytes(Math.round(hostGb)) }) : '';
+  return model.fit ? t('model.great') : '';
 }
 
 /** `6.77` -> `6.8 GB`, in the reader's own number format. */

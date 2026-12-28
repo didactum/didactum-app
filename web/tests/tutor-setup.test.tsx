@@ -6,18 +6,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChatPane } from '../src/components/ChatPane';
 import { useChat } from '../src/hooks/useChat';
 import { hardwareModel, provisionTutor } from '../src/lib/engines';
-import type { ModelCatalogItem } from '../src/types';
+import { tutorModels } from './tutorModels';
 
 const call = vi.hoisted(() => vi.fn());
 vi.mock('../src/api', () => ({
   call,
   errorText: (e: unknown) => (e instanceof Error ? e.message : String(e)),
 }));
-
-const model = (over: Partial<ModelCatalogItem>): ModelCatalogItem => ({
-  id: 'm', displayName: 'M', repoId: 'org/m', family: 'f', shortName: 'M', familyLabel: '', shortOfRam: false, sizeGb: 2, minRamGb: 8,
-  supportsVision: false, recommendedForHost: false, fitLabel: '', installed: false, localPath: null, ...over,
-});
 
 let root: HTMLDivElement;
 let chat: ReturnType<typeof useChat>;
@@ -57,8 +52,11 @@ describe('staged turn', () => {
 
 describe('one-tap setup', () => {
   it('chains install, download, activate, start in order for the host-matched model', async () => {
-    const pick = hardwareModel([model({ id: 'a' }), model({ id: 'b', recommendedForHost: true })])!;
-    expect(pick.id).toBe('b');
+    const fresh = tutorModels().map((m) => ({ ...m, installed: false }));
+    const pick = hardwareModel(fresh)!;
+    expect(pick.displayName).toBe('Gemma 3 · 12B');
+    // A tier already on this Mac beats the recommended download.
+    expect(hardwareModel(tutorModels())!.displayName).toBe('Qwen 3.5 · 9B');
     const order: string[] = [];
     call.mockImplementation(async (cmd: string) => {
       order.push(cmd);
@@ -68,9 +66,11 @@ describe('one-tap setup', () => {
     expect(order).toEqual(['omlx_install', 'omlx_download_model', 'omlx_set_active_model', 'omlx_start']);
   });
 
-  it('the setup bar starts it with one click and shows the live progress', () => {
+  it('the first-run card downloads the chosen tier in one click and shows one bar', () => {
     const run = vi.fn();
+    const onTier = vi.fn();
     const host = document.createElement('div');
+    const models = tutorModels().map((m) => ({ ...m, installed: false }));
     const pane = (busy: boolean) => (
       <ChatPane
         chat={{ messages: [], attachments: [], draft: '' } as never}
@@ -79,16 +79,48 @@ describe('one-tap setup', () => {
         activeExplainer={null}
         onOpenExplainer={() => {}}
         onSetupAi={() => {}}
-        oneTap={{ model: 'Qwen', busy, run, progress: busy ? ({ message: 'Downloading', percent: 40 } as never) : null }}
+        firstRun={{ models, model: models[1]!, tier: 'balanced', onTier, busy, run, progress: busy ? ({ message: 'org/repo', percent: 42 } as never) : null }}
         thinking={false}
         onThinking={() => {}}
       />
     );
+    const button = (text: string) => [...host.querySelectorAll('button')].find((b) => b.textContent === text)!;
     act(() => render(pane(false), host));
-    host.querySelector<HTMLButtonElement>('.notice.setup')!.click();
+    const card = host.querySelector('.first-run')!;
+    expect(card.textContent).toBe(
+      'Download your private tutorRuns 100% offline on this Mac · Balanced (~6 GB)Download & StartChoose speed',
+    );
+    act(() => button('Choose speed').click());
+    act(() => host.querySelector<HTMLButtonElement>('[data-tier="fast"]')!.click());
+    expect(onTier).toHaveBeenCalledWith('fast');
+    expect(run).not.toHaveBeenCalled();
+    act(() => button('Download & Start').click());
     expect(run).toHaveBeenCalledTimes(1);
     act(() => render(pane(true), host));
-    expect(host.querySelector('.notice.setup')!.textContent).toContain('Downloading');
-    expect(host.querySelector('[role="progressbar"]')!.getAttribute('aria-valuenow')).toBe('40');
+    expect(card.textContent).toBe('Download your private tutorDownloading Balanced Tutor · 42%');
+    expect(host.querySelector('[role="progressbar"]')!.getAttribute('aria-valuenow')).toBe('42');
+  });
+
+  it('the composer has one Think chip', () => {
+    const onThinking = vi.fn();
+    const host = document.createElement('div');
+    act(() =>
+      render(
+        <ChatPane
+          chat={{ messages: [], attachments: [], draft: '' } as never}
+          aiReady
+          tutorName="Tutor"
+          activeExplainer={null}
+          onOpenExplainer={() => {}}
+          thinking={false}
+          onThinking={onThinking}
+        />,
+        host,
+      ),
+    );
+    const chips = [...host.querySelectorAll<HTMLButtonElement>('button')].filter((b) => /think|quick|deep/i.test(b.textContent ?? ''));
+    expect(chips.map((b) => b.textContent)).toEqual(['Think']);
+    act(() => chips[0]!.click());
+    expect(onThinking).toHaveBeenCalledWith(true);
   });
 });

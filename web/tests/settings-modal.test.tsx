@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
-// Guards the learner-first Settings drawer: truthful "In use" vs "Ready" + "Use" switching
-// across CLI and local providers, accurate active-tutor header subtitle, removal of internal
-// oMLX developer explainers from the main view, and Advanced disclosure containment.
+// Guards the Settings drawer: three plain sections, a pick that takes effect at once whichever
+// tutor was answering, and every technical control inside Advanced / Developer.
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,6 +8,7 @@ import { OmlxSetupModal } from '../src/components/OmlxSetupModal';
 import { setLocale } from '../src/i18n';
 import { detectUnified, type Engines } from '../src/lib/engines';
 import type { AppUpdateStatus, ModelCatalogItem, OmlxStatus, Settings } from '../src/types';
+import { PLUMBING, tutorModels } from './tutorModels';
 
 const call = vi.hoisted(() => vi.fn());
 vi.mock('../src/api', async (importOriginal) => ({
@@ -25,13 +25,13 @@ const baseStatus = (overrides: Partial<OmlxStatus> = {}): OmlxStatus => ({
   loading: false,
   offlineMode: false,
   baseUrl: 'http://127.0.0.1:8000',
-  activeModel: 'qwen-3.5-9b',
-  loadedModels: ['qwen-3.5-9b'],
+  activeModel: 'Qwen3.5-9B-MLX-4bit',
+  loadedModels: ['Qwen3.5-9B-MLX-4bit'],
   hardware: {
     arch: 'arm64',
     isAppleSilicon: true,
     macosVersion: '15.2',
-    totalRamGb: 32,
+    totalRamGb: 24,
     recommendedRamBudgetGb: 20,
     freeDiskGb: 120,
     tier: 'pro',
@@ -47,40 +47,7 @@ const externalStatus = (overrides: Partial<OmlxStatus> = {}): OmlxStatus =>
     ...overrides,
   });
 
-const catalog: ModelCatalogItem[] = [
-  {
-    id: 'qwen-3.5-9b',
-    displayName: 'Qwen 3.5',
-    repoId: 'mlx-community/Qwen3.5-9B-4bit',
-    family: 'qwen4',
-    shortName: 'Qwen4',
-    familyLabel: 'Qwen4',
-    sizeGb: 5.4,
-    minRamGb: 16,
-    supportsVision: true,
-    recommendedForHost: true,
-    shortOfRam: false,
-    fitLabel: 'Comfortable fit',
-    installed: true,
-    localPath: '/models/qwen-3.5-9b',
-  },
-  {
-    id: 'inkling-8b',
-    displayName: 'Inkling 8B',
-    repoId: 'didactum/inkling-8b',
-    family: 'inkling',
-    shortName: 'Inkling',
-    familyLabel: 'Inkling',
-    sizeGb: 4.8,
-    minRamGb: 16,
-    supportsVision: false,
-    recommendedForHost: false,
-    shortOfRam: false,
-    fitLabel: 'Fast fit',
-    installed: true,
-    localPath: '/models/inkling-8b',
-  },
-];
+const catalog = tutorModels();
 
 const agyEngines = (overrides: Partial<Engines> = {}): Engines => ({
   provider: 'agy',
@@ -134,7 +101,7 @@ const appUpdate: AppUpdateStatus = {
 const settingsReply: Settings = {
   theme: 'dark',
   offlineMode: false,
-  activeModel: 'qwen-3.5-9b',
+  activeModel: 'Qwen3.5-9B-MLX-4bit',
   onboardingCompleted: true,
   updateUrl: '',
   telemetryEnabled: true,
@@ -173,6 +140,7 @@ function mockBackend(opts: { status?: OmlxStatus; models?: ModelCatalogItem[] } 
     if (cmd === 'omlx_models') return models;
     if (cmd === 'get_settings') return settingsReply;
     if (cmd === 'app_update_status') return appUpdate;
+    if (cmd === 'omlx_download_model') return { ...models.find((m) => m.repoId === args?.repoId), installed: true };
     if (cmd === 'omlx_set_active_model') {
       const modelId = String(args?.modelId ?? '');
       currentStatus = { ...currentStatus, activeModel: modelId, loadedModels: [modelId] };
@@ -215,365 +183,113 @@ function mainViewTextExcludingDetails(container: HTMLElement): string {
   return clone.textContent ?? '';
 }
 
-describe('OmlxSetupModal — truthful active tutor & learner-first simplification', () => {
-  it('never labels an oMLX model "In use" while agy is active, shows Ready + Use, and switches provider on click', async () => {
-    const status = externalStatus();
-    mockBackend({ status });
-    const onStatus = vi.fn();
+const mount = async (over: Partial<Parameters<typeof OmlxSetupModal>[0]> = {}) => {
+  await act(() => {
+    render(
+      <OmlxSetupModal
+        status={baseStatus()}
+        engines={localEngines()}
+        progress={null}
+        theme="dark"
+        skin="classic"
+        onTheme={() => {}}
+        onSkin={() => {}}
+        onStatus={() => {}}
+        onEngines={() => {}}
+        onClearProgress={() => {}}
+        onClose={() => {}}
+        {...over}
+      />,
+      root,
+    );
+  });
+  await flush();
+};
+const custom = {
+  url: 'http://192.0.2.7:1234', model: 'm', keySet: true, reachable: true, models: ['m'], discovered: [],
+};
+const models = () => root.querySelector<HTMLElement>('.model-picker')!;
+const row = (id: string) => models().querySelector<HTMLButtonElement>(`[data-model="${id}"]`)!;
+const tier = (name: string) => root.querySelector<HTMLButtonElement>(`[data-tier="${name}"]`)!;
+
+describe('Settings', () => {
+  it('shows three plain sections and keeps every technical control in Advanced / Developer', async () => {
+    // The noisiest Mac there is: a server someone else runs, a custom one, and a beta channel.
+    mockBackend({ status: externalStatus() });
+    await mount({ status: externalStatus(), engines: { ...localEngines(), custom } });
+
+    expect([...root.querySelectorAll('h3')].map((h) => h.textContent)).toEqual(['Your Tutor', 'Appearance & Privacy', 'App Updates']);
+    const plain = mainViewTextExcludingDetails(root);
+    expect(plain).not.toMatch(PLUMBING);
+    for (const part of ['Offline Mode', 'Crash reports', 'Didactum 0.4.1 · Up to date']) expect(plain).toContain(part);
+
+    const advanced = root.querySelector<HTMLDetailsElement>('details.disclosure')!;
+    expect(advanced.open).toBe(false);
+    expect([...root.querySelectorAll('input:not([type="checkbox"])')].every((el) => advanced.contains(el))).toBe(true);
+    for (const part of ['Other Local / LAN Server', 'API key', 'Refresh', 'Endpoint: http://127.0.0.1:8000', 'Nightly', 'Update source', 'Copy MCP config']) {
+      expect(advanced.textContent).toContain(part);
+    }
+  });
+
+  it('lists the five families with what is downloaded and how it fits', async () => {
+    mockBackend();
+    await mount();
+    expect([...models().querySelectorAll('h4')].map((h) => h.textContent)).toEqual(['Gemma', 'Inkling', 'Mistral', 'Qwen', 'Muse Glimmer']);
+    expect(row('Qwen3.5-9B-MLX-4bit').textContent).toBe('Qwen 3.5 · 9BDownloaded · Great fit');
+    expect(row('gemma-4-26b-a4b-it-4bit').textContent).toBe('Gemma 4 · 26BNot downloaded · 15.4 GB · Tight on 24 GB');
+    expect(row('Qwen4-35B-A3B-oQ4e-mtp').textContent).toBe('Qwen 4 · 35BNot downloaded · 35.2 GB · Needs 48 GB');
+    expect(row('Qwen4-35B-A3B-oQ4e-mtp').disabled).toBe(true);
+    expect(models().textContent).not.toMatch(PLUMBING);
+  });
+
+  it('hides a model an older app marks unsupported, and still lists one only its server knows', async () => {
+    const status = externalStatus({ activeModel: 'someone/House-Model', loadedModels: ['someone/House-Model'], servedModelName: 'House-Model' });
+    mockBackend({ status, models: catalog.map((m) => (m.familyLabel === 'Inkling' ? { ...m, unsupported: true } : m)) });
+    await mount({ status });
+    expect([...models().querySelectorAll('h4')].map((h) => h.textContent)).toEqual(['Gemma', 'Mistral', 'Qwen', 'Muse Glimmer', 'On this Mac']);
+    expect(row('someone/House-Model').getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it.each([
+    ['agy', agyEngines, 'Gemini 4 Neon · via Antigravity'],
+    ['Claude', claudeEngines, 'Claude Sonnet · via Claude'],
+  ])('while %s answers, no local model claims to; switching to Local is one tap', async (_, engines, subtitle) => {
+    mockBackend();
     const onEngines = vi.fn();
+    await mount({ engines: engines(), onEngines });
+    expect(root.querySelector('.drawer-head p')?.textContent).toBe(subtitle);
+    expect(root.querySelector('.tier-picker, .model-picker')).toBeNull();
 
-    await act(() => {
-      render(
-        <OmlxSetupModal
-          status={status}
-          engines={agyEngines()}
-          progress={null}
-          onStatus={onStatus}
-          onEngines={onEngines}
-          onClearProgress={() => {}}
-          onClose={() => {}}
-        />,
-        root,
-      );
-    });
+    await act(() => void [...root.querySelectorAll('button')].find((b) => b.textContent === 'Local')!.click());
     await flush();
-
-    // Header reflects the true active tutor (agy), not oMLX.
-    const subtitle = root.querySelector('.drawer-head p')?.textContent ?? '';
-    expect(subtitle).toBe('Gemini 4 Neon · via Antigravity');
-
-    // Loaded oMLX model must NOT say "In use" while agy is answering.
-    const picker = root.querySelector('.model-picker')!;
-    const select = picker.querySelector<HTMLSelectElement>('select')!;
-    expect(select.querySelectorAll('option').length).toBe(2);
-    expect(select.value).toBe('qwen-3.5-9b');
-    expect(picker.textContent).not.toContain('In use');
-    expect(select.querySelector('optgroup')?.getAttribute('label')).toBe('Ready');
-
-    const useButton = picker.querySelector<HTMLButtonElement>('button');
-    expect(useButton?.textContent?.trim()).toBe('Use');
-
-    // Clicking "Use" sets the local model AND switches Didactum's active provider to omlx.
-    await act(() => void useButton!.click());
-    await flush();
-
-    expect(call).toHaveBeenCalledWith('omlx_set_active_model', { modelId: 'qwen-3.5-9b' });
     expect(call).toHaveBeenCalledWith('set_inference_selection', { provider: 'omlx' });
     expect(onEngines).toHaveBeenCalledWith(expect.objectContaining({ provider: 'omlx' }));
   });
 
-  it('never labels an oMLX model "In use" while Claude is active either', async () => {
-    const status = baseStatus();
+  it('offline, hides the cloud switch and a tier takes over from the cloud tutor', async () => {
+    const status = baseStatus({ offlineMode: true });
     mockBackend({ status });
     const onEngines = vi.fn();
-
-    await act(() => {
-      render(
-        <OmlxSetupModal
-          status={status}
-          engines={claudeEngines()}
-          progress={null}
-          onStatus={() => {}}
-          onEngines={onEngines}
-          onClearProgress={() => {}}
-          onClose={() => {}}
-        />,
-        root,
-      );
-    });
-    await flush();
-
-    expect(root.querySelector('.drawer-head p')?.textContent).toBe('Claude Sonnet · via Claude');
-    const picker = root.querySelector('.model-picker')!;
-    expect(picker.textContent).not.toContain('In use');
-    expect(picker.querySelector('optgroup')?.getAttribute('label')).toBe('Ready');
-    const useButton = picker.querySelector<HTMLButtonElement>('button');
-    expect(useButton?.textContent?.trim()).toBe('Use');
-
-    await act(() => void useButton!.click());
-    await flush();
-    expect(call).toHaveBeenCalledWith('set_inference_selection', { provider: 'omlx' });
-    expect(onEngines).toHaveBeenCalledWith(expect.objectContaining({ provider: 'omlx' }));
-  });
-
-  it('displays "In use" and On-device subtitle when local oMLX is the active provider', async () => {
-    const status = baseStatus();
-    mockBackend({ status });
-
-    await act(() => {
-      render(
-        <OmlxSetupModal
-          status={status}
-          engines={localEngines()}
-          progress={null}
-          onStatus={() => {}}
-          onEngines={() => {}}
-          onClearProgress={() => {}}
-          onClose={() => {}}
-        />,
-        root,
-      );
-    });
-    await flush();
-
-    expect(root.querySelector('.drawer-head p')?.textContent).toBe('Qwen 3.5 · On-device');
-
-    const picker = root.querySelector('.model-picker')!;
-    const select = picker.querySelector<HTMLSelectElement>('select')!;
-    expect(select.value).toBe('qwen-3.5-9b');
-    expect(picker.querySelector('.model-picker-status')?.textContent).toContain('In use');
-    expect(picker.querySelector('button')).toBeNull();
-  });
-
-  it('omits verbose external-oMLX and internal developer explainers from the main view', async () => {
-    const status = externalStatus();
-    mockBackend({ status });
-
-    await act(() => {
-      render(
-        <OmlxSetupModal
-          status={status}
-          engines={localEngines()}
-          progress={null}
-          onStatus={() => {}}
-          onEngines={() => {}}
-          onClearProgress={() => {}}
-          onClose={() => {}}
-        />,
-        root,
-      );
-    });
-    await flush();
-
-    const mainText = mainViewTextExcludingDetails(root);
-    expect(mainText).not.toMatch(/existing omlx/i);
-    expect(mainText).not.toMatch(/managed by this mac/i);
-    expect(mainText).not.toMatch(/managed outside didactum/i);
-    expect(mainText).not.toMatch(/without reinstalling omlx/i);
-    expect(mainText).not.toMatch(/HF_HUB_OFFLINE/);
-    expect(mainText).not.toMatch(/USB stick/i);
-    expect(mainText).not.toMatch(/Endpoint:/i);
-
-    // Duplicate Appearance section was consolidated into StudioMenu; learner-friendly sections remain.
-    expect(mainText).not.toContain('Appearance');
-    expect(mainText).toContain('On-Device AI');
-    expect(mainText).toContain('Privacy');
-    expect(mainText).toContain('Stay completely offline');
-    expect(mainText).toContain('Crash reports');
-    expect(mainText).toContain('Help fix app bugs');
-    expect(mainText).toContain('Didactum 0.4.1 · Up to date');
-  });
-
-  it('keeps hardware stats, local model import, and custom update source collapsed inside Advanced by default', async () => {
-    const status = baseStatus();
-    mockBackend({ status });
-
-    await act(() => {
-      render(
-        <OmlxSetupModal
-          status={status}
-          engines={localEngines()}
-          progress={null}
-          onStatus={() => {}}
-          onEngines={() => {}}
-          onClearProgress={() => {}}
-          onClose={() => {}}
-        />,
-        root,
-      );
-    });
-    await flush();
-
-    const details = root.querySelector<HTMLDetailsElement>('details.disclosure');
-    expect(details).toBeTruthy();
-    expect(details!.open).toBe(false);
-    expect(details!.querySelector('summary')?.textContent?.trim()).toBe('Advanced');
-
-    // Hardware telemetry, local model folder import, and custom update URL live INSIDE <details>, not outside.
-    const hardware = root.querySelector('dl.hardware');
-    expect(hardware).toBeTruthy();
-    expect(details!.contains(hardware)).toBe(true);
-
-    const importInput = root.querySelector('input[placeholder="/Volumes/Drive/model-folder"]');
-    expect(importInput).toBeTruthy();
-    expect(details!.contains(importInput)).toBe(true);
-
-    const updateSourceInput = root.querySelector('input[placeholder*="/Volumes/Dist/didactum"]');
-    expect(updateSourceInput).toBeTruthy();
-    expect(details!.contains(updateSourceInput)).toBe(true);
-
-    // Main view outside <details> has zero raw path/URL inputs and zero hardware telemetry wall.
-    const outsideInputs = [...root.querySelectorAll('input:not([type="checkbox"])')].filter((el) => !details!.contains(el));
-    expect(outsideInputs).toEqual([]);
-  });
-
-  it('keeps Detect again inside Advanced when the engine is not installed', async () => {
-    const status = baseStatus({
-      installed: false,
-      installSource: null,
-      binaryPath: null,
-      running: false,
-      activeModel: null,
-      loadedModels: [],
-    });
-    mockBackend({ status, models: [] });
-
-    await act(() => {
-      render(
-        <OmlxSetupModal
-          status={status}
-          engines={localEngines()}
-          progress={null}
-          onStatus={() => {}}
-          onEngines={() => {}}
-          onClearProgress={() => {}}
-          onClose={() => {}}
-        />,
-        root,
-      );
-    });
-    await flush();
-
-    const details = root.querySelector<HTMLDetailsElement>('details.disclosure')!;
-    expect(details.open).toBe(false);
-
-    const mainText = mainViewTextExcludingDetails(root);
-    expect(mainText).toContain('Install on-device AI');
-    expect(mainText).not.toMatch(/detect again/i);
-
-    expect(details.textContent).toMatch(/detect again/i);
-  });
-
-  it('always shows downloadable benchmarked catalog models even when managedExternally is true, and downloads + auto-switches', async () => {
-    const mixedCatalog: ModelCatalogItem[] = [
-      {
-        id: 'Inkling-2-Mini-oQ4e-mtp',
-        displayName: 'Inkling 2 Mini · Balanced (4-bit)',
-        repoId: 'mlx-community/Inkling-2-Mini-oQ4e-mtp',
-        family: 'inkling',
-        shortName: 'Inkling',
-        familyLabel: 'Inkling',
-        sizeGb: 16.9,
-        minRamGb: 24,
-        supportsVision: true,
-        recommendedForHost: false,
-        shortOfRam: false,
-        fitLabel: 'Loaded & ready on oMLX',
-        installed: true,
-        localPath: null,
-      },
-      {
-        id: 'gemma-4-12B-it-MLX-4bit',
-        displayName: 'Gemma 4 12B · Compact (4-bit)',
-        repoId: 'lmstudio-community/gemma-4-12B-it-MLX-4bit',
-        family: 'gemma4',
-        shortName: 'Gemma 4',
-        familyLabel: 'Gemma 4',
-        sizeGb: 6.77,
-        minRamGb: 16,
-        supportsVision: true,
-        recommendedForHost: true,
-        shortOfRam: false,
-        fitLabel: 'Recommended for your Mac',
-        installed: false,
-        localPath: null,
-      },
-      {
-        id: 'Qwen3.5-9B-MLX-4bit',
-        displayName: 'Qwen 3.5 9B · Compact (4-bit)',
-        repoId: 'mlx-community/Qwen3.5-9B-MLX-4bit',
-        family: 'qwen',
-        shortName: 'Qwen 3.5',
-        familyLabel: 'Qwen',
-        sizeGb: 5.98,
-        minRamGb: 16,
-        supportsVision: true,
-        recommendedForHost: false,
-        shortOfRam: false,
-        fitLabel: 'Fits comfortably',
-        installed: false,
-        localPath: null,
-      },
-      {
-        id: 'Qwen4-35B-A3B-oQ4e-mtp',
-        displayName: 'Qwen4 35B-A3B · High-Capacity VLM (4-bit)',
-        repoId: 'mlx-community/Qwen4-35B-A3B-oQ4e-mtp',
-        family: 'qwen4',
-        shortName: 'Qwen4',
-        familyLabel: 'Qwen4',
-        sizeGb: 35.2,
-        minRamGb: 48,
-        supportsVision: true,
-        recommendedForHost: false,
-        shortOfRam: true,
-        fitLabel: 'Needs 48 GB RAM',
-        installed: false,
-        localPath: null,
-      },
-    ];
-    const status = externalStatus({
-      activeModel: 'Inkling-2-Mini-oQ4e-mtp',
-      loadedModels: ['Inkling-2-Mini-oQ4e-mtp'],
-    });
-    mockBackend({ status, models: mixedCatalog });
-    const baseImpl = call.getMockImplementation()!;
-    call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
-      if (cmd === 'omlx_download_model') {
-        return { ...mixedCatalog[1]!, installed: true };
-      }
-      return baseImpl(cmd, args);
-    });
-    const onEngines = vi.fn();
-
-    await act(() => {
-      render(
-        <OmlxSetupModal
-          status={status}
-          engines={agyEngines()}
-          progress={null}
-          onStatus={() => {}}
-          onEngines={onEngines}
-          onClearProgress={() => {}}
-          onClose={() => {}}
-        />,
-        root,
-      );
-    });
-    await flush();
-
-    // Installed model appears first, AND downloadable benchmarked models are in the compact picker even when managedExternally.
-    const picker = root.querySelector('.model-picker')!;
-    const select = picker.querySelector<HTMLSelectElement>('select')!;
-    const options = [...select.querySelectorAll('option')];
-    // The same families, sizes and memory warning the Studio menu shows.
-    expect([...select.querySelectorAll('optgroup')].map((g) => g.label)).toEqual(['Ready', 'Gemma 4', 'Qwen', 'Qwen4']);
-    expect(options.map((o) => o.textContent)).toEqual([
-      'Inkling 2 Mini · Balanced (4-bit)',
-      'Gemma 4 12B · Compact (4-bit) · 6.8 GB',
-      'Qwen 3.5 9B · Compact (4-bit) · 6 GB',
-      'Qwen4 35B-A3B · High-Capacity VLM (4-bit) · 35.2 GB · Needs 48 GB RAM',
-    ]);
-    const text = mainViewTextExcludingDetails(root);
-    expect(text).toContain('Gemma 4 12B · Compact (4-bit)');
-    expect(text).toContain('Qwen 3.5 9B · Compact (4-bit)');
-    expect(text).toContain('Qwen4 35B-A3B · High-Capacity VLM (4-bit)');
-    expect(text).not.toMatch(/\bDownload\b/);
-    // Since a model is already installed, downloadable options stay calm (no Recommended tag).
-    expect(options.find((o) => o.value === 'gemma-4-12B-it-MLX-4bit')?.textContent).not.toContain('Recommended');
-
-    // Selecting an uninstalled model implicitly downloads it AND automatically activates it + switches provider to omlx.
-    await act(() => {
-      select.value = 'gemma-4-12B-it-MLX-4bit';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    await mount({ status, engines: agyEngines(), onEngines });
+    expect(root.querySelector('.studio-providers')).toBeNull();
+    await act(() => void tier('smart').click());
     await flush(6);
-
-    expect(call).toHaveBeenCalledWith('omlx_download_model', {
-      repoId: 'lmstudio-community/gemma-4-12B-it-MLX-4bit',
-    });
-    expect(call).toHaveBeenCalledWith('omlx_set_active_model', { modelId: 'gemma-4-12B-it-MLX-4bit' });
+    expect(call).toHaveBeenCalledWith('omlx_download_model', { repoId: 'mlx-community/gemma-3-12b-it-4bit' });
     expect(call).toHaveBeenCalledWith('set_inference_selection', { provider: 'omlx' });
     expect(onEngines).toHaveBeenCalledWith(expect.objectContaining({ provider: 'omlx' }));
+  });
+
+  it('picking a model puts it to work, with no second button', async () => {
+    mockBackend();
+    const onStatus = vi.fn();
+    await mount({ onStatus });
+    expect(root.querySelector('.drawer-head p')?.textContent).toBe('Qwen 3.5 · 9B · On-device');
+    expect(tier('balanced').getAttribute('aria-pressed')).toBe('true');
+    await act(() => void row('Mistral-7B-Instruct-v0.3-4bit').click());
+    await flush(6);
+    expect(call).toHaveBeenCalledWith('omlx_download_model', { repoId: 'mlx-community/Mistral-7B-Instruct-v0.3-4bit' });
+    expect(call).toHaveBeenCalledWith('omlx_set_active_model', { modelId: 'Mistral-7B-Instruct-v0.3-4bit' });
+    expect(onStatus).toHaveBeenLastCalledWith(expect.objectContaining({ activeModel: 'Mistral-7B-Instruct-v0.3-4bit' }));
   });
 
   it('cancelling an in-flight start does not flash a cancelled error or clear busy prematurely', async () => {
@@ -599,23 +315,9 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
       return {};
     });
 
-    await act(() => {
-      render(
-        <OmlxSetupModal
-          status={stoppedStatus}
-          engines={localEngines()}
-          progress={null}
-          onStatus={() => {}}
-          onEngines={() => {}}
-          onClearProgress={() => {}}
-          onClose={() => {}}
-        />,
-        root,
-      );
-    });
-    await flush();
+    await mount({ status: stoppedStatus });
 
-    const engineBtn = () => root.querySelector<HTMLButtonElement>('.engine button')!;
+    const engineBtn = () => root.querySelector<HTMLButtonElement>('.disclosure .engine button:last-child')!;
     expect(engineBtn().textContent?.trim()).toBe('Start Engine');
 
     // Start engine -> button turns into Cancel start.
@@ -658,21 +360,7 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
       return baseImpl(cmd, args);
     });
 
-    await act(() => {
-      render(
-        <OmlxSetupModal
-          status={status}
-          engines={localEngines()}
-          progress={null}
-          onStatus={() => {}}
-          onEngines={() => {}}
-          onClearProgress={() => {}}
-          onClose={() => {}}
-        />,
-        root,
-      );
-    });
-    await flush();
+    await mount({ status: status });
 
     const checkBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find(
       (b) => b.textContent?.trim() === 'Check',

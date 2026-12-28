@@ -14,7 +14,7 @@ import type {
   Settings,
   Subject,
 } from '../types';
-import { aiStatus, tutorDisplayName, type AiState } from './format';
+import { aiStatus, tierPick, TIERS, tutorDisplayName, type AiState } from './format';
 
 export type Provider = 'omlx' | 'agy' | 'claude' | 'custom';
 export type CliProvider = 'agy' | 'claude';
@@ -312,11 +312,17 @@ export async function activateLocalModel(opts: {
   modelId: string;
   model?: Pick<ModelCatalogItem, 'id' | 'repoId' | 'installed'>;
   engines?: Engines | null;
+  /** The engine is set up first on a Mac that has none. */
+  installed?: boolean;
   onAfterDownload?: (targetId: string) => Promise<void> | void;
   onOmlx?: (next: OmlxStatus) => void;
   onEngines?: (next: Engines) => void;
 }): Promise<{ targetId: string; status: OmlxStatus | null }> {
   let targetId = opts.modelId;
+  if (opts.installed === false) {
+    const installed = await call<OmlxStatus>('omlx_install');
+    opts.onOmlx?.(installed);
+  }
   if (opts.model && !opts.model.installed) {
     const downloaded = await call<ModelCatalogItem | null>('omlx_download_model', { repoId: opts.model.repoId });
     targetId = downloaded?.id || opts.model.id;
@@ -331,13 +337,19 @@ export async function activateLocalModel(opts: {
   return { targetId, status: nextStatus ?? null };
 }
 
-/** The catalog model matched to this Mac, or null when none is (the full drawer then decides). */
+/** The model to start with: one already on this Mac if a tier means it, else the recommended download. */
 export function hardwareModel(models: ModelCatalogItem[] | null | undefined): ModelCatalogItem | null {
-  const matched = (Array.isArray(models) ? models : []).filter((m) => m.recommendedForHost);
-  return matched.find((m) => m.installed) ?? matched[0] ?? null;
+  const list = Array.isArray(models) ? models : [];
+  const matched = list.filter((m) => m.recommendedForHost);
+  return (
+    matched.find((m) => m.installed) ??
+    [...TIERS].reverse().map((tier) => tierPick(list, tier)).find((m) => m?.installed) ??
+    matched[0] ??
+    null
+  );
 }
 
-/** One tap: install oMLX, fetch and activate the Mac's model, start the server. */
+/** One tap: set up the engine, fetch and activate `model`, start it. */
 export async function provisionTutor(opts: {
   model: ModelCatalogItem;
   installed: boolean;
@@ -345,14 +357,23 @@ export async function provisionTutor(opts: {
   onOmlx?: (next: OmlxStatus) => void;
   onEngines?: (next: Engines) => void;
 }): Promise<OmlxStatus> {
-  if (!opts.installed) {
-    const installed = await call<OmlxStatus>('omlx_install');
-    opts.onOmlx?.(installed);
-  }
-  await activateLocalModel({ modelId: opts.model.id, model: opts.model, engines: opts.engines, onOmlx: opts.onOmlx, onEngines: opts.onEngines });
+  await activateLocalModel({ ...opts, modelId: opts.model.id });
   const started = await call<OmlxStatus>('omlx_start');
   opts.onOmlx?.(started);
   return started;
+}
+
+const DEEP: AgyEffort[] = ['high', 'xhigh', 'max'];
+
+/** Whether the selected CLI thinks before it answers, and the effort the Think chip moves it to. */
+export function cliThinking(engines: Engines | null): { on: boolean; next: AgyEffort } | null {
+  const cli = activeCli(engines);
+  const efforts = cli ? effortsFor(cli, cli.model) : [];
+  const deep = efforts.find((e) => DEEP.includes(e));
+  const standard = efforts.includes('medium') ? 'medium' : efforts.find((e) => !DEEP.includes(e));
+  if (!cli || !deep || !standard) return null;
+  const on = DEEP.includes(cli.effort);
+  return { on, next: on ? standard : deep };
 }
 
 /** The selected CLI model's clean name (`Gemini 4 Neon`, `Claude Sonnet`). */
