@@ -499,7 +499,7 @@ function Live({
       })}
       {turn.text && (
         <>
-          <Markdown text={parts ? parts.first : turn.text} copyable onOpen={onOpen} />
+          <Markdown text={parts ? parts.first : turn.text} copyable onOpen={onOpen} streaming={active} />
           {parts && parts.rest && (
             <button
               type="button"
