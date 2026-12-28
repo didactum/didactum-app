@@ -1,6 +1,8 @@
 use protocol::locale::{resolve_locale, Locale};
 use protocol::text::clip;
-use protocol::types::{BuildState, ExplainerSummary, LearnerProfile, TrailEntry, TrailOrigin};
+use protocol::types::{
+    ArtifactOriginChat, BuildState, ExplainerSummary, LearnerProfile, TrailEntry, TrailOrigin,
+};
 
 use crate::arc::Arc;
 use crate::skills::SkillRegistry;
@@ -287,6 +289,8 @@ pub fn build_tier2_context_tail(
     recent_forms: &[String],
     arc: Option<&Arc>,
     trail: &[TrailEntry],
+    origin: Option<&ArtifactOriginChat>,
+    current_chat: &str,
 ) -> String {
     let mut tail = String::with_capacity(1536);
     push_learner_profile(&mut tail, profile);
@@ -337,14 +341,7 @@ pub fn build_tier2_context_tail(
     }
 
     if let Some(active) = active_explainer {
-        tail.push_str(&format!(
-            "- Currently open explainer: explainer_id={} slug={} title=\"{}\" kind={} version=v{}\n",
-            active.id,
-            active.slug,
-            active.title,
-            active.kind.as_str(),
-            active.current_version
-        ));
+        push_open_on_stage(&mut tail, active, origin, current_chat);
     }
 
     push_conversation_trail(&mut tail, trail);
@@ -359,6 +356,36 @@ pub fn build_tier2_context_tail(
     }
 
     tail
+}
+
+/// Points at the open artifact and the chat that made it. Ids only: the tutor reads the lesson or
+/// the chat with a tool when the question needs it, so neither rides in every prompt.
+fn push_open_on_stage(
+    prompt: &mut String,
+    active: &ExplainerSummary,
+    origin: Option<&ArtifactOriginChat>,
+    current_chat: &str,
+) {
+    prompt.push_str(&format!(
+        "- Open on Stage: explainer_id={} title=\"{}\" kind={} v{}\n",
+        active.id,
+        clip(&active.title, 60),
+        active.kind.as_str(),
+        active.current_version
+    ));
+    let Some(origin) = origin else {
+        return;
+    };
+    prompt.push_str(&format!("  origin_chat={}", origin.conversation_id));
+    if let Some(message_id) = &origin.message_id {
+        prompt.push_str(&format!(" origin_msg={message_id}"));
+    }
+    if origin.conversation_id != current_chat {
+        prompt.push_str(
+            " (different from current chat; call get_explainer / read_conversation only when needed)",
+        );
+    }
+    prompt.push('\n');
 }
 
 /// Artifacts made or opened in this conversation, oldest first (last 6 live items).
@@ -431,7 +458,8 @@ pub fn build_system_prompt_with_profile(
     active_explainer: Option<&ExplainerSummary>,
     profile: Option<&LearnerProfile>,
 ) -> String {
-    let tail = build_tier2_context_tail(outline, active_explainer, profile, &[], None, &[]);
+    let tail =
+        build_tier2_context_tail(outline, active_explainer, profile, &[], None, &[], None, "");
     let mut prompt = String::with_capacity(DIDACTUM_STATIC_SYSTEM_PROMPT.len() + tail.len());
     prompt.push_str(DIDACTUM_STATIC_SYSTEM_PROMPT);
     prompt.push_str(&tail);
@@ -714,6 +742,8 @@ mod tests {
             &["shader.wave".to_string(), "audio.strudel".to_string()],
             None,
             &[],
+            None,
+            "",
         );
         assert!(tail.contains("[LEARNER PROFILE]"));
         assert!(tail.contains("nurse"));
@@ -752,7 +782,9 @@ mod tests {
             entry(8, "e6", "Sixth", TrailOrigin::Made, false),
             entry(9, "e7", long_title, TrailOrigin::Made, false),
         ];
-        let tail = build_tier2_context_tail(&LibraryOutline::default(), None, None, &[], None, &trail);
+        let tail = build_tier2_context_tail(
+            &LibraryOutline::default(), None, None, &[], None, &trail, None, "",
+        );
         assert!(tail.contains("[THIS CONVERSATION]"));
         assert!(!tail.contains("explainer_id=e1"), "must keep only the last 6 live artifacts");
         assert!(!tail.contains("explainer_id=e-del"), "deleted artifacts must be omitted");

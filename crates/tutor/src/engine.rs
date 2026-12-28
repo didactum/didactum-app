@@ -6,6 +6,7 @@ use protocol::constants::limits;
 use protocol::locale::{resolve_locale, Locale};
 use protocol::text::{sentence_spans, truncate_utf8};
 use protocol::types::{
+    ArtifactOriginChat,
     ChatMessage, ExplainerKind, ExplainerSummary, ToolCallRecord, TrailEntry, TutorStreamEvent,
 };
 use serde_json::{json, Value};
@@ -28,14 +29,15 @@ use crate::prompt::{
     push_explainer_outline_line,
 };
 use crate::tools::{
-    execute_load_skill_with_registry, foreground_tool_definitions, inspect_attachment, parse_get_explainer_args,
+    execute_load_skill_with_registry, foreground_tool_definitions, inspect_attachment, parse_get_explainer_args, parse_read_conversation_args, parse_search_conversations_args,
     parse_link_concepts_args, parse_log_mastery_args, parse_organize_library_args,
     parse_save_learner_profile_args, parse_search_library_args, parse_show_args,
     repair_lesson_json,
     tutor_tool_definitions, InferenceSample, LibraryOutline, OrganizeLibraryResult,
-    SaveStageSessionRequest, TurnFault, TutorHost, TOOL_CANCEL_BUILD, TOOL_GET_EXPLAINER, TOOL_INSPECT_ATTACHMENT,
+    SaveStageSessionRequest, TurnFault, TutorHost, ExplainerReadResult, TOOL_CANCEL_BUILD, TOOL_GET_EXPLAINER, TOOL_INSPECT_ATTACHMENT,
     TOOL_LINK_CONCEPTS, TOOL_LOAD_SKILL, TOOL_LOG_MASTERY, TOOL_MAKE, TOOL_ORGANIZE_LIBRARY,
-    TOOL_PLAN, TOOL_SAVE_LEARNER_PROFILE, TOOL_SEARCH_LIBRARY, TOOL_SHOW,
+    TOOL_PLAN, TOOL_READ_CONVERSATION, TOOL_SAVE_LEARNER_PROFILE, TOOL_SEARCH_CONVERSATIONS,
+    TOOL_SEARCH_LIBRARY, TOOL_SHOW,
 };
 
 pub(crate) const MAX_GET_EXPLAINER_HTML_BYTES: usize = 64 * 1024;
@@ -229,6 +231,8 @@ impl TutorEngine {
             &recent_forms,
             arc.as_ref(),
             &req.trail,
+            open_origin(active_explainer_read.as_ref()),
+            &conv_id,
         ) + &builds_block(host).await;
         append_text(&mut user_message, &tier2_tail);
         let guard_ctx = AnswerGuardContext::extract(
@@ -906,6 +910,10 @@ impl TutorEngine {
         );
         Ok(deliver(&guard_ctx, host, event_tx, conv_id, output))
     }
+}
+
+fn open_origin(read: Option<&ExplainerReadResult>) -> Option<&ArtifactOriginChat> {
+    read.and_then(|r| r.detail.origin_chat.as_ref())
 }
 
 /// What the tools need to know about the turn that calls them.
@@ -1638,6 +1646,23 @@ pub(crate) fn assistant_history_text(msg: &ChatMessage) -> String {
     text
 }
 
+/// A lookup that saved nothing and changed nothing.
+fn read_only_outcome(tool_id: &str, tool_name: &str, summary: String, result: Value) -> ToolOutcome {
+    ToolOutcome {
+        compact_json: result.to_string(),
+        record: ToolCallRecord {
+            id: tool_id.to_string(),
+            name: tool_name.to_string(),
+            summary,
+            explainer_id: None,
+            ok: true,
+            build: None,
+        },
+        updated_explainer: None,
+        library_changed: false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_tool(
     tool_id: &str,
@@ -1937,6 +1962,37 @@ pub(crate) async fn execute_tool(
                 }
                 Err(err) => tool_error_outcome(tool_id, tool_name, &err.to_string()),
             },
+            Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
+        },
+        TOOL_READ_CONVERSATION => match parse_read_conversation_args(args) {
+            Ok((conversation_id, around, window)) => {
+                match host.read_conversation(&conversation_id, around.as_deref(), window).await {
+                    Ok(chat) => read_only_outcome(
+                        tool_id,
+                        tool_name,
+                        format!("Read earlier chat \"{}\"", chat.title),
+                        json!({ "ok": true, "chat": chat }),
+                    ),
+                    Err(err) => tool_error_outcome(tool_id, tool_name, &err.to_string()),
+                }
+            }
+            Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
+        },
+        TOOL_SEARCH_CONVERSATIONS => match parse_search_conversations_args(args) {
+            Ok((query, explainer_id, limit)) => {
+                match host
+                    .search_conversations(query.as_deref(), explainer_id.as_deref(), limit)
+                    .await
+                {
+                    Ok(chats) => read_only_outcome(
+                        tool_id,
+                        tool_name,
+                        format!("Found {} earlier chat(s)", chats.len()),
+                        json!({ "ok": true, "count": chats.len(), "chats": chats }),
+                    ),
+                    Err(err) => tool_error_outcome(tool_id, tool_name, &err.to_string()),
+                }
+            }
             Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
         },
         TOOL_SAVE_LEARNER_PROFILE => match parse_save_learner_profile_args(args) {
@@ -3701,6 +3757,8 @@ where
         &recent_forms,
         arc.as_ref(),
         &req.trail,
+        open_origin(active_explainer_read.as_ref()),
+        &conv_id,
     ) + &builds_block(host).await;
     let (system_part, mut user_part) = build_external_prompt_parts(
         &system_prompt,

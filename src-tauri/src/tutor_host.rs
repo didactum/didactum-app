@@ -5,7 +5,7 @@ use db::{
     OrganizeExplainerInput, Syllabus,
 };
 use protocol::{
-    ApiError, ExplainerDetail, ExplainerKind, LearnerProfile, LinkRelation, SearchHit, SearchQuery, Subject, Topic,
+    ApiError, ConversationMatch, ConversationWindow, ExplainerDetail, ExplainerKind, LearnerProfile, LinkRelation, SearchHit, SearchQuery, Subject, Topic,
 };
 use protocol::locale::resolve_locale;
 use protocol::validation::slugify;
@@ -1719,6 +1719,39 @@ impl TutorHost for AppTutorHost {
 
             let html = String::from_utf8_lossy(&blob.bytes).into_owned();
             Ok(ExplainerReadResult { detail, html })
+        })
+    }
+
+    fn read_conversation<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        around_message_id: Option<&'a str>,
+        window: usize,
+    ) -> BoxFuture<'a, Result<ConversationWindow, TutorError>> {
+        Box::pin(async move {
+            self.profile
+                .db
+                .read_conversation_window(conversation_id, around_message_id, window)
+                .map_err(|e| TutorError::Host(e.to_string()))
+        })
+    }
+
+    fn search_conversations<'a>(
+        &'a self,
+        query: Option<&'a str>,
+        explainer_id: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<ConversationMatch>, TutorError>> {
+        Box::pin(async move {
+            // The chat being answered is already in context and would match its own question.
+            let mut found = self
+                .profile
+                .db
+                .search_conversations(query, explainer_id, limit.saturating_add(1))
+                .map_err(|e| TutorError::Host(e.to_string()))?;
+            found.retain(|m| Some(m.conversation_id.as_str()) != self.conversation_id.as_deref());
+            found.truncate(limit.max(1));
+            Ok(found)
         })
     }
 
