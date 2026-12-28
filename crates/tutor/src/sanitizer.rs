@@ -385,6 +385,9 @@ const CARDS_FIX: &str = "Fix: <didactum-flashcards><script type=\"application/js
 const STEPPER_FIX: &str = "Fix: <didactum-stepper><section data-title=\"Step 1\">...</section><section data-title=\"Step 2\">...</section></didactum-stepper>.";
 const PLOT_FIX: &str = "Fix: <didactum-plot data-fn=\"a*sin(x)\" data-params='{\"a\":{\"min\":0,\"max\":5,\"value\":1}}' data-xmin=\"-6\" data-xmax=\"6\"></didactum-plot> using only x, parameters, numbers, + - * / ^ ( ) and sin cos tan sqrt abs log ln exp floor ceil round min max.";
 
+/// The lab widget draws numbers a form computed; written by hand it would carry typed ones.
+const MATH_LAB_FIX: &str = "<didactum-math-lab> is drawn by a form, never written by hand. Fix: <didactum-stage><script type=\"text/x-didactum-form\">\n@math.lab\ntransform 2 1; 1 2\n@end\n</script></didactum-stage>.";
+
 const KIT_ELEMENTS: [&str; 4] = [
     "didactum-quiz",
     "didactum-flashcards",
@@ -436,6 +439,9 @@ pub fn normalize_and_validate_study_kit(html: &str) -> StudyKitValidation {
                 out.push_str(&html[i..raw_end]);
                 i = raw_end;
                 continue;
+            }
+            if lower == "didactum-math-lab" {
+                result.errors.push(MATH_LAB_FIX.to_string());
             }
             if KIT_ELEMENTS.contains(&lower.as_str()) || lower == DECK || lower == STAGE || lower == MOTION {
                 let (inner, element_end) = if self_closing {
@@ -834,6 +840,26 @@ pub(crate) fn for_each_start_tag(html: &str, mut visit: impl FnMut(usize, usize,
         }
         i = tag_end;
     }
+}
+
+/// A saved page as the model should read it. The compiled log beside each embedded Stage form is
+/// left out: saving compiles it again from the script, and a lab's runs to tens of kilobytes.
+pub(crate) fn without_compiled_stages(html: &str) -> String {
+    let mut cuts = Vec::new();
+    let mut stage_end = 0;
+    for_each_start_tag(html, |start, tag_end, name, raw_attrs| {
+        let attrs = parse_attrs(raw_attrs);
+        if name == STAGE && attrs.iter().any(|a| a.name.eq_ignore_ascii_case("data-embedded")) {
+            stage_end = protocol::markup::element_end(html, tag_end, STAGE);
+        } else if name == "script" && start < stage_end && attr_value(&attrs, &["type"]) == Some("application/json") {
+            cuts.push(start..raw_element_bounds(html, tag_end, "script").1);
+        }
+    });
+    let mut out = html.to_string();
+    for cut in cuts.into_iter().rev() {
+        out.replace_range(cut, "");
+    }
+    out
 }
 
 /// Canonicalize a deck: supported `theme`/`ratio` only, every slide with a unique stable
@@ -1409,5 +1435,23 @@ mod tests {
         // Idempotent.
         let again = sanitize_fragment(&clean.html);
         assert_eq!((again.html.as_str(), again.stripped), (clean.html.as_str(), 0));
+    }
+
+    #[test]
+    fn a_math_lab_is_compiled_from_its_form_and_never_typed_or_read_back() {
+        let lesson = "<didactum-stage><script type=\"text/x-didactum-form\">\n@math.lab\ntransform 2 1; 1 2\n@end\n</script></didactum-stage><p>Why it matters.</p>";
+        let saved = normalize_and_validate_study_kit(lesson);
+        assert!(saved.errors.is_empty(), "{:?}", saved.errors);
+        assert!(saved.html.contains("didactum-math-lab"));
+
+        let typed = "<didactum-math-lab><script type=\"application/json\">{}</script></didactum-math-lab>";
+        assert!(!normalize_and_validate_study_kit(typed).errors.is_empty(), "typed numbers must be refused");
+
+        // What the model reads back keeps the lesson and its form, without the compiled frames
+        // that would push the rest of the page past the read limit.
+        let read = without_compiled_stages(&saved.html);
+        assert!(read.len() < 2_000, "{} bytes", read.len());
+        assert!(read.contains("transform 2 1; 1 2") && read.contains("Why it matters."));
+        assert!(!read.contains("didactum-math-lab"));
     }
 }

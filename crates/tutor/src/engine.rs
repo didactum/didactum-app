@@ -2226,6 +2226,8 @@ pub(crate) fn tool_error_outcome(tool_id: &str, tool_name: &str, error_msg: &str
 }
 
 pub(crate) fn truncate_html(input: &str, max_bytes: usize) -> String {
+    let input = crate::sanitizer::without_compiled_stages(input);
+    let input = input.as_str();
     let kept = truncate_utf8(input, max_bytes);
     if kept.len() == input.len() {
         return input.to_string();

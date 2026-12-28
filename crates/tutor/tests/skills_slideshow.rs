@@ -55,7 +55,7 @@ fn orbit_deck_args() -> Value {
 #[test]
 fn the_registry_ships_builtin_skills_with_lookup_by_id() {
     let listed: Vec<&str> = all_skills().iter().map(|s| s.id).collect();
-    assert_eq!(listed, ["packs", "sound", "kit", "coach", "material", "slideshow"]);
+    assert_eq!(listed, ["packs", "sound", "kit", "coach", "material", "slideshow", "math-lab"]);
     assert_eq!(find_skill(" SlideShow ").map(|s| s.id), Some("slideshow"));
     assert_eq!(find_skill("learning-game").map(|s| s.id), Some("kit"));
     assert_eq!(find_skill("socratic-coach").map(|s| s.id), Some("coach"));
@@ -131,7 +131,7 @@ fn load_skill_lists_skills_and_returns_a_full_guide() {
     let list = execute_load_skill(&json!({ "skill_id": "list" })).unwrap();
     assert_eq!(list["ok"], true);
     let listed: Vec<&str> = list["skills"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
-    assert_eq!(listed, ["packs", "sound", "kit", "coach", "material", "slideshow"]);
+    assert_eq!(listed, ["packs", "sound", "kit", "coach", "material", "slideshow", "math-lab"]);
     let slideshow_entry = list["skills"].as_array().unwrap().iter().find(|s| s["id"] == "slideshow").unwrap();
     assert!(slideshow_entry["summary"].as_str().unwrap().contains("16:9"));
 

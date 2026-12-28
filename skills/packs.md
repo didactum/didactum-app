@@ -1,7 +1,7 @@
 ---
 id: packs
 name: Stage Packs & Registered Forms
-summary: Registered @form blocks for board, arch.k8s, audio.strudel, chem.molecule, haptics.motif, html, kinetic, math, mermaid, motion, plot, shader.wave, stack, study.quiz and svg
+summary: Registered @form blocks for board, arch.k8s, audio.strudel, chem.molecule, haptics.motif, html, kinetic, math, math.lab, mermaid, motion, plot, shader.wave, stack, study.quiz and svg
 triggers:
   - stage form
   - stage packs
@@ -18,21 +18,22 @@ triggers:
   - phyllotaxis
 ---
 STAGE PACKS & REGISTERED FORMS
-Bare lines in `<stage>` draw on `board` (`put`, `link`, `write`, `mark`, `set`, `sound`, `say`, `drop`). Switch forms with `@<form-id>` and return to the board with `@end` (or `scene`). Only use the 15 forms below.
+Bare lines in `<stage>` draw on `board` (`put`, `link`, `write`, `mark`, `set`, `sound`, `say`, `drop`). Switch forms with `@<form-id>` and return to the board with `@end` (or `scene`). Only use the 16 forms below.
 
 REGISTERED FORMS
 - `board`: labelled things, links, handles, predictions (`beat wait:ID`), lie hunts (`mark ID lie why:"..."`), and word-anchored cues (`@a`)
 - `arch.k8s`: Kubernetes traffic (`deploy NAME xREPLICAS`, `svc NAME -> DEPLOY`, `ingress HOST -> SVC`, `fail NAME`)
 - `audio.strudel`: pitched rhythms and intervals (`note "c4 e4 ~ g4" [cycle:MS] [voice:sine|square|triangle] [@anchor]`)
 - `chem.molecule`: small molecules as atoms and bonds (`atom ID ELEMENT`, `bond A B [2|3]`)
-- `haptics.motif`: semantic trackpad/audio-click motifs (`feel:heavy|sticky|snap|detent [AT_MS|@anchor]`, max 8 cues)
+- `haptics.motif`: trackpad/click motifs (`feel:heavy|sticky|snap|detent [AT_MS|@anchor]`, max 8 cues)
 - `html`: declarative controls (`<label>`, `<input type="range">`, `<button>`, no `<script>` or `on*=`)
 - `kinetic`: 60 fps motion algebra (`bg theme|#HEX`, `bpm`, `readout`, `slider`, `shape`, `repeat layout:fan|ring|spiral|row|grid angle:137.5`, `bars`/`steps`, `motion`, `react do:angle|spacing|count|scale|pulse`)
 - `math`: typeset LaTeX and `mhchem` equations (`x^2 - 4 = 0`, `\frac{a}{b}`)
+- `math.lab`: computed labs (load `math-lab`)
 - `mermaid`: flowcharts, sequence, state, class, and ER diagrams
 - `motion`: a process in steps with play and scrub (`step T "NAME"`; `circle|rect|text|line|arrow|path|limb ID X,Y`; `anim ID pos|x|y|scale|rotate|opacity|draw|fill T0..T1 A->B ease:easeOut|spring`; `along ID PATH T0..T1`; `repeat ID SRC count:N layout:ring stagger:0.1`); labels hold 1.2s+
 - `plot`: Vega-Lite JSON charts (`mark`: `line`, `bar`, `point`/`scatter`, `area`; inline `data.values`)
-- `shader.wave`: 2D space-time wave fields (`NAME = VALUE`, `field EXPR` over `x`, `y`, `t`)
+- `shader.wave`: 2D wave fields (`NAME = VALUE`, `field EXPR` over `x`, `y`, `t`)
 - `stack`: 2.5D cross-section stacker (`bg theme|#HEX`, `angle`, `tilt`, `step`, `explode`, `depth_shade`, `spin`, `slice` + `circle|ring|rect|ellipse|polygon|dot`, `revolve expr:"..." from:A to:B slices:N`)
 - `study.quiz`: inline concept check (`q "Question?" | right* | wrong | wrong ; "why"`)
 - `svg`: inline `<svg>` drawings (no `<script>`, `<image>`, `<a>`, `on*=`, or external URLs)
@@ -106,4 +107,4 @@ revolve expr:"sqrt(x)" from:0 to:4 slices:18 color:#38bdf8
 @end
 </stage>
 
-Standalone `<stage>` boards tell a multi-beat story (`>= 3` beats with predictions/reveals or audio); full multi-section lessons belong in `make` (`kit`). Stable IDs tween across `beat`s; vary forms across boards.
+Standalone `<stage>` boards tell a multi-beat story (`>= 3` beats with predictions/reveals or audio); full lessons belong in `make` (`kit`). Stable IDs tween across `beat`s; vary forms across boards.

@@ -8,6 +8,7 @@
 
 import { AudioMasterClock, type AudioContextLike } from './living-sheet/audio_clock.js';
 import { pageLocale, type Locale } from './i18n.js';
+import { MATH_LAB_TAG, registerMathLabElement } from './math-lab.js';
 import {
   hasKineticAudio,
   mountKinetic,
@@ -53,6 +54,7 @@ const KIT_TAGS = new Set([
   'didactum-kinetic',
   'didactum-stack',
   'didactum-motion',
+  MATH_LAB_TAG,
 ]);
 
 /** Convert compact inline TeX expressions (`$\theta \approx 137.5^\circ$`) to crisp Unicode math. */
@@ -201,7 +203,8 @@ export type KitTag =
   | 'didactum-deck'
   | 'didactum-kinetic'
   | 'didactum-stack'
-  | 'didactum-motion';
+  | 'didactum-motion'
+  | 'didactum-math-lab';
 
 export type PlaceSpec =
   | { at: 'auto' }
@@ -2857,6 +2860,16 @@ export class DidactumStage extends BASE_ELEMENT {
         continue;
       }
 
+      if (em.tag === MATH_LAB_TAG) {
+        hasCanvasEmbed = true;
+        // A lab reads its payload once, so a changed one gets a new element.
+        if (this._embedJsonRefs.get(id) !== em.json) {
+          this._embedEls.get(id)?.remove();
+          this._embedEls.delete(id);
+          this._embedJsonRefs.set(id, em.json);
+        }
+      }
+
       if (this._embedEls.has(id)) continue;
       const widget = document.createElement(em.tag);
       widget.setAttribute('data-stage-embed', id);
@@ -3280,6 +3293,7 @@ export class DidactumMotionElement extends StandaloneCanvasElement<Record<string
 
 export function registerStageElement(): void {
   if (typeof customElements !== 'undefined') {
+    registerMathLabElement();
     if (!customElements.get('didactum-stage')) {
       customElements.define('didactum-stage', DidactumStage);
     }

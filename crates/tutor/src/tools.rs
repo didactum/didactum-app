@@ -3596,7 +3596,7 @@ mod tests {
             load.function.parameters["properties"]["skill_id"].get("enum").is_none(),
             "skill_id must stay a free string so hot-loaded skills and aliases are never blocked by a stale enum"
         );
-        for id in ["packs", "sound", "kit", "coach", "material", "slideshow"] {
+        for id in ["packs", "sound", "kit", "coach", "material", "slideshow", "math-lab"] {
             assert!(
                 load.function.description.contains(id),
                 "load_skill description should dynamically enumerate '{id}': {}",
