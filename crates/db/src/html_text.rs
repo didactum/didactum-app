@@ -1,4 +1,5 @@
 use protocol::markup::{comment_end, decode_entity, find_closing_raw_tag_positions, find_tag_end};
+use protocol::text::collapse_whitespace;
 
 /// Extracts searchable plain text from an HTML document.
 ///
@@ -73,6 +74,87 @@ pub fn extract_plain_text(html: &str) -> String {
     }
 
     out.trim().to_string()
+}
+
+/// Element names that mean markup in a chat message. Anything else after `<` (`a<b`, `Vec<T>`)
+/// is prose and stays.
+const CHAT_HTML_TAGS: &[&str] = &[
+    "a", "article", "aside", "audio", "b", "blockquote", "body", "br", "button", "canvas", "circle",
+    "code", "dd", "details", "div", "dl", "dt", "em", "figcaption", "figure", "footer", "form",
+    "g", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hr", "html", "i", "iframe", "img",
+    "input", "label", "li", "line", "link", "main", "mark", "meta", "nav", "ol", "option", "p",
+    "path", "pre", "rect", "script", "section", "select", "small", "source", "span", "stage",
+    "strong", "style", "sub", "summary", "sup", "svg", "table", "tbody", "td", "template",
+    "textarea", "tfoot", "th", "thead", "title", "tr", "u", "ul", "video",
+];
+
+/// A chat message as one line of text: boards, drawings, scripts, HTML code fences and tags
+/// are dropped, so a past turn never carries a page back into the prompt.
+pub(crate) fn chat_plain_text(content: &str) -> String {
+    let mut unfenced = String::with_capacity(content.len());
+    let mut skipping = false;
+    for line in content.lines() {
+        let fence = line.trim_start().strip_prefix("```");
+        if skipping {
+            skipping = fence.is_none();
+            continue;
+        }
+        if let Some(lang) = fence {
+            let lang = lang.trim().to_ascii_lowercase();
+            if matches!(lang.as_str(), "html" | "svg" | "xml") {
+                unfenced.push_str("[code]\n");
+                skipping = true;
+                continue;
+            }
+        }
+        unfenced.push_str(line);
+        unfenced.push('\n');
+    }
+
+    let html = unfenced.as_str();
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0usize;
+    while i < html.len() {
+        let rest = &html[i..];
+        if rest.starts_with("<!--") {
+            i = comment_end(html, i);
+            continue;
+        }
+        if rest.starts_with('<') {
+            let tag_end = find_tag_end(html, i);
+            let tag = &html[i + 1..tag_end];
+            let closing = tag.starts_with('/');
+            let body = tag.trim_start_matches('/');
+            let name_len = body
+                .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+                .unwrap_or(body.len());
+            let name = body[..name_len].to_ascii_lowercase();
+            let attrs = body[name_len..].trim_matches(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>');
+            // `a<b and c>d` is prose: a plain tag carries `name=value` attributes or nothing.
+            let markup = name == "!doctype"
+                || name == "stage"
+                || name.starts_with("didactum-")
+                || (CHAT_HTML_TAGS.contains(&name.as_str())
+                    && (attrs.is_empty() || attrs.contains('=')));
+            if markup && tag.ends_with('>') && !tag.contains('<') {
+                i = tag_end;
+                out.push(' ');
+                if !closing && matches!(name.as_str(), "script" | "style" | "svg" | "stage" | "template")
+                {
+                    if name == "stage" {
+                        out.push_str("[board] ");
+                    }
+                    i = find_closing_raw_tag_positions(html, tag_end, &name)
+                        .map_or(html.len(), |(_, end)| end);
+                }
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap_or_default();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    collapse_whitespace(&out)
 }
 
 fn push_space(out: &mut String) {

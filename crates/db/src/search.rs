@@ -1,10 +1,12 @@
-use protocol::types::{ExplainerKind, SearchHit, SearchQuery, SearchScope};
+use protocol::types::{ConversationMatch, ExplainerKind, SearchHit, SearchQuery, SearchScope};
 use protocol::validation::{has_unspaced_script, slugify, tokenize_raw_query};
 use rusqlite::{params_from_iter, types::Value as SqlValue, Connection};
 
-use crate::db::{now_secs, DidactumDb};
+use crate::db::{now_secs, resolve_explainer_id, DidactumDb};
 use crate::error::DbError;
+use crate::html_text::chat_plain_text;
 use crate::recall::{has_due_card_sql, live_mastery_sql, due_sql};
+use crate::trail::trail_artifacts;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MasteryBand {
@@ -346,6 +348,134 @@ impl DidactumDb {
             });
             hits.truncate(parsed.limit);
             Ok(hits)
+        })
+    }
+}
+
+/// The most chats [`DidactumDb::search_conversations`] returns.
+const MAX_CONVERSATION_MATCHES: usize = 10;
+const SNIPPET_CHARS: usize = 200;
+
+/// Plain text around the first query word found in `content`, else its opening.
+fn chat_snippet(content: &str, terms: &[String]) -> String {
+    let text = chat_plain_text(content);
+    // ASCII-only folding keeps byte offsets valid for slicing `text`.
+    let folded = text.to_ascii_lowercase();
+    let hit = terms
+        .iter()
+        .filter_map(|t| folded.find(&t.to_ascii_lowercase()))
+        .min()
+        .unwrap_or(0);
+    let from = text[..hit].chars().count().saturating_sub(SNIPPET_CHARS / 4);
+    let mut snippet: String = text.chars().skip(from).take(SNIPPET_CHARS).collect();
+    if from > 0 {
+        snippet.insert(0, '…');
+    }
+    if text.chars().count() > from + SNIPPET_CHARS {
+        snippet.push('…');
+    }
+    snippet
+}
+
+impl DidactumDb {
+    /// Past chats matching `query`, or linked to `explainer_id`, or both: one row per chat.
+    /// With only an artifact, the chat that made it comes first.
+    pub fn search_conversations(
+        &self,
+        query: Option<&str>,
+        explainer_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ConversationMatch>, DbError> {
+        let limit = limit.clamp(1, MAX_CONVERSATION_MATCHES);
+        let terms = tokenize_raw_query(query.unwrap_or_default());
+        let (substring_terms, fts_tokens): (Vec<String>, Vec<String>) =
+            terms.iter().cloned().partition(|t| needs_substring_match(t));
+        let fts_match = build_fts_match(&fts_tokens);
+        let has_text = fts_match.is_some() || !substring_terms.is_empty();
+        // Words were asked for but none is searchable: that matches nothing, not everything.
+        let asked = query.is_some_and(|q| !q.trim().is_empty());
+        if !has_text && (asked || explainer_id.is_none()) {
+            return Ok(Vec::new());
+        }
+
+        self.read(|conn| {
+            let explainer = explainer_id
+                .map(|id| resolve_explainer_id(conn, id))
+                .transpose()?;
+            let mut params: Vec<SqlValue> = Vec::new();
+            let sql = if has_text {
+                let mut clauses = vec![
+                    "c.deleted_at IS NULL".to_string(),
+                    "m.role IN ('user', 'assistant')".to_string(),
+                ];
+                let mut order = "m.created_at DESC";
+                if let Some(fts) = fts_match {
+                    params.push(SqlValue::Text(fts));
+                    clauses.push("messages_fts MATCH ?1".to_string());
+                    order = "bm25(messages_fts, 0.0, 0.0, 1.0), m.created_at DESC";
+                }
+                clauses.extend(substring_clause(
+                    &["messages_fts.content"],
+                    &substring_terms,
+                    &mut params,
+                ));
+                if let Some(id) = explainer {
+                    params.push(SqlValue::Text(id));
+                    clauses.push(format!(
+                        "EXISTS (SELECT 1 FROM conversation_trail t
+                         WHERE t.conversation_id = c.id AND t.explainer_id = ?{})",
+                        params.len()
+                    ));
+                }
+                format!(
+                    "SELECT c.id, c.title, c.updated_at, m.id, m.content
+                     FROM messages_fts
+                     JOIN messages m ON m.id = messages_fts.message_id
+                     JOIN conversations c ON c.id = m.conversation_id
+                     WHERE {}
+                     ORDER BY {order}
+                     LIMIT 200",
+                    clauses.join(" AND ")
+                )
+            } else {
+                params.push(SqlValue::Text(explainer.unwrap_or_default()));
+                "SELECT c.id, c.title, c.updated_at, m.id, m.content
+                 FROM conversation_trail t
+                 JOIN conversations c ON c.id = t.conversation_id
+                 LEFT JOIN messages m ON m.id = t.message_id AND m.conversation_id = c.id
+                 WHERE t.explainer_id = ?1 AND c.deleted_at IS NULL
+                 ORDER BY (t.origin = 'made') DESC, t.created_at ASC, t.rowid ASC"
+                    .to_string()
+            };
+
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(params.iter()))?;
+            let mut found: Vec<ConversationMatch> = Vec::new();
+            while let Some(row) = rows.next()? {
+                if found.len() == limit {
+                    break;
+                }
+                let conversation_id: String = row.get(0)?;
+                if found.iter().any(|m| m.conversation_id == conversation_id) {
+                    continue;
+                }
+                let content: Option<String> = row.get(4)?;
+                let mut linked_explainers = Vec::new();
+                for (_, artifact) in trail_artifacts(conn, &conversation_id)? {
+                    if linked_explainers.len() < 6 && !linked_explainers.contains(&artifact) {
+                        linked_explainers.push(artifact);
+                    }
+                }
+                found.push(ConversationMatch {
+                    conversation_id,
+                    title: row.get(1)?,
+                    updated_at: row.get(2)?,
+                    message_id: row.get(3)?,
+                    snippet: chat_snippet(content.as_deref().unwrap_or_default(), &terms),
+                    linked_explainers,
+                });
+            }
+            Ok(found)
         })
     }
 }

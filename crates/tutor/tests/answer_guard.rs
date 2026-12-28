@@ -59,6 +59,7 @@ impl GuardHost {
             links: Vec::new(),
             flashcards: Vec::new(),
             recent_quizzes: Vec::new(),
+            origin_chat: None,
         };
         Self {
             explainer: Arc::new(Mutex::new(Some(ExplainerReadResult {
