@@ -1,0 +1,251 @@
+/* Reply forms (`lib/markdown/forms.tsx`). Text stays `--ink` on a light tint, so it reads in
+   every theme and skin; colour marks the border and icon only. */
+
+.md .md-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+}
+
+.md .md-body[hidden] {
+  display: none;
+}
+
+.md .md-body:empty {
+  display: none;
+}
+
+.md .md-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.md .md-form-title {
+  font-weight: 700;
+}
+
+.md .md-steps {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: md-step;
+}
+
+.md .md-steps > li {
+  position: relative;
+  min-height: 24px;
+  margin: 0;
+  padding-block-start: 2px;
+  padding-inline-start: 36px;
+  counter-increment: md-step;
+}
+
+.md .md-steps > li::before {
+  content: counter(md-step);
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--accent);
+  border-radius: 50%;
+  background: var(--accent-soft);
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The rail from one badge to the next. */
+.md .md-steps > li:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  inset-block: 24px -12px;
+  inset-inline-start: 12px;
+  border-inline-start: 1px solid var(--line-strong);
+}
+
+.md .md-tabs {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+}
+
+.md .md-tabs > [role='tablist'] {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.md .md-tabs [role='tab'] {
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-small);
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+
+.md .md-tabs [role='tab'][aria-selected='true'] {
+  border-color: var(--line-strong);
+  background: var(--card);
+  font-weight: 700;
+}
+
+.md .md-tabs > [role='tabpanel'] {
+  padding: 12px;
+}
+
+.md .md-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+
+.md .md-stats > div {
+  display: flex;
+  flex-direction: column-reverse;
+  justify-content: flex-end;
+  gap: 2px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+  background: var(--card);
+  overflow-wrap: anywhere;
+}
+
+.md .md-stats dt {
+  font-size: 12px;
+}
+
+.md .md-stats dd {
+  margin: 0;
+  font: 700 20px/1.25 var(--font-display);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Two columns once each has room for a readable line, else one above the other. */
+.md .md-compare {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
+  gap: 8px;
+}
+
+.md .md-column {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+  background: var(--card);
+}
+
+.md .md-pros {
+  border-color: color-mix(in srgb, var(--good) 45%, var(--line));
+  background: color-mix(in srgb, var(--good) 8%, var(--card));
+}
+
+.md .md-cons {
+  border-color: color-mix(in srgb, var(--bad) 45%, var(--line));
+  background: color-mix(in srgb, var(--bad) 8%, var(--card));
+}
+
+.md .md-callout {
+  --md-tone: var(--line-strong);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--md-tone) 55%, var(--line));
+  border-radius: var(--radius-small);
+  background: color-mix(in srgb, var(--md-tone) 8%, var(--card));
+}
+
+.md .md-tip {
+  --md-tone: var(--good);
+}
+
+.md .md-warning {
+  --md-tone: #c98a1b;
+}
+
+.md .md-callout-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+}
+
+.md .md-callout-label .icon {
+  flex: none;
+  color: var(--md-tone);
+}
+
+.md .md-note .md-callout-label .icon {
+  color: var(--ink);
+}
+
+.md .md-sources {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.md .md-sources-label {
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.md .md-sources ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.md .md-sources li {
+  margin: 0;
+}
+
+.md .md-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+}
+
+.md button.md-source {
+  cursor: pointer;
+}
+
+.md button.md-source:hover {
+  background: var(--card-hover);
+}
+
+@media (pointer: coarse) {
+  .md .md-tabs [role='tab'],
+  .md button.md-source {
+    min-height: 44px;
+  }
+}

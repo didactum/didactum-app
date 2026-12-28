@@ -1,4 +1,5 @@
 /* The studio frame: title bar, navigation rail, tutor chat and explainer canvas. */
+@import '../lib/markdown/forms.css';
 
 html,
 body,
