@@ -1,7 +1,7 @@
 ---
 id: packs
 name: Stage Packs & Registered Forms
-summary: Registered @form blocks for board, arch.k8s, audio.strudel, chem.molecule, haptics.motif, html, kinetic, math, math.lab, mermaid, motion, plot, shader.wave, stack, study.quiz and svg
+summary: Registered @form blocks for board, arch.k8s, audio.strudel, chem.molecule, cutaway, haptics.motif, html, kinetic, math, math.lab, mermaid, motion, plot, shader.wave, stack, study.quiz and svg
 triggers:
   - stage form
   - stage packs
@@ -15,16 +15,18 @@ triggers:
   - 2.5d stack
   - cross section
   - volume of revolution
+  - 3d cutaway
   - phyllotaxis
 ---
 STAGE PACKS & REGISTERED FORMS
-Bare lines in `<stage>` draw on `board` (`put`, `link`, `write`, `mark`, `set`, `sound`, `say`, `drop`). Switch forms with `@<form-id>` and return to the board with `@end` (or `scene`). Only use the 16 forms below.
+Bare lines in `<stage>` draw on `board` (`put`, `link`, `write`, `mark`, `set`, `sound`, `say`, `drop`). Switch forms with `@<form-id>` and return to the board with `@end` (or `scene`). Only use the forms below.
 
 REGISTERED FORMS
 - `board`: labelled things, links, handles, predictions (`beat wait:ID`), lie hunts (`mark ID lie why:"..."`), and word-anchored cues (`@a`)
 - `arch.k8s`: Kubernetes traffic (`deploy NAME xREPLICAS`, `svc NAME -> DEPLOY`, `ingress HOST -> SVC`, `fail NAME`)
-- `audio.strudel`: pitched rhythms and intervals (`note "c4 e4 ~ g4" [cycle:MS] [voice:sine|square|triangle] [@anchor]`)
-- `chem.molecule`: small molecules as atoms and bonds (`atom ID ELEMENT`, `bond A B [2|3]`)
+- `audio.strudel`: pitched rhythms (`note "c4 e4 ~ g4" [cycle:MS] [voice:sine|square|triangle] [@anchor]`)
+- `chem.molecule`: atoms and bonds (`atom ID ELEMENT`, `bond A B [2|3]`)
+- `cutaway`: a 3D object to turn, cut and take apart (`part ID SHAPE`, `shell` is cut open; `box|sphere|cylinder|cone|tube|torus|lathe|extrude|gear`; `at:x,y,z` a centre, `on:ID`, `axis:x|z`, `note:"its job"`; parts must touch; `turn`, `slide by:`, `mesh with:`, `crank rod: piston:`)
 - `haptics.motif`: trackpad/click motifs (`feel:heavy|sticky|snap|detent [AT_MS|@anchor]`, max 8 cues)
 - `html`: declarative controls (`<label>`, `<input type="range">`, `<button>`, no `<script>` or `on*=`)
 - `kinetic`: 60 fps motion algebra (`bg theme|#HEX`, `bpm`, `readout`, `slider`, `shape`, `repeat layout:fan|ring|spiral|row|grid angle:137.5`, `bars`/`steps`, `motion`, `react do:angle|spacing|count|scale|pulse`)
@@ -39,27 +41,6 @@ REGISTERED FORMS
 - `svg`: inline `<svg>` drawings (no `<script>`, `<image>`, `<a>`, `on*=`, or external URLs)
 
 EXAMPLES
-<stage>
-scene "Cluster failover"
-@arch.k8s
-deploy web x3
-svc web-svc -> web
-ingress shop.example -> web-svc
-fail web
-@end
-</stage>
-
-<stage>
-scene "Water molecule"
-@chem.molecule
-atom o O
-atom h1 H
-atom h2 H
-bond o h1
-bond o h2
-@end
-</stage>
-
 <stage>
 scene "Wave interference"
 @shader.wave

@@ -1,7 +1,7 @@
 //! The saved artifact: one `index.html`, the file the viewer, the version stepper and the
 //! standalone export already read. Also the single home of the shell and escaping helpers.
 use crate::ir::Op;
-use crate::session::Session;
+use crate::session::{Session, StageDelta};
 
 pub fn escape_html(input: &str) -> String {
     input
@@ -84,11 +84,33 @@ pub fn transcript(scene: &[(String, Op)]) -> String {
     out
 }
 
-/// The whole stage as one page: the script (so it can be read back and edited), the delta log
-/// exactly as it went over the wire (so the saved page and the live page run one player), and a
-/// transcript.
+/// The delta log a saved page replays: what went over the wire, so the saved page and the live
+/// page run one player. A form that streamed in sent its embed again with every line; only the one
+/// that was kept is saved, since a 3D scene is large and the player would throw the others away.
+pub fn saved_log(session: &Session) -> Vec<StageDelta> {
+    let mut log = session.log().to_vec();
+    let mut replaced: Vec<String> = Vec::new();
+    for delta in log.iter_mut().rev() {
+        let mut kept: Vec<Op> = Vec::with_capacity(delta.ops.len());
+        for op in std::mem::take(&mut delta.ops).into_iter().rev() {
+            if matches!(op, Op::Embed { .. }) && replaced.contains(&delta.frame) {
+                continue;
+            }
+            if op == Op::Clear {
+                replaced.push(delta.frame.clone());
+            }
+            kept.push(op);
+        }
+        kept.reverse();
+        delta.ops = kept;
+    }
+    log
+}
+
+/// The whole stage as one page: the script (so it can be read back and edited), the
+/// [`saved_log`], and a transcript.
 pub fn stage_html(session: &Session, title: &str, lang: &str, dir: &str) -> String {
-    let ops = serde_json::to_string(&session.log()).unwrap_or_else(|_| "[]".into());
+    let ops = serde_json::to_string(&saved_log(session)).unwrap_or_else(|_| "[]".into());
     let src_json = serde_json::to_string(session.source()).unwrap_or_else(|_| "\"\"".into());
     let body = format!(
         "<didactum-stage data-ir=\"{}\">\n<script type=\"text/x-didactum-stage\">{}</script>\n<script type=\"application/json\">{}</script>\n<noscript>\n{}</noscript>\n</didactum-stage>",

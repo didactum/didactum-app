@@ -449,7 +449,8 @@ didactum-stage.ds-full-bleed .ds-bar {
 
 didactum-kinetic,
 didactum-stack,
-didactum-motion {
+didactum-motion,
+didactum-scene3d {
   display: block;
   width: 100%;
   max-width: 100%;
@@ -462,12 +463,14 @@ didactum-motion {
 
 didactum-kinetic > script,
 didactum-stack > script,
-didactum-motion > script {
+didactum-motion > script,
+didactum-scene3d > script {
   display: none;
 }
 
 didactum-kinetic > .stage-kinetic-host,
-didactum-stack > .stage-stack-host {
+didactum-stack > .stage-stack-host,
+didactum-scene3d > .stage-stack-host {
   min-height: 360px;
   border: 1px solid var(--dk-line, #3a4f46);
   border-radius: var(--dk-radius, 12px);
@@ -476,12 +479,14 @@ didactum-stack > .stage-stack-host {
 }
 
 didactum-slide didactum-kinetic,
-didactum-slide didactum-stack {
+didactum-slide didactum-stack,
+didactum-slide didactum-scene3d {
   margin: 0;
 }
 
 didactum-slide didactum-kinetic > .stage-kinetic-host,
-didactum-slide didactum-stack > .stage-stack-host {
+didactum-slide didactum-stack > .stage-stack-host,
+didactum-slide didactum-scene3d > .stage-stack-host {
   min-height: 280px;
   max-height: 430px;
 }
@@ -789,6 +794,164 @@ didactum-slide .stage-motion-figure {
 .stage-motion-scrub:focus-visible {
   outline: 2px solid var(--dk-accent, #f7d16c);
   outline-offset: 2px;
+}
+
+/* 3D scenes: the model, and one quiet dock over its foot. */
+.scene3d-view {
+  position: absolute;
+  inset: 0;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.scene3d-view:active {
+  cursor: grabbing;
+}
+
+.scene3d-view:focus-visible {
+  outline: 2px solid var(--dk-accent, #f7d16c);
+  outline-offset: -3px;
+}
+
+.scene3d-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.scene3d-marker {
+  position: absolute;
+  top: -5px;
+  left: -5px;
+  width: 10px;
+  height: 10px;
+  border: 2px solid var(--dk-surface, #1d312a);
+  border-radius: 50%;
+  background: var(--dk-accent, #f7d16c);
+  box-sizing: border-box;
+  pointer-events: none;
+}
+
+.stage-stack-host [hidden] {
+  display: none;
+}
+
+.scene3d-note,
+.scene3d-metrics {
+  position: absolute;
+  inset-block-start: 12px;
+  color: var(--dk-fg, #f5f1e8);
+  pointer-events: none;
+}
+
+.scene3d-note {
+  inset-inline-start: 8px;
+  display: grid;
+  gap: 4px;
+  max-width: min(18rem, 60%);
+  padding: 4px 8px;
+  border-radius: var(--dk-radius-sm, 8px);
+  background: color-mix(in srgb, var(--dk-surface, #1d312a) 80%, transparent);
+  font-size: 0.875rem;
+  line-height: 1.4;
+}
+
+.scene3d-note strong {
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.scene3d-metrics {
+  inset-inline-end: 16px;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.scene3d-dock {
+  position: absolute;
+  inset-inline: 12px;
+  inset-block-end: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+  width: fit-content;
+  max-width: calc(100% - 24px);
+  margin-inline: auto;
+  padding: 4px 12px;
+  border-radius: var(--dk-radius, 12px);
+  background: color-mix(in srgb, var(--dk-bg, #15251f) 88%, transparent);
+  color: var(--dk-fg, #f5f1e8);
+  font-size: 0.8125rem;
+  box-sizing: border-box;
+}
+
+.scene3d-cut {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.scene3d-range {
+  width: 7rem;
+  height: 32px;
+  margin: 0;
+  accent-color: var(--dk-accent, #f7d16c);
+}
+
+.scene3d-motion {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.scene3d-chips {
+  display: flex;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.scene3d-chips::-webkit-scrollbar {
+  display: none;
+}
+
+.scene3d-btn {
+  flex: 0 0 auto;
+  min-height: 32px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--dk-radius-sm, 8px);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.scene3d-btn:hover {
+  background: color-mix(in srgb, var(--dk-fg, #f5f1e8) 10%, transparent);
+}
+
+.scene3d-btn[aria-pressed='true'] {
+  background: var(--dk-accent, #f7d16c);
+  color: var(--dk-on-accent, #15251f);
+}
+
+.scene3d-btn:focus-visible,
+.scene3d-range:focus-visible {
+  outline: 2px solid var(--dk-accent, #f7d16c);
+  outline-offset: -2px;
+}
+
+@media (pointer: coarse) {
+  .scene3d-btn,
+  .scene3d-range {
+    min-height: 44px;
+  }
 }
 
 .ds-embed-callout {
