@@ -2157,7 +2157,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "30f658de1fbeca3b70faf090e33d1ecf32b0efd1805bede4a8fd6ef562b7ab83"
 dependencies = [
  "dyn-clone",
- "glam",
+ "glam 0.28.0",
  "hashbrown 0.14.5",
  "libm",
 ]
@@ -2463,6 +2463,12 @@ checksum = "779ae4bf7e8421cf91c0b3b64e7e8b40b862fba4d393f59150042de7c4965a94"
 dependencies = [
  "libm",
 ]
+
+[[package]]
+name = "glam"
+version = "0.29.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8babf46d4c1c9d92deac9f7be466f76dfc4482b6452fc5024b5e8daf6ffeb3ee"
 
 [[package]]
 name = "glib"
@@ -5444,6 +5450,7 @@ dependencies = [
  "acorde-render-svg",
  "chematic",
  "chematic-depict",
+ "glam 0.29.3",
  "harfrust",
  "kasuari",
  "kurbo",

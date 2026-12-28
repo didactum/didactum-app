@@ -4,14 +4,17 @@
 //! visual-QA (`eyes`) engine for Didactum Living Sheet v1.
 
 pub mod chem;
+pub mod cutaway;
 pub mod diagram;
 pub mod eyes;
 pub mod eyes_temporal;
+pub mod geom3d;
 pub mod ink;
 pub mod math;
 pub mod motion;
 pub mod music;
 pub mod shader;
+pub mod shader3d;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
