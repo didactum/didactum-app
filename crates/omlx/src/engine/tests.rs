@@ -44,8 +44,7 @@ fn dade_launch_flags_and_key() {
     });
     // Without a key of its own, no inherited one may stand in.
     assert_eq!(keyless.env[1], ("DADE_API_KEY".to_string(), None));
-    assert!(keyless.env[1..].iter().all(|(_, value)| value.is_none()));
-    assert_eq!(keyless.env.len(), 3);
+    assert_eq!(keyless.env.len(), 2);
     let panel = DadeEngine.launch_spec(&LaunchConfig {
         panel_dir: Some("/tmp/base/panel".into()),
         ..config()

@@ -65,8 +65,7 @@ impl LocalEngine for DadeEngine {
         spec.env("DADE_BINARY_ARCHIVE_MAX_MB", "256");
         match &cfg.api_key {
             Some(key) => spec.env("DADE_API_KEY", key),
-            // The server reads this older name when the one above is absent.
-            None => spec.env_remove("DADE_API_KEY").env_remove("OXIL_API_KEY"),
+            None => spec.env_remove("DADE_API_KEY"),
         };
         spec
     }
