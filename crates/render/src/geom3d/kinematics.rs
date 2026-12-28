@@ -35,8 +35,8 @@ pub struct KinematicTrack {
     pub frames: Vec<[f32; 7]>,
 }
 
-const FRAMES_PER_TURN: f32 = 24.0;
-const MAX_FRAMES: usize = 120;
+const FRAMES_PER_TURN: f32 = 48.0;
+const MAX_FRAMES: usize = 480;
 
 /// The pose at `phase` cycles, before any lag.
 fn pose(motion: &Motion, phase: f32) -> (Vec3, Quat) {
@@ -133,7 +133,7 @@ mod tests {
         let crank = solve(&still(Motion::Turn { pivot: Vec3::ZERO, axis, turns }), 2.0);
         let arm = solve(&still(Motion::Rod { pin, axis, toward, throw, rod, turns }), 2.0);
         let head = solve(&still(Motion::Piston { axis, toward, throw, rod, turns }), 2.0);
-        assert_eq!((crank.frames.len(), arm.frames.len()), (25, 25));
+        assert_eq!((crank.frames.len(), arm.frames.len()), (49, 49));
         for i in 0..crank.frames.len() {
             assert!(place(&crank, i, pin).distance(place(&arm, i, pin)) < 2e-3, "big end at {i}");
             let end = place(&head, i, wrist);
@@ -141,7 +141,7 @@ mod tests {
             assert!(end.x.abs() < 1e-3, "the piston keeps to its line");
         }
         // Half a turn on, the piston has gone down by twice the throw.
-        assert!((wrist.y - place(&head, 12, wrist).y - 2.0 * throw).abs() < 1e-3);
+        assert!((wrist.y - place(&head, 24, wrist).y - 2.0 * throw).abs() < 1e-3);
         assert_eq!(crank, solve(&still(Motion::Turn { pivot: Vec3::ZERO, axis, turns }), 2.0));
     }
 
@@ -153,7 +153,7 @@ mod tests {
             t.frames.iter().enumerate().max_by(|a, b| a.1[0].total_cmp(&b.1[0])).map(|(i, f)| (i, f[0])).unwrap()
         };
         assert!(peak(&soft).0 > peak(&sharp).0 && peak(&soft).1 < 0.95, "{:?} {:?}", peak(&soft), peak(&sharp));
-        assert!((soft.frames[0][0] - soft.frames[24][0]).abs() < 1e-3);
+        assert!((soft.frames[0][0] - soft.frames[48][0]).abs() < 1e-3);
         // Nonsense input stays finite.
         let odd = Motion::Rod { pin: Vec3::ZERO, axis: Vec3::ZERO, toward: Vec3::ZERO, throw: 2.0, rod: 0.0, turns: 9.0 };
         let track = solve(&MotionSpec { motion: odd, lag: 9.0 }, 0.0);

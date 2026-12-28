@@ -128,6 +128,12 @@ fn section_hatch(world: vec3<f32>) -> f32 {
     return mix(1.0 - smoothstep(0.08, 0.08 + soft, line), 0.16, smoothstep(0.3, 0.8, soft));
 }
 
+// Outlines follow surfaces that turn away. A flat face seen at a slant has no outline of its own,
+// and would go dark all over.
+fn turning(n: vec3<f32>) -> f32 {
+    return smoothstep(0.0002, 0.001, length(fwidth(n)));
+}
+
 fn focus_tint(color: vec3<f32>, rim: f32) -> vec3<f32> {
     return mix(color, scene.u_ink.rgb, scene.u_flags.z * (0.08 + 0.35 * rim));
 }
@@ -159,13 +165,14 @@ const CEL: &str = r"
 @fragment
 fn fs_main(in: Varying, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let hatch = section_hatch(in.world);
+    let n = normalize(in.normal);
+    let curve = turning(n);
     if (is_cut_away(in.world)) { discard; }
     let base = scene.u_color.rgb;
     if (!front) {
         let face = mix(base, vec3<f32>(1.0, 0.93, 0.8), 0.35);
         return vec4<f32>(mix(face, scene.u_ink.rgb, hatch * 0.3), scene.u_color.a);
     }
-    let n = normalize(in.normal);
     let facing = max(dot(n, normalize(scene.u_eye.xyz - in.world)), 0.0);
     let light = dot(n, KEY) * 0.5 + 0.5;
     let soft = max(fwidth(light), 0.004);
@@ -174,7 +181,7 @@ fn fs_main(in: Varying, @builtin(front_facing) front: bool) -> @location(0) vec4
     let shadow = base * vec3<f32>(0.56, 0.5, 0.56);
     let body = mix(shadow, base * vec3<f32>(0.9, 0.86, 0.82), mid);
     let band = mix(body, mix(base, vec3<f32>(1.0, 0.95, 0.84), 0.28), high) * mix(0.65, 1.0, in.ao);
-    let edge = 1.0 - smoothstep(0.16, 0.26, facing);
+    let edge = (1.0 - smoothstep(0.16, 0.26, facing)) * curve;
     // Dark ink is lost on a dark page, so the outline turns light there.
     let outline = mix(base * 0.22, mix(base, vec3<f32>(1.0, 0.95, 0.84), 0.7), scene.u_flags.w);
     return vec4<f32>(focus_tint(mix(band, outline, edge * 0.9), edge), scene.u_color.a);
@@ -193,20 +200,21 @@ fn fs_main(in: Varying, @builtin(front_facing) front: bool) -> @location(0) vec4
     let hatch = section_hatch(in.world);
     let n = normalize(in.normal);
     let bend = length(fwidth(n));
+    let curve = turning(n);
     let shade_lines = strokes((in.world.x + in.world.y - in.world.z) * scene.u_flags.y * 1.4, 0.13);
     if (is_cut_away(in.world)) { discard; }
-    let paper = mix(scene.u_paper.rgb, scene.u_color.rgb, 0.1);
+    let paper = mix(scene.u_paper.rgb, scene.u_color.rgb, 0.26);
     let ink = scene.u_ink.rgb;
     if (!front) {
-        return vec4<f32>(mix(mix(paper, scene.u_color.rgb, 0.2), ink, hatch * 0.8), scene.u_color.a);
+        return vec4<f32>(mix(mix(paper, scene.u_color.rgb, 0.2), ink, hatch * 0.7), scene.u_color.a);
     }
     let facing = max(dot(n, normalize(scene.u_eye.xyz - in.world)), 0.0);
     let light = (dot(n, KEY) * 0.5 + 0.5) * mix(0.5, 1.0, in.ao);
-    let outline = 1.0 - smoothstep(0.14, 0.24, facing);
+    let outline = (1.0 - smoothstep(0.14, 0.24, facing)) * curve;
     let crease = smoothstep(0.35, 0.8, bend);
     let shaded = (1.0 - smoothstep(0.3, 0.46, light)) * shade_lines * 0.65;
     let mark = max(max(outline, crease), shaded);
-    return vec4<f32>(mix(mix(paper, scene.u_color.rgb, 0.45 * scene.u_flags.z), ink, mark), scene.u_color.a);
+    return vec4<f32>(mix(mix(paper, scene.u_color.rgb, 0.4 * scene.u_flags.z), ink, mark), scene.u_color.a);
 }
 ";
 

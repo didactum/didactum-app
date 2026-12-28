@@ -208,7 +208,7 @@ pub fn compile(spec: &CutawaySpec) -> RenderResult<Cutaway> {
     let view = spec.view.and_then(Vec3::try_normalize).unwrap_or_else(|| default_view(normal));
     let center = whole.center();
     let camera = Camera3D {
-        eye: (center + view * radius * 1.12 / (FOV.to_radians() * 0.5).sin()).to_array(),
+        eye: (center + view * fitting(&meshes, center, view)).to_array(),
         target: center.to_array(),
         fov: FOV,
     };
@@ -303,7 +303,12 @@ fn mesh_within_budget(parts: &[PartSpec]) -> RenderResult<Vec<Mesh>> {
             .iter()
             .zip(&sizes)
             .map(|(p, size)| {
-                let share = if p.ring.is_some_and(|r| r.count > 1) { 0.35 } else { (size / largest).sqrt().max(0.4) };
+                let share = if p.ring.is_some_and(|r| r.count > 1) { 0.35 } else { match size / largest {
+                    // Parts that fit inside one another get the same sides, so their walls run parallel.
+                    s if s > 0.6 => 1.0,
+                    s if s > 0.3 => 0.7,
+                    _ => 0.5,
+                } };
                 // A multiple of four keeps round parts symmetric about the cut.
                 p.mesh((((sides * share / 4.0).round() as usize) * 4).max(8))
             })
@@ -330,6 +335,18 @@ fn snap(v: f32, quantum: f32) -> f32 {
 
 fn flat(points: &[Vec3], quantum: f32) -> Vec<f32> {
     points.iter().flat_map(|p| p.to_array()).map(|v| snap(v, quantum)).collect()
+}
+
+/// How far along `view` a camera must stand to hold every point, with a little room.
+fn fitting(meshes: &[Mesh], center: Vec3, view: Vec3) -> f32 {
+    let right = Vec3::Y.cross(view).normalize_or(Vec3::X);
+    let up = view.cross(right);
+    let half = (FOV.to_radians() * 0.5).tan() * 0.88;
+    let needs = |p: &Vec3| {
+        let d = *p - center;
+        d.dot(view) + d.dot(right).abs().max(d.dot(up).abs()) / half
+    };
+    meshes.iter().flat_map(|m| &m.positions).map(needs).fold(0.0, f32::max)
 }
 
 /// Three quarters on, from the side the cut opens.

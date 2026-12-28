@@ -16,6 +16,9 @@ pub mod music;
 pub mod shader;
 pub mod shader3d;
 
+/// The vector types the 3D modules take.
+pub use glam;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

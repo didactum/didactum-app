@@ -316,7 +316,7 @@ impl Mesh {
         let bore = bore.clamp(0.0, root * 0.85);
         let h = height * 0.5;
         // Fractions of a pitch: the foot, tip, tip and foot of one tooth.
-        let corners = [(-0.32, root), (-0.14, tip), (0.14, tip), (0.32, root)];
+        let corners = [(-0.3, root), (-0.1, tip), (0.1, tip), (0.3, root)];
         let loops: Vec<(Vec3, Vec3)> = (0..teeth)
             .flat_map(|t| corners.map(|(at, r)| ((t as f32 + at) * pitch, r)))
             .map(|(angle, r)| {
