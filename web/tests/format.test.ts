@@ -14,7 +14,7 @@ const running = (servedModelName: string | null): OmlxStatus =>
   }) as unknown as OmlxStatus;
 
 describe('tutor branding follows the model that is actually loaded', () => {
-  // The names themselves are the backend's: `crates/omlx/tests/hardware_catalog.rs`.
+  // The names themselves are the backend's: `crates/local-engine/tests/hardware_catalog.rs`.
   it('uses the name the backend gave the served model', () => {
     expect(tutorDisplayName(running('Gemma 4'))).toBe('Gemma 4');
     expect(aiStatus(running('Qwen4')).label).toBe('Ready · Qwen4');

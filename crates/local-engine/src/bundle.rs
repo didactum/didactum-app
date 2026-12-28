@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
-use crate::error::{OmlxError, Result};
+use crate::error::{LocalEngineError, Result};
 
 pub const DEFAULT_XATTR_CMD: &str = "/usr/bin/xattr";
 pub const QUARANTINE_ATTR: &str = "com.apple.quarantine";
@@ -26,12 +26,12 @@ pub async fn run_bounded(program: &Path, args: &[&OsStr], limit: Duration) -> Re
         .kill_on_drop(true);
     let output = tokio::time::timeout(limit, command.output())
         .await
-        .map_err(|_| OmlxError::Unavailable(format!("{name} timed out")))?
-        .map_err(OmlxError::io(format!("run {name}")))?;
+        .map_err(|_| LocalEngineError::Unavailable(format!("{name} timed out")))?
+        .map_err(LocalEngineError::io(format!("run {name}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let tail: Vec<&str> = stderr.trim().lines().rev().take(4).collect();
-        return Err(OmlxError::Unavailable(format!(
+        return Err(LocalEngineError::Unavailable(format!(
             "{name} failed ({}): {}",
             output.status,
             tail.into_iter().rev().collect::<Vec<_>>().join(" / ")
@@ -213,7 +213,7 @@ mod tests {
         let err = run_bounded(&sleeper, &[], Duration::from_millis(50))
             .await
             .unwrap_err();
-        assert!(matches!(err, OmlxError::Unavailable(ref m) if m.contains("timed out")));
+        assert!(matches!(err, LocalEngineError::Unavailable(ref m) if m.contains("timed out")));
 
         let failing = root.path().join("fail");
         write_script(&failing, "#!/bin/sh\nprintf 'l1\\nl2\\nl3\\nl4\\nl5\\n' >&2\nexit 7\n");
@@ -221,7 +221,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, OmlxError::Unavailable(ref m) if m.contains("l2 / l3 / l4 / l5") && !m.contains("l1")),
+            matches!(err, LocalEngineError::Unavailable(ref m) if m.contains("l2 / l3 / l4 / l5") && !m.contains("l1")),
             "{err}"
         );
     }

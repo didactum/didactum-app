@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::error::{OmlxError, Result};
+use crate::error::{LocalEngineError, Result};
 
 const WATCHDOG: &str = include_str!("watchdog.sh");
 
@@ -46,7 +46,7 @@ impl ManagedProcess {
             };
         }
 
-        let mut watchdog = shell.spawn().map_err(OmlxError::io("start the engine"))?;
+        let mut watchdog = shell.spawn().map_err(LocalEngineError::io("start the engine"))?;
         let stdin = watchdog.stdin.take();
         let mut line = String::new();
         let read = watchdog
@@ -57,7 +57,7 @@ impl ManagedProcess {
         let (Some(Ok(_)), Some(child_pid)) = (read, child_pid) else {
             drop(stdin);
             let _ = watchdog.wait();
-            return Err(OmlxError::Internal(
+            return Err(LocalEngineError::Internal(
                 "the engine watchdog did not start".into(),
             ));
         };
@@ -99,10 +99,10 @@ impl ManagedProcess {
                 if let Some(mut watchdog) = self.watchdog.take() {
                     watchdog
                         .kill()
-                        .map_err(OmlxError::io("stop the watchdog"))?;
+                        .map_err(LocalEngineError::io("stop the watchdog"))?;
                     watchdog
                         .wait()
-                        .map_err(OmlxError::io("reap the watchdog"))?;
+                        .map_err(LocalEngineError::io("reap the watchdog"))?;
                 }
                 break;
             }
@@ -113,7 +113,7 @@ impl ManagedProcess {
         let deadline = Instant::now() + Duration::from_secs(5);
         while group_alive(self.child_pid) {
             if Instant::now() >= deadline {
-                return Err(OmlxError::Internal(format!(
+                return Err(LocalEngineError::Internal(format!(
                     "engine process group {} did not exit",
                     self.child_pid
                 )));
@@ -153,7 +153,7 @@ fn group_alive(pgid: i32) -> bool {
 fn open_private_log(path: &Path) -> Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(OmlxError::io("create log folder"))?;
+        std::fs::create_dir_all(parent).map_err(LocalEngineError::io("create log folder"))?;
     }
     // Truncated per launch so the log cannot grow without bound.
     std::fs::OpenOptions::new()
@@ -162,7 +162,7 @@ fn open_private_log(path: &Path) -> Result<std::fs::File> {
         .truncate(true)
         .mode(0o600)
         .open(path)
-        .map_err(OmlxError::io("open the engine log"))
+        .map_err(LocalEngineError::io("open the engine log"))
 }
 
 #[cfg(test)]

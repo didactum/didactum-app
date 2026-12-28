@@ -3,7 +3,7 @@
 mod common;
 
 use common::{recorder, Route, Server};
-use omlx::{OmlxConfig, OmlxError, OmlxSupervisor};
+use local_engine::{LocalEngineConfig, LocalEngineError, LocalEngineSupervisor};
 use serde_json::json;
 
 const WEIGHTS: &[u8] = b"weights-one-0123456789";
@@ -39,7 +39,7 @@ async fn downloads_resume_are_verified_and_appear_only_when_complete() {
     let server = Server::start().await;
     repository(&server);
     let weights_path = "/org/model/resolve/abc123/model.safetensors";
-    let supervisor = OmlxSupervisor::new(OmlxConfig::new(root.path().join("omlx"), &models))
+    let supervisor = LocalEngineSupervisor::new(LocalEngineConfig::new(root.path().join("omlx"), &models))
         .with_hf_endpoint(&server.url);
     let finished = models.join("org/model");
 
@@ -47,7 +47,7 @@ async fn downloads_resume_are_verified_and_appear_only_when_complete() {
     server.put(weights_path, Route::Body(vec![b'x'; WEIGHTS.len()]));
     let (progress, _) = recorder();
     let result = supervisor.download_model("org/model", progress).await;
-    assert!(matches!(result, Err(OmlxError::Integrity(_))), "{result:?}");
+    assert!(matches!(result, Err(LocalEngineError::Integrity(_))), "{result:?}");
     assert!(!finished.exists());
 
     // An interrupted transfer resumes where it stopped.
@@ -75,5 +75,5 @@ async fn downloads_resume_are_verified_and_appear_only_when_complete() {
 
     let (progress, _) = recorder();
     let escape = supervisor.download_model("../escape", progress).await;
-    assert!(matches!(escape, Err(OmlxError::InvalidInput(_))));
+    assert!(matches!(escape, Err(LocalEngineError::InvalidInput(_))));
 }

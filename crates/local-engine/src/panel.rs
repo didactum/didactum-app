@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use crate::catalog::{dual_model_tier, model_family, scan_models_dir, LocalModel};
 use crate::catalog::{GEMMA3_FAMILY, GEMMA4_FAMILY, LLAMA_FAMILY, QWEN4_FAMILY, QWEN_FAMILY};
 use crate::engine::{DadeEngine, LocalEngine};
-use crate::error::{OmlxError, Result};
+use crate::error::{LocalEngineError, Result};
 
 /// The panel folder's name, which is also the model id `dade-server` serves a panel as.
 pub(crate) const PANEL_MODEL: &str = "panel";
@@ -48,7 +48,7 @@ pub fn sync_dual_panel(
     let Some(pair) = pick_pair(hw.total_ram_gb, &local) else {
         return match std::fs::remove_file(&file) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Err(OmlxError::io("remove the stale panel")(e))
+                Err(LocalEngineError::io("remove the stale panel")(e))
             }
             _ => Ok(None),
         };
@@ -69,7 +69,7 @@ pub fn sync_dual_panel(
     if panel_dir.join(PANEL_FIT_FILE).is_file() {
         panel["panel_fit"] = PANEL_FIT_FILE.into();
     }
-    let io = || OmlxError::io("write the panel");
+    let io = || LocalEngineError::io("write the panel");
     std::fs::create_dir_all(panel_dir).map_err(io())?;
     let temp = panel_dir.join(format!("{PANEL_FILE}.tmp"));
     std::fs::write(&temp, format!("{panel:#}\n")).map_err(io())?;

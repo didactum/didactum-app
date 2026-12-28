@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use crate::error::{OmlxError, Result};
+use crate::error::{LocalEngineError, Result};
 use crate::http::{self, Request};
 
 /// GET `url` and parse the body as JSON. Redirects are followed; HTTPS never downgrades.
@@ -13,7 +13,7 @@ pub async fn fetch_json(url: &str, allow_lan_http: bool) -> Result<serde_json::V
     request.allow_remote_http = allow_lan_http;
     let response = http::send(request).await?;
     if !response.status.is_success() {
-        return Err(OmlxError::Unavailable(format!(
+        return Err(LocalEngineError::Unavailable(format!(
             "{url} answered HTTP {}",
             response.status.as_u16()
         )));
@@ -47,7 +47,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, OmlxError::InvalidInput(ref msg) if msg.contains("refusing an unencrypted download")),
+            matches!(err, LocalEngineError::InvalidInput(ref msg) if msg.contains("refusing an unencrypted download")),
             "{err:?}"
         );
 
@@ -97,7 +97,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(http_err, OmlxError::Unavailable(ref msg) if msg.contains("HTTP 503")),
+            matches!(http_err, LocalEngineError::Unavailable(ref msg) if msg.contains("HTTP 503")),
             "{http_err:?}"
         );
 
@@ -113,7 +113,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(integrity_err, OmlxError::Integrity(_)), "{integrity_err:?}");
+        assert!(matches!(integrity_err, LocalEngineError::Integrity(_)), "{integrity_err:?}");
         assert_eq!(bad_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(!bad_dest.exists());
 

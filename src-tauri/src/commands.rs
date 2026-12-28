@@ -5,8 +5,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use protocol::constants::files::FileKind;
 use db::{AppendMessageInput, DbError, OrganizeExplainerInput, SaveAttachmentInput};
-use omlx::engine::LocalEngine;
-use omlx::{DadeEngine, ProgressSink};
+use local_engine::engine::LocalEngine;
+use local_engine::{DadeEngine, ProgressSink};
 use protocol::{
     ApiError, Difficulty, ErrorCode, ExplainerKind, FlashcardRating, ModelCatalogItem,
     OmlxUpdateInfo, SearchQuery, SearchScope, ToolCallRecord, TrailOrigin, TutorStreamEvent,
@@ -710,7 +710,7 @@ async fn cmd_omlx_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
 async fn cmd_omlx_models(state: &Arc<AppState>) -> Result<Value, ApiError> {
     // `sysctl` blocks.
     let (swap, pressure) =
-        tokio::task::spawn_blocking(|| (omlx::swap_used_mb(), omlx::memory_pressure()))
+        tokio::task::spawn_blocking(|| (local_engine::swap_used_mb(), local_engine::memory_pressure()))
             .await
             .map_err(|e| ApiError::internal(format!("memory probe failed: {e}")))?;
     // What the picker offers depends on what a connected server is and holds.
@@ -743,7 +743,7 @@ async fn cmd_omlx_install(state: &Arc<AppState>, args: Value) -> Result<Value, A
         )));
     }
     if DadeEngine.detect(&state.omlx_dir).is_none() {
-        return Err(omlx::OmlxError::NotFound(
+        return Err(local_engine::LocalEngineError::NotFound(
             "This copy of Didactum is missing its engine. Reinstall Didactum.".into(),
         )
         .into());
@@ -773,7 +773,7 @@ async fn cmd_omlx_download_model(state: &Arc<AppState>, args: Value) -> Result<V
     state.omlx.download_model(repo_id, sink).await?;
 
     let status = state.omlx.status();
-    let catalog = omlx::model_catalog(&status.hardware, &state.models_dir);
+    let catalog = local_engine::model_catalog(&status.hardware, &state.models_dir);
     let leaf = repo_id.rsplit('/').next().unwrap_or(repo_id);
 
     let item = catalog
@@ -784,7 +784,7 @@ async fn cmd_omlx_download_model(state: &Arc<AppState>, args: Value) -> Result<V
             display_name: leaf.to_string(),
             repo_id: repo_id.to_string(),
             family: "mlx".to_string(),
-            short_name: omlx::model_short_name(leaf),
+            short_name: local_engine::model_short_name(leaf),
             family_label: String::new(),
             size_gb: 0.0,
             min_ram_gb: 16,
@@ -803,7 +803,7 @@ async fn cmd_omlx_import_local_model(state: &Arc<AppState>, args: Value) -> Resu
     let path_str = req_str(&args, "path")?.to_string();
     let models_dir = state.models_dir.clone();
     let item = tokio::task::spawn_blocking(move || {
-        omlx::import_local_model_dir(Path::new(&path_str), &models_dir)
+        local_engine::import_local_model_dir(Path::new(&path_str), &models_dir)
     })
     .await
     .map_err(|e| ApiError::internal(format!("import task failed: {e}")))??;
@@ -871,7 +871,7 @@ async fn cmd_omlx_check_update(state: &Arc<AppState>) -> Result<Value, ApiError>
 }
 
 async fn cmd_omlx_update() -> Result<Value, ApiError> {
-    Err(omlx::OmlxError::Conflict("The engine updates with Didactum.".into()).into())
+    Err(local_engine::LocalEngineError::Conflict("The engine updates with Didactum.".into()).into())
 }
 
 /* ---------------- app updates ---------------- */
@@ -998,10 +998,10 @@ async fn custom_engine_payload(state: &Arc<AppState>, settings: &crate::state::A
     let saved = settings
         .custom_endpoint_url
         .clone()
-        .filter(|url| !settings.offline_mode || omlx::is_loopback_url(url));
-    let (discovered, saved_models) = tokio::join!(omlx::discover_local_engines(), async {
+        .filter(|url| !settings.offline_mode || local_engine::is_loopback_url(url));
+    let (discovered, saved_models) = tokio::join!(local_engine::discover_local_engines(), async {
         match saved.as_deref() {
-            Some(url) => omlx::probe_openai_models(url, key.as_deref()).await,
+            Some(url) => local_engine::probe_openai_models(url, key.as_deref()).await,
             None => None,
         }
     });

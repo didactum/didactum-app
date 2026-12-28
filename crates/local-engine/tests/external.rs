@@ -3,7 +3,7 @@
 mod common;
 
 use common::{recorder, Server};
-use omlx::{OmlxConfig, OmlxSupervisor};
+use local_engine::{LocalEngineConfig, LocalEngineSupervisor};
 use serde_json::json;
 
 #[tokio::test]
@@ -21,11 +21,11 @@ async fn uses_a_running_server_to_load_and_download_models() {
         "/admin/api/hf/tasks",
         json!({"tasks": [{"task_id": "t1", "repo_id": "org/model", "status": "completed"}]}),
     );
-    let mut config = OmlxConfig::new(root.path().join("omlx"), root.path().join("models"));
+    let mut config = LocalEngineConfig::new(root.path().join("omlx"), root.path().join("models"));
     // Users often paste the OpenAI-style URL.
     config.external_base_url = Some(format!("{}/v1/", server.url));
     config.external_api_key = Some("their-key".into());
-    let supervisor = OmlxSupervisor::new(config);
+    let supervisor = LocalEngineSupervisor::new(config);
 
     // Selecting a model works before anything has probed the server.
     let status = supervisor.set_active_model("tiny").await.unwrap();
@@ -65,9 +65,9 @@ async fn lazy_load_exposes_qwen4_and_updates_stale_active_model() {
             ]
         }),
     );
-    let mut config = OmlxConfig::new(root.path().join("omlx"), root.path().join("models"));
+    let mut config = LocalEngineConfig::new(root.path().join("omlx"), root.path().join("models"));
     config.external_base_url = Some(server.url.clone());
-    let supervisor = OmlxSupervisor::new(config);
+    let supervisor = LocalEngineSupervisor::new(config);
 
     let status = supervisor.refresh_health().await;
     assert_eq!(
@@ -95,7 +95,7 @@ async fn lazy_load_exposes_qwen4_and_updates_stale_active_model() {
 #[tokio::test]
 async fn late_rediscovery_picks_up_server_started_after_launch() {
     let root = tempfile::tempdir().unwrap();
-    let mut config = OmlxConfig::new(root.path().join("omlx"), root.path().join("models"));
+    let mut config = LocalEngineConfig::new(root.path().join("omlx"), root.path().join("models"));
     config.auto_discover = true;
 
     let server = Server::start().await;
@@ -108,8 +108,8 @@ async fn late_rediscovery_picks_up_server_started_after_launch() {
         json!({"models": [{"id": "Qwen4-35B-A3B-oQ4e-mtp", "loaded": true}]}),
     );
 
-    let supervisor = OmlxSupervisor::new(config).with_discovery_candidates(vec![
-        omlx::DiscoveryCandidate {
+    let supervisor = LocalEngineSupervisor::new(config).with_discovery_candidates(vec![
+        local_engine::DiscoveryCandidate {
             base_url: server.url.clone(),
             api_keys: Vec::new(),
             source: "late oMLX".to_string(),
@@ -130,9 +130,9 @@ async fn overlapping_health_refreshes_share_one_probe() {
     let root = tempfile::tempdir().unwrap();
     let server = Server::start().await;
     server.json("/health", json!({"status": "healthy"}));
-    let mut config = OmlxConfig::new(root.path().join("omlx"), root.path().join("models"));
+    let mut config = LocalEngineConfig::new(root.path().join("omlx"), root.path().join("models"));
     config.external_base_url = Some(server.url.clone());
-    let supervisor = OmlxSupervisor::new(config);
+    let supervisor = LocalEngineSupervisor::new(config);
 
     let (a, b, c, d) = tokio::join!(
         supervisor.refresh_health(),

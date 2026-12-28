@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use protocol::InstallProgress;
 
-use crate::error::OmlxError;
+use crate::error::LocalEngineError;
 
 /// Receives model download progress.
 pub type ProgressSink = Arc<dyn Fn(InstallProgress) + Send + Sync>;
@@ -29,7 +29,7 @@ pub(crate) fn emit(
     });
 }
 
-pub(crate) fn emit_error(sink: &ProgressSink, error: &OmlxError) {
+pub(crate) fn emit_error(sink: &ProgressSink, error: &LocalEngineError) {
     sink(InstallProgress {
         stage: "error".to_string(),
         message: error.to_string(),

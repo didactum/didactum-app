@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{recorder, script};
-use omlx::supervisor::{HealOutcome, HealPolicy, RetryPolicy};
-use omlx::{OmlxConfig, OmlxError, OmlxFault, OmlxSupervisor};
+use local_engine::supervisor::{HealOutcome, HealPolicy, RetryPolicy};
+use local_engine::{LocalEngineConfig, LocalEngineError, LocalEngineFault, LocalEngineSupervisor};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -166,8 +166,8 @@ const FAST_METADATA: RetryPolicy = RetryPolicy {
     ..RetryPolicy::METADATA
 };
 
-fn downloader(root: &Path, server: &Scripted) -> OmlxSupervisor {
-    OmlxSupervisor::new(OmlxConfig::new(root.join("omlx"), root.join("models")))
+fn downloader(root: &Path, server: &Scripted) -> LocalEngineSupervisor {
+    LocalEngineSupervisor::new(LocalEngineConfig::new(root.join("omlx"), root.join("models")))
         .with_hf_endpoint(&server.url)
 }
 
@@ -262,7 +262,7 @@ async fn a_404_fails_at_once_without_retrying() {
     let result = supervisor.download_model("org/model", progress).await;
 
     assert!(
-        matches!(&result, Err(OmlxError::Unavailable(why)) if why.contains("HTTP 404")),
+        matches!(&result, Err(LocalEngineError::Unavailable(why)) if why.contains("HTTP 404")),
         "{result:?}"
     );
     assert_eq!(server.requests_for(WEIGHTS_PATH).len(), 1);
@@ -322,13 +322,13 @@ Server((host, port), Handler).serve_forever()
 "#;
 
 /// Restarts at once, so the circuit breaker is what the test observes.
-fn managed(root: &Path) -> OmlxSupervisor {
+fn managed(root: &Path) -> LocalEngineSupervisor {
     let binary = root.join("mock-dade");
     script(&binary, MOCK_DADE);
-    let mut config = OmlxConfig::new(root.join("base"), root.join("models"));
+    let mut config = LocalEngineConfig::new(root.join("base"), root.join("models"));
     config.port = 0;
     config.binary_override = Some(binary);
-    OmlxSupervisor::new(config)
+    LocalEngineSupervisor::new(config)
         .with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
         .with_heal_policy(HealPolicy {
             backoff: vec![Duration::ZERO],
@@ -336,14 +336,14 @@ fn managed(root: &Path) -> OmlxSupervisor {
         })
 }
 
-fn record_faults(supervisor: &OmlxSupervisor) -> Arc<Mutex<Vec<OmlxFault>>> {
-    let faults: Arc<Mutex<Vec<OmlxFault>>> = Arc::default();
+fn record_faults(supervisor: &LocalEngineSupervisor) -> Arc<Mutex<Vec<LocalEngineFault>>> {
+    let faults: Arc<Mutex<Vec<LocalEngineFault>>> = Arc::default();
     let sink = faults.clone();
     supervisor.set_fault_observer(Arc::new(move |fault| sink.lock().unwrap().push(fault)));
     faults
 }
 
-fn engine_pid(supervisor: &OmlxSupervisor) -> u32 {
+fn engine_pid(supervisor: &LocalEngineSupervisor) -> u32 {
     supervisor.process_ids().expect("the engine is running").1
 }
 
@@ -365,7 +365,7 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 /// Kill the server and wait until the supervisor has noticed.
-async fn crash(supervisor: &OmlxSupervisor) {
+async fn crash(supervisor: &LocalEngineSupervisor) {
     kill(engine_pid(supervisor));
     until("the crash is noticed", || !supervisor.status().running).await;
 }
@@ -396,19 +396,19 @@ async fn a_crashed_server_heals_three_times_then_the_circuit_opens() {
     let healed: Vec<_> = faults
         .iter()
         .filter_map(|f| match f {
-            OmlxFault::SelfHealed { attempt } => Some(*attempt),
+            LocalEngineFault::SelfHealed { attempt } => Some(*attempt),
             _ => None,
         })
         .collect();
     assert_eq!(healed, [1, 2, 3]);
     let opened = faults
         .iter()
-        .filter(|f| **f == OmlxFault::HealCircuitOpen { restarts: 3 })
+        .filter(|f| **f == LocalEngineFault::HealCircuitOpen { restarts: 3 })
         .count();
     assert_eq!(opened, 1, "the open circuit is reported once: {faults:?}");
     let crashes = faults
         .iter()
-        .filter(|f| matches!(f, OmlxFault::CrashExit { .. }))
+        .filter(|f| matches!(f, LocalEngineFault::CrashExit { .. }))
         .count();
     assert_eq!(crashes, 4);
 }
@@ -441,9 +441,9 @@ async fn a_turn_right_after_a_crash_gets_a_live_server_from_one_restart() {
     assert!(ready);
     assert_ne!(engine_pid(&supervisor), before);
     let faults = faults.lock().unwrap().clone();
-    assert!(faults.contains(&OmlxFault::SelfHealed { attempt: 1 }), "{faults:?}");
+    assert!(faults.contains(&LocalEngineFault::SelfHealed { attempt: 1 }), "{faults:?}");
     assert!(
-        !faults.iter().any(|f| matches!(f, OmlxFault::HealCircuitOpen { .. })),
+        !faults.iter().any(|f| matches!(f, LocalEngineFault::HealCircuitOpen { .. })),
         "{faults:?}"
     );
     supervisor.stop().await.unwrap();
@@ -518,9 +518,9 @@ async fn an_external_server_is_reattached_when_it_comes_back() {
         .local_addr()
         .unwrap()
         .port();
-    let mut config = OmlxConfig::new(root.path().join("base"), root.path().join("models"));
+    let mut config = LocalEngineConfig::new(root.path().join("base"), root.path().join("models"));
     config.external_base_url = Some(format!("http://127.0.0.1:{port}"));
-    let supervisor = OmlxSupervisor::new(config);
+    let supervisor = LocalEngineSupervisor::new(config);
     assert!(matches!(supervisor.heal_if_crashed().await, HealOutcome::Failed(_)));
 
     let server = Scripted::serve(TcpListener::bind(("127.0.0.1", port)).await.unwrap());
@@ -533,9 +533,9 @@ async fn an_external_server_is_reattached_when_it_comes_back() {
     assert_eq!(supervisor.heal_if_crashed().await, HealOutcome::UserStopped);
 
     // Strict Offline Mode (the default) keeps the loop off anything but loopback.
-    let mut remote = OmlxConfig::new(root.path().join("base"), root.path().join("models"));
+    let mut remote = LocalEngineConfig::new(root.path().join("base"), root.path().join("models"));
     remote.external_base_url = Some("http://omlx.example:8000".into());
-    assert_eq!(OmlxSupervisor::new(remote).heal_if_crashed().await, HealOutcome::Offline);
+    assert_eq!(LocalEngineSupervisor::new(remote).heal_if_crashed().await, HealOutcome::Offline);
 }
 
 #[tokio::test]
@@ -552,17 +552,17 @@ async fn crash_backoff_does_not_block_external_attach_or_is_serving_and_yields_p
     let ext_url = format!("http://127.0.0.1:{ext_port}");
     drop(ext_listener);
 
-    let mut config = OmlxConfig::new(&base, &models);
+    let mut config = LocalEngineConfig::new(&base, &models);
     config.port = 0;
     config.auto_discover = true;
-    let supervisor = OmlxSupervisor::new(config)
+    let supervisor = LocalEngineSupervisor::new(config)
         .with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
         .with_heal_policy(HealPolicy {
             max_restarts: 3,
             backoff: vec![Duration::from_secs(30)],
             ..HealPolicy::default()
         })
-        .with_discovery_candidates(vec![omlx::DiscoveryCandidate {
+        .with_discovery_candidates(vec![local_engine::DiscoveryCandidate {
             base_url: ext_url.clone(),
             api_keys: vec![],
             source: "late external server".into(),
@@ -732,10 +732,10 @@ Server((host, port), Handler).serve_forever()
     let root = tempfile::tempdir().unwrap();
     let binary = root.path().join("slow-mock-dade");
     script(&binary, slow_mock);
-    let mut config = OmlxConfig::new(root.path().join("base"), root.path().join("models"));
+    let mut config = LocalEngineConfig::new(root.path().join("base"), root.path().join("models"));
     config.port = 0;
     config.binary_override = Some(binary);
-    let supervisor = OmlxSupervisor::new(config)
+    let supervisor = LocalEngineSupervisor::new(config)
         .with_timeouts(Duration::from_secs(30), Duration::from_millis(500));
     supervisor.restore_active_model(Some("qwen3-slow".into()));
 

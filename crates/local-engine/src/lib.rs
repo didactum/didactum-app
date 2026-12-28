@@ -27,12 +27,12 @@ pub use discover::{
     DiscoveredServer, DiscoveryCandidate, LocalEngine, LocalEngineKind,
 };
 pub use engine::{DadeEngine, DetectedBinary, EngineKind};
-pub use error::{OmlxError, Result};
+pub use error::{LocalEngineError, Result};
 pub use hardware::{classify_hardware, memory_pressure, probe_hardware, swap_used_mb};
 pub use http::{post_json, PostOutcome};
 pub use panel::sync_dual_panel;
 pub use progress::ProgressSink;
 pub use supervisor::{
-    FaultObserver, LogRing, OmlxConfig, OmlxFault, OmlxSupervisor, PickerModel, LOG_RING_LINES,
+    FaultObserver, LogRing, LocalEngineConfig, LocalEngineFault, LocalEngineSupervisor, PickerModel, LOG_RING_LINES,
     SERVER_KEY_REJECTED,
 };

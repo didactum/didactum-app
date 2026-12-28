@@ -1,9 +1,9 @@
 use std::path::Path;
 
-use omlx::engine::LocalEngine;
-use omlx::{
+use local_engine::engine::LocalEngine;
+use local_engine::{
     classify_hardware, import_local_model_dir, model_catalog, model_catalog_with_pressure,
-    model_family, model_short_name, DadeEngine, OmlxError, DUAL_MODEL_TIERS,
+    model_family, model_short_name, DadeEngine, LocalEngineError, DUAL_MODEL_TIERS,
 };
 
 const GIB: u64 = 1 << 30;
@@ -176,7 +176,7 @@ fn local_folders_are_validated_imported_and_marked_installed() {
     write_model(&partial, &BOTH[..1]);
     assert!(matches!(
         import_local_model_dir(&partial, &models),
-        Err(OmlxError::InvalidInput(_))
+        Err(LocalEngineError::InvalidInput(_))
     ));
     write_model(
         &models.join("mlx-community/Inkling-2-Mini-oQ4e-mtp"),
@@ -205,7 +205,7 @@ fn local_folders_are_validated_imported_and_marked_installed() {
     write_model(&source, &BOTH);
     assert!(matches!(
         import_local_model_dir(&source, &models),
-        Err(OmlxError::Conflict(_))
+        Err(LocalEngineError::Conflict(_))
     ));
 }
 

@@ -12,7 +12,7 @@ use protocol::{ModelCatalogItem, OmlxStatus};
 
 use super::{
     extract_all_status_models, models_dir_has_model, unsupported_model, BackoffCancel,
-    OmlxSupervisor,
+    LocalEngineSupervisor,
 };
 use crate::catalog::{
     family_label, model_catalog_with_pressure, model_family, model_short_name, GEMMA3_FAMILY,
@@ -20,7 +20,7 @@ use crate::catalog::{
 };
 use crate::discover::DiscoveredServer;
 use crate::engine::EngineKind;
-use crate::error::{OmlxError, Result};
+use crate::error::{LocalEngineError, Result};
 use crate::http::{self, Server};
 
 const SET_ASIDE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -46,8 +46,8 @@ pub struct PickerModel {
     pub unsupported: bool,
 }
 
-fn missing_engine(model_id: &str) -> OmlxError {
-    OmlxError::Unavailable(format!(
+fn missing_engine(model_id: &str) -> LocalEngineError {
+    LocalEngineError::Unavailable(format!(
         "This copy of Didactum is missing the engine that runs {}. Reinstall Didactum.",
         model_short_name(model_id)
     ))
@@ -60,7 +60,7 @@ pub(super) fn engine_name(kind: Option<EngineKind>) -> &'static str {
     }
 }
 
-impl OmlxSupervisor {
+impl LocalEngineSupervisor {
     /// The name of whatever serves models now.
     pub(super) fn serving_name(&self) -> &'static str {
         if self.is_external() {
@@ -81,10 +81,10 @@ impl OmlxSupervisor {
     }
 
     /// Why the connected server's refusal of `model_id` is final.
-    pub(super) fn missing_on_server(&self, model_id: &str) -> OmlxError {
+    pub(super) fn missing_on_server(&self, model_id: &str) -> LocalEngineError {
         let name = engine_name(self.state().external_kind);
         if !models_dir_has_model(&self.inner.config.models_dir, model_id) {
-            return OmlxError::NotFound(format!(
+            return LocalEngineError::NotFound(format!(
                 "Connected external {name} has no model named {model_id}"
             ));
         }
@@ -393,14 +393,14 @@ mod tests {
     use std::sync::PoisonError;
 
     use super::*;
-    use crate::supervisor::OmlxConfig;
+    use crate::supervisor::LocalEngineConfig;
 
     #[test]
     fn two_callers_detaching_at_once_keep_what_the_server_was() {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = OmlxConfig::new(dir.path(), dir.path().join("models"));
+        let mut config = LocalEngineConfig::new(dir.path(), dir.path().join("models"));
         config.external_base_url = Some("http://127.0.0.1:9".into());
-        let supervisor = OmlxSupervisor::new(config);
+        let supervisor = LocalEngineSupervisor::new(config);
         {
             let mut state = supervisor.state();
             state.external_kind = Some(EngineKind::Dade);

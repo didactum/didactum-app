@@ -861,7 +861,7 @@ async fn fetch_manifest(location: &Location, allow_lan_http: bool) -> Result<ser
             serde_json::from_slice(&bytes)
                 .map_err(|e| ApiError::bad_request(format!("unreadable update manifest: {e}")))
         }
-        Location::Url(url) => Ok(omlx::remote::fetch_json(url, allow_lan_http).await?),
+        Location::Url(url) => Ok(local_engine::remote::fetch_json(url, allow_lan_http).await?),
     }
 }
 
@@ -905,9 +905,9 @@ pub fn channel_release_api(repo: &str, channel: Channel) -> String {
 }
 
 async fn releases_api_manifest(repo: &str, channel: Channel) -> Result<(serde_json::Value, Location), ApiError> {
-    let release = omlx::remote::fetch_json(&channel_release_api(repo, channel), false).await?;
+    let release = local_engine::remote::fetch_json(&channel_release_api(repo, channel), false).await?;
     manifest_from_release(&release, channel, |manifest_url| async move {
-        omlx::remote::fetch_json(&manifest_url, false)
+        local_engine::remote::fetch_json(&manifest_url, false)
             .await
             .map_err(ApiError::from)
     })
@@ -1144,7 +1144,7 @@ async fn stage_into(
         }
         Location::Url(url) => {
             network_gate(&Location::Url(url.clone()), offline)?;
-            omlx::remote::download_verified(
+            local_engine::remote::download_verified(
                 &url,
                 &archive,
                 manifest.size,
@@ -1168,7 +1168,7 @@ async fn stage_into(
     tokio::fs::create_dir_all(&unpacked)
         .await
         .map_err(|e| ApiError::internal(format!("cannot unpack: {e}")))?;
-    omlx::bundle::run_bounded(
+    local_engine::bundle::run_bounded(
         &tools.tar,
         &["-xzf".as_ref(), archive.as_os_str(), "-C".as_ref(), unpacked.as_os_str()],
         TOOL_TIMEOUT,
@@ -1177,7 +1177,7 @@ async fn stage_into(
     let _ = tokio::fs::remove_file(&archive).await;
     let staged_app = single_app(&unpacked)?;
 
-    if let Err(error) = omlx::bundle::clear_quarantine(&tools.xattr, &staged_app).await {
+    if let Err(error) = local_engine::bundle::clear_quarantine(&tools.xattr, &staged_app).await {
         tracing::debug!(%error, "no quarantine attribute to clear");
     }
     verify_code_signature(&staged_app, tools, trust).await?;
@@ -1242,7 +1242,7 @@ pub async fn verify_code_signature(app: &Path, tools: &Tools, trust: &Trust) -> 
         args.extend::<[&OsStr; 2]>(["-R".as_ref(), requirement.as_ref()]);
     }
     args.push(app.as_os_str());
-    omlx::bundle::run_bounded(&tools.codesign, &args, TOOL_TIMEOUT)
+    local_engine::bundle::run_bounded(&tools.codesign, &args, TOOL_TIMEOUT)
         .await
         .map(|_| ())
         .map_err(|e| integrity(format!("the update's code signature does not verify: {e}")))
@@ -1284,7 +1284,7 @@ async fn fetch_installer(
         }
         Location::Url(url) => {
             network_gate(&Location::Url(url.clone()), offline)?;
-            omlx::remote::download_verified(&url, &installer, None, expected, source.allows_lan_http(), &|_| {})
+            local_engine::remote::download_verified(&url, &installer, None, expected, source.allows_lan_http(), &|_| {})
                 .await?;
         }
     }
@@ -1327,7 +1327,7 @@ async fn read_info_plist(path: &Path, tools: &Tools) -> Result<String, ApiError>
         .await
         .map_err(|_| integrity("the update has no Contents/Info.plist".into()))?;
     if bytes.starts_with(b"bplist") {
-        return Ok(omlx::bundle::run_bounded(
+        return Ok(local_engine::bundle::run_bounded(
             &tools.plutil,
             &["-convert".as_ref(), "xml1".as_ref(), "-o".as_ref(), "-".as_ref(), path.as_os_str()],
             TOOL_TIMEOUT,
@@ -1360,7 +1360,7 @@ pub fn failed_path(app: &Path) -> PathBuf {
     app.with_file_name(format!(".{name}.failed"))
 }
 
-pub use omlx::bundle::{swap_bundle as swap_in, swap_bundle_fast as swap_in_fast};
+pub use local_engine::bundle::{swap_bundle as swap_in, swap_bundle_fast as swap_in_fast};
 
 /// Remove `path` in a detached process so an exiting app does not wait for it.
 pub fn remove_in_background(path: &Path) {

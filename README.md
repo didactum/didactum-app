@@ -77,7 +77,7 @@ typecheck, `cargo clippy -D warnings`, and the Rust workspace tests. CI runs the
 | `crates/protocol` | Brand constants, shared types, validation, the strict offline CSP |
 | `crates/content` | Blob store, the loopback content server, bootstrap injection |
 | `crates/db` | SQLite knowledge base: search, review scheduling, prerequisite graph, export |
-| `crates/omlx` | Hardware probe, model catalog, engine supervisor |
+| `crates/local-engine` | Hardware probe, model catalog, engine supervisor |
 | `crates/tutor` | Native ingestion (PDFKit, Vision OCR, ImageIO), streaming client, tutor tools |
 | `runtime/` | The sandboxed explainer SDK and the Study Kit components |
 | `src-tauri/` | The Tauri v2 shell, command dispatcher and a headless server for end-to-end tests |

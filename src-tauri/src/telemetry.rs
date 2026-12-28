@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use db::DidactumDb;
-use omlx::{OmlxFault, PostOutcome};
+use local_engine::{LocalEngineFault, PostOutcome};
 use protocol::{ExplainerKind, HardwareProfile};
 use rand::Rng;
 use regex::{Captures, Regex};
@@ -462,13 +462,13 @@ pub trait Transport: Send + Sync {
     fn post<'a>(&'a self, url: &'a str, body: Value) -> BoxFuture<'a, Result<PostOutcome, String>>;
 }
 
-/// The oMLX crate's rustls client: no extra HTTP stack for diagnostics.
+/// The local engine crate's rustls client: no extra HTTP stack for diagnostics.
 struct RustlsTransport;
 
 impl Transport for RustlsTransport {
     fn post<'a>(&'a self, url: &'a str, body: Value) -> BoxFuture<'a, Result<PostOutcome, String>> {
         Box::pin(async move {
-            omlx::post_json(url, body, POST_TIMEOUT)
+            local_engine::post_json(url, body, POST_TIMEOUT)
                 .await
                 .map_err(|e| e.to_string())
         })
@@ -1007,7 +1007,7 @@ impl Telemetry {
             put("prompt_tok_s", usage.prompt_tokens_per_second.map(Value::from));
             put("decode_tok_s", usage.generation_tokens_per_second.map(Value::from));
         }
-        if let Some(pressure) = omlx::hardware::memory_pressure() {
+        if let Some(pressure) = local_engine::hardware::memory_pressure() {
             raw.insert("memory_pressure".into(), pressure.into());
         }
         self.record(Source::Inference, raw);
@@ -1029,14 +1029,14 @@ impl Telemetry {
         self.record(Source::Error, raw);
     }
 
-    pub fn record_omlx_fault(&self, fault: OmlxFault) {
+    pub fn record_omlx_fault(&self, fault: LocalEngineFault) {
         self.enqueue_off_worker(move |this| this.record_omlx_fault_sync(fault));
     }
 
-    fn record_omlx_fault_sync(&self, fault: OmlxFault) {
+    fn record_omlx_fault_sync(&self, fault: LocalEngineFault) {
         let mut extra = Map::new();
         let category = match fault {
-            OmlxFault::CrashExit { exit_code, signal, uptime_s } => {
+            LocalEngineFault::CrashExit { exit_code, signal, uptime_s } => {
                 for (key, value) in [
                     ("exit_code", exit_code.map(i64::from)),
                     ("signal", signal.map(i64::from)),
@@ -1048,24 +1048,24 @@ impl Telemetry {
                 }
                 "omlx_crash_exit"
             }
-            OmlxFault::StartupTimeout => "omlx_startup_timeout",
-            OmlxFault::Oom507 => {
+            LocalEngineFault::StartupTimeout => "omlx_startup_timeout",
+            LocalEngineFault::Oom507 => {
                 extra.insert("http_status".into(), 507.into());
                 "omlx_oom_507"
             }
-            OmlxFault::Auth401 => {
+            LocalEngineFault::Auth401 => {
                 extra.insert("http_status".into(), 401.into());
                 "omlx_auth_401"
             }
-            OmlxFault::Http(status) => {
+            LocalEngineFault::Http(status) => {
                 extra.insert("http_status".into(), status.into());
                 "omlx_http_error"
             }
-            OmlxFault::SelfHealed { attempt } => {
+            LocalEngineFault::SelfHealed { attempt } => {
                 extra.insert("attempt".into(), attempt.into());
                 "omlx_self_healed"
             }
-            OmlxFault::HealCircuitOpen { restarts } => {
+            LocalEngineFault::HealCircuitOpen { restarts } => {
                 extra.insert("restarts".into(), restarts.into());
                 "omlx_heal_circuit_open"
             }
@@ -1342,9 +1342,9 @@ impl Telemetry {
 
     /// An oMLX crash, startup timeout or out-of-memory, with the newest oMLX log lines.
     /// Other faults are ordinary error events only.
-    pub fn record_omlx_crash_report(&self, fault: OmlxFault, log_lines: &[String]) -> bool {
+    pub fn record_omlx_crash_report(&self, fault: LocalEngineFault, log_lines: &[String]) -> bool {
         let (category, summary, uptime_s) = match fault {
-            OmlxFault::CrashExit { exit_code, signal, uptime_s } => {
+            LocalEngineFault::CrashExit { exit_code, signal, uptime_s } => {
                 let how = match (exit_code, signal) {
                     (_, Some(signal)) => format!("signal {signal}"),
                     (Some(code), None) => format!("exit code {code}"),
@@ -1352,14 +1352,14 @@ impl Telemetry {
                 };
                 ("omlx_crash_exit", format!("Didactum Engine exited with {how}"), uptime_s)
             }
-            OmlxFault::StartupTimeout => {
+            LocalEngineFault::StartupTimeout => {
                 ("omlx_startup_timeout", "Didactum Engine did not answer before the startup deadline".into(), None)
             }
-            OmlxFault::Oom507 => ("omlx_oom_507", "Didactum Engine ran out of memory loading a model (HTTP 507)".into(), None),
-            OmlxFault::Auth401
-            | OmlxFault::Http(_)
-            | OmlxFault::SelfHealed { .. }
-            | OmlxFault::HealCircuitOpen { .. } => return false,
+            LocalEngineFault::Oom507 => ("omlx_oom_507", "Didactum Engine ran out of memory loading a model (HTTP 507)".into(), None),
+            LocalEngineFault::Auth401
+            | LocalEngineFault::Http(_)
+            | LocalEngineFault::SelfHealed { .. }
+            | LocalEngineFault::HealCircuitOpen { .. } => return false,
         };
         self.record_diagnostic("omlx_crash", category, &summary, log_lines, uptime_s)
     }
@@ -1491,7 +1491,7 @@ fn panic_summary(info: &std::panic::PanicHookInfo<'_>) -> String {
 /// Record every Rust panic as a `rust_panic` report (location, scrubbed message and the newest
 /// oMLX log lines) in SQLite before the process dies, so it ships on the next online launch;
 /// then hand over to the hook that was installed before.
-pub fn install_panic_hook(telemetry: Telemetry, omlx_log: Option<Arc<omlx::LogRing>>) {
+pub fn install_panic_hook(telemetry: Telemetry, omlx_log: Option<Arc<local_engine::LogRing>>) {
     let previous = std::panic::take_hook();
     let busy = AtomicBool::new(false);
     std::panic::set_hook(Box::new(move |info| {
@@ -1527,7 +1527,7 @@ pub fn app_version() -> &'static str {
 /// `model_family` and `model_quant` for a model id; the id itself is never sent.
 pub fn model_fields(model_id: &str) -> Map<String, Value> {
     let mut out = Map::new();
-    out.insert("model_family".into(), omlx::model_family(model_id).into());
+    out.insert("model_family".into(), local_engine::model_family(model_id).into());
     out.insert("model_quant".into(), model_quant(model_id).into());
     out
 }
@@ -1568,7 +1568,7 @@ pub fn omlx_source_token(source: Option<&str>) -> Option<&'static str> {
 /// so probed once.
 fn chip_and_cores() -> &'static (Option<String>, Option<u64>) {
     static CHIP: OnceLock<(Option<String>, Option<u64>)> = OnceLock::new();
-    CHIP.get_or_init(|| (omlx::hardware::chip_model(), omlx::hardware::gpu_core_count()))
+    CHIP.get_or_init(|| (local_engine::hardware::chip_model(), local_engine::hardware::gpu_core_count()))
 }
 
 /// The hardware snapshot: chip, cores, memory, disk, versions and the active model's kind.
@@ -1589,12 +1589,12 @@ pub fn hardware_snapshot(
     put("gpu_cores", cores.map(Value::from));
     put("ram_gb", Some(json!(hardware.total_ram_gb.round())));
     put("ram_tier", Some(hardware.tier.clone().into()));
-    put("wired_limit_mb", omlx::hardware::wired_limit_mb().map(Value::from));
+    put("wired_limit_mb", local_engine::hardware::wired_limit_mb().map(Value::from));
     put("free_disk_gb", Some(json!(hardware.free_disk_gb.round())));
-    put("macos_major", omlx::hardware::macos_major_version().map(Value::from));
-    put("swap_used_mb", omlx::hardware::swap_used_mb().map(Value::from));
-    put("thermal_state", omlx::hardware::thermal_state().map(Value::from));
-    put("low_power_mode", omlx::hardware::low_power_mode().map(Value::from));
+    put("macos_major", local_engine::hardware::macos_major_version().map(Value::from));
+    put("swap_used_mb", local_engine::hardware::swap_used_mb().map(Value::from));
+    put("thermal_state", local_engine::hardware::thermal_state().map(Value::from));
+    put("low_power_mode", local_engine::hardware::low_power_mode().map(Value::from));
     put("app_version", Some(app_version().into()));
     put("omlx_version", omlx_version.map(Value::from));
     put("omlx_source", omlx_source_token(omlx_source).map(Value::from));
@@ -1979,9 +1979,9 @@ mod tests {
         telemetry.set_omlx_version(Some("0.8.1".into()));
         let mut lines: Vec<String> = (0..40).map(|n| format!("step {n}")).collect();
         lines.push(format!("Traceback: {}/venv/lib/x.py contact ops@example.com", home("erin")));
-        let fault = OmlxFault::CrashExit { exit_code: None, signal: Some(9), uptime_s: Some(42) };
+        let fault = LocalEngineFault::CrashExit { exit_code: None, signal: Some(9), uptime_s: Some(42) };
         assert!(telemetry.record_omlx_crash_report(fault, &lines));
-        assert!(!telemetry.record_omlx_crash_report(OmlxFault::Auth401, &lines), "only crashes carry logs");
+        assert!(!telemetry.record_omlx_crash_report(LocalEngineFault::Auth401, &lines), "only crashes carry logs");
         let report = &report_rows(&telemetry)[0];
         assert_eq!((report["kind"].as_str(), report["category"].as_str()), (Some("omlx_crash"), Some("omlx_crash_exit")));
         assert_eq!(report["summary"], "Didactum Engine exited with signal 9");
@@ -2015,7 +2015,7 @@ mod tests {
     async fn a_panic_is_written_before_the_thread_dies_and_ships_on_the_next_launch() {
         let fake = Fake::answering(204, None);
         let telemetry = setup(true, false, &fake);
-        let ring = Arc::new(omlx::LogRing::new());
+        let ring = Arc::new(local_engine::LogRing::new());
         ring.push("oMLX: model loaded");
         install_panic_hook(telemetry.clone(), Some(ring));
 
@@ -2061,34 +2061,34 @@ mod tests {
         let fake = Fake::answering(204, None);
         let telemetry = setup(true, false, &fake);
 
-        let sample_omlx = OmlxFault::StartupTimeout;
+        let sample_omlx = LocalEngineFault::StartupTimeout;
         match sample_omlx {
-            OmlxFault::CrashExit { .. }
-            | OmlxFault::StartupTimeout
-            | OmlxFault::Oom507
-            | OmlxFault::Auth401
-            | OmlxFault::Http(_)
-            | OmlxFault::SelfHealed { .. }
-            | OmlxFault::HealCircuitOpen { .. } => {}
+            LocalEngineFault::CrashExit { .. }
+            | LocalEngineFault::StartupTimeout
+            | LocalEngineFault::Oom507
+            | LocalEngineFault::Auth401
+            | LocalEngineFault::Http(_)
+            | LocalEngineFault::SelfHealed { .. }
+            | LocalEngineFault::HealCircuitOpen { .. } => {}
         }
         let omlx_faults = [
             (
-                OmlxFault::CrashExit { exit_code: Some(1), signal: Some(9), uptime_s: Some(42) },
+                LocalEngineFault::CrashExit { exit_code: Some(1), signal: Some(9), uptime_s: Some(42) },
                 "omlx_crash_exit",
                 None,
             ),
-            (OmlxFault::StartupTimeout, "omlx_startup_timeout", None),
-            (OmlxFault::Oom507, "omlx_oom_507", Some(("http_status", json!(507)))),
-            (OmlxFault::Auth401, "omlx_auth_401", Some(("http_status", json!(401)))),
-            (OmlxFault::Http(502), "omlx_http_error", Some(("http_status", json!(502)))),
-            (OmlxFault::SelfHealed { attempt: 2 }, "omlx_self_healed", Some(("attempt", json!(2)))),
-            (OmlxFault::HealCircuitOpen { restarts: 3 }, "omlx_heal_circuit_open", Some(("restarts", json!(3)))),
+            (LocalEngineFault::StartupTimeout, "omlx_startup_timeout", None),
+            (LocalEngineFault::Oom507, "omlx_oom_507", Some(("http_status", json!(507)))),
+            (LocalEngineFault::Auth401, "omlx_auth_401", Some(("http_status", json!(401)))),
+            (LocalEngineFault::Http(502), "omlx_http_error", Some(("http_status", json!(502)))),
+            (LocalEngineFault::SelfHealed { attempt: 2 }, "omlx_self_healed", Some(("attempt", json!(2)))),
+            (LocalEngineFault::HealCircuitOpen { restarts: 3 }, "omlx_heal_circuit_open", Some(("restarts", json!(3)))),
         ];
         for (fault, expected_category, expected_field) in omlx_faults {
             let before = telemetry.db.telemetry_queue_len().unwrap();
             telemetry.record_omlx_fault(fault);
             let rows = telemetry.db.peek_telemetry(50).unwrap();
-            assert_eq!(rows.len() as i64, before + 1, "OmlxFault::{fault:?} must not be dropped");
+            assert_eq!(rows.len() as i64, before + 1, "LocalEngineFault::{fault:?} must not be dropped");
             let payload: Value = serde_json::from_str(&rows.last().unwrap().payload_json).unwrap();
             assert_eq!(payload["category"], expected_category);
             if let Some((key, val)) = expected_field {

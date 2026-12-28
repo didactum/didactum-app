@@ -6,7 +6,7 @@ use std::time::Duration;
 use http::{header, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
-use omlx::http::OutboundClient;
+use local_engine::http::OutboundClient;
 use protocol::constants::omlx_defaults;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};

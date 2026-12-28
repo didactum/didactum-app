@@ -464,7 +464,7 @@ impl HotBundleManager {
             Location::Url(url) => {
                 updater::network_gate(&Location::Url(url.clone()), offline)?;
                 let allow_lan_http = source.origin != updater::SourceOrigin::Default;
-                omlx::remote::download_verified(
+                local_engine::remote::download_verified(
                     url,
                     &archive_path,
                     manifest.hot_size,
