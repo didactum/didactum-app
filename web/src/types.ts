@@ -273,6 +273,14 @@ export interface ExplainerDetail extends ExplainerSummary {
   versions: ExplainerVersion[];
   links: ExplainerLink[];
   flashcards: Flashcard[];
+  originChat?: ArtifactOriginChat | null;
+}
+
+/** The chat, and the reply in it, that made this artifact. */
+export interface ArtifactOriginChat {
+  conversationId: string;
+  conversationTitle: string;
+  messageId: string | null;
 }
 
 export interface ConceptGraph {

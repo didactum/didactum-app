@@ -9,6 +9,7 @@ import { speakText, stopSpeech } from '../lib/speech';
 import { setStageFocus } from '../lib/stageFocus';
 import { reportExplainer } from '../lib/telemetry';
 import type {
+  ArtifactOriginChat,
   CastStatus,
   ExplainerDetail,
   ExplainerLink,
@@ -229,6 +230,9 @@ export interface ExplainerStageProps {
   focus: boolean;
   onToggleFocus: () => void;
   onClose: () => void;
+  /** The chat on screen; a lesson made in another one offers the way there. */
+  conversationId?: string | null;
+  onOpenOriginalChat?: (origin: ArtifactOriginChat) => void;
   onLoaded: (explainer: ExplainerDetail) => void;
   onFilter: (subjectId: string, topicId?: string) => void;
   onLibraryChanged: () => void;
@@ -1349,6 +1353,16 @@ export function ExplainerStage(props: ExplainerStageProps) {
                 </>
               )}
             </span>
+          )}
+          {props.onOpenOriginalChat && detail?.originChat && detail.originChat.conversationId !== props.conversationId && (
+            <button
+              type="button"
+              class="link-chip origin-chat"
+              title={t('stage.jumpToChat', { title: detail.originChat.conversationTitle })}
+              onClick={() => props.onOpenOriginalChat?.(detail.originChat!)}
+            >
+              {t('stage.openOriginalChat')}
+            </button>
           )}
           <span class="stage-title">
             <h1 class="ellipsis" dir="auto" title={detail?.title ?? undefined}>{detail?.title ?? t('stage.opening')}</h1>

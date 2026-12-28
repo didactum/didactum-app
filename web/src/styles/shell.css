@@ -813,6 +813,54 @@ body,
   justify-items: end;
 }
 
+/* The turn a jump landed on. */
+.msg-flash {
+  border-radius: var(--radius);
+  animation: msg-flash 1.8s ease-out;
+}
+
+@keyframes msg-flash {
+  0%,
+  35% {
+    background: var(--accent-soft);
+    box-shadow: 0 0 0 6px var(--accent-soft);
+  }
+  100% {
+    background: transparent;
+    box-shadow: 0 0 0 6px transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .msg-flash {
+    animation: none;
+    background: var(--accent-soft);
+    box-shadow: 0 0 0 6px var(--accent-soft);
+  }
+}
+
+.chat-return {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12.5px;
+}
+
+.chat-return-back {
+  display: flex;
+  flex: 1;
+  gap: 6px;
+  min-width: 0;
+  color: var(--accent);
+  text-align: start;
+}
+
+[dir='rtl'] .chat-return-arrow {
+  transform: scaleX(-1);
+}
+
 .msg-user > p {
   max-width: 88%;
   padding: 8px 13px;
@@ -1344,6 +1392,14 @@ button.tool-pill:hover {
 .crumbs button:hover {
   color: var(--accent);
   text-decoration: underline;
+}
+
+/* The way back to the chat that made the lesson: stays at its own width, narrow windows included. */
+.stage .crumbs .origin-chat {
+  display: inline-block;
+  flex: none;
+  max-width: none;
+  margin-inline-end: 8px;
 }
 
 .stage-title {

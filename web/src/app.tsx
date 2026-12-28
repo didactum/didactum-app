@@ -53,6 +53,7 @@ import { stewardHint } from './lib/stewardHint';
 import { installErrorReporting } from './lib/telemetry';
 import { turnActive } from './lib/stream';
 import type {
+  ArtifactOriginChat,
   AirDropArrival,
   CastStatus,
   ExplainerDetail,
@@ -1607,6 +1608,28 @@ function Studio(props: StudioProps) {
     if (onStage) trail.markSeen(onStage.id);
   }, [onStage?.id, trail.markSeen]);
 
+  // A detour to the chat that made the open lesson. `at` is that chat: leaving it ends the detour.
+  const [returnChat, setReturnChat] = useState<{ id: string | null; title: string; at: string } | null>(null);
+  const [jumpTo, setJumpTo] = useState<{ conversationId: string; messageId: string } | null>(null);
+  useEffect(() => {
+    if (returnChat && chat.activeId !== returnChat.at) setReturnChat(null);
+    if (jumpTo && chat.activeId !== jumpTo.conversationId) setJumpTo(null);
+  }, [chat.activeId]);
+
+  const openOriginalChat = (origin: ArtifactOriginChat) => {
+    const from = chat.activeId;
+    const title = chat.conversations.find((c) => c.id === from)?.title ?? t('nav.newChat');
+    void call('list_messages', { conversationId: origin.conversationId }).then(
+      () => {
+        setFocus(false);
+        setReturnChat({ id: from, title, at: origin.conversationId });
+        setJumpTo(origin.messageId ? { conversationId: origin.conversationId, messageId: origin.messageId } : null);
+        void chat.select(origin.conversationId);
+      },
+      () => notify(t('stage.originGone'), 'bad'),
+    );
+  };
+
   const openFromTrail = (id: string) => {
     openExplainer(id);
     if (chat.activeId) void Promise.resolve(call('trail_visit', { conversationId: chat.activeId, explainerId: id })).catch(() => {});
@@ -1844,7 +1867,28 @@ function Studio(props: StudioProps) {
               aiReady={status === null || ready}
               tutorName={tutorName}
               mode={mode}
-              activeExplainer={onStage && { id: onStage.id, title: onStage.title, hint: stewardHint(onStage.store) }}
+              activeExplainer={
+                onStage && {
+                  id: onStage.id,
+                  title: onStage.title,
+                  hint: stewardHint(onStage.store),
+                  originChatId: onStage.originChat?.conversationId,
+                }
+              }
+              jumpToMessageId={jumpTo && jumpTo.conversationId === chat.activeId ? jumpTo.messageId : undefined}
+              onJumped={() => setJumpTo(null)}
+              returnTo={
+                returnChat
+                  ? {
+                      title: returnChat.title,
+                      onBack: () => {
+                        setReturnChat(null);
+                        void chat.select(returnChat.id);
+                      },
+                      onDismiss: () => setReturnChat(null),
+                    }
+                  : undefined
+              }
               fallbackExplainerId={mode === 'review' ? (sideScope ? sideSession : reviewSession).queue?.[0]?.explainerId : undefined}
               trail={trail.entries}
               onOpenExplainer={openExplainer}
@@ -2053,6 +2097,8 @@ function Studio(props: StudioProps) {
                 onReturnToLivingSheet={hasLiveSheetOps ? () => setViewingLegacyOverLive(false) : undefined}
                 onToggleFocus={() => setFocus((f) => !f)}
                 onClose={closeExplainer}
+                conversationId={chat.activeId}
+                onOpenOriginalChat={openOriginalChat}
                 onLoaded={handleExplainerLoaded}
                 onFrameVersion={handleFrameVersion}
                 onUse={(used) => (stageUsedRef.current = used)}
