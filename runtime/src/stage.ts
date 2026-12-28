@@ -23,6 +23,7 @@ import {
   type StackSpec,
 } from './living-sheet/stack.js';
 import { mountMotion, type MotionController, type MotionInteractEvent } from './motion.js';
+import { mountScene3D, type MeshScene3D, type Scene3DController, type Scene3DInteractEvent } from './scene3d.js';
 import {
   BoardLayout,
   LINE_HEIGHT,
@@ -55,6 +56,7 @@ const KIT_TAGS = new Set([
   'didactum-stack',
   'didactum-motion',
   MATH_LAB_TAG,
+  'didactum-scene3d',
 ]);
 
 /** Convert compact inline TeX expressions (`$\theta \approx 137.5^\circ$`) to crisp Unicode math. */
@@ -204,7 +206,8 @@ export type KitTag =
   | 'didactum-kinetic'
   | 'didactum-stack'
   | 'didactum-motion'
-  | 'didactum-math-lab';
+  | 'didactum-math-lab'
+  | 'didactum-scene3d';
 
 export type PlaceSpec =
   | { at: 'auto' }
@@ -1595,7 +1598,8 @@ export class DidactumStage extends BASE_ELEMENT {
   private _embedEls = new Map<string, HTMLElement>();
   private _fieldEls = new Map<string, HTMLElement>();
   private _kineticMounts = new Map<string, KineticController>();
-  private _stackMounts = new Map<string, StackController>();
+  /** The solids that turn: 2.5D stacks and 3D scenes. */
+  private _stackMounts = new Map<string, StackController | Scene3DController>();
   private _motionMounts = new Map<string, MotionController>();
   private _pausedMotionIds = new Set<string>();
   private _pausedKineticIds = new Set<string>();
@@ -2823,21 +2827,23 @@ export class DidactumStage extends BASE_ELEMENT {
         continue;
       }
 
-      if (em.tag === 'didactum-stack') {
+      if (em.tag === 'didactum-stack' || em.tag === 'didactum-scene3d') {
         hasCanvasEmbed = true;
         const existing = this._stackMounts.get(id);
         if (existing) {
           if (this._embedJsonRefs.get(id) !== em.json) {
-            existing.update((em.json ?? {}) as StackSpec);
+            existing.update((em.json ?? {}) as StackSpec & MeshScene3D);
             this._embedJsonRefs.set(id, em.json);
           }
           continue;
         }
         const host = htmlEl('div', { class: 'stage-stack-host', 'data-stage-embed': id });
         this._embedsEl.append(host);
-        const ctrl = mountStack(host, (em.json ?? {}) as StackSpec, {
-          onInteract: (ev) => this._handleCanvasInteract(id, ev),
-        });
+        const onInteract = (ev: StackInteractEvent | Scene3DInteractEvent) => this._handleCanvasInteract(id, ev);
+        const ctrl =
+          em.tag === 'didactum-stack'
+            ? mountStack(host, (em.json ?? {}) as StackSpec, { onInteract })
+            : mountScene3D(host, (em.json ?? {}) as MeshScene3D, { onInteract });
         this._stackMounts.set(id, ctrl);
         this._embedEls.set(id, host);
         this._embedJsonRefs.set(id, em.json);
@@ -2910,7 +2916,7 @@ export class DidactumStage extends BASE_ELEMENT {
     this._syncWaveformStrip();
   }
 
-  private _handleCanvasInteract(embedId: string, ev: KineticInteractEvent | StackInteractEvent | MotionInteractEvent): void {
+  private _handleCanvasInteract(embedId: string, ev: KineticInteractEvent | StackInteractEvent | MotionInteractEvent | Scene3DInteractEvent): void {
     if (!this.haptics.muted && (ev.kind === 'click' || ev.kind === 'slider' || ev.kind === 'key')) {
       this._unlockAudio();
     }
@@ -3156,7 +3162,7 @@ export class DidactumStage extends BASE_ELEMENT {
   }
 }
 
-/* ---- Standalone `<didactum-kinetic>`, `<didactum-stack>` and `<didactum-motion>` Custom Elements ---- */
+/* ---- Standalone `<didactum-kinetic>`, `<didactum-stack>`, `<didactum-motion>` and `<didactum-scene3d>` elements ---- */
 
 interface RefreshableController {
   destroy: () => void;
@@ -3291,6 +3297,14 @@ export class DidactumMotionElement extends StandaloneCanvasElement<Record<string
   }
 }
 
+export class DidactumScene3DElement extends StandaloneCanvasElement<MeshScene3D, Scene3DController> {
+  protected readonly hostClassName = 'stage-stack-host';
+
+  protected mountController(host: HTMLElement, spec: MeshScene3D): Scene3DController {
+    return mountScene3D(host, spec);
+  }
+}
+
 export function registerStageElement(): void {
   if (typeof customElements !== 'undefined') {
     registerMathLabElement();
@@ -3305,6 +3319,9 @@ export function registerStageElement(): void {
     }
     if (!customElements.get('didactum-motion')) {
       customElements.define('didactum-motion', DidactumMotionElement);
+    }
+    if (!customElements.get('didactum-scene3d')) {
+      customElements.define('didactum-scene3d', DidactumScene3DElement);
     }
   }
 }
