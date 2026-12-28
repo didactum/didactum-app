@@ -6,8 +6,10 @@
 pub mod chem;
 pub mod diagram;
 pub mod eyes;
+pub mod eyes_temporal;
 pub mod ink;
 pub mod math;
+pub mod motion;
 pub mod music;
 pub mod shader;
 

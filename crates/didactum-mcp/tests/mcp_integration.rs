@@ -1802,7 +1802,7 @@ async fn v11_t5_exact_five_tools_and_find_routes_kinetic_and_stack_in_one_trip()
     assert_eq!(mode_enum, vec!["summary", "audit", "filmstrip", "onion", "diff"]);
 
     for (query, expected_form) in [
-        ("motion", "@kinetic"),
+        ("motion", "@motion"),
         ("animation", "@kinetic"),
         ("phyllotaxis", "@kinetic"),
         ("3d cross section", "@stack"),

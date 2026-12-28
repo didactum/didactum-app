@@ -250,6 +250,10 @@ impl Session {
         }
         if self.log.len() > self.feed_from {
             if let Some(last) = self.log.last_mut().filter(|last| last.frame == frame) {
+                // A frame that starts over makes what it had queued stale: nobody saw it yet.
+                if !frame.is_empty() && ops[0] == Op::Clear {
+                    last.ops.clear();
+                }
                 last.ops.extend(ops);
                 return;
             }

@@ -662,6 +662,7 @@ fn needs_stage_bundle(html: &str) -> bool {
     protocol::markup::contains_start_tag(html, "didactum-stage")
         || protocol::markup::contains_start_tag(html, "didactum-kinetic")
         || protocol::markup::contains_start_tag(html, "didactum-stack")
+        || protocol::markup::contains_start_tag(html, "didactum-motion")
 }
 
 fn asset_file(request: &Request, app_origins: &[String], blob: StoredBlob) -> Response {
@@ -708,6 +709,7 @@ mod tests {
         assert!(needs_stage_bundle("<didactum-stage></didactum-stage>"));
         assert!(needs_stage_bundle("<didactum-kinetic><script type=\"application/json\">{}</script></didactum-kinetic>"));
         assert!(needs_stage_bundle("<didactum-stack data-x=\"1\"></didactum-stack>"));
+        assert!(needs_stage_bundle("<didactum-motion></didactum-motion>"));
         assert!(!needs_stage_bundle("<didactum-quiz></didactum-quiz>"));
         assert!(!needs_stage_bundle("<p>didactum-kinetic mentioned in prose</p>"));
     }

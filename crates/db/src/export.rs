@@ -377,6 +377,7 @@ fn needs_stage_bundle(html: &str) -> bool {
     contains_start_tag(html, "didactum-stage")
         || contains_start_tag(html, "didactum-kinetic")
         || contains_start_tag(html, "didactum-stack")
+        || contains_start_tag(html, "didactum-motion")
 }
 
 #[cfg(test)]
@@ -390,6 +391,7 @@ mod tests {
         assert!(needs_stage_bundle("<didactum-stage></didactum-stage>"));
         assert!(needs_stage_bundle("<didactum-kinetic></didactum-kinetic>"));
         assert!(needs_stage_bundle("<didactum-stack></didactum-stack>"));
+        assert!(needs_stage_bundle("<didactum-motion></didactum-motion>"));
         assert!(!needs_stage_bundle("<didactum-quiz></didactum-quiz>"));
         assert!(!needs_stage_bundle("<p>didactum-stack in text</p>"));
     }

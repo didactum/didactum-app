@@ -448,7 +448,8 @@ didactum-stage.ds-full-bleed .ds-bar {
 }
 
 didactum-kinetic,
-didactum-stack {
+didactum-stack,
+didactum-motion {
   display: block;
   width: 100%;
   max-width: 100%;
@@ -460,7 +461,8 @@ didactum-stack {
 }
 
 didactum-kinetic > script,
-didactum-stack > script {
+didactum-stack > script,
+didactum-motion > script {
   display: none;
 }
 
@@ -651,6 +653,140 @@ didactum-slide didactum-stack > .stage-stack-host {
 .stage-kinetic-pill input[type='range']:focus-visible,
 .stage-stack-slider:focus-visible,
 .stage-kinetic-canvas:focus-visible {
+  outline: 2px solid var(--dk-accent, #f7d16c);
+  outline-offset: 2px;
+}
+
+/* An animated explainer: the figure, and one quiet row under it that plays, steps and scrubs. */
+.stage-motion-host {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  min-width: 0;
+  padding-block-end: 0.5rem;
+  border-radius: var(--dk-radius, 12px);
+  background: var(--dk-surface, #1d312a);
+  color: var(--dk-fg, #f5f1e8);
+  box-sizing: border-box;
+}
+
+.ds-embeds.is-full-bleed .stage-motion-host {
+  flex: 1 1 0;
+  min-height: 0;
+  padding-block-end: 0.75rem;
+  border-radius: 0;
+}
+
+.stage-motion-figure {
+  display: block;
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 0;
+  font-family: var(--dk-font-body, system-ui, sans-serif);
+  font-weight: 500;
+}
+
+didactum-slide .stage-motion-figure {
+  max-height: 360px;
+}
+
+.stage-motion-dock {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 0.5rem;
+  width: min(30rem, calc(100% - 1.5rem));
+  padding: 0.2rem 0.75rem 0.2rem 0.3rem;
+  border-radius: 999px;
+  background: var(--dk-bg, #15251f);
+  font-size: 0.8rem;
+  box-sizing: border-box;
+}
+
+[dir='rtl'] .stage-motion-dock {
+  padding: 0.2rem 0.3rem 0.2rem 0.75rem;
+}
+
+.stage-motion-dock[hidden] {
+  display: none;
+}
+
+.stage-motion-play,
+.stage-motion-step {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+
+.stage-motion-play {
+  width: 2rem;
+  height: 2rem;
+}
+
+.stage-motion-steps {
+  display: flex;
+  flex: 0 0 auto;
+}
+
+.stage-motion-steps:empty {
+  display: none;
+}
+
+.stage-motion-step {
+  width: 1.5rem;
+  height: 1.5rem;
+}
+
+.stage-motion-step::before {
+  content: '';
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 999px;
+  background: var(--dk-muted, #bcc7bd);
+  opacity: 0.55;
+}
+
+.stage-motion-step:hover::before {
+  opacity: 1;
+}
+
+.stage-motion-step[aria-current]::before {
+  background: var(--dk-accent, #f7d16c);
+  opacity: 1;
+  transform: scale(1.35);
+}
+
+.stage-motion-scrub {
+  flex: 1 1 5rem;
+  min-width: 3rem;
+  margin: 0;
+  accent-color: var(--dk-accent, #f7d16c);
+}
+
+.stage-motion-caption {
+  flex: 0 1 auto;
+  max-width: 45%;
+  overflow: hidden;
+  color: var(--dk-muted, #bcc7bd);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stage-motion-caption:empty {
+  display: none;
+}
+
+.stage-motion-play:focus-visible,
+.stage-motion-step:focus-visible,
+.stage-motion-scrub:focus-visible {
   outline: 2px solid var(--dk-accent, #f7d16c);
   outline-offset: 2px;
 }
