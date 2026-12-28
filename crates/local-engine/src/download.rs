@@ -10,7 +10,7 @@ use ::http::Method;
 use tokio::time::Instant;
 
 use crate::catalog::validate_model_dir;
-use crate::error::{OmlxError, Result};
+use crate::error::{LocalEngineError, Result};
 use crate::hardware::free_disk_bytes;
 use crate::http::{self, Failure, RetryPolicy, Server};
 use crate::progress::{byte_progress, emit, ProgressSink};
@@ -37,7 +37,7 @@ pub(crate) fn split_repo_id(repo_id: &str) -> Result<(&str, &str)> {
         .split_once('/')
         .filter(|(owner, name)| part_ok(owner) && part_ok(name))
         .ok_or_else(|| {
-            OmlxError::InvalidInput(format!("'{repo_id}' is not an owner/name repository id"))
+            LocalEngineError::InvalidInput(format!("'{repo_id}' is not an owner/name repository id"))
         })
 }
 
@@ -68,7 +68,7 @@ pub(crate) async fn direct(
         .0["sha"]
         .as_str()
         .filter(|sha| !sha.is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit()))
-        .ok_or_else(|| OmlxError::Unavailable("the repository has no revision".into()))?
+        .ok_or_else(|| LocalEngineError::Unavailable("the repository has no revision".into()))?
         .to_string();
     let listing = list_files(endpoint, repo_id, &revision, metadata_retry);
     let files = within(LISTING_TIMEOUT, listing).await?;
@@ -83,7 +83,7 @@ pub(crate) async fn direct(
         |f: &RepoFile| std::fs::metadata(staging.join(&f.path)).is_ok_and(|m| m.len() == f.size);
     let missing: u64 = files.iter().filter(|f| !present(f)).map(|f| f.size).sum();
     if free_disk_bytes(&staging) < missing.saturating_add(200_000_000) {
-        return Err(OmlxError::Unavailable(format!(
+        return Err(LocalEngineError::Unavailable(format!(
             "not enough free disk space: {repo_id} needs about {:.1} GB",
             missing as f64 / 1e9
         )));
@@ -100,7 +100,7 @@ pub(crate) async fn direct(
         if !present(file) {
             let target = staging.join(&file.path);
             if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(OmlxError::io("create model folder"))?;
+                std::fs::create_dir_all(parent).map_err(LocalEngineError::io("create model folder"))?;
             }
             let url = format!(
                 "{endpoint}/{repo_id}/resolve/{revision}/{}",
@@ -125,14 +125,14 @@ pub(crate) async fn direct(
 
     validate_model_dir(&staging)?;
     if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent).map_err(OmlxError::io("create model folder"))?;
+        std::fs::create_dir_all(parent).map_err(LocalEngineError::io("create model folder"))?;
     }
     // A server download given up on can leave an unfinished folder in the way.
     if destination.exists() && (download_in_progress(&destination) || validate_model_dir(&destination).is_err()) {
-        std::fs::remove_dir_all(&destination).map_err(OmlxError::io("clear unfinished model"))?;
+        std::fs::remove_dir_all(&destination).map_err(LocalEngineError::io("clear unfinished model"))?;
     }
-    std::fs::remove_file(staging.join(".revision")).map_err(OmlxError::io("finish download"))?;
-    std::fs::rename(&staging, &destination).map_err(OmlxError::io("finish download"))
+    std::fs::remove_file(staging.join(".revision")).map_err(LocalEngineError::io("finish download"))?;
+    std::fs::rename(&staging, &destination).map_err(LocalEngineError::io("finish download"))
 }
 
 /// A server using `huggingface_hub` marks files it has not finished writing.
@@ -148,18 +148,18 @@ pub(crate) fn download_in_progress(model_dir: &Path) -> bool {
 fn prepare_staging(staging: &Path, destination: &Path, revision: &str) -> Result<()> {
     let marker = staging.join(".revision");
     if staging.exists() && std::fs::read_to_string(&marker).ok().as_deref() != Some(revision) {
-        std::fs::remove_dir_all(staging).map_err(OmlxError::io("discard stale download"))?;
+        std::fs::remove_dir_all(staging).map_err(LocalEngineError::io("discard stale download"))?;
     }
     if let Some(parent) = staging.parent() {
-        std::fs::create_dir_all(parent).map_err(OmlxError::io("create download folder"))?;
+        std::fs::create_dir_all(parent).map_err(LocalEngineError::io("create download folder"))?;
     }
     // An interrupted server-side download leaves an incomplete model folder
     // behind. Its finished files are kept.
     if !staging.exists() && destination.exists() {
-        std::fs::rename(destination, staging).map_err(OmlxError::io("resume download"))?;
+        std::fs::rename(destination, staging).map_err(LocalEngineError::io("resume download"))?;
     }
-    std::fs::create_dir_all(staging).map_err(OmlxError::io("create download folder"))?;
-    std::fs::write(&marker, revision).map_err(OmlxError::io("record download revision"))
+    std::fs::create_dir_all(staging).map_err(LocalEngineError::io("create download folder"))?;
+    std::fs::write(&marker, revision).map_err(LocalEngineError::io("record download revision"))
 }
 
 /// GET a Hugging Face JSON document, retrying a transient hiccup per `policy`.
@@ -174,16 +174,16 @@ async fn get_json_once(url: &str) -> std::result::Result<(serde_json::Value, htt
             let headers = response.headers.clone();
             Ok((response.json().await?, headers))
         }
-        401 | 403 => Err(Failure::permanent(OmlxError::NotFound(
+        401 | 403 => Err(Failure::permanent(LocalEngineError::NotFound(
             "that Hugging Face repository does not exist or needs access".into(),
         ))),
-        404 => Err(Failure::permanent(OmlxError::NotFound(
+        404 => Err(Failure::permanent(LocalEngineError::NotFound(
             "that Hugging Face repository does not exist".into(),
         ))),
         status => Err(Failure::status(
             response.status,
             &response.headers,
-            OmlxError::Unavailable(format!("Hugging Face answered HTTP {status}")),
+            LocalEngineError::Unavailable(format!("Hugging Face answered HTTP {status}")),
         )),
     }
 }
@@ -191,7 +191,7 @@ async fn get_json_once(url: &str) -> std::result::Result<(serde_json::Value, htt
 async fn within<T>(limit: Duration, listing: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(limit, listing)
         .await
-        .map_err(|_| OmlxError::Unavailable("Hugging Face took too long to list the files".into()))?
+        .map_err(|_| LocalEngineError::Unavailable("Hugging Face took too long to list the files".into()))?
 }
 
 async fn list_files(
@@ -224,13 +224,13 @@ async fn list_files(
                 .components()
                 .all(|c| matches!(c, Component::Normal(_)))
             {
-                return Err(OmlxError::Integrity(format!("unsafe file path {path}")));
+                return Err(LocalEngineError::Integrity(format!("unsafe file path {path}")));
             }
             let size = entry["lfs"]["size"].as_u64().or(entry["size"].as_u64());
             files.push(RepoFile {
                 path: path.to_string(),
                 size: size.ok_or_else(|| {
-                    OmlxError::Unavailable(format!("no size published for {path}"))
+                    LocalEngineError::Unavailable(format!("no size published for {path}"))
                 })?,
                 sha256: entry["lfs"]["oid"].as_str().map(str::to_string),
             });
@@ -245,7 +245,7 @@ async fn list_files(
             .filter(|url| url.starts_with(endpoint));
     }
     if !files.iter().any(|f| f.path.ends_with(".safetensors")) {
-        return Err(OmlxError::InvalidInput(format!(
+        return Err(LocalEngineError::InvalidInput(format!(
             "{repo_id} has no safetensors weights, so Didactum Engine cannot run it"
         )));
     }
@@ -301,7 +301,7 @@ pub(crate) async fn through_server(
             return Ok(AdminOutcome::Unsupported(format!("HTTP {status}")))
         }
         Ok((status, value)) => {
-            return Err(OmlxError::Unavailable(format!(
+            return Err(LocalEngineError::Unavailable(format!(
                 "the server refused the download (HTTP {status}): {}",
                 value["detail"].as_str().unwrap_or("no detail")
             )))
@@ -345,7 +345,7 @@ pub(crate) async fn through_server(
         match task["status"].as_str() {
             Some("completed") => return Ok(AdminOutcome::Done),
             Some(state @ ("failed" | "cancelled")) => {
-                return Err(OmlxError::Unavailable(format!(
+                return Err(LocalEngineError::Unavailable(format!(
                     "download {state}: {}",
                     task["error"].as_str().unwrap_or("")
                 )))
@@ -400,6 +400,6 @@ mod tests {
         )
         .await
         .expect("the listing is bounded");
-        assert!(matches!(outcome, Err(OmlxError::Unavailable(_))));
+        assert!(matches!(outcome, Err(LocalEngineError::Unavailable(_))));
     }
 }

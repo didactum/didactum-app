@@ -160,10 +160,10 @@ fn sample_gates(state: &AppState) -> Gates {
         last_turn_end_secs: ledger.last_turn_end,
         llm_calls_today: if ledger.day == today { ledger.llm_calls } else { 0 },
         resources: Resources {
-            memory_pressure: omlx::memory_pressure().map(str::to_string),
-            swap_used_mb: omlx::swap_used_mb(),
-            thermal: omlx::hardware::thermal_state().map(str::to_string),
-            low_power: omlx::hardware::low_power_mode(),
+            memory_pressure: local_engine::memory_pressure().map(str::to_string),
+            swap_used_mb: local_engine::swap_used_mb(),
+            thermal: local_engine::hardware::thermal_state().map(str::to_string),
+            low_power: local_engine::hardware::low_power_mode(),
             total_ram_gb: status.hardware.total_ram_gb,
         },
     }

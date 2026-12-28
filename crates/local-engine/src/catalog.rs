@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 use protocol::{HardwareProfile, ModelCatalogItem};
 
-use crate::error::{OmlxError, Result};
+use crate::error::{LocalEngineError, Result};
 use crate::hardware::{free_disk_bytes, TIER_BALANCED, TIER_COMPACT, TIER_HIGH, TIER_UNSUPPORTED};
 
 /// RAM bracket edges (GiB). A "24 GB" Mac reports 24.0; the half-gigabyte slack keeps a
@@ -505,7 +505,7 @@ fn read_json(path: &Path) -> Option<serde_json::Value> {
 /// Check that `path` is a complete MLX model folder and return its weight bytes.
 /// A half-finished download (missing shards) is rejected.
 pub fn validate_model_dir(path: &Path) -> Result<u64> {
-    let invalid = |why: String| OmlxError::InvalidInput(format!("{}: {why}", path.display()));
+    let invalid = |why: String| LocalEngineError::InvalidInput(format!("{}: {why}", path.display()));
     if !path.is_dir() {
         return Err(invalid("not a folder".into()));
     }
@@ -515,8 +515,8 @@ pub fn validate_model_dir(path: &Path) -> Result<u64> {
 
     let mut shards = Vec::new();
     let mut size_bytes = 0u64;
-    for entry in std::fs::read_dir(path).map_err(OmlxError::io("read model folder"))? {
-        let entry = entry.map_err(OmlxError::io("read model folder"))?;
+    for entry in std::fs::read_dir(path).map_err(LocalEngineError::io("read model folder"))? {
+        let entry = entry.map_err(LocalEngineError::io("read model folder"))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if !name.ends_with(".safetensors") || name.starts_with('.') {
             continue;
@@ -576,14 +576,14 @@ fn numbered_shards(shards: &[String]) -> Option<(usize, usize)> {
 pub fn import_local_model_dir(source_dir: &Path, models_dir: &Path) -> Result<ModelCatalogItem> {
     let source = source_dir
         .canonicalize()
-        .map_err(OmlxError::io("open the selected folder"))?;
+        .map_err(LocalEngineError::io("open the selected folder"))?;
     let size_bytes = validate_model_dir(&source)?;
-    std::fs::create_dir_all(models_dir).map_err(OmlxError::io("create models folder"))?;
+    std::fs::create_dir_all(models_dir).map_err(LocalEngineError::io("create models folder"))?;
     let models_dir = models_dir
         .canonicalize()
-        .map_err(OmlxError::io("open models folder"))?;
+        .map_err(LocalEngineError::io("open models folder"))?;
     if source.starts_with(&models_dir) || models_dir.starts_with(&source) {
-        return Err(OmlxError::Conflict(
+        return Err(LocalEngineError::Conflict(
             "that folder overlaps the models folder already in use".into(),
         ));
     }
@@ -591,13 +591,13 @@ pub fn import_local_model_dir(source_dir: &Path, models_dir: &Path) -> Result<Mo
     let name = import_name(&source)?;
     if scan_models_dir(&models_dir).iter().any(|m| m.id == name) || models_dir.join(&name).exists()
     {
-        return Err(OmlxError::Conflict(format!(
+        return Err(LocalEngineError::Conflict(format!(
             "a model named {name} is already installed"
         )));
     }
 
     if !same_volume(&source, &models_dir) && free_disk_bytes(&models_dir) < size_bytes {
-        return Err(OmlxError::Unavailable(format!(
+        return Err(LocalEngineError::Unavailable(format!(
             "not enough free disk space to import {name}"
         )));
     }
@@ -605,7 +605,7 @@ pub fn import_local_model_dir(source_dir: &Path, models_dir: &Path) -> Result<Mo
     let staging = models_dir.join(format!(".import-{name}-{:08x}", rand::random::<u32>()));
     let destination = models_dir.join(&name);
     let copied = copy_tree(&source, &staging, 0).and_then(|()| {
-        std::fs::rename(&staging, &destination).map_err(OmlxError::io("finish import"))
+        std::fs::rename(&staging, &destination).map_err(LocalEngineError::io("finish import"))
     });
     if let Err(error) = copied {
         // Best effort: the hidden staging folder is ignored by every scan anyway.
@@ -615,7 +615,7 @@ pub fn import_local_model_dir(source_dir: &Path, models_dir: &Path) -> Result<Mo
 
     inspect_model(&destination, name.clone(), name)
         .map(|model| local_item(&model))
-        .ok_or_else(|| OmlxError::Internal("imported model failed validation".into()))
+        .ok_or_else(|| LocalEngineError::Internal("imported model failed validation".into()))
 }
 
 /// Folder name for an import. A Hugging Face cache snapshot is named by commit
@@ -634,7 +634,7 @@ fn import_name(source: &Path) -> Result<String> {
         .unwrap_or_default();
     let name = name.trim_start_matches('.').to_string();
     if name.is_empty() {
-        return Err(OmlxError::InvalidInput(
+        return Err(LocalEngineError::InvalidInput(
             "the selected folder has no usable name".into(),
         ));
     }
@@ -650,16 +650,16 @@ fn same_volume(a: &Path, b: &Path) -> bool {
 }
 
 fn copy_tree(source: &Path, destination: &Path, depth: u8) -> Result<()> {
-    std::fs::create_dir_all(destination).map_err(OmlxError::io("create model folder"))?;
-    for entry in std::fs::read_dir(source).map_err(OmlxError::io("read model folder"))? {
-        let entry = entry.map_err(OmlxError::io("read model folder"))?;
+    std::fs::create_dir_all(destination).map_err(LocalEngineError::io("create model folder"))?;
+    for entry in std::fs::read_dir(source).map_err(LocalEngineError::io("read model folder"))? {
+        let entry = entry.map_err(LocalEngineError::io("read model folder"))?;
         let name = entry.file_name();
         if name.to_string_lossy().starts_with('.') {
             continue;
         }
         let kind = entry
             .file_type()
-            .map_err(OmlxError::io("read model file"))?;
+            .map_err(LocalEngineError::io("read model file"))?;
         let target = destination.join(&name);
         if kind.is_dir() {
             if depth < 4 {
@@ -668,7 +668,7 @@ fn copy_tree(source: &Path, destination: &Path, depth: u8) -> Result<()> {
         } else if entry.path().is_file() {
             // Linked files are copied by content; linked folders are not followed.
             std::fs::copy(entry.path(), &target)
-                .map_err(OmlxError::io(format!("copy {}", name.to_string_lossy())))?;
+                .map_err(LocalEngineError::io(format!("copy {}", name.to_string_lossy())))?;
         }
     }
     Ok(())

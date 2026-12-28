@@ -145,12 +145,12 @@ fn spawn_macos_self_unquarantine() {
         return;
     }
     tauri::async_runtime::spawn(async move {
-        let xattr = Path::new(omlx::bundle::DEFAULT_XATTR_CMD);
-        match omlx::bundle::clear_quarantine_if_present(xattr, &bundle, &exe).await {
+        let xattr = Path::new(local_engine::bundle::DEFAULT_XATTR_CMD);
+        match local_engine::bundle::clear_quarantine_if_present(xattr, &bundle, &exe).await {
             Ok(true) => {
                 tracing::info!(
                     bundle = %bundle.display(),
-                    attr = omlx::bundle::QUARANTINE_ATTR,
+                    attr = local_engine::bundle::QUARANTINE_ATTR,
                     "cleared quarantine attribute from app bundle"
                 );
             }
@@ -158,7 +158,7 @@ fn spawn_macos_self_unquarantine() {
             Err(error) => {
                 tracing::debug!(
                     bundle = %bundle.display(),
-                    attr = omlx::bundle::QUARANTINE_ATTR,
+                    attr = local_engine::bundle::QUARANTINE_ATTR,
                     %error,
                     "could not clear quarantine attribute (volume may be read-only)"
                 );

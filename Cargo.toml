@@ -4,7 +4,7 @@ members = [
   "crates/protocol",
   "crates/content",
   "crates/db",
-  "crates/omlx",
+  "crates/local-engine",
   "crates/tutor",
   "crates/stage",
   "crates/truth",
@@ -31,7 +31,7 @@ all = { level = "warn", priority = -1 }
 protocol = { path = "crates/protocol" }
 content = { path = "crates/content" }
 db = { path = "crates/db" }
-omlx = { path = "crates/omlx" }
+local-engine = { path = "crates/local-engine" }
 tutor = { path = "crates/tutor" }
 stage = { path = "crates/stage" }
 truth = { path = "crates/truth" }

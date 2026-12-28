@@ -10,7 +10,7 @@ use content::{
     ShowingRegistry, StoreSlot,
 };
 use db::{CreateExplainerInput, DidactumDb};
-use omlx::{OmlxConfig, OmlxSupervisor};
+use local_engine::{LocalEngineConfig, LocalEngineSupervisor};
 use protocol::{
     ApiError, ErrorCode, ExplainerDetail, InstallProgress, KioskStatus, OmlxStatus, ProfileSummary,
     ProfilesState, TutorStreamEvent,
@@ -433,7 +433,7 @@ pub fn validate_custom_endpoint(raw: &str, offline_mode: bool) -> Result<String,
     if !(url.starts_with("http://") || url.starts_with("https://")) || url.len() < 9 || url.contains(char::is_whitespace) {
         return Err(ApiError::bad_request("Enter the server address, like http://192.0.2.20:1234."));
     }
-    if offline_mode && !omlx::is_loopback_url(url) {
+    if offline_mode && !local_engine::is_loopback_url(url) {
         return Err(ApiError::new(ErrorCode::Forbidden, OFFLINE_CUSTOM_MSG));
     }
     Ok(url.to_string())
@@ -605,7 +605,7 @@ pub struct AppState {
     pub showings: Arc<ShowingRegistry>,
     runtime_override: RuntimeAssetsSlot,
     content_server: tokio::sync::Mutex<Option<ContentServerHandle>>,
-    pub omlx: OmlxSupervisor,
+    pub omlx: LocalEngineSupervisor,
     pub agy: AgyManager,
     pub claude: ClaudeCliManager,
     pub kiosk: KioskManager,
@@ -734,7 +734,7 @@ impl AppState {
 
         let omlx_dir = config.data_dir.join("omlx");
         let models_dir = config.data_dir.join("models");
-        let mut omlx_cfg = OmlxConfig::new(&omlx_dir, &models_dir);
+        let mut omlx_cfg = LocalEngineConfig::new(&omlx_dir, &models_dir);
         omlx_cfg.offline_mode = offline_mode;
         // Without an explicit override, `refresh_health` may find a server that was started
         // after Didactum launched.
@@ -753,14 +753,14 @@ impl AppState {
             })
         };
         let hardware_dir = omlx_cfg.models_dir.clone();
-        let hardware = tokio::task::spawn_blocking(move || omlx::probe_hardware(&hardware_dir));
+        let hardware = tokio::task::spawn_blocking(move || local_engine::probe_hardware(&hardware_dir));
         let discover =
             omlx_cfg.external_base_url.is_none() && omlx_cfg.binary_override.is_none();
         let (hardware, discovered_local, startup_outcome) = tokio::join!(
             hardware,
             async {
                 if discover {
-                    omlx::discover_running_omlx().await
+                    local_engine::discover_running_omlx().await
                 } else {
                     None
                 }
@@ -770,7 +770,7 @@ impl AppState {
         let hardware =
             hardware.map_err(|e| ApiError::internal(format!("hardware probe failed: {e}")))?;
         let auto_discovered = discovered_local.is_some();
-        let mut omlx = OmlxSupervisor::with_hardware(omlx_cfg, hardware);
+        let mut omlx = LocalEngineSupervisor::with_hardware(omlx_cfg, hardware);
         if let Some(found) = discovered_local {
             tracing::info!(
                 base_url = %found.base_url,

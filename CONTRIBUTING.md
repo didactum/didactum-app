@@ -37,7 +37,7 @@ npm run dev              # launch Didactum in development
 | `crates/protocol` | Shared types, brand constants, validation, strict offline CSP |
 | `crates/content` | Local blob store, loopback content server, bootstrap injection |
 | `crates/db` | SQLite knowledge base, FTS5 search, SM-2 spaced repetition, concept graph |
-| `crates/omlx` | Hardware probe, model catalog, engine supervisor |
+| `crates/local-engine` | Hardware probe, model catalog, engine supervisor |
 | `crates/tutor` | PDFKit / Apple Vision OCR / ImageIO ingestion, OpenAI SSE client, tutor tools, HTML sanitizer |
 | `crates/airplay-bridge` | Isolated AirPlay screen-mirroring sidecar (separate Cargo workspace) |
 | `runtime/` | Sandboxed Study Kit JS/CSS (`<= 22,250 B` gzip budget) |

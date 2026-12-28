@@ -1,4 +1,4 @@
-// Mirrors the serde shapes of crates/protocol/src/types.rs and the omlx/db crates.
+// Mirrors the serde shapes of crates/protocol/src/types.rs and the local-engine/db crates.
 // Timestamps are Unix seconds. Mastery scores are 0..1; Topic.masteryPct is 0..100.
 
 export type ExplainerKind =

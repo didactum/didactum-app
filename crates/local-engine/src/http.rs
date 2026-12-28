@@ -32,7 +32,7 @@ use tokio_rustls::TlsConnector;
 
 pub(crate) use protocol::sha256::Sha256;
 
-use crate::error::{OmlxError, Result};
+use crate::error::{LocalEngineError, Result};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const LAN_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -99,13 +99,13 @@ impl RetryPolicy {
 /// A failed try, and whether another could succeed.
 #[derive(Debug)]
 pub(crate) struct Failure {
-    pub error: OmlxError,
+    pub error: LocalEngineError,
     transient: bool,
     retry_after: Option<Duration>,
 }
 
 impl Failure {
-    pub fn permanent(error: OmlxError) -> Self {
+    pub fn permanent(error: LocalEngineError) -> Self {
         Self {
             error,
             transient: false,
@@ -115,7 +115,7 @@ impl Failure {
 
     /// An error status: transient for 408, 429 and 5xx gateway trouble, with the
     /// server's `Retry-After` honoured on 429 and 503.
-    pub fn status(status: StatusCode, headers: &Headers, error: OmlxError) -> Self {
+    pub fn status(status: StatusCode, headers: &Headers, error: LocalEngineError) -> Self {
         let code = status.as_u16();
         Self {
             error,
@@ -127,12 +127,12 @@ impl Failure {
     }
 }
 
-impl From<OmlxError> for Failure {
+impl From<LocalEngineError> for Failure {
     /// The network said no (reset, timeout, stall, cut short): try again. A refusal this
     /// client made on purpose, a bad URL or a local IO error will not change: stop.
-    fn from(error: OmlxError) -> Self {
+    fn from(error: LocalEngineError) -> Self {
         let transient = match &error {
-            OmlxError::Unavailable(why) => ![
+            LocalEngineError::Unavailable(why) => ![
                 "refusing",
                 "too many redirects",
                 "redirect without a location",
@@ -168,7 +168,7 @@ where
         let delay = if failure.transient && tries < policy.max_attempts {
             tries += 1;
             policy.delay(tries - 1, failure.retry_after)
-        } else if matches!(failure.error, OmlxError::Integrity(_))
+        } else if matches!(failure.error, LocalEngineError::Integrity(_))
             && refetches < policy.integrity_refetches
         {
             // The corrupt partial file is already gone: start again from byte 0.
@@ -258,7 +258,7 @@ impl Server {
             Ok((status, body))
         })
         .await
-        .map_err(|_| OmlxError::Unavailable(format!("{} timed out", self.base_url)))?
+        .map_err(|_| LocalEngineError::Unavailable(format!("{} timed out", self.base_url)))?
     }
 }
 
@@ -342,11 +342,11 @@ impl Response {
         loop {
             let frame = timeout(IDLE_TIMEOUT, self.body.frame())
                 .await
-                .map_err(|_| OmlxError::Unavailable("the connection stalled".into()))?;
+                .map_err(|_| LocalEngineError::Unavailable("the connection stalled".into()))?;
             match frame {
                 None => return Ok(None),
                 Some(Err(e)) => {
-                    return Err(OmlxError::Unavailable(format!("connection lost: {e}")))
+                    return Err(LocalEngineError::Unavailable(format!("connection lost: {e}")))
                 }
                 Some(Ok(frame)) => {
                     if let Ok(data) = frame.into_data() {
@@ -361,14 +361,14 @@ impl Response {
         let bytes = collect_limited_body(self.body, MAX_JSON_BYTES, IDLE_TIMEOUT)
             .await
             .map_err(|err| match err {
-                BodyReadError::TimedOut => OmlxError::Unavailable("the connection stalled".into()),
-                BodyReadError::TooLarge => OmlxError::Unavailable("response too large".into()),
+                BodyReadError::TimedOut => LocalEngineError::Unavailable("the connection stalled".into()),
+                BodyReadError::TooLarge => LocalEngineError::Unavailable("response too large".into()),
                 BodyReadError::Transport(e) => {
-                    OmlxError::Unavailable(format!("connection lost: {e}"))
+                    LocalEngineError::Unavailable(format!("connection lost: {e}"))
                 }
             })?;
         serde_json::from_slice(&bytes)
-            .map_err(|e| OmlxError::Unavailable(format!("invalid JSON response: {e}")))
+            .map_err(|e| LocalEngineError::Unavailable(format!("invalid JSON response: {e}")))
     }
 }
 
@@ -385,7 +385,7 @@ pub struct ParsedTarget {
 
 /// Parse an `http://` or `https://` URL, rejecting embedded credentials or empty hosts.
 pub fn parse_url(url: &str) -> Result<ParsedTarget> {
-    let bad = || OmlxError::InvalidInput(format!("unsupported URL: {url}"));
+    let bad = || LocalEngineError::InvalidInput(format!("unsupported URL: {url}"));
     let uri: Uri = url.parse().map_err(|_| bad())?;
     let secure = match uri.scheme_str() {
         Some("https") => true,
@@ -616,25 +616,25 @@ pub(crate) async fn send(request: Request<'_>) -> Result<Response> {
     for _ in 0..=MAX_REDIRECTS {
         let target = parse_url(&url)?;
         if !target.secure && !request.allow_remote_http && !is_loopback_host(&target.host) {
-            return Err(OmlxError::InvalidInput(format!(
+            return Err(LocalEngineError::InvalidInput(format!(
                 "refusing an unencrypted download from {}",
                 target.host
             )));
         }
         let response = timeout(request.timeout, send_once(&request, &target, bearer))
             .await
-            .map_err(|_| OmlxError::Unavailable(format!("{} timed out", target.authority)))??;
+            .map_err(|_| LocalEngineError::Unavailable(format!("{} timed out", target.authority)))??;
 
         if response.status.is_redirection() && request.method == Method::GET {
             let location = response
                 .headers
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| OmlxError::Unavailable("redirect without a location".into()))?;
+                .ok_or_else(|| LocalEngineError::Unavailable("redirect without a location".into()))?;
             let next = join(&url, location)?;
             let next_target = parse_url(&next)?;
             if target.secure && !next_target.secure {
-                return Err(OmlxError::Unavailable(
+                return Err(LocalEngineError::Unavailable(
                     "refusing a redirect from HTTPS to HTTP".into(),
                 ));
             }
@@ -646,7 +646,7 @@ pub(crate) async fn send(request: Request<'_>) -> Result<Response> {
         }
         return Ok(response);
     }
-    Err(OmlxError::Unavailable("too many redirects".into()))
+    Err(LocalEngineError::Unavailable("too many redirects".into()))
 }
 
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -878,7 +878,7 @@ fn webpki_tls_connector() -> Result<TlsConnector> {
     let mut config =
         ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()
-            .map_err(|e| OmlxError::Internal(format!("TLS setup: {e}")))?
+            .map_err(|e| LocalEngineError::Internal(format!("TLS setup: {e}")))?
             .with_root_certificates(roots)
             .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -899,7 +899,7 @@ fn lan_tls_connector() -> Result<TlsConnector> {
     });
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| OmlxError::Internal(format!("TLS setup: {e}")))?
+        .map_err(|e| LocalEngineError::Internal(format!("TLS setup: {e}")))?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
@@ -939,13 +939,13 @@ async fn send_once(
     };
     let message = builder
         .body(Full::new(body))
-        .map_err(|e| OmlxError::InvalidInput(format!("bad request: {e}")))?;
+        .map_err(|e| LocalEngineError::InvalidInput(format!("bad request: {e}")))?;
 
     let (parts, body) = OutboundClient::shared()
         .request(message)
         .await
         .map_err(|e| {
-            OmlxError::Unavailable(if e.is_connect {
+            LocalEngineError::Unavailable(if e.is_connect {
                 format!("cannot reach {}: {}", target.authority, e.message)
             } else {
                 format!("request to {} failed: {}", target.authority, e.message)
@@ -1005,10 +1005,10 @@ pub(crate) async fn download_with_retry_policy(
 }
 
 fn hash_partial(part: &Path, mut hasher: Sha256) -> Result<(Sha256, u64)> {
-    let mut file = std::fs::File::open(part).map_err(OmlxError::io("open partial download"))?;
+    let mut file = std::fs::File::open(part).map_err(LocalEngineError::io("open partial download"))?;
     let done = hasher
         .update_reader(&mut file)
-        .map_err(OmlxError::io("read partial download"))?;
+        .map_err(LocalEngineError::io("read partial download"))?;
     Ok((hasher, done))
 }
 
@@ -1034,7 +1034,7 @@ async fn download_once(
         let path = part.clone();
         (hasher, done) = tokio::task::spawn_blocking(move || hash_partial(&path, hasher))
             .await
-            .map_err(|e| OmlxError::Internal(format!("hash partial download: {e}")))??;
+            .map_err(|e| LocalEngineError::Internal(format!("hash partial download: {e}")))??;
     }
 
     if size != Some(done) || done == 0 {
@@ -1051,7 +1051,7 @@ async fn download_once(
             return Err(Failure::status(
                 response.status,
                 &response.headers,
-                OmlxError::Unavailable(format!("download failed with HTTP {code}")),
+                LocalEngineError::Unavailable(format!("download failed with HTTP {code}")),
             ));
         }
         let mut file = tokio::fs::OpenOptions::new()
@@ -1061,7 +1061,7 @@ async fn download_once(
             .truncate(done == 0)
             .open(&part)
             .await
-            .map_err(OmlxError::io("create download file"))?;
+            .map_err(LocalEngineError::io("create download file"))?;
         loop {
             let chunk = match response.chunk().await {
                 Ok(Some(chunk)) => chunk,
@@ -1074,27 +1074,27 @@ async fn download_once(
             };
             file.write_all(&chunk)
                 .await
-                .map_err(OmlxError::io("write download"))?;
+                .map_err(LocalEngineError::io("write download"))?;
             hasher.update(&chunk);
             done += chunk.len() as u64;
             progress(done);
         }
         file.flush()
             .await
-            .map_err(OmlxError::io("write download"))?;
+            .map_err(LocalEngineError::io("write download"))?;
     }
 
     let size_ok = size.is_none_or(|total| total == done);
     if !size_ok && size.is_some_and(|total| done < total) {
         // Keep the partial file: the next attempt resumes it.
-        return Err(OmlxError::Unavailable("download was cut short".into()).into());
+        return Err(LocalEngineError::Unavailable("download was cut short".into()).into());
     }
     let digest_ok = sha256.is_none_or(|expected| expected.eq_ignore_ascii_case(&hasher.finish()));
     if !size_ok || !digest_ok {
         tokio::fs::remove_file(&part)
             .await
-            .map_err(OmlxError::io("discard bad download"))?;
-        return Err(OmlxError::Integrity(format!(
+            .map_err(LocalEngineError::io("discard bad download"))?;
+        return Err(LocalEngineError::Integrity(format!(
             "{} does not match its published {}",
             destination
                 .file_name()
@@ -1106,7 +1106,7 @@ async fn download_once(
     }
     tokio::fs::rename(&part, destination)
         .await
-        .map_err(OmlxError::io("finish download"))?;
+        .map_err(LocalEngineError::io("finish download"))?;
     Ok(())
 }
 
@@ -1147,7 +1147,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            matches!(err, OmlxError::InvalidInput(ref msg) if msg.contains("refusing an unencrypted download")),
+            matches!(err, LocalEngineError::InvalidInput(ref msg) if msg.contains("refusing an unencrypted download")),
             "{err:?}"
         );
 
@@ -1228,7 +1228,7 @@ mod tests {
         leak_req.bearer = Some("secret-token");
         let err = send(leak_req).await.err().unwrap();
         assert!(
-            matches!(err, OmlxError::InvalidInput(ref msg) if msg.contains("refusing an unencrypted download")),
+            matches!(err, LocalEngineError::InvalidInput(ref msg) if msg.contains("refusing an unencrypted download")),
             "{err:?}"
         );
 
@@ -1301,7 +1301,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, OmlxError::Unavailable(ref msg) if msg.contains("timed out")),
+            matches!(err, LocalEngineError::Unavailable(ref msg) if msg.contains("timed out")),
             "{err:?}"
         );
         let _ = hold_tx.send(());
@@ -1411,7 +1411,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            matches!(err, OmlxError::Unavailable(ref m) if m.contains("401")),
+            matches!(err, LocalEngineError::Unavailable(ref m) if m.contains("401")),
             "{err:?}"
         );
         assert_eq!(seen_ranges.lock().unwrap().len(), 4);

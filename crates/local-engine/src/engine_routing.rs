@@ -6,14 +6,14 @@ use ::http::Method;
 
 use crate::catalog::scan_models_dir;
 use crate::engine::{DadeEngine, DetectedBinary, EngineKind, LocalEngine};
-use crate::error::{OmlxError, Result};
+use crate::error::{LocalEngineError, Result};
 use crate::http::Server;
 use crate::panel::PANEL_MODEL;
-use crate::supervisor::OmlxSupervisor;
+use crate::supervisor::LocalEngineSupervisor;
 
 const CONTRACT_TIMEOUT: Duration = Duration::from_secs(5);
 
-impl OmlxSupervisor {
+impl LocalEngineSupervisor {
     /// Override what `DIDACTUM_PANEL` asked for (for tests).
     #[doc(hidden)]
     pub fn with_panel(mut self, panel: bool) -> Self {
@@ -78,7 +78,7 @@ pub(crate) async fn check_dade_contract(server: &Server) -> Result<()> {
     if matches!(keyless, 401 | 403) && matches!(keyed, 200 | 503) {
         return Ok(());
     }
-    Err(OmlxError::Unavailable(format!(
+    Err(LocalEngineError::Unavailable(format!(
         "this engine build cannot be managed by Didactum (model status answered HTTP {keyed} with the key, {keyless} without)"
     )))
 }

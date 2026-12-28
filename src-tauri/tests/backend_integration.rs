@@ -2613,7 +2613,7 @@ mod omlx_lifecycle_matrix {
     use super::*;
     use std::collections::VecDeque;
     use std::os::unix::fs::PermissionsExt;
-    use omlx::supervisor::HealOutcome;
+    use local_engine::supervisor::HealOutcome;
 
     #[derive(Clone)]
     enum ChatBehavior {
@@ -3143,11 +3143,11 @@ S((host, port), H).serve_forever()
         // Invalid model-name guard rejects empty and control characters with InvalidInput / BadRequest.
         assert!(matches!(
             state.omlx.set_active_model("").await,
-            Err(omlx::OmlxError::InvalidInput(_))
+            Err(local_engine::LocalEngineError::InvalidInput(_))
         ));
         assert!(matches!(
             state.omlx.set_active_model("bad\nmodel").await,
-            Err(omlx::OmlxError::InvalidInput(_))
+            Err(local_engine::LocalEngineError::InvalidInput(_))
         ));
         let ctrl_err = dispatch_command(&state, "omlx_set_active_model", json!({ "modelId": "bad\nmodel" }))
             .await
@@ -3307,10 +3307,10 @@ S((host, port), H).serve_forever()
         assert_eq!(reply, "Matrix response ready.");
 
         // Standalone offline integrity (zero phone-home): non-loopback external heal & cloud providers stay blocked.
-        let mut remote_cfg = omlx::OmlxConfig::new(dir_ok.path().join("omlx"), dir_ok.path().join("models"));
+        let mut remote_cfg = local_engine::LocalEngineConfig::new(dir_ok.path().join("omlx"), dir_ok.path().join("models"));
         remote_cfg.external_base_url = Some("http://phone-home.invalid:8000".into());
         assert_eq!(
-            omlx::OmlxSupervisor::new(remote_cfg).heal_if_crashed().await,
+            local_engine::LocalEngineSupervisor::new(remote_cfg).heal_if_crashed().await,
             HealOutcome::Offline
         );
         let upd = call(&ok_state, "app_update_check", json!({})).await;

@@ -2,7 +2,7 @@ use protocol::{ApiError, ErrorCode};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
-pub enum OmlxError {
+pub enum LocalEngineError {
     #[error("{0}")]
     InvalidInput(String),
     #[error("{0}")]
@@ -23,23 +23,23 @@ pub enum OmlxError {
     Internal(String),
 }
 
-pub type Result<T> = std::result::Result<T, OmlxError>;
+pub type Result<T> = std::result::Result<T, LocalEngineError>;
 
-impl OmlxError {
+impl LocalEngineError {
     pub(crate) fn io(context: impl Into<String>) -> impl FnOnce(std::io::Error) -> Self {
         let context = context.into();
         move |source| Self::Io { context, source }
     }
 }
 
-impl From<OmlxError> for ApiError {
-    fn from(error: OmlxError) -> Self {
+impl From<LocalEngineError> for ApiError {
+    fn from(error: LocalEngineError) -> Self {
         let code = match &error {
-            OmlxError::InvalidInput(_) => ErrorCode::BadRequest,
-            OmlxError::NotFound(_) => ErrorCode::NotFound,
-            OmlxError::Conflict(_) => ErrorCode::Conflict,
-            OmlxError::Unavailable(_) => ErrorCode::Unavailable,
-            OmlxError::Integrity(_) | OmlxError::Io { .. } | OmlxError::Internal(_) => {
+            LocalEngineError::InvalidInput(_) => ErrorCode::BadRequest,
+            LocalEngineError::NotFound(_) => ErrorCode::NotFound,
+            LocalEngineError::Conflict(_) => ErrorCode::Conflict,
+            LocalEngineError::Unavailable(_) => ErrorCode::Unavailable,
+            LocalEngineError::Integrity(_) | LocalEngineError::Io { .. } | LocalEngineError::Internal(_) => {
                 ErrorCode::Internal
             }
         };

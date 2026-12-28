@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::{recorder, script, Route, Server};
-use omlx::{classify_hardware, EngineKind, OmlxConfig, OmlxSupervisor, PickerModel};
+use local_engine::{classify_hardware, EngineKind, LocalEngineConfig, LocalEngineSupervisor, PickerModel};
 use serde_json::{json, Value};
 
 /// `/health` says loading until `<base>/ready` exists. `MODE` is `managed`; `open`, whose
@@ -97,7 +97,7 @@ fn model(root: &Path, name: &str, model_type: &str) {
     std::fs::write(dir.join("model.safetensors"), b"stub").unwrap();
 }
 
-fn supervisor(root: &Path, mode: &str) -> OmlxSupervisor {
+fn supervisor(root: &Path, mode: &str) -> LocalEngineSupervisor {
     model(root, "Qwen3-4B", "qwen3");
     model(root, "gemma-4-12b", "gemma4");
     std::fs::create_dir_all(root.join("base")).unwrap();
@@ -106,10 +106,10 @@ fn supervisor(root: &Path, mode: &str) -> OmlxSupervisor {
         .replace("@BASE@", &root.join("base").display().to_string());
     let dade = root.join("dade-server");
     script(&dade, &body);
-    let mut config = OmlxConfig::new(root.join("base"), root.join("models"));
+    let mut config = LocalEngineConfig::new(root.join("base"), root.join("models"));
     config.port = 0;
     config.binary_override = Some(dade);
-    OmlxSupervisor::new(config).with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
+    LocalEngineSupervisor::new(config).with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
 }
 
 fn calls(root: &Path) -> Vec<String> {
@@ -232,7 +232,7 @@ async fn downloading_a_qwen4_model_leaves_dade_running() {
 }
 
 /// A Mac with the engine installed in its engine folder.
-fn installed(root: &Path, mode: &str) -> OmlxSupervisor {
+fn installed(root: &Path, mode: &str) -> LocalEngineSupervisor {
     model(root, "Qwen3-4B", "qwen3");
     model(root, "gemma-4-12b", "gemma4");
     std::fs::create_dir_all(root.join("base/bin")).unwrap();
@@ -240,10 +240,10 @@ fn installed(root: &Path, mode: &str) -> OmlxSupervisor {
         .replace("@MODE@", mode)
         .replace("@BASE@", &root.join("base").display().to_string());
     script(&root.join("base/bin/dade-server"), &body);
-    let mut config = OmlxConfig::new(root.join("base"), root.join("models"));
+    let mut config = LocalEngineConfig::new(root.join("base"), root.join("models"));
     config.port = 0;
     config.binary_override = Some(root.join("base/bin/dade-server"));
-    OmlxSupervisor::new(config).with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
+    LocalEngineSupervisor::new(config).with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
 }
 
 const UNSUPPORTED: &str = "Didactum Engine cannot run Gemma 4 yet; choose another model";
@@ -316,16 +316,16 @@ async fn dade_elsewhere() -> Server {
 }
 
 /// A Mac set up to use `server`; its engine is whatever `base/bin` holds, if anything.
-fn attached(root: &Path, server: &Server) -> OmlxSupervisor {
+fn attached(root: &Path, server: &Server) -> LocalEngineSupervisor {
     model(root, "Qwen3-4B", "qwen3");
     model(root, "gemma-4-12b", "gemma4");
     std::fs::create_dir_all(root.join("base/bin")).unwrap();
     std::fs::write(root.join("base/ready"), "").unwrap();
-    let mut config = OmlxConfig::new(root.join("base"), root.join("models"));
+    let mut config = LocalEngineConfig::new(root.join("base"), root.join("models"));
     config.port = 0;
     config.external_base_url = Some(server.url.clone());
     config.binary_override = Some(root.join("base/bin/dade-server"));
-    OmlxSupervisor::new(config).with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
+    LocalEngineSupervisor::new(config).with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
 }
 
 fn install_stub(root: &Path, at: &str) {
@@ -336,7 +336,7 @@ fn install_stub(root: &Path, at: &str) {
     script(&root.join(at).join("dade-server"), &stub);
 }
 
-async fn row(supervisor: &OmlxSupervisor, id: &str) -> PickerModel {
+async fn row(supervisor: &LocalEngineSupervisor, id: &str) -> PickerModel {
     supervisor
         .picker_models(None, None, |_| true)
         .await
@@ -453,7 +453,7 @@ async fn a_listed_model_behind_a_router_needs_no_load_route() {
 }
 
 /// `Qwen3-4B` is active again and was loaded a second time, into the restarted engine.
-fn assert_answering_again(supervisor: &OmlxSupervisor, root: &Path) {
+fn assert_answering_again(supervisor: &LocalEngineSupervisor, root: &Path) {
     let status = supervisor.status();
     assert_eq!(status.active_model.as_deref(), Some("Qwen3-4B"));
     let log = calls(root);
@@ -511,12 +511,12 @@ async fn a_discovered_server_that_drops_during_the_return_stays_set_aside() {
     std::fs::create_dir_all(root.join("base")).unwrap();
     std::fs::write(root.join("base/ready"), "").unwrap();
     install_stub(root, "base/bin");
-    let mut config = OmlxConfig::new(root.join("base"), root.join("models"));
+    let mut config = LocalEngineConfig::new(root.join("base"), root.join("models"));
     config.port = 0;
     config.binary_override = Some(root.join("base/bin/dade-server"));
-    let supervisor = OmlxSupervisor::new(config)
+    let supervisor = LocalEngineSupervisor::new(config)
         .with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
-        .with_discovered_server(omlx::DiscoveredServer {
+        .with_discovered_server(local_engine::DiscoveredServer {
             base_url: server.url.clone(),
             api_key: None,
             source: "local router".into(),
@@ -539,7 +539,7 @@ async fn a_discovered_server_that_drops_during_the_return_stays_set_aside() {
 }
 
 /// A 16 GB Mac holding a Qwen and a Llama beside a fitted panel folder.
-fn panel_mac(root: &Path, opted_in: bool, fitted: bool) -> OmlxSupervisor {
+fn panel_mac(root: &Path, opted_in: bool, fitted: bool) -> LocalEngineSupervisor {
     model(root, "Qwen3-4B", "qwen3");
     model(root, "gemma-4-12b", "gemma4");
     model(root, "Llama-3.2-3B", "llama");
@@ -549,11 +549,11 @@ fn panel_mac(root: &Path, opted_in: bool, fitted: bool) -> OmlxSupervisor {
         std::fs::write(root.join("base/panel/panel_fit.json"), "{}").unwrap();
     }
     install_stub(root, "base/bin");
-    let mut config = OmlxConfig::new(root.join("base"), root.join("models"));
+    let mut config = LocalEngineConfig::new(root.join("base"), root.join("models"));
     config.port = 0;
     config.binary_override = Some(root.join("base/bin/dade-server"));
     let hardware = classify_hardware("arm64", "26.1", 16 << 30, Some(0), 500 << 30);
-    OmlxSupervisor::with_hardware(config, hardware)
+    LocalEngineSupervisor::with_hardware(config, hardware)
         .with_panel(opted_in)
         .with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
 }

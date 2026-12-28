@@ -5,7 +5,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{recorder, Route, Server};
-use omlx::{OmlxConfig, OmlxSupervisor};
+use local_engine::{LocalEngineConfig, LocalEngineSupervisor};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -47,9 +47,9 @@ async fn a_stalled_server_download_is_cancelled_and_resumed_directly() {
     std::fs::create_dir_all(models.join("org/model")).unwrap();
     std::fs::write(models.join("org/model/partial"), "x").unwrap();
 
-    let mut omlx = OmlxConfig::new(root.path().join("omlx"), &models);
+    let mut omlx = LocalEngineConfig::new(root.path().join("omlx"), &models);
     omlx.external_base_url = Some(server.url.clone());
-    let supervisor = OmlxSupervisor::new(omlx)
+    let supervisor = LocalEngineSupervisor::new(omlx)
         .with_hf_endpoint(&server.url)
         .with_deadlines(Duration::from_secs(8), Duration::from_millis(1500));
 
@@ -89,9 +89,9 @@ async fn a_wedged_model_listing_does_not_stall_a_health_refresh() {
         }
     });
     let root = tempfile::tempdir().unwrap();
-    let mut config = OmlxConfig::new(root.path().join("omlx"), root.path().join("models"));
+    let mut config = LocalEngineConfig::new(root.path().join("omlx"), root.path().join("models"));
     config.external_base_url = Some(url);
-    let supervisor = OmlxSupervisor::new(config)
+    let supervisor = LocalEngineSupervisor::new(config)
         .with_deadlines(Duration::from_millis(600), Duration::from_secs(120));
 
     let started = Instant::now();

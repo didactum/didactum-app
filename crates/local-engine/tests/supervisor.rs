@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::{recorder, script, Route, Server};
-use omlx::{OmlxConfig, OmlxSupervisor};
+use local_engine::{LocalEngineConfig, LocalEngineSupervisor};
 use serde_json::{json, Value};
 
 /// Accepts only a `dade-server` command line. `/health` says loading until `<base>/ready`
@@ -57,15 +57,15 @@ os.rename(os.path.join(base, "mock.tmp"), os.path.join(base, "mock.json"))
 server.serve_forever()
 "#;
 
-fn supervisor(root: &Path) -> OmlxSupervisor {
+fn supervisor(root: &Path) -> LocalEngineSupervisor {
     let binary = root.join("mock-dade");
     if !binary.exists() {
         script(&binary, MOCK_DADE);
     }
-    let mut config = OmlxConfig::new(root.join("base"), root.join("models"));
+    let mut config = LocalEngineConfig::new(root.join("base"), root.join("models"));
     config.port = 0;
     config.binary_override = Some(binary);
-    OmlxSupervisor::new(config).with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
+    LocalEngineSupervisor::new(config).with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
 }
 
 fn mock_report(root: &Path) -> Value {
@@ -73,7 +73,7 @@ fn mock_report(root: &Path) -> Value {
 }
 
 /// Watchdog, mock server and the mock's own child.
-fn tree(supervisor: &OmlxSupervisor, root: &Path) -> [u32; 3] {
+fn tree(supervisor: &LocalEngineSupervisor, root: &Path) -> [u32; 3] {
     let (watchdog, omlx) = supervisor.process_ids().unwrap();
     let report = mock_report(root);
     assert_eq!(report["pid"], omlx);
@@ -250,11 +250,11 @@ async fn a_crash_hands_the_observer_the_last_30_log_lines() {
     let root = dir.path();
     let binary = root.join("crashing-dade");
     script(&binary, CRASHING_DADE);
-    let mut config = OmlxConfig::new(root.join("base"), root.join("models"));
+    let mut config = LocalEngineConfig::new(root.join("base"), root.join("models"));
     config.port = 0;
     config.binary_override = Some(binary);
     let supervisor =
-        OmlxSupervisor::new(config).with_timeouts(Duration::from_secs(30), Duration::from_millis(500));
+        LocalEngineSupervisor::new(config).with_timeouts(Duration::from_secs(30), Duration::from_millis(500));
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     {
         let (seen, ring) = (seen.clone(), supervisor.log_ring());
@@ -267,8 +267,8 @@ async fn a_crash_hands_the_observer_the_last_30_log_lines() {
 
     let seen = seen.lock().unwrap();
     let (fault, lines) = seen.first().expect("the crash was reported");
-    assert!(matches!(fault, omlx::OmlxFault::CrashExit { exit_code: Some(7), .. }), "{fault:?}");
-    assert_eq!(lines.len(), omlx::LOG_RING_LINES);
+    assert!(matches!(fault, local_engine::LocalEngineFault::CrashExit { exit_code: Some(7), .. }), "{fault:?}");
+    assert_eq!(lines.len(), local_engine::LOG_RING_LINES);
     assert_eq!(lines.last().unwrap(), "[didactum] Didactum Engine exited: code=7 signal=- uptime_s=0");
     assert_eq!(lines[lines.len() - 2], "Traceback: key=<api-key>", "the minted key never survives");
     assert!(lines.iter().any(|l| l == "boot step 39"));
@@ -344,10 +344,10 @@ async fn set_active_model_auto_starts_and_unloads_previous_model_before_loading_
     let binary = root.join("swap-mock-dade");
     script(&binary, SWAP_DADE);
 
-    let mut config = OmlxConfig::new(&base, &models);
+    let mut config = LocalEngineConfig::new(&base, &models);
     config.port = 0;
     config.binary_override = Some(binary);
-    let sup = OmlxSupervisor::new(config)
+    let sup = LocalEngineSupervisor::new(config)
         .with_timeouts(Duration::from_secs(30), Duration::from_millis(500));
 
     // Auto-start: calling set_active_model while stopped launches the engine and loads qwen3-a.
@@ -460,9 +460,9 @@ async fn set_active_model_retries_once_after_507_oom_by_unloading_previous_model
     });
 
     let root = tempfile::tempdir().unwrap();
-    let mut cfg = OmlxConfig::new(root.path().join("base"), root.path().join("models"));
+    let mut cfg = LocalEngineConfig::new(root.path().join("base"), root.path().join("models"));
     cfg.external_base_url = Some(base_url);
-    let sup = OmlxSupervisor::new(cfg);
+    let sup = LocalEngineSupervisor::new(cfg);
 
     // Seed initial active/loaded model as model-a.
     let initial = sup.refresh_health().await;
@@ -557,9 +557,9 @@ async fn set_active_model_507_retry_unloads_all_other_loaded_models_on_external_
     });
 
     let root = tempfile::tempdir().unwrap();
-    let mut cfg = OmlxConfig::new(root.path().join("base"), root.path().join("models"));
+    let mut cfg = LocalEngineConfig::new(root.path().join("base"), root.path().join("models"));
     cfg.external_base_url = Some(base_url);
-    let sup = OmlxSupervisor::new(cfg);
+    let sup = LocalEngineSupervisor::new(cfg);
 
     let initial = sup.refresh_health().await;
     assert_eq!(initial.loaded_models, ["model-a", "model-c"]);
@@ -609,9 +609,9 @@ async fn a_connected_server_falls_back_to_direct_download_when_admin_unsupported
         Route::Body(weights_bytes.to_vec()),
     );
 
-    let mut cfg = OmlxConfig::new(root.path().join("base"), &models);
+    let mut cfg = LocalEngineConfig::new(root.path().join("base"), &models);
     cfg.external_base_url = Some(ext.url.clone());
-    let sup = OmlxSupervisor::new(cfg).with_hf_endpoint(&hf.url);
+    let sup = LocalEngineSupervisor::new(cfg).with_hf_endpoint(&hf.url);
     assert!(sup.refresh_health().await.running);
 
     let (progress, events) = recorder();
@@ -652,9 +652,9 @@ async fn set_active_model_resolves_owner_prefixed_id_from_v1_models() {
         json!({"status": "ok"}),
     );
 
-    let mut cfg = OmlxConfig::new(root.path().join("base"), root.path().join("models"));
+    let mut cfg = LocalEngineConfig::new(root.path().join("base"), root.path().join("models"));
     cfg.external_base_url = Some(ext.url.clone());
-    let sup = OmlxSupervisor::new(cfg);
+    let sup = LocalEngineSupervisor::new(cfg);
     let status = sup.refresh_health().await;
     assert!(status.running);
     assert_eq!(status.loaded_models, ["Inkling-2-Mini-4bit"]);
@@ -745,10 +745,10 @@ async fn set_active_model_restarts_the_engine_when_reload_returns_401() {
     let binary = root.join("reload-denied-dade");
     script(&binary, RELOAD_DENIED_DADE);
 
-    let mut cfg = OmlxConfig::new(&base, &models);
+    let mut cfg = LocalEngineConfig::new(&base, &models);
     cfg.port = 0;
     cfg.binary_override = Some(binary);
-    let sup = OmlxSupervisor::new(cfg)
+    let sup = LocalEngineSupervisor::new(cfg)
         .with_timeouts(Duration::from_secs(30), Duration::from_millis(500));
 
     let started = sup.start().await.unwrap();
@@ -783,7 +783,7 @@ async fn discovered_external(
     server: &Server,
     home: &Path,
     extra: &[&str],
-) -> (OmlxSupervisor, std::sync::Arc<std::sync::Mutex<Vec<omlx::OmlxFault>>>, tempfile::TempDir) {
+) -> (LocalEngineSupervisor, std::sync::Arc<std::sync::Mutex<Vec<local_engine::LocalEngineFault>>>, tempfile::TempDir) {
     server.json("/health", json!({"status": "healthy", "default_model": "Qwen4-35B-A3B-4bit"}));
     server.json(
         "/v1/models/status",
@@ -791,12 +791,12 @@ async fn discovered_external(
     );
     server.json("/v1/models", json!({"object": "list", "data": [{"id": "Qwen4-35B-A3B-4bit"}]}));
     let mut api_keys: Vec<String> = extra.iter().map(|k| k.to_string()).collect();
-    api_keys.extend(omlx::api_keys_in_home(home));
+    api_keys.extend(local_engine::api_keys_in_home(home));
     let root = tempfile::tempdir().unwrap();
-    let mut config = OmlxConfig::new(root.path().join("omlx"), root.path().join("models"));
+    let mut config = LocalEngineConfig::new(root.path().join("omlx"), root.path().join("models"));
     config.auto_discover = true;
-    let supervisor = OmlxSupervisor::new(config).with_discovery_candidates(vec![
-        omlx::DiscoveryCandidate {
+    let supervisor = LocalEngineSupervisor::new(config).with_discovery_candidates(vec![
+        local_engine::DiscoveryCandidate {
             base_url: server.url.clone(),
             api_keys,
             source: "running oMLX".into(),
@@ -857,9 +857,9 @@ async fn external_omlx_refusing_every_key_reports_auth401_with_a_way_out() {
     let status = supervisor.refresh_health().await;
     // Found, not hidden: the learner sees the server and what to do about the key.
     assert_eq!(status.base_url.as_deref(), Some(server.url.as_str()));
-    assert_eq!(status.last_error.as_deref(), Some(omlx::SERVER_KEY_REJECTED));
+    assert_eq!(status.last_error.as_deref(), Some(local_engine::SERVER_KEY_REJECTED));
     assert!(status.last_error.unwrap().contains("API key"));
-    assert!(matches!(faults.lock().unwrap().as_slice(), [omlx::OmlxFault::Auth401]));
+    assert!(matches!(faults.lock().unwrap().as_slice(), [local_engine::LocalEngineFault::Auth401]));
 
     // Reported once, not on every poll.
     supervisor.refresh_health().await;
@@ -914,22 +914,22 @@ async fn choosing_a_local_model_sets_a_server_aside_and_starts_the_engine() {
         json!({"models": [{"id": "served-only", "loaded": true}]}),
     );
 
-    let discovered = omlx::DiscoveredServer {
+    let discovered = local_engine::DiscoveredServer {
         base_url: external.url.clone(),
         api_key: None,
         source: "local router".into(),
         version: None,
         engine: None,
     };
-    let candidate = omlx::DiscoveryCandidate {
+    let candidate = local_engine::DiscoveryCandidate {
         base_url: external.url.clone(),
         source: "local router".into(),
         api_keys: vec![],
     };
-    let mut cfg = OmlxConfig::new(&base, &models);
+    let mut cfg = LocalEngineConfig::new(&base, &models);
     cfg.port = 0;
     cfg.auto_discover = true;
-    let sup = OmlxSupervisor::new(cfg)
+    let sup = LocalEngineSupervisor::new(cfg)
         .with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
         .with_discovered_server(discovered)
         .with_discovery_candidates(vec![candidate]);
@@ -950,11 +950,11 @@ async fn choosing_a_local_model_sets_a_server_aside_and_starts_the_engine() {
     sup.stop().await.unwrap();
 
     // Choosing an on-device model sets aside a configured server too.
-    let mut explicit_cfg = OmlxConfig::new(&base, &models);
+    let mut explicit_cfg = LocalEngineConfig::new(&base, &models);
     explicit_cfg.port = 0;
     explicit_cfg.external_base_url = Some(external.url.clone());
     explicit_cfg.binary_override = Some(binary);
-    let explicit_sup = OmlxSupervisor::new(explicit_cfg)
+    let explicit_sup = LocalEngineSupervisor::new(explicit_cfg)
         .with_timeouts(Duration::from_secs(30), Duration::from_millis(500));
     let switched = explicit_sup
         .set_active_model("Qwen4-35B-A3B-oQ4e-mtp")
@@ -973,10 +973,10 @@ async fn startup_clears_legacy_installs_only_when_the_engine_is_there_to_replace
     let server = Server::start().await;
     // A connected server: nothing is launched, and the sweep still runs.
     let supervisor = || {
-        let mut config = OmlxConfig::new(&base, dir.path().join("models"));
+        let mut config = LocalEngineConfig::new(&base, dir.path().join("models"));
         config.external_base_url = Some(server.url.clone());
         config.binary_override = Some(engine.clone());
-        OmlxSupervisor::new(config)
+        LocalEngineSupervisor::new(config)
     };
     let legacy = base.join("venv/bin/omlx");
     std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();

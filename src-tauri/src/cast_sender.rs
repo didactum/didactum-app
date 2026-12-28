@@ -16,11 +16,11 @@ use std::time::{Duration, Instant};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
-use omlx::http::{
+use local_engine::http::{
     collect_limited_body, format_host_port, is_lan_host, BodyReadError, OutboundClient,
 };
 #[cfg(test)]
-use omlx::http::{format_lan_connect_error, sort_connect_addrs};
+use local_engine::http::{format_lan_connect_error, sort_connect_addrs};
 use protocol::ApiError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

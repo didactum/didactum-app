@@ -1450,7 +1450,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
- "omlx",
+ "local-engine",
  "protocol",
  "quick-xml 0.42.0",
  "rand 0.8.8",
@@ -3513,6 +3513,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
+name = "local-engine"
+version = "1.5.2"
+dependencies = [
+ "dirs 5.0.1",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "objc2",
+ "protocol",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tower-service",
+ "tracing",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4478,31 +4503,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "12f40cff3dde1b6087cc5d5f5d4d65712f34016a03ed60e9c08dcc392736b5b7"
 dependencies = [
  "asn1-rs",
-]
-
-[[package]]
-name = "omlx"
-version = "1.5.2"
-dependencies = [
- "dirs 5.0.1",
- "hex",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "libc",
- "objc2",
- "protocol",
- "rand 0.8.8",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "tower-service",
- "tracing",
- "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -7246,7 +7246,7 @@ dependencies = [
  "http",
  "http-body-util",
  "hyper",
- "omlx",
+ "local-engine",
  "protocol",
  "quick-xml 0.42.0",
  "serde",

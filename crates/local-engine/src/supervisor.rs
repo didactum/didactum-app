@@ -27,7 +27,7 @@ use crate::engine::{
     DadeEngine, DetectedBinary, EngineKind, HealthProbe, LaunchConfig, LocalEngine,
 };
 use crate::engine_routing::check_dade_contract;
-use crate::error::{OmlxError, Result};
+use crate::error::{LocalEngineError, Result};
 use crate::hardware::{free_disk_bytes, probe_hardware};
 use crate::http::{self, Server};
 pub use crate::http::RetryPolicy;
@@ -40,10 +40,10 @@ mod on_device;
 use on_device::{engine_name, Detached};
 pub use on_device::PickerModel;
 
-/// A server fault, reported to the observer set with [`OmlxSupervisor::set_fault_observer`].
+/// A server fault, reported to the observer set with [`LocalEngineSupervisor::set_fault_observer`].
 /// Numbers and kinds only: never log text, paths or prompts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OmlxFault {
+pub enum LocalEngineFault {
     /// The managed server exited by itself.
     CrashExit {
         exit_code: Option<i32>,
@@ -65,7 +65,7 @@ pub enum OmlxFault {
     HealCircuitOpen { restarts: u32 },
 }
 
-pub type FaultObserver = Arc<dyn Fn(OmlxFault) + Send + Sync>;
+pub type FaultObserver = Arc<dyn Fn(LocalEngineFault) + Send + Sync>;
 
 /// When the self-heal loop may restart a crashed managed server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,7 +88,7 @@ impl Default for HealPolicy {
     }
 }
 
-/// What [`OmlxSupervisor::heal_if_crashed`] found and did.
+/// What [`LocalEngineSupervisor::heal_if_crashed`] found and did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HealOutcome {
     /// The server is running (or was started meanwhile by someone else).
@@ -244,7 +244,7 @@ impl HealTracker {
     }
 }
 
-/// How long [`OmlxSupervisor::await_ready`] waits on a server it does not run that refuses
+/// How long [`LocalEngineSupervisor::await_ready`] waits on a server it does not run that refuses
 /// connections.
 const EXTERNAL_GRACE: Duration = Duration::from_secs(5);
 /// Lines kept in [`LogRing`].
@@ -356,7 +356,7 @@ const PROBE_DEADLINE: Duration = Duration::from_secs(8);
 const STARTUP_WINDOW: Duration = Duration::from_secs(15);
 const MODEL_LOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 #[derive(Clone)]
-pub struct OmlxConfig {
+pub struct LocalEngineConfig {
     /// Didactum's engine folder: logs, the panel and any engine installed there.
     pub base_dir: PathBuf,
     pub models_dir: PathBuf,
@@ -377,7 +377,7 @@ pub struct OmlxConfig {
     pub auto_discover: bool,
 }
 
-impl OmlxConfig {
+impl LocalEngineConfig {
     pub fn new(base_dir: impl Into<PathBuf>, models_dir: impl Into<PathBuf>) -> Self {
         Self {
             base_dir: base_dir.into(),
@@ -394,9 +394,9 @@ impl OmlxConfig {
     }
 }
 
-impl std::fmt::Debug for OmlxConfig {
+impl std::fmt::Debug for LocalEngineConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OmlxConfig")
+        f.debug_struct("LocalEngineConfig")
             .field("base_dir", &self.base_dir)
             .field("models_dir", &self.models_dir)
             .field("host", &self.host)
@@ -469,7 +469,7 @@ impl State {
 }
 
 struct Inner {
-    config: OmlxConfig,
+    config: LocalEngineConfig,
     hardware: HardwareProfile,
     state: Mutex<State>,
     /// The configured external server is set aside.
@@ -478,7 +478,7 @@ struct Inner {
     startup_probed: Mutex<Option<Instant>>,
     /// Serialises start and restart. `stop` never waits for it.
     lifecycle: tokio::sync::Mutex<()>,
-    /// Held while [`OmlxSupervisor::refresh_health`] probes; the value is the last probe's result.
+    /// Held while [`LocalEngineSupervisor::refresh_health`] probes; the value is the last probe's result.
     health_flight: tokio::sync::Mutex<Option<HealthFlight>>,
     /// Probes finished so far.
     health_epoch: AtomicU64,
@@ -502,7 +502,7 @@ impl Drop for Inner {
 /// Cheap to clone; all clones control the same server, which stops when the last
 /// clone is dropped.
 #[derive(Clone)]
-pub struct OmlxSupervisor {
+pub struct LocalEngineSupervisor {
     inner: Arc<Inner>,
     startup_timeout: Duration,
     stop_grace: Duration,
@@ -531,14 +531,14 @@ struct HealthFlight {
     status: OmlxStatus,
 }
 
-impl OmlxSupervisor {
-    pub fn new(config: OmlxConfig) -> Self {
+impl LocalEngineSupervisor {
+    pub fn new(config: LocalEngineConfig) -> Self {
         let hardware = probe_hardware(&config.models_dir);
         Self::with_hardware(config, hardware)
     }
 
     /// [`Self::new`] for a caller that has already probed this Mac, off the async runtime.
-    pub fn with_hardware(config: OmlxConfig, hardware: HardwareProfile) -> Self {
+    pub fn with_hardware(config: LocalEngineConfig, hardware: HardwareProfile) -> Self {
         let state = State {
             offline_mode: config.offline_mode,
             ..State::default()
@@ -633,7 +633,7 @@ impl OmlxSupervisor {
 
     /// Seed an auto-discovered local server found at startup.
     ///
-    /// Unlike `OmlxConfig::external_base_url`, a discovered server can be detached
+    /// Unlike `LocalEngineConfig::external_base_url`, a discovered server can be detached
     /// automatically if it goes down, or if the user switches to a model stored only
     /// in Didactum's own models folder.
     pub fn with_discovered_server(self, server: DiscoveredServer) -> Self {
@@ -671,11 +671,11 @@ impl OmlxSupervisor {
 
     /// Note a fault in the ring; for a crash, a timeout or an OOM, pull in the log tail first so
     /// the observer sees what the engine said last.
-    fn note_fault(&self, fault: OmlxFault) {
+    fn note_fault(&self, fault: LocalEngineFault) {
         let ring = &self.inner.log_ring;
         let name = self.fault_name();
         let note = match fault {
-            OmlxFault::CrashExit { exit_code, signal, uptime_s } => {
+            LocalEngineFault::CrashExit { exit_code, signal, uptime_s } => {
                 ring.push(&read_log_tail(&self.log_path(), LOG_RING_LINES).join("\n"));
                 let fmt = |v: Option<String>| v.unwrap_or_else(|| "-".into());
                 format!(
@@ -685,20 +685,20 @@ impl OmlxSupervisor {
                     fmt(uptime_s.map(|v| v.to_string())),
                 )
             }
-            OmlxFault::StartupTimeout => {
+            LocalEngineFault::StartupTimeout => {
                 ring.push(&read_log_tail(&self.log_path(), LOG_RING_LINES).join("\n"));
                 format!("[didactum] {name} did not answer within {} s", self.startup_timeout.as_secs())
             }
-            OmlxFault::Oom507 => {
+            LocalEngineFault::Oom507 => {
                 ring.push(&read_log_tail(&self.log_path(), LOG_RING_LINES).join("\n"));
                 format!("[didactum] {name}: HTTP 507, not enough memory to load the model")
             }
-            OmlxFault::Auth401 => format!("[didactum] {name} rejected the API key (HTTP 401)"),
-            OmlxFault::Http(status) => format!("[didactum] {name} answered HTTP {status}"),
-            OmlxFault::SelfHealed { attempt } => {
+            LocalEngineFault::Auth401 => format!("[didactum] {name} rejected the API key (HTTP 401)"),
+            LocalEngineFault::Http(status) => format!("[didactum] {name} answered HTTP {status}"),
+            LocalEngineFault::SelfHealed { attempt } => {
                 format!("[didactum] {name} restarted after a crash (automatic restart {attempt})")
             }
-            OmlxFault::HealCircuitOpen { restarts } => format!(
+            LocalEngineFault::HealCircuitOpen { restarts } => format!(
                 "[didactum] {name} crashed again after {restarts} automatic restarts; not restarting it for now"
             ),
         };
@@ -713,7 +713,7 @@ impl OmlxSupervisor {
         }
     }
 
-    fn report(&self, fault: OmlxFault) {
+    fn report(&self, fault: LocalEngineFault) {
         self.note_fault(fault);
         let observer = self
             .inner
@@ -726,8 +726,8 @@ impl OmlxSupervisor {
         }
     }
 
-    fn crash(status: &ExitStatus, launched_at: Option<Instant>) -> OmlxFault {
-        OmlxFault::CrashExit {
+    fn crash(status: &ExitStatus, launched_at: Option<Instant>) -> LocalEngineFault {
+        LocalEngineFault::CrashExit {
             exit_code: status.code(),
             signal: status.signal(),
             uptime_s: launched_at.map(|t| t.elapsed().as_secs()),
@@ -831,7 +831,7 @@ impl OmlxSupervisor {
         })
     }
 
-    pub(crate) fn config(&self) -> &OmlxConfig {
+    pub(crate) fn config(&self) -> &LocalEngineConfig {
         &self.inner.config
     }
 
@@ -934,7 +934,7 @@ impl OmlxSupervisor {
                     Ok(status)
                 }
                 false => {
-                    Err(OmlxError::Unavailable(status.last_error.unwrap_or_else(
+                    Err(LocalEngineError::Unavailable(status.last_error.unwrap_or_else(
                         || "the connected server is not reachable".into(),
                     )))
                 }
@@ -994,7 +994,7 @@ impl OmlxSupervisor {
         let Some(binary) = self.engine_for(model.as_deref()) else {
             return Err(match self.dade_binary() {
                 Some(_) => unsupported_model(model.as_deref().unwrap_or_default()),
-                None => OmlxError::NotFound("the on-device engine is not installed".into()),
+                None => LocalEngineError::NotFound("the on-device engine is not installed".into()),
             });
         };
         let Err(error) = self.launch_engine(generation, binary).await else {
@@ -1016,12 +1016,12 @@ impl OmlxSupervisor {
     async fn launch_engine(&self, generation: u64, binary: DetectedBinary) -> Result<()> {
         let config = &self.inner.config;
         let name = engine_name(Some(EngineKind::Dade));
-        let cancelled = || OmlxError::Conflict(format!("{name} start was cancelled"));
+        let cancelled = || LocalEngineError::Conflict(format!("{name} start was cancelled"));
         if self.state().generation != generation {
             return Err(cancelled());
         }
         for dir in [&config.base_dir, &config.models_dir] {
-            std::fs::create_dir_all(dir).map_err(OmlxError::io("create engine folders"))?;
+            std::fs::create_dir_all(dir).map_err(LocalEngineError::io("create engine folders"))?;
         }
         self.sweep_legacy_installs();
 
@@ -1081,7 +1081,7 @@ impl OmlxSupervisor {
                 }
                 if state.process.is_none() {
                     let why = state.last_error.clone();
-                    return Err(OmlxError::Unavailable(
+                    return Err(LocalEngineError::Unavailable(
                         why.unwrap_or_else(|| format!("{name} exited while starting")),
                     ));
                 }
@@ -1096,7 +1096,7 @@ impl OmlxSupervisor {
                 exit
             };
             if let Some(status) = exit {
-                return Err(OmlxError::Unavailable(
+                return Err(LocalEngineError::Unavailable(
                     self.exit_report(&status.to_string(), Some(&key)),
                 ));
             }
@@ -1110,9 +1110,9 @@ impl OmlxSupervisor {
                 }
             }
             if Instant::now() >= deadline {
-                self.report(OmlxFault::StartupTimeout);
+                self.report(LocalEngineFault::StartupTimeout);
                 self.terminate().await?;
-                return Err(OmlxError::Unavailable(format!(
+                return Err(LocalEngineError::Unavailable(format!(
                     "{name} did not answer within {} s",
                     self.startup_timeout.as_secs()
                 )));
@@ -1259,7 +1259,7 @@ impl OmlxSupervisor {
         }
         drop(state);
         if key_newly_rejected {
-            self.report(OmlxFault::Auth401);
+            self.report(LocalEngineFault::Auth401);
         }
     }
 
@@ -1415,7 +1415,7 @@ impl OmlxSupervisor {
         let grace = self.stop_grace;
         let result = tokio::task::spawn_blocking(move || process.shutdown(grace))
             .await
-            .map_err(|e| OmlxError::Internal(format!("stop task failed: {e}")))?;
+            .map_err(|e| LocalEngineError::Internal(format!("stop task failed: {e}")))?;
         result
     }
 
@@ -1496,7 +1496,7 @@ impl OmlxSupervisor {
     /// is undone, so the tutor that was answering still does.
     pub async fn set_active_model(&self, model_id: &str) -> Result<OmlxStatus> {
         if model_id.is_empty() || model_id.chars().any(char::is_control) {
-            return Err(OmlxError::InvalidInput("invalid model id".into()));
+            return Err(LocalEngineError::InvalidInput("invalid model id".into()));
         }
         let (previous, model_epoch) = {
             let mut state = self.state();
@@ -1710,7 +1710,7 @@ impl OmlxSupervisor {
                             return Err(self.missing_on_server(model_id));
                         }
                         Self::best_effort_restore_previous(&self.server(), &to_unload).await;
-                        return Err(OmlxError::NotFound(format!(
+                        return Err(LocalEngineError::NotFound(format!(
                             "{} has no model named {model_id}",
                             self.serving_name()
                         )))
@@ -1721,20 +1721,20 @@ impl OmlxSupervisor {
                             detail,
                             "HTTP 507: the memory guard rejected the model load"
                         );
-                        self.report(OmlxFault::Oom507);
+                        self.report(LocalEngineFault::Oom507);
                         if !external {
                             Self::best_effort_restore_previous(&self.server(), &to_unload).await;
                         }
-                        return Err(OmlxError::Unavailable(friendly_oom_message(
+                        return Err(LocalEngineError::Unavailable(friendly_oom_message(
                             model_id, detail,
                         )))
                     }
                     _ => {
-                        self.report(OmlxFault::Http(status));
+                        self.report(LocalEngineFault::Http(status));
                         if !external {
                             Self::best_effort_restore_previous(&self.server(), &to_unload).await;
                         }
-                        return Err(OmlxError::Unavailable(format!(
+                        return Err(LocalEngineError::Unavailable(format!(
                             "could not load {model_id} (HTTP {status}): {detail}"
                         )))
                     }
@@ -1776,7 +1776,7 @@ impl OmlxSupervisor {
             let server = self
                 .server()
                 .ok_or_else(|| {
-                    OmlxError::Unavailable(format!("{} is not running", self.serving_name()))
+                    LocalEngineError::Unavailable(format!("{} is not running", self.serving_name()))
                 })?;
             let poll = Duration::from_secs(1);
             let stall = self.download_stall;
@@ -2046,7 +2046,7 @@ impl OmlxSupervisor {
                                 restarts,
                                 "the engine keeps crashing; automatic restarts paused"
                             );
-                            self.report(OmlxFault::HealCircuitOpen { restarts });
+                            self.report(LocalEngineFault::HealCircuitOpen { restarts });
                         }
                         NextStep::Done(HealOutcome::CircuitOpen)
                     }
@@ -2179,7 +2179,7 @@ impl OmlxSupervisor {
 
         match launch_result {
             Ok(()) => {
-                self.report(OmlxFault::SelfHealed { attempt });
+                self.report(LocalEngineFault::SelfHealed { attempt });
                 self.reload_model(generation, model_epoch, prev_active).await;
                 HealOutcome::Healed { attempt }
             }
@@ -2426,7 +2426,7 @@ impl<'a> Claim<'a> {
         let repo_id = repo_id.to_ascii_lowercase();
         let mut held = set.lock().unwrap_or_else(PoisonError::into_inner);
         if !held.insert(repo_id.clone()) {
-            return Err(OmlxError::Conflict(format!(
+            return Err(LocalEngineError::Conflict(format!(
                 "{repo_id} is already downloading"
             )));
         }
@@ -2523,8 +2523,8 @@ fn extract_status_models(value: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
-fn unsupported_model(model_id: &str) -> OmlxError {
-    OmlxError::Unavailable(format!(
+fn unsupported_model(model_id: &str) -> LocalEngineError {
+    LocalEngineError::Unavailable(format!(
         "Didactum Engine cannot run {} yet; choose another model",
         model_short_name(model_id)
     ))
@@ -2545,7 +2545,7 @@ fn choose_port(host: &str, preferred: u16) -> Result<u16> {
     TcpListener::bind((host.as_str(), 0))
         .and_then(|listener| listener.local_addr())
         .map(|address| address.port())
-        .map_err(OmlxError::io("find a free port"))
+        .map_err(LocalEngineError::io("find a free port"))
 }
 
 fn new_api_key() -> String {
