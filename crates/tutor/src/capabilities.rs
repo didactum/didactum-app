@@ -106,7 +106,8 @@ pub const CAPABILITIES: &[Capability] = &[
         form_snippet!("math.lab", "# one of: lu|qr|eigen|svd|cholesky 2 1; 1 2 · riemann x^2 from 0 to 2 n 8 · newton x^2-2 from 1 · descent x^2+3*y^2 from -2 1.5 lr 0.1\ntransform 2 1; 1 2")),
     ready("cutaway", Category::Visual, true, &["engineering", "biology", "physics"],
         form_snippet!("cutaway", "shell case cylinder r:1 h:2 wall:0.1 \"Casing\"\npart rotor cylinder r:0.6 h:1.2 color:copper \"Rotor\" note:\"Turns with the shaft\"\npart shaft cylinder r:0.12 h:3 color:steel \"Shaft\"\nturn rotor,shaft\ncut z at:0")),
-    planned("sculpt", Category::Visual, &["biology", "chemistry"]),
+    ready("sculpt", Category::Visual, true, &["math", "engineering", "biology", "chemistry"],
+        form_snippet!("sculpt", "box block size:2,1,2\ncylinder bore r:0.5 h:2\nsubtract part block bore label:\"Bored block\"\nslice normal:(1,0,0) at:0\nunits cm")),
 ];
 
 pub fn capability(id: &str) -> Option<&'static Capability> {
@@ -138,6 +139,7 @@ const BLENDS: &[(&str, &[&str], &[&str])] = &[
     ("field-guide", &["svg", "flashcards", "quiz"], &["biology", "language", "history"]),
     ("audio-visual", &["shader.wave", "audio.strudel", "quiz"], &["waves", "physics", "music"]),
     ("dissection", &["stack", "stepper", "solve"], &["math", "engineering", "biology"]),
+    ("dissection", &["sculpt", "stepper", "solve"], &["math", "engineering"]),
     ("visual-story", &["mermaid", "perspectives", "quiz"], &["history", "economics", "systems"]),
     ("simulation", &["kinetic", "stepper", "solve"], &["math", "physics", "biology"]),
     ("contrast-lab", &["lab", "perspectives", "scratchpad"], &["chemistry", "physics", "engineering", "cs"]),
@@ -331,7 +333,7 @@ fn archetype_of(kind: &str, modalities: &[String]) -> Option<&'static str> {
         () if has("audio.strudel") || has("haptics.motif") => "audio-visual",
         () if has("perspectives") && (has("lab") || has("plot")) => "contrast-lab",
         () if has("lab") || has("math-lab") || has("shader.wave") => "simulation",
-        () if has("stepper") && (has("svg") || has("stack") || has("cutaway") || has("arch.k8s")) => "dissection",
+        () if has("stepper") && (has("svg") || has("stack") || has("cutaway") || has("sculpt") || has("arch.k8s")) => "dissection",
         () if has("flashcards") && kind != "flashcards" => "field-guide",
         () if has("kinetic") && has("stepper") => "simulation",
         () if has("stepper") && (has("solve") || has("scratchpad")) => "guided-proof",

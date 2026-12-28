@@ -1752,6 +1752,6 @@ fn sculpt_says_which_line_to_fix() {
         let (_, findings) = sculpted(body);
         assert!(findings.iter().any(|f| f.line == line && f.message.contains(says)), "{body}: {findings:?}");
     }
-    let (scene, findings) = sculpted(&(0..40).map(|i| format!("sphere s{i} at:{i},0,0")).collect::<Vec<_>>().join("\n"));
-    assert!(scene.is_some() && findings.len() == 16, "the first 24 are drawn: {}", findings.len());
+    let (scene, findings) = sculpted(&(0..26).map(|i| format!("box s{i} at:{i},0,0")).collect::<Vec<_>>().join("\n"));
+    assert!(scene.is_some() && findings.len() == 2, "the first 24 are drawn: {}", findings.len());
 }
