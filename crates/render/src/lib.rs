@@ -5,6 +5,7 @@
 
 pub mod chem;
 pub mod cutaway;
+pub mod csg;
 pub mod diagram;
 pub mod eyes;
 pub mod eyes_temporal;
@@ -13,6 +14,7 @@ pub mod ink;
 pub mod math;
 pub mod motion;
 pub mod music;
+pub mod sdf;
 pub mod shader;
 pub mod shader3d;
 
