@@ -272,6 +272,8 @@ impl TutorEngine {
         let (mut called_plan, mut queued_any) = (false, false);
         // The title and summary of the board this turn drew, for the brief of what follows it.
         let mut board_note = None;
+        // An unplanned board on the Stage: its stage id. A later `make` takes it down.
+        let mut interim_board: Option<String> = None;
         let mut pre_stage_retry_msg_len: Option<usize> = None;
         let mut client = self.client.clone();
         let mut retried_empty = false;
@@ -293,6 +295,8 @@ impl TutorEngine {
 
             debug!(conversation_id = %conv_id, turn = turn + 1, "starting Inkling stream turn");
 
+            // Once a `make` has gone through, the Stage belongs to what it builds.
+            let made_already = all_tool_records.iter().any(is_made);
             let mut emitted_visible_this_attempt = false;
             let mut resends = 0;
             // A later round's text starts a new paragraph, live as it will be saved.
@@ -347,6 +351,9 @@ impl TutorEngine {
                                     }
                                 },
                                 |stage_delta, bet_gate| {
+                                    if made_already {
+                                        return;
+                                    }
                                     emitted_stage_this_attempt
                                         .store(true, std::sync::atomic::Ordering::Relaxed);
                                     emit_stage_delta(&tx_for_stage, &conv_for_stage, stage_delta, bet_gate);
@@ -376,6 +383,9 @@ impl TutorEngine {
                     let tx_flush = event_tx.clone();
                     let conv_flush = conv_id.clone();
                     let mut flush_stage = |stage_delta: &stage::StageDelta, bet_gate: bool| {
+                        if made_already {
+                            return;
+                        }
                         emitted_stage_this_attempt
                             .store(true, std::sync::atomic::Ordering::Relaxed);
                         emit_stage_delta(&tx_flush, &conv_flush, stage_delta, bet_gate);
@@ -472,8 +482,14 @@ impl TutorEngine {
             // line-numbered repair guidance instead of persisting them to the learner's sheet.
             let mut stage_truth_repair: Option<String> = None;
             let mut saved_stage: Option<(String, bool)> = None;
+            let makes_now = attempt.as_ref().is_ok_and(|r| r.tool_calls.iter().any(|tc| {
+                let name = tc.function.name.trim();
+                name == TOOL_MAKE && parse_call_arguments(name, &tc.function.arguments).is_ok()
+            }));
             if let Some(capture) = stage_capture {
-                if !capture.truth_errors.is_empty() {
+                if made_already || makes_now {
+                    emit_stage_dropped(event_tx, &conv_id, capture.session.stage_id());
+                } else if !capture.truth_errors.is_empty() {
                     emit_stage_refused_clear(event_tx, &conv_id, capture.session.stage_id());
                     let details = capture
                         .truth_errors
@@ -490,6 +506,7 @@ impl TutorEngine {
                 } else {
                     emitted_stage_ops = true;
                     board_note = Some(board_digest(&capture.session));
+                    interim_board = Some(capture.session.stage_id().to_string());
                     saved_stage = persist_stage_capture(
                         host,
                         event_tx,
@@ -828,6 +845,15 @@ impl TutorEngine {
                 }
 
                 publish_tool_outcome(event_tx, &conv_id, &outcome, &mut all_tool_records, &mut updated_explainer_ids);
+                // The plan's own first board is a step of the lesson, not a stand-in for one.
+                if saved_stage.as_ref().is_some_and(|(id, _)| arc.as_ref().is_some_and(|a| a.has_artifact(id))) {
+                    interim_board = None;
+                }
+                if is_made(&outcome.record) {
+                    if let Some(stage_id) = interim_board.take() {
+                        emit_stage_dropped(event_tx, &conv_id, &stage_id);
+                    }
+                }
                 called_plan |= tool_name == TOOL_PLAN && outcome.record.ok;
                 queued_any |= is_queued_make(&outcome.record);
                 if is_queued_make(&outcome.record) {
@@ -928,6 +954,11 @@ async fn builds_block(host: &dyn TutorHost) -> String {
 /// A `make` the builder took: it succeeded and nothing is saved yet.
 fn is_queued_make(record: &ToolCallRecord) -> bool {
     record.name == TOOL_MAKE && record.ok && record.explainer_id.is_none()
+}
+
+/// A `make` that went through, queued or saved.
+fn is_made(record: &ToolCallRecord) -> bool {
+    record.name == TOOL_MAKE && record.ok
 }
 
 /// Guard the finished reply and announce it.
@@ -1967,7 +1998,7 @@ pub(crate) async fn execute_tool(
                             summary: match exam_date.as_deref() {
                                 Some("") => "Cleared exam target date".to_string(),
                                 Some(d) => format!("Saved exam target date ({d})"),
-                                None => format!("Saved learner profile ({}, {})", profile.who, profile.location),
+                                None => format!("Saved learner profile ({})", profile.who),
                             },
                             explainer_id: None,
                             ok: true,
@@ -3493,6 +3524,27 @@ fn emit_stage_refused_clear(
     });
 }
 
+/// Take a board off the Stage because this turn builds the real thing. Unlike a refusal, the
+/// words around it stay in chat.
+fn emit_stage_dropped(
+    event_tx: &mpsc::UnboundedSender<TutorStreamEvent>,
+    conv_id: &str,
+    stage_id: &str,
+) {
+    let _ = event_tx.send(TutorStreamEvent::StageOps {
+        conversation_id: conv_id.to_string(),
+        delta: serde_json::json!({
+            "stageId": stage_id,
+            "seq": 0,
+            "ir": 1,
+            "frame": "",
+            "ops": [{ "op": "clear" }],
+            "dropped": true
+        }),
+        bet_gate: false,
+    });
+}
+
 struct TextOnlyRecoveryOutput {
     raw_text: String,
     reasoning: String,
@@ -3873,6 +3925,18 @@ where
                 }
                 accumulated_reasoning.push_str(&attempt_reasoning);
             }
+
+            let makes_now = actions.iter().any(|ExternalAction::DidactumTool(raw)| {
+                parse_external_didactum_tool(raw).is_ok_and(|(name, _)| name == TOOL_MAKE)
+            });
+            // A board refused twice keeps its own path below: its words go with it.
+            let stage_cap = stage_cap.filter(|cap| {
+                let drop = makes_now && (attempt == 0 || cap.truth_errors.is_empty());
+                if drop {
+                    emit_stage_dropped(event_tx, &conv_id, cap.session.stage_id());
+                }
+                !drop
+            });
 
             if let Some(ref cap) = stage_cap {
                 if !cap.truth_errors.is_empty() && attempt == 0 && !req.cancel.is_cancelled() {
@@ -4310,7 +4374,7 @@ mod tests {
 
         let missing = execute_tool("t2", TOOL_SAVE_LEARNER_PROFILE, &json!({"who": "nurse"}), &Quiet, protocol::locale::DEFAULT_LOCALE, &[], &mut None, &mut TurnMade::new()).await;
         assert!(!missing.record.ok);
-        assert!(missing.compact_json.contains("location"), "{}", missing.compact_json);
+        assert!(missing.compact_json.contains("use_case"), "{}", missing.compact_json);
     }
 
     #[tokio::test]
@@ -5497,6 +5561,48 @@ beat wait:lie"#;
         assert!(out_made.tool_calls.iter().any(|tc| tc.ok), "{:?}", out_made.tool_calls);
         assert_eq!(out_made.content, "Listo. Pregúntame sobre cualquier parte.");
         assert_eq!(live_made, out_made.content);
+
+        // Case 6: a sound board beside a `make` is taken down unsaved, and its words stay.
+        let host_beside = RecordingBoardHost::new();
+        let (tx_beside, mut rx_beside) = mpsc::unbounded_channel();
+        let out_beside = run_external_turn_multimodal(
+            TurnRequest {
+                conversation_id: "conv-board-beside-make".into(),
+                history: Vec::new(),
+                user_text: "build me a lesson".into(),
+                attachments: Vec::new(),
+                active_explainer: None,
+                trail: Vec::new(),
+                cancel: CancelToken::new(),
+            },
+            &host_beside,
+            &tx_beside,
+            move |_sys, _usr, _imgs, mut on_ev| async move {
+                on_ev(ExternalDelta::Text(
+                    r#"<stage>
+scene "Zero"
+put z "Zero"
+beat wait:guess
+</stage>
+What undoes times zero?
+<didactum_tool>{"name":"make","arguments":{"kind":"explainer","title":"Division","html":"<h1>Division</h1><p>Why zero has no inverse.</p>"}}</didactum_tool>"#
+                        .into(),
+                ));
+                Ok(ExternalTurnResult::default())
+            },
+        )
+        .await
+        .expect("board beside make");
+        assert!(host_beside.saved_boards.lock().unwrap().is_empty());
+        assert_eq!(out_beside.content, "What undoes times zero?");
+        let last_stage = std::iter::from_fn(|| rx_beside.try_recv().ok())
+            .filter_map(|ev| match ev {
+                TutorStreamEvent::StageOps { delta, .. } => Some(delta),
+                _ => None,
+            })
+            .last()
+            .expect("the board had started to draw");
+        assert_eq!(last_stage["dropped"], json!(true));
     }
 
     #[test]

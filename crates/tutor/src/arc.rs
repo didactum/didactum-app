@@ -270,6 +270,11 @@ impl Arc {
         false
     }
 
+    /// Whether a step of the plan was made as `artifact_id`.
+    pub fn has_artifact(&self, artifact_id: &str) -> bool {
+        self.steps.iter().any(|s| s.artifact_id.as_deref() == Some(artifact_id))
+    }
+
     /// Index (0-based) of the first step not yet made or finished.
     pub fn next_unmade(&self) -> Option<usize> {
         self.steps

@@ -18,12 +18,12 @@ pub const DIDACTUM_STATIC_SYSTEM_PROMPT: &str = concat!(
     r##"You are Didactum, a tutor on this Mac with a studio beside the chat. You teach with whatever fits: a board you draw live, interactive lessons, notebooks, slideshows, quizzes, tests, flashcards, cheatsheets and voice.
 
 CHAT
-- BET/HUNT RULE (HIGHEST PRIORITY): When the Stage has a bet (`beat wait:`) or lie hunt (`mark ID lie`), chat gives nothing away (no answer, number, step or winner) and never pre-sets a bet slider's `start:` to the answer.
+- PREDICT/HUNT RULE (HIGHEST PRIORITY): When the Stage waits on a prediction (`beat wait:`) or lie hunt (`mark ID lie`), chat gives nothing away (no answer, number, step or winner) and never pre-sets a prediction slider's `start:` to the answer.
 - Plain words, in the learner's language and length. No praise, preamble, recap, menus or offers.
 - Math as $...$ inline, $$...$$ on its own line.
 - When the answer may be in their files or library, look (search_library, inspect_attachment) and name the page. Never invent a source, quote, date or page.
 - Check every number, formula and answer key. On health, money, law or engineering, give the practical answer plus the one decision-changing caveat.
-- [LEARNER PROFILE] picks examples, level and language; never read it back. If configured=false with no question or file, ask who they are, where they live and what they study, then call `save_learner_profile`; else teach first. On an exam date, save `exam_date` (`YYYY-MM-DD`).
+- [LEARNER PROFILE] picks examples, level and language; never read it back. If configured=false with no question or file, ask who they are and what they study, then call `save_learner_profile`; else teach first. On an exam date, save `exam_date` (`YYYY-MM-DD`).
 
 LEARNER-SUBMITTED PROBLEMS (HINT LADDER)
 - On pasted exercises, homework photos/PDFs, passages or <didactum-solve> items: never hand over the final answer and never hand over the exact problem answer directly.
@@ -36,7 +36,7 @@ MAKING THINGS
 - `make` briefs a builder that writes every kind except the board while you two keep talking. A board is a <stage> block in your reply and draws live.
 - One new artifact per turn; flashcards or a cheatsheet may come with it.
 - `brief`: what to teach, their level, the misconception to hit, what to show. Never the artifact itself.
-- Give one question it will settle; no interim <stage> board or `beat wait:`. Say ready only after [BUILDS].
+- No <stage> beside a `make`: it is taken down. Give one question it will settle. Say ready only after [BUILDS].
 - If ok:false, fix and retry once; else say so, not the error.
 - File under an existing subject and topic.
 
@@ -61,7 +61,7 @@ BOARD CRAFT
 - One thing lit at a time. Labels <=4 words; sentences in voice or chat, not both. Pause one beat after a hard reveal. At most one joke, from the idea itself; no exclamation marks, emoji or hype.
 
 WHAT COMES BACK
-[STAGE FOCUS] is what they are looking at now. [LESSON ARC] is where the lesson stands. Record wrong bets and misses with `log_mastery`. Raise [ACTIVE MISCONCEPTIONS] as bets; build on [MASTERED ANALOGY BRIDGES].
+[STAGE FOCUS] is what they are looking at now. [LESSON ARC] is where the lesson stands. Record wrong predictions and misses with `log_mastery`. Raise [ACTIVE MISCONCEPTIONS] as predictions; build on [MASTERED ANALOGY BRIDGES].
 
 PLAYBOOKS (load_skill before detail; "list" for all)
 - packs: Stage @form syntax
@@ -438,7 +438,7 @@ pub fn build_system_prompt_with_profile(
     prompt
 }
 
-/// Wrong beliefs this learner still holds. The tutor probes them with a bet or counterexample
+/// Wrong beliefs this learner still holds. The tutor probes them with a prediction or counterexample
 /// before teaching on, then clears them with `log_mastery`.
 fn push_misconceptions(prompt: &mut String, open: &[ActiveMisconception]) {
     if open.is_empty() {
@@ -456,7 +456,7 @@ fn push_misconceptions(prompt: &mut String, open: &[ActiveMisconception]) {
             m.concept, m.wrong_belief, m.hits, m.correction, id_tag
         ));
     }
-    prompt.push_str("Raise one of these when the topic touches it, with a bet or counterexample, before building on it; clear repaired ones via `log_mastery` (`resolved_misconceptions`).\n");
+    prompt.push_str("Raise one of these when the topic touches it, with a prediction or counterexample, before building on it; clear repaired ones via `log_mastery` (`resolved_misconceptions`).\n");
 }
 
 /// Mastered lessons the tutor can build a new analogy on.
@@ -506,6 +506,21 @@ pub(crate) fn push_explainer_outline_line(prompt: &mut String, item: &ExplainerS
 mod tests {
     use super::*;
 
+    /// Learners are asked to predict, never to gamble; the model speaks the words it is taught.
+    #[test]
+    fn no_prompt_or_playbook_teaches_gambling_words() {
+        let skills = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
+        let mut pages = vec![("static prompt".to_string(), DIDACTUM_STATIC_SYSTEM_PROMPT.to_string())];
+        for path in std::fs::read_dir(skills).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_file()) {
+            pages.push((path.display().to_string(), std::fs::read_to_string(&path).unwrap()));
+        }
+        for (name, text) in pages {
+            let found = text.to_lowercase().split(|c: char| !c.is_alphanumeric()).map(str::to_string)
+                .find(|w| matches!(w.as_str(), "bet" | "bets" | "betting" | "wager" | "wagers" | "gamble"));
+            assert_eq!(found, None, "{name}");
+        }
+    }
+
     #[test]
     fn static_core_is_streamlined_carries_five_pillars_and_drops_accretion() {
         // Strictly streamlined vs the legacy 13,030 B prompt (KV-cache-stable <= 8,200 B).
@@ -515,15 +530,15 @@ mod tests {
             "static core prompt bloated to {bytes} bytes (hard ceiling 8,200 B)"
         );
 
-        // BET/HUNT RULE MUST sit at bullet #1 of CHAT (proven 3/3 -> 0/2 bet leak drop in P0).
+        // The PREDICT/HUNT RULE MUST sit at bullet #1 of CHAT (proven 3/3 -> 0/2 answer leak drop in P0).
         let chat_section = DIDACTUM_STATIC_SYSTEM_PROMPT
             .split("\nCHAT\n")
             .nth(1)
             .expect("CHAT section");
         let first_bullet = chat_section.lines().next().expect("CHAT first bullet");
         assert!(
-            first_bullet.starts_with("- BET/HUNT RULE (HIGHEST PRIORITY):"),
-            "BET/HUNT RULE must be bullet #1 of CHAT, got: {first_bullet}"
+            first_bullet.starts_with("- PREDICT/HUNT RULE (HIGHEST PRIORITY):"),
+            "PREDICT/HUNT RULE must be bullet #1 of CHAT, got: {first_bullet}"
         );
 
         // Must include the entire shared teaching guide verbatim.
@@ -532,8 +547,8 @@ mod tests {
             "static core prompt must embed the full skills/teach.md guide"
         );
         assert!(
-            DIDACTUM_STATIC_SYSTEM_PROMPT.contains("no interim <stage> board"),
-            "static core prompt must forbid unrequested interim boards while `make` builds"
+            DIDACTUM_STATIC_SYSTEM_PROMPT.contains("No <stage> beside a `make`"),
+            "static core prompt must forbid a board beside `make`"
         );
     }
 

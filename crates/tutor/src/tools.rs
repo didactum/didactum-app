@@ -953,14 +953,14 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function_ordered(
             TOOL_SAVE_LEARNER_PROFILE,
-            "Save the learner's profile (who they are, where they live, what they will use answers for, plus optional preferences and active syllabus exam_date) so every later answer is personal. Call once after the SETUP questions are answered, and again when the learner changes a setting or shares an exam target date.",
+            "Save the learner's profile (who they are, what they will use answers for, plus optional preferences and active syllabus exam_date) so every later answer is personal. Call once after the SETUP questions are answered, and again when the learner changes a setting or shares an exam target date.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["who", "location", "use_case"],
+                "required": ["who", "use_case"],
                 "properties": {
-                    "who": { "type": "string", "description": "Who the learner is, e.g. \"nursing student, 20, Dallas\"." },
-                    "location": { "type": "string", "description": "City and region where the learner lives." },
+                    "who": { "type": "string", "description": "Who the learner is, e.g. \"nursing student\"." },
+                    "location": { "type": "string", "description": "City and region, only if the learner brings it up. Never ask." },
                     "use_case": { "type": "string", "description": "What the learner will use the answers for." },
                     "level": { "type": "string", "description": "e.g. beginner, intermediate, advanced." },
                     "answer_length": { "type": "string", "description": "Chat answer length, e.g. \"short, 5 lines max\"." },
@@ -2504,7 +2504,7 @@ fn validate_exam_date(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-/// Parse a `save_learner_profile` payload. The three SETUP answers are required unless only
+/// Parse a `save_learner_profile` payload. The two SETUP answers are required unless only
 /// `exam_date` is being updated on an existing profile.
 pub fn parse_save_learner_profile_args(args: &Value) -> Result<SaveLearnerProfileRequest, String> {
     const MAX: usize = 200;
@@ -2523,7 +2523,7 @@ pub fn parse_save_learner_profile_args(args: &Value) -> Result<SaveLearnerProfil
     let (who, location, use_case) = if exam_date.is_some() && setup_omitted {
         (None, None, None)
     } else {
-        (required("who")?, required("location")?, required("use_case")?)
+        (required("who")?, optional("location")?, required("use_case")?)
     };
     Ok(SaveLearnerProfileRequest {
         who,
