@@ -437,7 +437,7 @@ pub fn normalize_and_validate_study_kit(html: &str) -> StudyKitValidation {
                 i = raw_end;
                 continue;
             }
-            if KIT_ELEMENTS.contains(&lower.as_str()) || lower == DECK || lower == STAGE {
+            if KIT_ELEMENTS.contains(&lower.as_str()) || lower == DECK || lower == STAGE || lower == MOTION {
                 let (inner, element_end) = if self_closing {
                     ("", tag_end)
                 } else {
@@ -455,8 +455,13 @@ pub fn normalize_and_validate_study_kit(html: &str) -> StudyKitValidation {
                 };
                 let attrs = parse_attrs(attrs_str);
                 let mut notes = Vec::new();
-                if lower == STAGE {
-                    match compile_embedded_stage(attrs, inner) {
+                if lower == STAGE || lower == MOTION {
+                    let compiled = if lower == MOTION {
+                        compile_embedded_motion(attrs, inner)
+                    } else {
+                        compile_embedded_stage(attrs, inner)
+                    };
+                    match compiled {
                         Some(Ok(element)) => out.push_str(&element),
                         Some(Err(message)) => {
                             result.errors.push(message);
@@ -495,12 +500,36 @@ pub fn normalize_and_validate_study_kit(html: &str) -> StudyKitValidation {
 }
 
 const STAGE: &str = "didactum-stage";
+const MOTION: &str = "didactum-motion";
 const STAGE_FIX: &str = "Fix: <didactum-stage><script type=\"text/x-didactum-form\">\n@chem.molecule\natom o O\natom h H\nbond o h\n@end\n</script></didactum-stage>, one action per line.";
 
 /// Compiles the Stage form a lesson carries in `<didactum-stage>` into the delta log the player
 /// reads. The script stays beside it, so a later version edits the form and it is compiled again.
 /// `None` when the element holds no form script.
 fn compile_embedded_stage(attrs: Vec<Attr>, inner: &str) -> Option<Result<String, String>> {
+    Some(compile_form(attrs, form_source(inner)?))
+}
+
+/// `<didactum-motion>` is `@motion` by another name: its script is compiled as that form. A film
+/// that is already compiled stays as it is; anything else would show nothing.
+fn compile_embedded_motion(attrs: Vec<Attr>, inner: &str) -> Option<Result<String, String>> {
+    if let Some(source) = form_source(inner) {
+        let named = source.lines().any(|l| l.trim_start().starts_with("@motion"));
+        let source = if named { source.to_string() } else { format!("@motion\n{source}\n@end") };
+        return Some(compile_form(attrs, &source));
+    }
+    let mut film = false;
+    for_each_start_tag(inner, |_, end, name, _| {
+        if name == "script" {
+            let body = &inner[end..raw_element_bounds(inner, end, "script").0];
+            film |= parse_json(body).is_ok_and(|v| v["version"].is_u64() && v["parts"].is_array());
+        }
+    });
+    (!film).then(|| Err(format!("<{MOTION}> holds no motion script. {}", STAGE_FIX.replace("@chem.molecule\natom o O\natom h H\nbond o h", "@motion\ncircle ball 60,60 r:14\nanim ball pos 0..2 400,200"))))
+}
+
+/// The form script an element carries.
+fn form_source(inner: &str) -> Option<&str> {
     let mut source = None;
     for_each_start_tag(inner, |_, end, name, script_attrs| {
         if name == "script"
@@ -510,7 +539,10 @@ fn compile_embedded_stage(attrs: Vec<Attr>, inner: &str) -> Option<Result<String
             source = Some(inner[end..raw_element_bounds(inner, end, "script").0].trim());
         }
     });
-    let source = source?;
+    source
+}
+
+fn compile_form(attrs: Vec<Attr>, source: &str) -> Result<String, String> {
     let mut session = stage::Session::new("embedded");
     session.feed(source);
     session.finish();
@@ -520,20 +552,20 @@ fn compile_embedded_stage(attrs: Vec<Attr>, inner: &str) -> Option<Result<String
         .find(|f| f.severity == stage::Severity::Error || f.message.starts_with("Skipped "))
         .map(|f| f.message);
     if let Some(problem) = problem {
-        return Some(Err(format!("<{STAGE}> form does not draw: {problem} {STAGE_FIX}")));
+        return Err(format!("<{STAGE}> form does not draw: {problem} {STAGE_FIX}"));
     }
     if session.log().is_empty() {
-        return Some(Err(format!("<{STAGE}> form draws nothing. {STAGE_FIX}")));
+        return Err(format!("<{STAGE}> form draws nothing. {STAGE_FIX}"));
     }
     let ops = serde_json::to_string(session.log()).unwrap_or_else(|_| "[]".to_string());
     let mut attrs = without(attrs, &["data-embedded"]);
     attrs.push(Attr { name: "data-embedded".to_string(), value: Some(String::new()) });
-    Some(Ok(format!(
+    Ok(format!(
         "<{STAGE}{}>\n<script type=\"{FORM_SCRIPT}\">\n{source}\n</script>\n<script type=\"application/json\">{}</script>\n<noscript>\n{}</noscript>\n</{STAGE}>",
         emit_attrs(&attrs),
         stage::page::escape_script(&ops),
         stage::page::transcript(session.scene()),
-    )))
+    ))
 }
 
 fn without(attrs: Vec<Attr>, names: &[&str]) -> Vec<Attr> {
@@ -1219,6 +1251,28 @@ mod tests {
 
         let wrapped = sanitize_explainer_html("<section>x</section>");
         assert_eq!(sanitize_explainer_html(&wrapped.html).html, wrapped.html);
+    }
+
+    #[test]
+    fn a_motion_element_is_compiled_kept_or_refused_but_never_saved_blank() {
+        let script = "circle ball 60,60 r:14\nanim ball pos 0..2 400,200";
+        let page = |body: &str| sanitize_explainer_html(&format!("<h1>Fall</h1><didactum-motion>{body}</didactum-motion>"));
+        let compiled = page(&format!("<script type=\"text/x-didactum-form\">\n{script}\n</script>"));
+        assert!(compiled.errors.is_empty(), "{:?}", compiled.errors);
+        assert!(compiled.html.contains("\"tag\":\"didactum-motion\"") && compiled.html.contains("@motion\ncircle ball"));
+        assert_eq!(sanitize_explainer_html(&compiled.html).html, compiled.html);
+
+        let film = r#"<script type="application/json">{"version":1,"view":[480,270],"secs":1,"parts":[]}</script>"#;
+        assert!(page(film).errors.is_empty() && page(film).html.contains(film));
+
+        for (bad, want) in [
+            ("", "no motion script"),
+            (r#"<script type="application/json">{"shapes":[]}</script>"#, "no motion script"),
+            ("<script type=\"text/x-didactum-form\">circle ball 60,60\nanim ghost pos 0..1 9,9</script>", "ghost"),
+        ] {
+            let refused = page(bad);
+            assert!(refused.errors.iter().any(|e| e.contains(want) && e.contains("Fix:")), "{bad}: {:?}", refused.errors);
+        }
     }
 
     #[test]

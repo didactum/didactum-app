@@ -588,6 +588,7 @@ pub const BUILTIN_SKILLS: &[AgentSkill] = &[
             "shader wave",
             "study quiz",
             "kinetic animation",
+            "motion explainer",
             "2.5d stack",
             "cross section",
             "volume of revolution",

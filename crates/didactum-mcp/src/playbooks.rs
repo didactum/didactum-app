@@ -47,7 +47,7 @@ pub const CRAFT_PLAYBOOKS: &[CraftPlaybook] = &[
     CraftPlaybook {
         id: "packs",
         title: "Stage Packs & Registered Forms",
-        summary: "Registered @form blocks for board, math, mermaid, svg, plot, html, kinetic, stack, arch.k8s, audio.strudel, chem.molecule, haptics.motif, shader.wave, and study.quiz.",
+        summary: "Registered @form blocks for board, math, mermaid, svg, plot, html, kinetic, motion, stack, arch.k8s, audio.strudel, chem.molecule, haptics.motif, shader.wave, and study.quiz.",
         keywords: &[
             "packs", "forms", "stage", "blocks", "registered", "syntax",
             "math", "mermaid", "flowchart", "svg", "plot", "chart", "html", "music",

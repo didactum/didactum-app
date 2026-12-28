@@ -100,7 +100,8 @@ pub const CAPABILITIES: &[Capability] = &[
         form_snippet!("mermaid", "flowchart LR\n  A[Request] --> B[Queue]\n  B --> C[Worker]")),
     ready("arch.k8s", Category::Visual, true, &["systems"],
         form_snippet!("arch.k8s", "deploy web x3\nsvc web-svc -> web\ningress shop.example -> web-svc\nfail web")),
-    planned("motion", Category::Visual, &["physics", "biology", "history"]),
+    ready("motion", Category::Visual, true, &["physics", "biology", "history"],
+        form_snippet!("motion", "step 0 \"Let go\"\nstep 2 \"Land\"\nline floor 40,232 440,232 color:muted\ncircle ball 90,50 r:14\ntext law 300,90 \"Speed grows with time\" size:20\nanim ball y 0.6..2 218 ease:easeIn\nanim law opacity 2..2.6 0->1")),
     planned("math-lab", Category::Simulation, &["math"]),
     planned("cutaway", Category::Visual, &["engineering", "biology"]),
     planned("sculpt", Category::Visual, &["biology", "chemistry"]),
@@ -141,6 +142,8 @@ const BLENDS: &[(&str, &[&str], &[&str])] = &[
     ("field-guide", &["chem.molecule", "flashcards", "solve"], &["chemistry", "biology"]),
     ("dissection", &["arch.k8s", "stepper", "quiz"], &["systems"]),
     ("audio-visual", &["audio.strudel", "plot", "scratchpad"], &["music", "waves"]),
+    ("visual-story", &["motion", "perspectives", "quiz"], &["physics", "biology", "history"]),
+    ("simulation", &["motion", "plot", "solve"], &["physics", "engineering"]),
 ];
 
 /// Word beginnings in a subject's name, and the domains they mean.
@@ -327,7 +330,7 @@ fn archetype_of(kind: &str, modalities: &[String]) -> Option<&'static str> {
         () if has("flashcards") && kind != "flashcards" => "field-guide",
         () if has("kinetic") && has("stepper") => "simulation",
         () if has("stepper") && (has("solve") || has("scratchpad")) => "guided-proof",
-        () if has("kinetic") || has("mermaid") || kind == "slideshow" => "visual-story",
+        () if has("kinetic") || has("motion") || has("mermaid") || kind == "slideshow" => "visual-story",
         () if has("plot") || has("canvas") || has("controls") => "simulation",
         () => return None,
     })
@@ -674,7 +677,7 @@ mod tests {
 
     #[test]
     fn wishes_are_read_leniently() {
-        assert_eq!(parse_blend(Some(&json!(["Game", "@shader.wave", "motion", "nope", "game", "quiz", "svg"]))), ids(&["game", "shader.wave", "quiz"]));
+        assert_eq!(parse_blend(Some(&json!(["Game", "@shader.wave", "cutaway", "nope", "game", "quiz", "svg"]))), ids(&["game", "shader.wave", "quiz"]));
         assert_eq!(parse_blend(Some(&json!("lab + solve"))), ids(&["lab", "solve"]));
         assert_eq!(parse_blend(None), Vec::<String>::new());
         assert_eq!(parse_archetype(Some(&json!("Guided proof"))).as_deref(), Some("guided-proof"));

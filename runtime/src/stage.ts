@@ -21,6 +21,7 @@ import {
   type StackInteractEvent,
   type StackSpec,
 } from './living-sheet/stack.js';
+import { mountMotion, type MotionController, type MotionInteractEvent } from './motion.js';
 import {
   BoardLayout,
   LINE_HEIGHT,
@@ -51,6 +52,7 @@ const KIT_TAGS = new Set([
   'didactum-deck',
   'didactum-kinetic',
   'didactum-stack',
+  'didactum-motion',
 ]);
 
 /** Convert compact inline TeX expressions (`$\theta \approx 137.5^\circ$`) to crisp Unicode math. */
@@ -137,6 +139,11 @@ function stageUi() {
   return STAGE_UI[pageLocale()] ?? STAGE_UI.en;
 }
 
+function motionLabels() {
+  const { play, pause, cont, step } = stageUi();
+  return { play, pause, next: cont, step };
+}
+
 function parseSafeSvgElement(rawSvg: string, label: string, fallbackW: number, fallbackH: number): SVGSVGElement | null {
   const root = parseSafeSvg(rawSvg);
   if (!root) return null;
@@ -193,7 +200,8 @@ export type KitTag =
   | 'didactum-lab'
   | 'didactum-deck'
   | 'didactum-kinetic'
-  | 'didactum-stack';
+  | 'didactum-stack'
+  | 'didactum-motion';
 
 export type PlaceSpec =
   | { at: 'auto' }
@@ -1585,6 +1593,8 @@ export class DidactumStage extends BASE_ELEMENT {
   private _fieldEls = new Map<string, HTMLElement>();
   private _kineticMounts = new Map<string, KineticController>();
   private _stackMounts = new Map<string, StackController>();
+  private _motionMounts = new Map<string, MotionController>();
+  private _pausedMotionIds = new Set<string>();
   private _pausedKineticIds = new Set<string>();
   private _pausedStackIds = new Set<string>();
   private _embedJsonRefs = new Map<string, unknown>();
@@ -1703,6 +1713,12 @@ export class DidactumStage extends BASE_ELEMENT {
         ctrl.setSpinning(false);
       }
     }
+    for (const [id, ctrl] of this._motionMounts) {
+      if (!ctrl.isPaused()) {
+        this._pausedMotionIds.add(id);
+        ctrl.setPaused(true);
+      }
+    }
   }
 
   private _resumeCanvasMounts(): void {
@@ -1722,6 +1738,8 @@ export class DidactumStage extends BASE_ELEMENT {
       }
       this._pausedStackIds.clear();
     }
+    for (const id of this._pausedMotionIds) this._motionMounts.get(id)?.setPaused(false);
+    this._pausedMotionIds.clear();
   }
 
   private _emitPulse(kind: HapticKind): void {
@@ -2225,6 +2243,9 @@ export class DidactumStage extends BASE_ELEMENT {
     this._kineticMounts.clear();
     for (const ctrl of this._stackMounts.values()) ctrl.destroy();
     this._stackMounts.clear();
+    for (const ctrl of this._motionMounts.values()) ctrl.destroy();
+    this._motionMounts.clear();
+    this._pausedMotionIds.clear();
     this._pausedKineticIds.clear();
     this._pausedStackIds.clear();
     this._embedJsonRefs.clear();
@@ -2762,6 +2783,8 @@ export class DidactumStage extends BASE_ELEMENT {
         this._kineticMounts.delete(id);
         this._stackMounts.get(id)?.destroy();
         this._stackMounts.delete(id);
+        this._motionMounts.get(id)?.destroy();
+        this._motionMounts.delete(id);
         this._embedJsonRefs.delete(id);
         el.remove();
         this._embedEls.delete(id);
@@ -2818,6 +2841,22 @@ export class DidactumStage extends BASE_ELEMENT {
         continue;
       }
 
+      if (em.tag === 'didactum-motion') {
+        hasCanvasEmbed = true;
+        const existing = this._motionMounts.get(id);
+        if (existing) {
+          if (this._embedJsonRefs.get(id) !== em.json) existing.update(em.json);
+        } else {
+          const host = htmlEl('div', { class: 'stage-motion-host', 'data-stage-embed': id });
+          this._embedsEl.append(host);
+          const onInteract = (ev: MotionInteractEvent): void => this._handleCanvasInteract(id, ev);
+          this._motionMounts.set(id, mountMotion(host, em.json, { labels: motionLabels(), onInteract }));
+          this._embedEls.set(id, host);
+        }
+        this._embedJsonRefs.set(id, em.json);
+        continue;
+      }
+
       if (this._embedEls.has(id)) continue;
       const widget = document.createElement(em.tag);
       widget.setAttribute('data-stage-embed', id);
@@ -2858,7 +2897,7 @@ export class DidactumStage extends BASE_ELEMENT {
     this._syncWaveformStrip();
   }
 
-  private _handleCanvasInteract(embedId: string, ev: KineticInteractEvent | StackInteractEvent): void {
+  private _handleCanvasInteract(embedId: string, ev: KineticInteractEvent | StackInteractEvent | MotionInteractEvent): void {
     if (!this.haptics.muted && (ev.kind === 'click' || ev.kind === 'slider' || ev.kind === 'key')) {
       this._unlockAudio();
     }
@@ -2879,6 +2918,8 @@ export class DidactumStage extends BASE_ELEMENT {
       detail = `slices=${Math.round(ev.slices)}`;
     } else if (ev.kind === 'spin' && typeof ev.spinning === 'boolean') {
       detail = `spin=${ev.spinning ? 'on' : 'off'}`;
+    } else if (ev.kind === 'motion') {
+      detail = `step=${ev.target} at ${ev.value}s`;
     } else if (ev.kind === 'click' || ev.kind === 'hover' || ev.kind === 'key') {
       detail = `${ev.kind}=${ev.target ?? ev.id}`;
     }
@@ -3102,7 +3143,7 @@ export class DidactumStage extends BASE_ELEMENT {
   }
 }
 
-/* ---- Standalone `<didactum-kinetic>` and `<didactum-stack>` Custom Elements ---- */
+/* ---- Standalone `<didactum-kinetic>`, `<didactum-stack>` and `<didactum-motion>` Custom Elements ---- */
 
 interface RefreshableController {
   destroy: () => void;
@@ -3229,6 +3270,14 @@ export class DidactumStackElement extends StandaloneCanvasElement<StackSpec, Sta
   }
 }
 
+export class DidactumMotionElement extends StandaloneCanvasElement<Record<string, unknown>, MotionController> {
+  protected readonly hostClassName = 'stage-motion-host';
+
+  protected mountController(host: HTMLElement, spec: Record<string, unknown>): MotionController {
+    return mountMotion(host, spec, { labels: motionLabels() });
+  }
+}
+
 export function registerStageElement(): void {
   if (typeof customElements !== 'undefined') {
     if (!customElements.get('didactum-stage')) {
@@ -3239,6 +3288,9 @@ export function registerStageElement(): void {
     }
     if (!customElements.get('didactum-stack')) {
       customElements.define('didactum-stack', DidactumStackElement);
+    }
+    if (!customElements.get('didactum-motion')) {
+      customElements.define('didactum-motion', DidactumMotionElement);
     }
   }
 }
@@ -3257,4 +3309,5 @@ if (typeof window !== 'undefined') {
   win.DidactumStage = DidactumStage;
   win.DidactumKineticElement = DidactumKineticElement;
   win.DidactumStackElement = DidactumStackElement;
+  win.DidactumMotionElement = DidactumMotionElement;
 }
