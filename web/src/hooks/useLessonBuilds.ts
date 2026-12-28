@@ -51,11 +51,14 @@ export function useLessonBuilds(conversationId: string | null) {
     () => Object.values(byId).filter((b) => b.conversationId === conversationId),
     [byId, conversationId],
   );
+  const running = current.find((b) => b.state === 'building' || b.state === 'saving') ?? null;
   return {
     byId,
     current,
     /** The one being written for this chat. */
-    running: current.find((b) => b.state === 'building' || b.state === 'saving') ?? null,
+    running,
+    /** The one being written, or the next to start: what the Stage has to show for it. */
+    active: running ?? current.find((b) => b.state === 'queued') ?? null,
     anyOpen: Object.values(byId).some(buildOpen),
     cancel,
     retry,

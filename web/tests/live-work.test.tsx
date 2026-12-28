@@ -114,7 +114,7 @@ describe('live work progress', () => {
       await vi.advanceTimersByTimeAsync(1_000);
     });
 
-    // Turn 1: a single drafting event opens DraftPage with no further render events.
+    // Turn 1: a single drafting event opens the canvas with no further render events.
     await emitTutor({
       type: 'drafting',
       conversation_id: conversation.id,
@@ -125,13 +125,13 @@ describe('live work progress', () => {
       items: 0,
     });
 
-    expect(root.querySelector('.draft-page')).not.toBeNull();
-    expect(root.querySelector('.draft-page .pane-line-elapsed')).toBeNull();
+    expect(root.querySelector('.crafting')).not.toBeNull();
+    expect(root.querySelector('.crafting .pane-line-elapsed')).toBeNull();
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(12_000);
     });
-    expect(root.querySelector('.draft-page .pane-line-elapsed')?.textContent).toBe('0:12');
+    expect(root.querySelector('.crafting .pane-line-elapsed')?.textContent).toBe('0:12');
 
     turnDone = true;
     await emitTutor({
@@ -139,7 +139,7 @@ describe('live work progress', () => {
       conversation_id: conversation.id,
       message_id: 'm-timer-1',
     });
-    expect(root.querySelector('.draft-page')).toBeNull();
+    expect(root.querySelector('.crafting')).toBeNull();
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(20_000);
@@ -156,13 +156,13 @@ describe('live work progress', () => {
       items: 0,
     });
 
-    expect(root.querySelector('.draft-page')).not.toBeNull();
-    expect(root.querySelector('.draft-page .pane-line-elapsed')).toBeNull();
+    expect(root.querySelector('.crafting')).not.toBeNull();
+    expect(root.querySelector('.crafting .pane-line-elapsed')).toBeNull();
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(12_000);
     });
-    expect(root.querySelector('.draft-page .pane-line-elapsed')?.textContent).toBe('0:12');
+    expect(root.querySelector('.crafting .pane-line-elapsed')?.textContent).toBe('0:12');
   });
 
   it('deriveWork shows work while load_skill is running and after it ends until a build finishes', () => {

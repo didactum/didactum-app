@@ -2,7 +2,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { type MessageKey, t, tn } from '../i18n';
 import { coverageKey, useSyllabusCoverage } from '../lib/coverage';
-import { downloadBase64, downloadText } from '../lib/files';
+import { downloadText } from '../lib/files';
 import {
   examCountdownText,
   isFading,
@@ -18,9 +18,7 @@ import type {
   DeletedItem,
   ExplainerDetail,
   ExplainerSummary,
-  Misconception,
   PracticeItem,
-  PreExamSprintItem,
   SearchQuery,
   StudyDigest,
   StudySessionKind,
@@ -162,7 +160,6 @@ function Card({
   onOpen,
   onReview,
   onTogglePin,
-  onExportDeck,
   fading,
 }: {
   fading: boolean;
@@ -174,7 +171,6 @@ function Card({
   onOpen: (id: string) => void;
   onReview: (explainerId: string) => void;
   onTogglePin: (item: ExplainerSummary) => void;
-  onExportDeck: (explainerId: string, format: 'apkg' | 'tsv') => void;
 }) {
   return (
     <li>
@@ -246,34 +242,6 @@ function Card({
                       {t('nav.cardsDue', { cards: tn('count.card', companion.dueCards) })}
                     </button>
                   )}
-                  {deck && (
-                    <>
-                      <button
-                        type="button"
-                        class="button ghost small"
-                        aria-label={`${t('deck.exportApkg')}: ${companion.title}`}
-                        title={t('deck.exportApkg')}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onExportDeck(companion.id, 'apkg');
-                        }}
-                      >
-                        .apkg
-                      </button>
-                      <button
-                        type="button"
-                        class="button ghost small"
-                        aria-label={`${t('deck.exportTsv')}: ${companion.title}`}
-                        title={t('deck.exportTsv')}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onExportDeck(companion.id, 'tsv');
-                        }}
-                      >
-                        .tsv
-                      </button>
-                    </>
-                  )}
                 </li>
               );
             })}
@@ -291,34 +259,6 @@ function Card({
             >
               {t('nav.cardsDue', { cards: tn('count.card', item.dueCards) })}
             </button>
-          )}
-          {item.kind === 'flashcards' && (
-            <>
-              <button
-                type="button"
-                class="button ghost small"
-                aria-label={`${t('deck.exportApkg')}: ${item.title}`}
-                title={t('deck.exportApkg')}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onExportDeck(item.id, 'apkg');
-                }}
-              >
-                .apkg
-              </button>
-              <button
-                type="button"
-                class="button ghost small"
-                aria-label={`${t('deck.exportTsv')}: ${item.title}`}
-                title={t('deck.exportTsv')}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onExportDeck(item.id, 'tsv');
-                }}
-              >
-                .tsv
-              </button>
-            </>
           )}
           <span class="card-meta">
             {showKind && `${kindLabel(item.kind)} · `}
@@ -654,10 +594,6 @@ export function LibraryView(props: {
   const [retry, setRetry] = useState(0);
   const [recall, setRecall] = useState<Record<string, number>>({});
   const [practiceItems, setPracticeItems] = useState<PracticeItem[]>([]);
-  const [sprintItems, setSprintItems] = useState<PreExamSprintItem[] | null>(null);
-  const [traps, setTraps] = useState<Misconception[]>([]);
-  const [digest, setDigest] = useState<StudyDigest | null>(null);
-  const [digestOpen, setDigestOpen] = useState(false);
   const [pinningId, setPinningId] = useState<string | null>(null);
   const [buildingCheatsheet, setBuildingCheatsheet] = useState(false);
   const coverage = useSyllabusCoverage(props.revision);
@@ -702,20 +638,8 @@ export function LibraryView(props: {
       (list) => !stale && Array.isArray(list) && setPracticeItems(list),
       () => {},
     );
-    call<Misconception[]>('list_open_misconceptions').then(
-      (list) => !stale && Array.isArray(list) && setTraps(list),
-      () => {},
-    );
     call<AttachmentRecord[]>('list_attachments', { limit: 100 }).then(
       (list) => !stale && Array.isArray(list) && setSources(list),
-      () => {},
-    );
-    call<StudyDigest>('get_study_digest', { tzOffsetSecs: tzOffsetSecs() }).then(
-      (reply) => {
-        if (!stale && reply && typeof reply === 'object' && reply.week && Array.isArray(reply.days)) {
-          setDigest(reply);
-        }
-      },
       () => {},
     );
     return () => {
@@ -727,25 +651,6 @@ export function LibraryView(props: {
   const scopedIds = filter.subjectId || filter.topicId ? new Set((items ?? []).map((x) => x.id)) : null;
   const fadingItems = scopedIds ? practiceItems.filter((x) => scopedIds.has(x.explainerId)) : practiceItems;
   const subject = props.subjects.find((s) => s.id === filter.subjectId);
-  useEffect(() => {
-    if (!readiness) {
-      setSprintItems(null);
-      return;
-    }
-    let stale = false;
-    call<PreExamSprintItem[]>('pre_exam_sprint', {
-      subjectSlug: subject?.slug,
-      topicId: filter.topicId,
-      limit: 500,
-    }).then(
-      (list) => !stale && Array.isArray(list) && setSprintItems(list),
-      () => !stale && setSprintItems(null),
-    );
-    return () => {
-      stale = true;
-    };
-  }, [readiness?.targetDate, subject?.slug, filter.topicId, props.revision]);
-  const sprintCount = sprintItems !== null ? sprintItems.length : (readiness?.sprintCount ?? 0);
   // Weakest: things the student has touched or can be tested on, lowest first.
   const shown = isTrash
     ? []
@@ -772,8 +677,6 @@ export function LibraryView(props: {
   const due = shown.reduce((sum, item) => sum + item.dueCards, 0);
   const avgMastery =
     shown.length > 0 ? percent(shown.reduce((sum, item) => sum + item.masteryScore, 0) / shown.length) : 0;
-  // The whole shelf counts every open trap; a subject counts those of its lessons.
-  const trapCount = subject ? traps.filter((x) => shown.some((item) => item.id === x.explainerId)).length : traps.length;
   const nextTarget =
     shown.length > 0
       ? [...shown].sort(
@@ -808,20 +711,6 @@ export function LibraryView(props: {
       notify(errorText(reason), 'bad');
     } finally {
       setPinningId((cur) => (cur === item.id ? null : cur));
-    }
-  };
-
-  const exportDeck = async (explainerId: string, format: 'apkg' | 'tsv') => {
-    try {
-      const { filename, mimeType, dataBase64 } = await call<{
-        filename: string;
-        mimeType: string;
-        dataBase64: string;
-      }>('export_flashcard_deck', { explainerId, format });
-      downloadBase64(filename, dataBase64, mimeType);
-      notify(t('stage.exported', { file: filename }));
-    } catch (reason) {
-      notify(errorText(reason), 'bad');
     }
   };
 
@@ -932,109 +821,36 @@ export function LibraryView(props: {
                   ) : (
                     <span class="pulse-stat">{t('library.pulseMastery', { value: avgMastery })}</span>
                   )}
-                  {showCoverage && (
-                    <>
-                      <span class="pulse-sep" aria-hidden="true">·</span>
-                      {props.onSyllabus ? (
-                        <button type="button" class="pulse-link pulse-coverage" onClick={props.onSyllabus}>
-                          {coverageText}
-                        </button>
-                      ) : (
-                        <span class="pulse-stat pulse-coverage">{coverageText}</span>
-                      )}
-                    </>
-                  )}
-                  {trapCount > 0 && (
-                    <>
-                      <span class="pulse-sep" aria-hidden="true">·</span>
-                      <button
-                        type="button"
-                        class="pulse-link pulse-traps"
-                        onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId, trap: Date.now() })}
-                      >
-                        {t('trap.open', { n: trapCount })}
-                      </button>
-                    </>
-                  )}
-                  {readiness && (
+                  {readiness ? (
                     <>
                       <span class="pulse-sep" aria-hidden="true">·</span>
                       {props.onSyllabus ? (
                         <button type="button" class="pulse-link pulse-exam" onClick={props.onSyllabus}>
-                          {examCountdownText(readiness.daysRemaining)} · {t('exam.readiness', { value: readiness.readinessPct })}
+                          {examCountdownText(readiness.daysRemaining)}
                         </button>
                       ) : (
-                        <span class="pulse-stat pulse-exam">
-                          {examCountdownText(readiness.daysRemaining)} · {t('exam.readiness', { value: readiness.readinessPct })}
-                        </span>
-                      )}
-                      {sprintCount > 0 && readiness.daysRemaining >= 0 && (
-                        <>
-                          <span class="pulse-sep" aria-hidden="true">·</span>
-                          <button
-                            type="button"
-                            class="pulse-link pulse-sprint"
-                            onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId, sprint: Date.now() })}
-                          >
-                            {t('exam.sprintOpen', { n: sprintCount })}
-                          </button>
-                        </>
+                        <span class="pulse-stat pulse-exam">{examCountdownText(readiness.daysRemaining)}</span>
                       )}
                     </>
-                  )}
-                  {nextTarget && (
-                    <>
-                      <span class="pulse-sep" aria-hidden="true">·</span>
-                      <button
-                        type="button"
-                        class="pulse-link pulse-next"
-                        title={nextTarget.title}
-                        onClick={() => props.onOpen(nextTarget.id)}
-                      >
-                        {t('library.pulseNext', { topic: nextTarget.title })}
-                      </button>
-                    </>
-                  )}
-                  {digest && (
-                    <>
-                      <span class="pulse-sep" aria-hidden="true">·</span>
-                      <button
-                        type="button"
-                        class="pulse-link pulse-rhythm"
-                        aria-expanded={digestOpen}
-                        aria-controls="library-weekly-digest"
-                        onClick={() => setDigestOpen((open) => !open)}
-                      >
-                        <span class="rhythm-bars" aria-hidden="true">
-                          {digest.days.map((day) => {
-                            const level = day.sessionsCompleted > 0 ? Math.min(4, day.sessionsCompleted) : 0;
-                            return (
-                              <span
-                                key={day.date}
-                                class={`rhythm-bar ${level > 0 ? 'is-active' : ''}`}
-                                style={{ height: `${level === 0 ? 3 : 4 + level * 2}px` }}
-                              />
-                            );
-                          })}
-                        </span>
-                        <span>
-                          {t('digest.pulseSummary', {
-                            days: digest.week.activeDays,
-                            sessions: digest.week.sessionsCompleted,
-                          })}
-                        </span>
-                      </button>
-                    </>
+                  ) : (
+                    nextTarget && (
+                      <>
+                        <span class="pulse-sep" aria-hidden="true">·</span>
+                        <button type="button" class="pulse-link pulse-next" title={nextTarget.title} onClick={() => props.onOpen(nextTarget.id)}>
+                          {t('library.pulseNext', { topic: nextTarget.title })}
+                        </button>
+                      </>
+                    )
                   )}
                 </p>
               )
             )}
           </div>
           <div class="panel-actions">
-            {!isSourcesView && !isTrash && props.onSyllabus && !showCoverage && !filter.topicId && (
+            {!isSourcesView && !isTrash && props.onSyllabus && !filter.topicId && (
               <button type="button" class="button ghost" onClick={props.onSyllabus}>
                 <Icon name="library" />
-                {t('syllabus.title')}
+                {showCoverage ? coverageText : t('syllabus.title')}
               </button>
             )}
             {filter.view === 'weak' && fadingItems.length > 0 && (
@@ -1101,15 +917,6 @@ export function LibraryView(props: {
           )}
         </div>
       </header>
-
-      {digestOpen && digest && (
-        <WeeklyDigestDrawer
-          id="library-weekly-digest"
-          digest={digest}
-          onOpenExplainer={props.onOpen}
-          onClose={() => setDigestOpen(false)}
-        />
-      )}
 
       {uncoveredUnits.length > 0 && subject && (
         <details key={subject.id} class="unit-launch">
@@ -1220,7 +1027,6 @@ export function LibraryView(props: {
                   onOpen={props.onOpen}
                   onReview={(explainerId) => props.onReview({ explainerId })}
                   onTogglePin={(it) => void togglePin(it)}
-                  onExportDeck={(id, fmt) => void exportDeck(id, fmt)}
                 />
               ))}
             </ul>

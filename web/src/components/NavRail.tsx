@@ -75,6 +75,8 @@ function InlineAdd(props: { label: string; onAdd: (name: string) => Promise<void
 }
 
 export interface NavRailProps {
+  /** Chats with a finished lesson the learner has not opened. */
+  readyChats?: ReadonlySet<string>;
   collapsed: boolean;
   filter: LibraryFilter;
   libraryActive: boolean;
@@ -336,6 +338,9 @@ export function NavRail(props: NavRailProps) {
                 >
                   <Icon name="chat" size={14} />
                   <span class="ellipsis" dir="auto">{c.title}</span>
+                  {props.readyChats?.has(c.id) && (
+                    <span class="rail-ready" role="img" aria-label={t('nav.lessonReady')} title={t('nav.lessonReady')} />
+                  )}
                 </button>
                 <button
                   type="button"

@@ -21,7 +21,7 @@ import type {
 } from '../types';
 import { takeRestored, useCheckpoint } from '../lib/checkpoint';
 import { Icon } from './Icons';
-import { OrganizePopover } from './OrganizePopover';
+import { LessonMenu, OrganizePopover } from './OrganizePopover';
 import { formatTimelineWhen, Timeline } from './Timeline';
 import { IconButton, MasteryRing, notify } from './ui';
 
@@ -548,7 +548,9 @@ export function ExplainerStage(props: ExplainerStageProps) {
   const [error, setError] = useState<string | null>(null);
   const [fault, setFault] = useState<string | null>(null);
   const [link, setLink] = useState<string | null>(null);
-  const [organizing, setOrganizing] = useState(false);
+  const [menu, setMenu] = useState<'actions' | 'organize' | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [versionsOpen, setVersionsOpen] = useState(false);
   const [frameReady, setFrameReady] = useState(false);
   const [traps, setTraps] = useState(0);
   const [quizOutcome, setQuizOutcome] = useState<QuizOutcome | null>(null);
@@ -1298,8 +1300,20 @@ export function ExplainerStage(props: ExplainerStageProps) {
       notify(errorText(reason), 'bad');
     }
   };
+  // The way forward first, then what the lesson is related to.
   const jump = detail ? primaryJump(detail) : undefined;
-  const moreLinks = detail?.links.filter((l) => l !== jump) ?? [];
+  const links = jump ? [jump, ...detail!.links.filter((l) => l !== jump)] : (detail?.links ?? []);
+  const shown = shownVersion ?? detail?.currentVersion;
+  const earlier = detail !== null && shown !== detail.currentVersion;
+  const deckPlayable = detail?.kind === 'slideshow' && hasSpeechVoice && (deckHasNotes || deckSlideCount > 1);
+  // One thing to do next, never a row of them.
+  const cta = props.resume
+    ? { label: t('review.resume', { n: props.resume.left }), run: props.resume.run }
+    : detail && traps > 0
+      ? { label: t('trap.open', { n: traps }), run: () => props.onReview(detail.id, Date.now()) }
+      : detail && detail.dueCards > 0
+        ? { label: t('library.review', { cards: tn('count.card', detail.dueCards) }), run: () => props.onReview(detail.id) }
+        : null;
   const postQuizAction = buildPostQuizAction({
     detail,
     outcome: quizOutcome,
@@ -1315,13 +1329,22 @@ export function ExplainerStage(props: ExplainerStageProps) {
   const closeMenu = () => {
     // Keyboard users return to where they were; a click elsewhere keeps its own focus.
     if (trigger.current?.contains(document.activeElement)) trigger.current.querySelector('button')?.focus();
-    setOrganizing(false);
+    setMenu(null);
+    setExporting(false);
   };
 
   return (
     <section class="stage" aria-label={t('stage.label')}>
       <header class="stage-head">
         <div class="crumbs">
+          {props.onReturnToLivingSheet && (
+            <>
+              <button type="button" class="stage-back" data-action="return-living-sheet" onClick={props.onReturnToLivingSheet}>
+                {t('sheet.name')}
+              </button>
+              <Icon name="chevron" size={12} />
+            </>
+          )}
           {props.onBackToGraph && (
             <>
               <button type="button" class="stage-back" onClick={props.onBackToGraph}>
@@ -1354,8 +1377,20 @@ export function ExplainerStage(props: ExplainerStageProps) {
             <h1 class="ellipsis" dir="auto" title={detail?.title ?? undefined}>{detail?.title ?? t('stage.opening')}</h1>
             {detail && <MasteryRing score={detail.masteryScore} size={26} />}
           </span>
+          {detail && detail.versions.length > 1 && !earlier && (
+            <button
+              type="button"
+              class="stage-version"
+              aria-expanded={versionsOpen}
+              aria-label={`${t('timeline.label')}: v${shown}`}
+              onClick={() => setVersionsOpen((open) => !open)}
+            >
+              v{shown}
+              <Icon name="down" size={12} />
+            </button>
+          )}
         </div>
-        {detail && detail.versions.length > 1 && (
+        {detail && detail.versions.length > 1 && (versionsOpen || earlier) && (
           <Timeline
             versions={detail.versions}
             shown={shownVersion ?? detail.currentVersion}
@@ -1373,40 +1408,15 @@ export function ExplainerStage(props: ExplainerStageProps) {
             onBringBack={() => void bringBack()}
           />
         )}
+        {cta && (
+          <button type="button" class="badge due review-pill" onClick={cta.run}>
+            {cta.label}
+          </button>
+        )}
         <div class="stage-actions">
-          {props.onReturnToLivingSheet && (
-            <button
-              type="button"
-              class="badge review-pill"
-              data-action="return-living-sheet"
-              onClick={props.onReturnToLivingSheet}
-            >
-              Living Sheet
-            </button>
-          )}
-          {props.resume && (
-            <button type="button" class="badge due review-pill" onClick={props.resume.run}>
-              {t('review.resume', { n: props.resume.left })}
-            </button>
-          )}
           {detail && (
             <>
-              {!props.resume && detail.dueCards > 0 && (
-                <button type="button" class="badge due review-pill" onClick={() => props.onReview(detail.id)}>
-                  {t('library.review', { cards: tn('count.card', detail.dueCards) })}
-                </button>
-              )}
-              {traps > 0 && (
-                <button type="button" class="badge due review-pill" onClick={() => props.onReview(detail.id, Date.now())}>
-                  {t('trap.open', { n: traps })}
-                </button>
-              )}
-              {jump && (
-                <button type="button" class="tag link-chip stage-jump" dir="auto" title={linkLabel(jump)} onClick={() => props.onOpenLink(jump.targetId)}>
-                  {linkLabel(jump)}
-                </button>
-              )}
-              {detail.kind === 'slideshow' && hasSpeechVoice && (deckHasNotes || deckSlideCount > 1) && (
+              {deckPlayable ? (
                 <IconButton
                   icon={deckPlaying ? 'pause' : 'play'}
                   class="stage-deck-play"
@@ -1414,14 +1424,15 @@ export function ExplainerStage(props: ExplainerStageProps) {
                   pressed={deckPlaying}
                   onClick={toggleDeckPlay}
                 />
+              ) : (
+                <IconButton
+                  icon={listening ? 'stop' : 'volume'}
+                  class="stage-listen"
+                  label={listening ? t('stage.stopListen') : t('stage.listen')}
+                  pressed={listening}
+                  onClick={toggleListen}
+                />
               )}
-              <IconButton
-                icon={listening ? 'stop' : 'volume'}
-                class="stage-listen"
-                label={listening ? t('stage.stopListen') : t('stage.listen')}
-                pressed={listening}
-                onClick={toggleListen}
-              />
               <span class="share-anchor">
                 <IconButton icon="cast" label={t('stage.shareLive')} pressed={sharing} onClick={() => void shareLive()} />
                 {props.study && props.shareOpen && (
@@ -1443,17 +1454,16 @@ export function ExplainerStage(props: ExplainerStageProps) {
               </span>
               <span class="organize-anchor" ref={trigger}>
                 <IconButton
-                  icon="settings"
+                  icon="more"
                   label={t('stage.actions')}
                   class="organize-toggle lesson-actions-toggle"
-                  pressed={organizing}
-                  onClick={() => setOrganizing(!organizing)}
+                  pressed={menu !== null}
+                  onClick={() => (menu ? closeMenu() : setMenu('actions'))}
                 />
-                {organizing && (
+                {menu === 'organize' && (
                   <OrganizePopover
                     explainer={detail}
                     subjects={props.subjects}
-                    label={t('stage.actions')}
                     onClose={closeMenu}
                     onSaved={(next) => {
                       adopt(next);
@@ -1464,119 +1474,142 @@ export function ExplainerStage(props: ExplainerStageProps) {
                       props.onClose();
                     }}
                     onRestored={props.onLibraryChanged}
-                  >
-                    <div class="lesson-menu" role="group" aria-label={t('stage.actions')}>
-                      <div class="lesson-menu-bar">
-                        <ZoomControl index={zoomIdx} onChange={setZoomIdx} />
-                      </div>
+                  />
+                )}
+                {menu === 'actions' && (
+                  <LessonMenu label={t('stage.actions')} onClose={closeMenu}>
+                    <ZoomControl index={zoomIdx} onChange={setZoomIdx} />
+                    <button
+                      type="button"
+                      class="lesson-menu-item"
+                      aria-pressed={detail.pinned}
+                      onClick={() => {
+                        void togglePin();
+                      }}
+                    >
+                      <Icon name="pin" size={14} />
+                      <span>{detail.pinned ? t('stage.unpin') : t('stage.pin')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="lesson-menu-item lesson-teach-back"
+                      aria-label={t('teachBack.action')}
+                      onClick={() => {
+                        closeMenu();
+                        openTeachBack();
+                      }}
+                    >
+                      <Icon name="mic" size={14} />
+                      <span>{t('teachBack.action')}</span>
+                    </button>
+                    {detail.kind === 'cheatsheet' && (
                       <button
                         type="button"
-                        class="lesson-menu-item"
-                        aria-pressed={detail.pinned}
-                        onClick={() => void togglePin()}
-                      >
-                        <Icon name="pin" size={14} />
-                        <span>{detail.pinned ? t('stage.unpin') : t('stage.pin')}</span>
-                      </button>
-                      <button
-                        type="button"
-                        class="lesson-menu-item"
-                        aria-label={t('stage.export')}
+                        class="lesson-menu-item lesson-enrich-cheatsheet"
+                        disabled={enrichingCheatsheet}
                         onClick={() => {
                           closeMenu();
-                          void exportHtml();
+                          void enrichCheatsheet();
                         }}
                       >
-                        <Icon name="download" size={14} />
-                        <span>{t('stage.export')}</span>
+                        <Icon name="spark" size={14} />
+                        <span>
+                          {enrichingCheatsheet ? t('stage.enrichingCheatsheet') : t('stage.enrichCheatsheet', { tutor: props.tutorName })}
+                        </span>
                       </button>
-                      {(detail.kind === 'flashcards' || detail.flashcards.length > 0) && (
-                        <>
-                          <button
-                            type="button"
-                            class="lesson-menu-item"
-                            aria-label={t('deck.exportApkg')}
-                            title={t('deck.exportApkg')}
-                            onClick={() => {
-                              closeMenu();
-                              void exportDeck('apkg');
-                            }}
-                          >
-                            <Icon name="download" size={14} />
-                            <span>{t('deck.exportApkg')}</span>
-                          </button>
-                          <button
-                            type="button"
-                            class="lesson-menu-item"
-                            aria-label={t('deck.exportTsv')}
-                            title={t('deck.exportTsv')}
-                            onClick={() => {
-                              closeMenu();
-                              void exportDeck('tsv');
-                            }}
-                          >
-                            <Icon name="download" size={14} />
-                            <span>{t('deck.exportTsv')}</span>
-                          </button>
-                        </>
-                      )}
-                      <button
-                        type="button"
-                        class="lesson-menu-item lesson-print"
-                        aria-label={t('stage.print')}
-                        onClick={() => {
-                          closeMenu();
-                          printLesson();
-                        }}
-                      >
-                        <Icon name="print" size={14} />
-                        <span>{t('stage.print')}</span>
-                      </button>
-                      {detail.kind === 'cheatsheet' && (
+                    )}
+                    <button
+                      type="button"
+                      class="lesson-menu-item"
+                      data-action="organize"
+                      onClick={() => {
+                        setMenu('organize');
+                      }}
+                    >
+                      <Icon name="tag" size={14} />
+                      <span>{t('organize.open')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="lesson-menu-item"
+                      data-action="export"
+                      aria-expanded={exporting}
+                      onClick={() => {
+                        setExporting((open) => !open);
+                      }}
+                    >
+                      <Icon name="download" size={14} />
+                      <span>{t('stage.exportMenu')}</span>
+                    </button>
+                    {exporting && (
+                      <div class="lesson-menu-sub" role="group" aria-label={t('stage.exportMenu')}>
                         <button
                           type="button"
-                          class="lesson-menu-item lesson-enrich-cheatsheet"
-                          aria-label={t('stage.enrichCheatsheet', { tutor: props.tutorName })}
-                          disabled={enrichingCheatsheet}
+                          class="lesson-menu-item"
+                          aria-label={t('stage.export')}
                           onClick={() => {
                             closeMenu();
-                            void enrichCheatsheet();
+                            void exportHtml();
                           }}
                         >
-                          <Icon name="spark" size={14} />
-                          <span>
-                            {enrichingCheatsheet
-                              ? t('stage.enrichingCheatsheet')
-                              : t('stage.enrichCheatsheet', { tutor: props.tutorName })}
-                          </span>
+                          <Icon name="download" size={14} />
+                          <span>{t('stage.export')}</span>
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        class="lesson-menu-item lesson-teach-back"
-                        aria-label={t('teachBack.action')}
-                        onClick={() => {
-                          closeMenu();
-                          openTeachBack();
-                        }}
-                      >
-                        <Icon name="mic" size={14} />
-                        <span>{t('teachBack.action')}</span>
-                      </button>
-                      <button
-                        type="button"
-                        class="lesson-menu-item"
-                        aria-label={t('stage.restart')}
-                        onClick={() => {
-                          closeMenu();
-                          setReload((n) => n + 1);
-                        }}
-                      >
-                        <Icon name="reload" size={14} />
-                        <span>{t('stage.restart')}</span>
-                      </button>
-                    </div>
-                  </OrganizePopover>
+                        {(detail.kind === 'flashcards' || detail.flashcards.length > 0) && (
+                          <>
+                            <button
+                              type="button"
+                              class="lesson-menu-item"
+                              aria-label={t('deck.exportApkg')}
+                              onClick={() => {
+                                closeMenu();
+                                void exportDeck('apkg');
+                              }}
+                            >
+                              <Icon name="download" size={14} />
+                              <span>{t('deck.exportApkg')}</span>
+                            </button>
+                            <button
+                              type="button"
+                              class="lesson-menu-item"
+                              aria-label={t('deck.exportTsv')}
+                              onClick={() => {
+                                closeMenu();
+                                void exportDeck('tsv');
+                              }}
+                            >
+                              <Icon name="download" size={14} />
+                              <span>{t('deck.exportTsv')}</span>
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          class="lesson-menu-item lesson-print"
+                          aria-label={t('stage.print')}
+                          onClick={() => {
+                            closeMenu();
+                            printLesson();
+                          }}
+                        >
+                          <Icon name="print" size={14} />
+                          <span>{t('stage.print')}</span>
+                        </button>
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      class="lesson-menu-item"
+                      aria-label={t('stage.restart')}
+                      onClick={() => {
+                        closeMenu();
+                        setReload((n) => n + 1);
+                      }}
+                    >
+                      <Icon name="reload" size={14} />
+                      <span>{t('stage.restart')}</span>
+                    </button>
+                  </LessonMenu>
                 )}
               </span>
             </>
@@ -1684,9 +1717,9 @@ export function ExplainerStage(props: ExplainerStageProps) {
           </div>
         )}
       </div>
-      {(moreLinks.length > 0 || (sources.length > 0 && Boolean(props.onOpenSource)) || postQuizAction || teachBackOpen) && (
+      {(links.length > 0 || (sources.length > 0 && Boolean(props.onOpenSource)) || postQuizAction || teachBackOpen) && (
         <footer class="stage-foot" aria-label={t('stage.footer')}>
-          {(moreLinks.length > 0 || (sources.length > 0 && Boolean(props.onOpenSource))) && (
+          {(links.length > 0 || (sources.length > 0 && Boolean(props.onOpenSource))) && (
             <div class="lesson-links">
               {props.onOpenSource &&
                 sources.map((src) => (
@@ -1706,7 +1739,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
                     </span>
                   </button>
                 ))}
-              {moreLinks.map((l) => (
+              {links.map((l) => (
                 <button key={`${l.targetId}-${l.relation}`} type="button" class="tag link-chip" dir="auto" title={linkLabel(l)} onClick={() => props.onOpenLink(l.targetId)}>
                   {linkLabel(l)}
                 </button>

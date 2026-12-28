@@ -1,4 +1,4 @@
-import type { ComponentChildren } from 'preact';
+import type { ComponentChildren, RefObject } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { t } from '../i18n';
@@ -8,16 +8,49 @@ import { notify } from './ui';
 
 const parseTags = (text: string) => [...new Set(text.split(',').map((t) => t.trim()).filter(Boolean))];
 
+/** A popover under its toggle: takes the focus on opening, and a press outside closes it. */
+function usePopover(ref: RefObject<HTMLElement>, onClose: () => void) {
+  const close = useRef(onClose);
+  close.current = onClose;
+  useEffect(() => {
+    // A tool, not a text field: opening the menu must not raise a keyboard.
+    ref.current?.querySelector<HTMLElement>('button:not(:disabled)')?.focus();
+    const outside = (event: MouseEvent) => {
+      // The parent also holds the toggle button, which closes it by itself.
+      if (!ref.current?.parentElement?.contains(event.target as Node)) close.current();
+    };
+    // Registered after this click has finished.
+    const timer = setTimeout(() => document.addEventListener('mousedown', outside));
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener('mousedown', outside);
+    };
+  }, []);
+}
+
+export function LessonMenu(props: { label: string; onClose: () => void; children: ComponentChildren }) {
+  const ref = useRef<HTMLDivElement>(null);
+  usePopover(ref, props.onClose);
+  return (
+    <div
+      ref={ref}
+      class="popover lesson-menu"
+      role="group"
+      aria-label={props.label}
+      onKeyDown={(e) => e.key === 'Escape' && (e.stopPropagation(), props.onClose())}
+    >
+      {props.children}
+    </div>
+  );
+}
+
 export function OrganizePopover(props: {
   explainer: ExplainerDetail;
   subjects: Subject[];
-  label?: string;
   onSaved: (explainer: ExplainerDetail) => void;
   onDeleted: () => void;
   onRestored?: () => void;
   onClose: () => void;
-  /** The lesson's own tools, above the filing fields. */
-  children?: ComponentChildren;
 }) {
   const { explainer } = props;
   const [title, setTitle] = useState(explainer.title);
@@ -29,20 +62,7 @@ export function OrganizePopover(props: {
   const [busy, setBusy] = useState(false);
   const ref = useRef<HTMLFormElement>(null);
 
-  useEffect(() => {
-    // A tool, not a text field: opening the menu must not raise a keyboard.
-    ref.current?.querySelector<HTMLElement>('button:not(:disabled)')?.focus();
-    const outside = (event: MouseEvent) => {
-      // The parent also holds the toggle button, which closes it by itself.
-      if (!ref.current?.parentElement?.contains(event.target as Node)) props.onClose();
-    };
-    // Registered after this click has finished.
-    const timer = setTimeout(() => document.addEventListener('mousedown', outside));
-    return () => {
-      clearTimeout(timer);
-      document.removeEventListener('mousedown', outside);
-    };
-  }, []);
+  usePopover(ref, props.onClose);
 
   const topics = props.subjects.find((s) => s.name.toLowerCase() === subject.trim().toLowerCase())?.topics ?? [];
 
@@ -94,11 +114,10 @@ export function OrganizePopover(props: {
     <form
       ref={ref}
       class="popover organize"
-      aria-label={props.label ?? t('organize.label')}
+      aria-label={t('organize.label')}
       onSubmit={save}
       onKeyDown={(e) => e.key === 'Escape' && (e.stopPropagation(), props.onClose())}
     >
-      {props.children}
       <label>
         {t('organize.title')}
         <input value={title} maxLength={200} dir="auto" onInput={(e) => setTitle(e.currentTarget.value)} />

@@ -311,6 +311,7 @@ describe('ExplainerStage Print / Save PDF, HTML export, and Cheatsheet enrichmen
     pagePort!.onmessage = (ev: MessageEvent) => received.push(ev.data);
 
     await act(() => void root.querySelector<HTMLButtonElement>('.lesson-actions-toggle')!.click());
+    await act(() => void root.querySelector<HTMLButtonElement>('[data-action="export"]')!.click());
     const printBtn = root.querySelector<HTMLButtonElement>('.lesson-menu .lesson-print')!;
     expect(printBtn.textContent).toContain('Print / Save PDF');
     await act(() => void printBtn.click());
@@ -319,6 +320,7 @@ describe('ExplainerStage Print / Save PDF, HTML export, and Cheatsheet enrichmen
 
     // Export standalone HTML remains right beside Print in the lesson menu.
     await act(() => void root.querySelector<HTMLButtonElement>('.lesson-actions-toggle')!.click());
+    await act(() => void root.querySelector<HTMLButtonElement>('[data-action="export"]')!.click());
     await act(() => void root.querySelector<HTMLButtonElement>('[aria-label="Export offline lesson"]')!.click());
     await flush();
     expect(call).toHaveBeenCalledWith('export_explainer_html', { explainerId: 'cs1' });

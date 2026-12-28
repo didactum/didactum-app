@@ -4,6 +4,7 @@ import type { Arrival } from '../lib/handover';
 import type { LiveTurn } from '../lib/stream';
 import type { LessonBuild } from '../types';
 import { runningLabel } from './ChatPane';
+import { craftStep, craftStepLabel } from './CraftingCanvas';
 import { IconButton } from './ui';
 
 export type WorkItemsKey = 'questions' | 'cards' | 'slides';
@@ -16,6 +17,8 @@ export interface PaneWork {
   itemsKey?: WorkItemsKey;
   since: number;
   draftId?: string;
+  /** Written behind the chat, so it has a canvas to watch. */
+  build?: boolean;
 }
 
 /** Single mapping from incoming artifact kind to progress copy and item counter. */
@@ -76,23 +79,18 @@ function resolveWorkMeta(tool: string, kind?: string): { label: string; itemsKey
 
 /** What a background build is writing, in the same shape as a turn's live work. */
 function buildWork(build: LessonBuild, since: number): PaneWork {
-  const meta = resolveWorkMeta('make', build.kind)!;
-  const label =
-    build.phase === 'researching'
-      ? t('build.researching')
-      : build.state === 'saving' || build.phase === 'checking'
-        ? t('build.checking')
-        : meta.label;
   return {
-    label,
+    label: craftStepLabel(craftStep(build)),
     title: build.title,
-    last: build.outline[build.outline.length - 1],
     items: build.items,
-    itemsKey: meta.itemsKey,
+    itemsKey: itemsKeyOf(build.kind),
     since,
     draftId: build.id,
+    build: true,
   };
 }
+
+export const itemsKeyOf = (kind?: string): WorkItemsKey | undefined => resolveWorkMeta('make', kind)?.itemsKey;
 
 /** The reply's own work comes first; a background build shows when the reply has none. */
 export function deriveWork(input: {
@@ -191,6 +189,8 @@ export function PaneLine(props: {
   inline?: boolean;
   onOpen: (a: Arrival) => void;
   onDismiss: (a: Arrival) => void;
+  /** Shows the canvas of the build under way. */
+  onWatch?: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [first, ...rest] = props.arrivals;
@@ -307,7 +307,7 @@ export function PaneLine(props: {
               <span class="pane-line-text" dir="auto">
                 {labelFor(first)}
               </span>
-              <button type="button" class="button small" onClick={() => props.onOpen(first)}>
+              <button type="button" class="button small primary" onClick={() => props.onOpen(first)}>
                 {t(first.id === props.openId ? 'live.show' : 'live.open')}
               </button>
             </>
@@ -328,11 +328,22 @@ export function PaneLine(props: {
         showWork &&
         props.work && (
           <div class="pane-line pane-line-work">
-            <span class="pane-line-label">{props.work.label}</span>
-            {props.work.title && (
-              <strong class="pane-line-title" dir="auto">
-                {props.work.title}
-              </strong>
+            {props.work.build ? (
+              <>
+                <strong class="pane-line-title" dir="auto">
+                  {t('craft.dock', { title: props.work.title ?? '' })}
+                </strong>
+                <span class="pane-line-label">{props.work.label}</span>
+              </>
+            ) : (
+              <>
+                <span class="pane-line-label">{props.work.label}</span>
+                {props.work.title && (
+                  <strong class="pane-line-title" dir="auto">
+                    {props.work.title}
+                  </strong>
+                )}
+              </>
             )}
             {props.work.last && (
               <span class="pane-line-sub" dir="auto">
@@ -346,6 +357,11 @@ export function PaneLine(props: {
               <span class="pane-line-elapsed" dir="ltr">
                 {formatElapsed(elapsed)}
               </span>
+            )}
+            {props.work.build && props.onWatch && (
+              <button type="button" class="button small" data-action="watch-build" onClick={props.onWatch}>
+                {t('craft.watch')}
+              </button>
             )}
           </div>
         )
@@ -372,41 +388,5 @@ export function PaneLine(props: {
         </div>
       )}
     </div>
-  );
-}
-
-export function DraftPage(props: { work: PaneWork; outline: string[]; onBrowseLibrary: () => void }) {
-  const elapsed = useElapsedSeconds(true, props.work.since);
-  return (
-    <section class="draft-page" aria-busy="true">
-      <div class="draft-page-inner">
-        <p class="draft-page-label">
-          <span>{props.work.label}</span>
-          {elapsed >= 10 && (
-            <span class="pane-line-elapsed" dir="ltr">
-              {formatElapsed(elapsed)}
-            </span>
-          )}
-        </p>
-        <h2 class="draft-page-title" dir="auto">
-          {props.work.title ?? ''}
-        </h2>
-        {props.outline.length > 0 && (
-          <ol class="draft-page-outline">
-            {props.outline.map((line, i) => (
-              <li key={`${i}-${line}`} dir="auto">
-                {line}
-              </li>
-            ))}
-          </ol>
-        )}
-        {props.work.items > 0 && props.work.itemsKey && (
-          <p class="draft-page-count">{t(`live.count.${props.work.itemsKey}`, { n: props.work.items })}</p>
-        )}
-        <button type="button" class="button ghost small draft-page-back" onClick={props.onBrowseLibrary}>
-          {t('stage.crafting.backToLibrary')}
-        </button>
-      </div>
-    </section>
   );
 }

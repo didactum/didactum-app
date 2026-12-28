@@ -10,10 +10,12 @@ import {
   emitLibraryChanged,
   emitReconnected,
   emitTutor,
+  makeExplainer,
   openChat,
   settle,
   setupApp,
   teardownApp,
+  touch,
 } from './appHarness';
 
 vi.mock('../src/api', async () => (await import('./appHarness')).apiMock);
@@ -54,6 +56,11 @@ const message = (id: string, role: 'user' | 'assistant', content: string, build?
   createdAt: 1,
 });
 
+const lessons: Record<string, ReturnType<typeof makeExplainer>> = {
+  'exp-1': makeExplainer('exp-1', 'gravity', 'Gravity'),
+  'exp-9': makeExplainer('exp-9', 'orbits', 'Orbits'),
+};
+
 describe('background lesson builds', () => {
   let root: HTMLDivElement;
   let rows: LessonBuild[];
@@ -79,8 +86,13 @@ describe('background lesson builds', () => {
     };
     answerCalls({
       list_explainers: () => [],
+      get_explainer: (args) => lessons[String(args.idOrSlug)],
+      open_explainer_showing: (args) => {
+        const explainer = lessons[String(args.idOrSlug)]!;
+        return { token: explainer.id, url: `http://127.0.0.1:4123/s/${explainer.id}/`, explainer };
+      },
       list_conversation_trail: () => [],
-      list_conversations: () => [conversation],
+      list_conversations: () => [conversation, { ...conversation, id: 'conv-2', title: 'Astronomy' }],
       list_messages: () => {
         const asked = message('m2', 'assistant', 'Guess first.', 'bld_1');
         // What a `make` leaves when it only changes a build that already has a card.
@@ -108,7 +120,7 @@ describe('background lesson builds', () => {
     await act(() => void composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
     await settle();
   };
-  const backToLibrary = () => [...root.querySelectorAll('button')].find((b) => b.textContent === 'Back to Library');
+  const browseLibrary = () => [...root.querySelectorAll('button')].find((b) => b.textContent === 'Browse Library');
 
   it('the next question goes straight out while a lesson is being built', async () => {
     await emitLessonBuild(view({ state: 'building', phase: 'drafting', rev: 2 }));
@@ -124,28 +136,28 @@ describe('background lesson builds', () => {
 
   it('a draft page the learner left stays left while they keep chatting', async () => {
     await emitLessonBuild(view({ state: 'building', phase: 'drafting', rev: 2 }));
-    await act(() => void backToLibrary()!.click());
+    await act(() => void browseLibrary()!.click());
     await ask('And why ellipses?');
-    expect(backToLibrary()).toBeUndefined();
+    expect(browseLibrary()).toBeUndefined();
     // The build steps aside for the reply, then starts over.
     await emitLessonBuild(view({ rev: 3 }));
     await emitTutor({ type: 'done', conversation_id: 'conv-1', message_id: 'm4' });
     await emitLessonBuild(view({ state: 'building', phase: 'drafting', rev: 4 }));
-    expect(backToLibrary()).toBeUndefined();
+    expect(browseLibrary()).toBeUndefined();
   });
 
   it('one card moves through every state in place and ignores late news', async () => {
     const node = card();
-    expect(node.textContent).toContain('Next: “Orbits”');
-    await emitLessonBuild(view({ state: 'building', phase: 'researching', rev: 2 }));
-    expect(node.textContent).toContain('Checking your library…');
+    const step = () => node.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow');
+    expect(step()).toBe('0');
     await emitLessonBuild(view({ state: 'building', phase: 'drafting', outline: ['Kepler laws'], rev: 2, tick: 2 }));
-    expect(node.textContent).toContain('Building “Orbits”…Kepler laws');
+    expect(step()).toBe('1');
     await emitLessonBuild(view({ state: 'saving', phase: 'checking', rev: 3 }));
-    expect(node.textContent).toBe('Checking & polishing…');
+    expect(step()).toBe('2');
     await emitLessonBuild(view({ state: 'done', explainerId: 'exp-9', version: 1, rev: 4 }));
     await emitLessonBuild(view({ state: 'building', phase: 'drafting', rev: 2, tick: 9 }));
-    expect(node.textContent).toBe('Made Orbits');
+    expect(step()).toBeUndefined();
+    expect(node.textContent).toContain('Open');
     expect(card()).toBe(node);
   });
 
@@ -158,11 +170,11 @@ describe('background lesson builds', () => {
     expect(card().textContent).toContain('“Orbits” didn’t finish.');
     await press('Try again');
     expect(call).toHaveBeenCalledWith('retry_lesson_build', { id: 'bld_1' });
-    expect(card().textContent).toContain('Next: “Orbits”');
+    expect(card().querySelector('[role="progressbar"]')).not.toBeNull();
 
     rows = [view({ state: 'done', explainerId: 'exp-9', isUpdate: true, rev: 8 })];
     await emitReconnected();
-    expect(card().textContent).toBe('Updated Orbits');
+    expect(card().querySelector('.lesson-card-open')).not.toBeNull();
   });
 
   it('a lesson built for another chat waits to be opened', async () => {
@@ -177,5 +189,65 @@ describe('background lesson builds', () => {
     });
     expect(root.querySelector('iframe')).toBeNull();
     expect(root.querySelector('.pane-line')?.textContent).toContain('Orbits');
+    expect(root.querySelector('.rail-ready')?.closest('.rail-row')?.textContent).toContain('Astronomy');
+    await openChat(root, 'Astronomy');
+    expect(root.querySelector('.rail-ready')).toBeNull();
+  });
+
+  describe('over a lesson that is already open', () => {
+    const canvas = () => root.querySelector<HTMLElement>('.crafting-layer:not(.leaving)');
+    const src = () => root.querySelector('iframe')?.getAttribute('src');
+    const tap = (action: string) => act(() => void root.querySelector<HTMLButtonElement>(`[data-action="${action}"]`)!.click());
+    const next = (over: Partial<LessonBuild> = {}) => view({ id: 'bld_2', title: 'Ellipses', ...over });
+    const done = async () => {
+      await emitLessonBuild(next({ state: 'done', explainerId: 'exp-9', version: 1, rev: 8 }));
+      await emitLibraryChanged({
+        explainerId: 'exp-9',
+        slug: 'orbits',
+        version: 1,
+        fresh: true,
+        title: 'Orbits',
+        conversationId: 'conv-1',
+        buildId: 'bld_2',
+      });
+    };
+
+    beforeEach(async () => {
+      await emitLessonBuild(view({ state: 'cancelled', rev: 2 }));
+      await emitLibraryChanged({ explainerId: 'exp-1', slug: 'gravity', version: 1, fresh: true, title: 'Gravity' });
+      expect(src()).toContain('exp-1');
+    });
+
+    it('the canvas covers an untouched lesson as soon as the build is queued, then gives way to the new one', async () => {
+      await emitLessonBuild(next());
+      expect(canvas()?.textContent).toContain('Ellipses');
+      await emitLessonBuild(next({ state: 'building', phase: 'researching', rev: 2 }));
+      expect(canvas()?.querySelector('[aria-current="step"]')?.textContent).toContain('Planning');
+      expect(src()).toContain('exp-1');
+      await done();
+      expect(canvas()).toBeNull();
+      expect(src()).toContain('exp-9');
+    });
+
+    it('choosing to stay keeps the lesson, and the finished one waits', async () => {
+      await emitLessonBuild(next({ state: 'building', phase: 'researching' }));
+      await tap('stay');
+      expect(canvas()).toBeNull();
+      await done();
+      expect(src()).toContain('exp-1');
+      expect(root.querySelector('.pane-line')?.textContent).toContain('Orbits');
+    });
+
+    it('a lesson in use is never covered: a dock reports the build and Watch shows it', async () => {
+      await touch(root.querySelector('iframe')!);
+      await emitLessonBuild(next({ state: 'building', phase: 'researching' }));
+      expect(canvas()).toBeNull();
+      expect(root.querySelector('.pane-line')?.textContent).toContain('Ellipses');
+      await tap('watch-build');
+      expect(canvas()).not.toBeNull();
+      await tap('stay');
+      await done();
+      expect(src()).toContain('exp-1');
+    });
   });
 });

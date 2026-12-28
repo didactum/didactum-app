@@ -891,7 +891,7 @@ async function inspectLivingSheet(page, label, { expectAnimated = false, expectT
       }
 
       // Check chrome overlap with top bar / bottom dock & window right edge
-      const header = sheet.querySelector('.ls-whisper-bar');
+      const header = sheet.querySelector('.ls-head');
       const dock = sheet.querySelector('.ls-bottom-dock');
       if (vp.right > window.innerWidth + 1) {
         issues.push(`Sheet viewport overflows window right edge (vp.right=${Math.round(vp.right)} > innerWidth=${window.innerWidth})`);
@@ -901,7 +901,7 @@ async function inspectLivingSheet(page, label, { expectAnimated = false, expectT
         if (minTop < hr.bottom - vp.top - 4) {
           issues.push(`Content overlaps top header bar (content top=${minTop}px < header bottom=${Math.round(hr.bottom - vp.top)}px)`);
         }
-        const actions = header.querySelector('.ls-whisper-actions');
+        const actions = header.querySelector('.stage-actions');
         if (actions) {
           const ar = actions.getBoundingClientRect();
           if (ar.right > Math.min(vp.right, window.innerWidth) - 4) {

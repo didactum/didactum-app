@@ -14,7 +14,8 @@ import { LibraryView } from './components/LibraryView';
 import { LivingSheet } from './components/LivingSheet';
 import { type LibraryFilter, NavRail } from './components/NavRail';
 import { OmlxSetupModal } from './components/OmlxSetupModal';
-import { deriveWork, DraftPage, PaneLine } from './components/PaneLine';
+import { type CraftingCanvasProps, CraftingLayer, craftStep } from './components/CraftingCanvas';
+import { deriveWork, itemsKeyOf, PaneLine } from './components/PaneLine';
 import { SyllabusModal } from './components/SyllabusModal';
 import { DECK_STARTER_SLUG, FLAGSHIP_STARTER_SLUG, GAME_STARTER_SLUG, LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from './lib/starters';
 import { ProfileSwitcher } from './components/ProfileSwitcher';
@@ -27,7 +28,7 @@ import { IconButton, notify, Toasts } from './components/ui';
 import { loadCheckpoints, takeRestored, useCheckpoint } from './lib/checkpoint';
 import { adaptLiveStageOps, buildPinnedExplainerArtifact } from './lib/livingSheetAdapter';
 import { consumeHotReloadState, useAppUpdate, useHotUpdateReload } from './hooks/useAppUpdate';
-import { useLessonBuilds } from './hooks/useLessonBuilds';
+import { buildOpen, useLessonBuilds } from './hooks/useLessonBuilds';
 import { useChat } from './hooks/useChat';
 import { useControl } from './hooks/useControl';
 import { useTrail } from './hooks/useTrail';
@@ -77,6 +78,9 @@ import type {
 type Mode = 'studio' | 'review' | 'graph';
 
 const OFFLINE_LESSON_SLUGS = [LAB_STARTER_SLUG, GAME_STARTER_SLUG, DECK_STARTER_SLUG, SOLVE_STARTER_SLUG];
+
+/** The Stage was busy when the build was asked for: its canvas waits until the learner asks. */
+const KEEP_STAGE = Symbol('keep-stage');
 
 const CHAT_MIN = 300;
 const CHAT_MAX = 640;
@@ -257,6 +261,10 @@ function Studio(props: StudioProps) {
   const [craftingDismissed, setCraftingDismissed] = useState(false);
   /** The build whose page the learner left. It outlives later turns; a turn's own draft does not. */
   const [dismissedBuild, setDismissedBuild] = useState<string | null>(null);
+  /** The build whose page the learner asked for from inside another lesson. */
+  const [watchedBuild, setWatchedBuild] = useState<string | null>(null);
+  /** Finished lessons waiting in chats that are not on screen: chat id to lesson id. */
+  const [readyChats, setReadyChats] = useState<ReadonlyMap<string, string>>(new Map());
   const [focus, setFocus] = useState(false);
   const [railCollapsed, setRailCollapsed] = useState(() => readPref('rail') === 'collapsed');
   const [chatWidth, setChatWidth] = useState(() => clampChat(Number(readPref('chatWidth')) || 400));
@@ -308,19 +316,30 @@ function Studio(props: StudioProps) {
   const activeTurnRef = useRef(false);
   activeTurnRef.current = isStreaming;
   const lessonBuilds = useLessonBuilds(chat.activeId);
-  const runningBuild = lessonBuilds.running;
-  const runningBuildRef = useRef<string | null>(null);
-  runningBuildRef.current = runningBuild?.id ?? null;
+  const activeBuild = lessonBuilds.active;
+  const activeBuildRef = useRef<string | null>(null);
+  const dismissedBuildRef = useRef<string | null>(null);
+  dismissedBuildRef.current = dismissedBuild;
+  activeBuildRef.current = activeBuild?.id ?? null;
   const dismissCrafting = useCallback(() => {
     setCraftingDismissed(true);
-    if (runningBuildRef.current) setDismissedBuild(runningBuildRef.current);
+    setWatchedBuild(null);
+    if (activeBuildRef.current) setDismissedBuild(activeBuildRef.current);
   }, []);
   // The build's age on the clock the elapsed timer reads, fixed once per build.
   const buildSince = useMemo(
-    () => (runningBuild?.startedMs ? performance.now() - Math.max(0, Date.now() - runningBuild.startedMs) : 0),
-    [runningBuild?.id, runningBuild?.startedMs],
+    () => (activeBuild?.startedMs ? performance.now() - Math.max(0, Date.now() - activeBuild.startedMs) : 0),
+    [activeBuild?.id, activeBuild?.startedMs],
   );
   const stageUsedRef = useRef(false);
+  // What was on the Stage when each build was asked for. Its canvas may cover that lesson if it is
+  // untouched, never one that opened later.
+  const coversRef = useRef(new Map<string, string | null | typeof KEEP_STAGE>());
+  for (const build of lessonBuilds.current) {
+    if (!buildOpen(build) || coversRef.current.has(build.id)) continue;
+    const busy = stageUsedRef.current || (isStreaming && craftingDismissed);
+    coversRef.current.set(build.id, busy ? KEEP_STAGE : (target?.idOrSlug ?? null));
+  }
   const followedInTurnRef = useRef<string | null>(null);
   const castRunningRef = useRef(false);
   castRunningRef.current = cast?.running === true;
@@ -453,6 +472,14 @@ function Studio(props: StudioProps) {
     [openExplainer],
   );
 
+  // Opening the lesson, or its chat, answers the mark beside it.
+  useEffect(() => {
+    setReadyChats((prev) => {
+      const left = [...prev].filter(([chatId, id]) => chatId !== chat.activeId && id !== target?.idOrSlug);
+      return left.length === prev.size ? prev : new Map(left);
+    });
+  }, [chat.activeId, target?.idOrSlug]);
+
   useEffect(() => {
     if (!target) return;
     setPaneArrivals((prev) =>
@@ -491,15 +518,15 @@ function Studio(props: StudioProps) {
             ? 'graph'
             : sourceRef.current !== null
               ? 'source'
-              : showLivingSheetRef.current
+              : draftViewRef.current
+                ? 'draft'
+                : showLivingSheetRef.current
                 ? 'sheet'
                 : currentTarget !== null
                   ? 'stage'
                   : viewingCastStageRef.current
                     ? 'cast'
-                    : draftViewRef.current
-                      ? 'draft'
-                      : 'library';
+                    : 'library';
       const active = document.activeElement;
       const typing =
         active instanceof HTMLElement &&
@@ -511,7 +538,9 @@ function Studio(props: StudioProps) {
           view,
           openId,
           openSlug: currentTarget ? (loaded?.slug ?? currentTarget.idOrSlug) : null,
-          inUse: stageUsedRef.current,
+          // “Stay on …” is an answer: the finished lesson then waits beside it.
+          inUse: stageUsedRef.current || (a.buildId !== undefined && a.buildId === dismissedBuildRef.current),
+          board: loaded?.kind === 'board',
           casting: castRunningRef.current,
           typing,
           followedInTurn: followedInTurnRef.current,
@@ -537,6 +566,10 @@ function Studio(props: StudioProps) {
       }
       announcePane(t(a.id === openId ? 'live.newVersion' : 'live.ready', { title }));
       setPaneArrivals((prev) => [a, ...prev.filter((item) => item.id !== a.id)].slice(0, 6));
+      if (a.background && a.conversationId && a.conversationId !== chatIdRef.current) {
+        const chatId = a.conversationId;
+        setReadyChats((prev) => new Map(prev).set(chatId, a.id));
+      }
       const bet = afterBetRef.current;
       if (bet && a.background && a.kind !== 'board' && a.conversationId === bet.conversationId) {
         setAfterBet((prev) => prev && { ...prev, next: a });
@@ -937,6 +970,7 @@ function Studio(props: StudioProps) {
                 kind: payload.kind,
                 fromTurn: !payload.buildId && activeTurnRef.current,
                 background: Boolean(payload.buildId),
+                buildId: payload.buildId ?? undefined,
                 conversationId: payload.conversationId,
               });
             }
@@ -1010,7 +1044,10 @@ function Studio(props: StudioProps) {
   useEffect(() => {
     if (!isStreaming) setCraftingDismissed(false);
   }, [isStreaming, chat.activeId]);
-  useEffect(() => setDismissedBuild(null), [chat.activeId]);
+  useEffect(() => {
+    setDismissedBuild(null);
+    setWatchedBuild(null);
+  }, [chat.activeId]);
 
   // Polite 15-minute background update check + zero-intervention live hot-update apply when idle.
   useAppUpdate({ isStreaming: isStreaming || lessonBuilds.anyOpen });
@@ -1277,7 +1314,7 @@ function Studio(props: StudioProps) {
         modeRef.current = 'studio';
         chat.dismissLiveStage?.();
         closeExplainer();
-        if (activeTurnRef.current || runningBuildRef.current) dismissCrafting();
+        if (activeTurnRef.current || activeBuildRef.current) dismissCrafting();
       }
       setFilter(next);
     },
@@ -1628,7 +1665,7 @@ function Studio(props: StudioProps) {
 
   const hasLiveSheetOps = (chat.liveStageOps?.length ?? 0) > 0;
   const adaptedSheet = useMemo(
-    () => adaptLiveStageOps(chat.liveStageOps ?? [], { title: onStage?.title ?? 'Living Sheet' }),
+    () => adaptLiveStageOps(chat.liveStageOps ?? [], { title: onStage?.title ?? t('sheet.name') }),
     [chat.liveStageOps, onStage?.title],
   );
   const pinnedArtifacts = useMemo(() => buildPinnedExplainerArtifact(onStage, target), [onStage, target]);
@@ -1659,7 +1696,7 @@ function Studio(props: StudioProps) {
 
   const handleExportSheetMp4 = useCallback(() => {
     const sheetId = hasLiveSheetOps ? adaptedSheet.sheetId : (onStage?.id ?? target?.idOrSlug ?? 'living-sheet');
-    const title = hasLiveSheetOps ? adaptedSheet.title : (onStage?.title ?? 'Living Sheet');
+    const title = hasLiveSheetOps ? adaptedSheet.title : (onStage?.title ?? t('sheet.name'));
     void exportSheetMp4<{ path?: string; filename?: string }>({
       sheetId,
       title,
@@ -1683,23 +1720,55 @@ function Studio(props: StudioProps) {
     turn: chat.turn ?? null,
     chatHidden: focused,
     since: turnStartedAt.current,
-    build: runningBuild,
+    build: activeBuild,
     buildSince,
   });
-  // A build has a page to show once it starts writing.
-  const buildDrafting = Boolean(runningBuild?.phase) && runningBuild?.phase !== 'researching';
-  const showDraftPage = Boolean(
-    work &&
-      ((chat.turn?.draft && !craftingDismissed) || (buildDrafting && runningBuild?.id !== dismissedBuild)) &&
-      mode === 'studio' &&
-      !source &&
-      !showLivingSheet &&
-      !target &&
-      !(castStageOpen && cast?.running),
-  );
+  const stageFree = mode === 'studio' && !source && !viewingCastStage;
+  const covers = activeBuild ? coversRef.current.get(activeBuild.id) : undefined;
+  const showBuild =
+    stageFree &&
+    activeBuild !== null &&
+    (watchedBuild === activeBuild.id ||
+      (activeBuild.id !== dismissedBuild && !showLivingSheet && (target ? covers === target.idOrSlug : covers !== KEEP_STAGE)));
+  const draft = chat.turn?.draft;
+  const showDraft = stageFree && Boolean(work && draft) && !craftingDismissed && !target && !showLivingSheet;
+  const leaveCanvas = () => {
+    dismissCrafting();
+    setFocus(false);
+  };
+  const crafting: CraftingCanvasProps | null =
+    showBuild && activeBuild
+      ? {
+          kind: activeBuild.kind,
+          title: activeBuild.title,
+          step: craftStep(activeBuild),
+          outline: activeBuild.outline,
+          items: activeBuild.items,
+          itemsKey: itemsKeyOf(activeBuild.kind),
+          since: buildSince,
+          stay: showLivingSheet
+            ? { title: adaptedSheet.title, run: leaveCanvas }
+            : target
+              ? { title: onStage?.title ?? target.idOrSlug, run: leaveCanvas }
+              : undefined,
+          onCancel: activeBuild.state === 'saving' ? undefined : () => lessonBuilds.cancel(activeBuild.id),
+          onBrowseLibrary: target || showLivingSheet ? () => applyFilter({ view: 'all' }) : leaveCanvas,
+        }
+      : showDraft && draft && work
+        ? {
+            kind: draft.kind ?? 'lesson',
+            title: draft.title ?? '',
+            step: 2,
+            outline: draft.outline,
+            items: draft.items,
+            itemsKey: work.itemsKey,
+            since: work.since,
+            onBrowseLibrary: leaveCanvas,
+          }
+        : null;
   showLivingSheetRef.current = showLivingSheet;
   viewingCastStageRef.current = viewingCastStage;
-  draftViewRef.current = showDraftPage;
+  draftViewRef.current = crafting !== null;
 
   useEffect(() => {
     if (viewingCastStage && unreadCoachNotes > 0) {
@@ -1798,6 +1867,7 @@ function Studio(props: StudioProps) {
         dueCount={stats?.dueFlashcards ?? 0}
         subjects={subjects}
         conversations={chat.conversations}
+        readyChats={new Set(readyChats.keys())}
         activeConversationId={chat.activeId}
         onFilter={applyFilter}
         onSearch={() => setSearching(true)}
@@ -1911,7 +1981,11 @@ function Studio(props: StudioProps) {
                   said={paneSaid.text}
                   saidSeq={paneSaid.seq}
                   work={work}
-                  hideWork={showDraftPage}
+                  hideWork={crafting !== null}
+                  onWatch={stageFree && activeBuild ? () => {
+                    setDismissedBuild(null);
+                    setWatchedBuild(activeBuild.id);
+                  } : undefined}
                   onOpen={(a) => {
                     if (a.next) setAfterBet(null);
                     openArrival(a);
@@ -1922,6 +1996,8 @@ function Studio(props: StudioProps) {
                   }}
                 />
               </div>
+              <div class="stage-view">
+              <div class="stage-under" inert={crafting !== null}>
               {mode === 'review' ? (
               <ReviewDeck
                 key={sideScope ? 'side' : 'main'}
@@ -2030,6 +2106,10 @@ function Studio(props: StudioProps) {
                   }
                 }}
                 onToggleExpand={(next) => setFocus(next)}
+                onClose={() => {
+                  setFocus(false);
+                  chat.dismissLiveStage?.();
+                }}
                 onOpenPinnedArtifact={target ? () => setViewingLegacyOverLive(true) : undefined}
               />
             ) : target ? (
@@ -2108,13 +2188,7 @@ function Studio(props: StudioProps) {
                   sendOrPrefill(t('cast.deckPrompt'), { castDeckMode: true });
                 }}
               />
-            ) : showDraftPage && work ? (
-              <DraftPage
-                work={work}
-                outline={chat.turn?.draft?.outline ?? runningBuild?.outline ?? []}
-                onBrowseLibrary={dismissCrafting}
-              />
-            ) : (
+            ) : crafting ? null : (
               <LibraryView
                 filter={filter.view === 'due' || filter.view === 'graph' ? { view: 'all' } : filter}
                 subjects={subjects}
@@ -2130,6 +2204,9 @@ function Studio(props: StudioProps) {
                 tutorName={tutorName}
               />
               )}
+              </div>
+              <CraftingLayer canvas={crafting} />
+              </div>
             </div>
           </div>
       </main>
@@ -2145,7 +2222,7 @@ function Studio(props: StudioProps) {
           onToggleVoice={() => setVoiceToggleSeq((n) => n + 1)}
           onOpenKcMap={openKcMap}
           onTeachBack={startTeachBackOnCurrent}
-          onExportMp4={handleExportSheetMp4}
+          onExportMp4={showLivingSheet ? handleExportSheetMp4 : undefined}
           onOpenEngines={!locked ? openSetup : undefined}
           onOpenProfile={() => setProfileOpen(true)}
           onOpenKiosk={kiosk !== null ? toggleKiosk : undefined}
