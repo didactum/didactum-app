@@ -86,7 +86,7 @@ impl Mesh {
     }
 
     pub fn triangles(&self) -> impl Iterator<Item = [Vec3; 3]> + '_ {
-        self.indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]].map(|i| self.positions[i as usize]))
+        self.indices.as_chunks::<3>().0.iter().map(|t| [t[0], t[1], t[2]].map(|i| self.positions[i as usize]))
     }
 
     pub fn bounds(&self) -> Aabb {
@@ -114,7 +114,7 @@ impl Mesh {
             })
             .collect();
         let mut edges: HashMap<(usize, usize), i32> = HashMap::new();
-        for t in self.indices.chunks_exact(3) {
+        for t in self.indices.as_chunks::<3>().0 {
             let t = [t[0], t[1], t[2]].map(|i| welded[i as usize]);
             for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
                 *edges.entry((a, b)).or_default() += 1;
@@ -143,7 +143,7 @@ impl Mesh {
     #[must_use]
     pub fn inverted(mut self) -> Self {
         self.normals.iter_mut().for_each(|n| *n = -*n);
-        self.indices.chunks_exact_mut(3).for_each(|t| t.swap(1, 2));
+        self.indices.as_chunks_mut::<3>().0.iter_mut().for_each(|t| t.swap(1, 2));
         self
     }
 

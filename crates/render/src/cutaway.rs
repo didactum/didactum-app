@@ -543,8 +543,8 @@ mod tests {
             .parts
             .iter()
             .map(|p| Mesh {
-                positions: p.positions.chunks_exact(3).map(Vec3::from_slice).collect(),
-                normals: p.normals.chunks_exact(3).map(Vec3::from_slice).collect(),
+                positions: p.positions.as_chunks::<3>().0.iter().map(|p| Vec3::from(*p)).collect(),
+                normals: p.normals.as_chunks::<3>().0.iter().map(|p| Vec3::from(*p)).collect(),
                 indices: p.indices.clone(),
             })
             .collect();
