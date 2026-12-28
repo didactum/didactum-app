@@ -12,6 +12,10 @@ pub const AO_FLOOR: f64 = 0.15;
 pub fn ambient_occlusion(field: &Field, p: DVec3, normal: DVec3, reach: f64) -> f64 {
     const STEPS: usize = 5;
     const LEAN: f64 = 0.7;
+    // Nothing is near enough to shade it.
+    if reach.is_nan() || reach <= 0.0 {
+        return 1.0;
+    }
     let u = normal.any_orthonormal_vector();
     let v = normal.cross(u);
     let cone = |dir: DVec3| {

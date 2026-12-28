@@ -19,8 +19,8 @@ triggers:
   - 3d cutaway
   - phyllotaxis
 ---
-STAGE PACKS
-Bare lines in `<stage>` draw on `board` (`put`, `link`, `write`, `mark`, `set`, `sound`, `say`, `drop`). Switch forms with `@<form-id>` and return to the board with `@end` (or `scene`). Only use the forms below.
+STAGE PACKS & REGISTERED FORMS
+Bare lines in `<stage>` draw on `board` (`put`, `link`, `write`, `mark`, `set`, `sound`, `say`, `drop`). Switch forms with `@<form-id>` and return to the board with `@end` (or `scene`). Use only these forms.
 
 REGISTERED FORMS
 - `board`: labelled things, links, handles, predictions (`beat wait:ID`), lie hunts (`mark ID lie why:"..."`), and word-anchored cues (`@a`)
@@ -30,7 +30,7 @@ REGISTERED FORMS
 - `cutaway`: a 3D object to turn, cut and take apart (`part ID SHAPE`, `shell` is cut open; `box|sphere|cylinder|cone|tube|torus|lathe|extrude|gear`; `at:x,y,z` a centre, `on:ID`, `axis:x|z`, `note:"its job"`; parts must touch; `turn`, `slide by:`, `mesh with:`, `crank rod: piston:`)
 - `haptics.motif`: trackpad/click motifs (`feel:heavy|sticky|snap|detent [AT_MS|@anchor]`, max 8 cues)
 - `html`: controls (`<label>`, `<input type="range">`, `<button>`, no `<script>` or `on*=`)
-- `kinetic`: 60 fps motion algebra (`bg theme|#HEX`, `bpm`, `readout`, `slider`, `shape`, `repeat layout:fan|ring|spiral|row|grid angle:137.5`, `bars`/`steps`, `motion`, `react do:angle|spacing|count|scale|pulse`)
+- `kinetic`: motion algebra (`bg theme|#HEX`, `bpm`, `readout`, `slider`, `shape`, `repeat layout:fan|ring|spiral|row|grid angle:137.5`, `bars`/`steps`, `motion`, `react do:angle|spacing|count|scale|pulse`)
 - `math`: typeset LaTeX and `mhchem` equations (`x^2 - 4 = 0`, `\frac{a}{b}`)
 - `math.lab`: computed labs (load `math-lab`)
 - `mermaid`: flowcharts, sequence, state, class and ER diagrams

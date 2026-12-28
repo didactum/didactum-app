@@ -4,8 +4,9 @@ use crate::form::{Block, FormCard, RendererKind, Senses};
 use crate::ir::{Ir, KitTag, Op};
 use crate::script::{option, words};
 use render::glam::{DAffine3, DMat3, DQuat, DVec3, EulerRot};
-use render::sculpt::{compile, Cut, Finish, Piece, SculptSpec, Solid, MAX_SHAPES};
+use render::sculpt::{compile, Cut, Piece, SculptSpec, Solid, MAX_SHAPES};
 use render::sdf::{Blend, Primitive};
+use render::shader3d::Look;
 use render::RenderError;
 
 const MAX_LENGTH: f64 = 1000.0;
@@ -203,7 +204,7 @@ struct Made {
 struct Draft {
     made: Vec<Made>,
     cut: Option<(u32, Cut)>,
-    finish: Option<Finish>,
+    look: Option<Look>,
     units: String,
     shapes: usize,
 }
@@ -301,17 +302,10 @@ impl Draft {
         }
         Some(match verb {
             "slice" | "cut" => self.slice(line, o),
-            "shader" | "look" => match o.bare().first().map(String::as_str) {
-                Some("tactile-clay" | "clay") => {
-                    self.finish = Some(Finish::TactileClay);
-                    Ok(())
-                }
-                Some("technical-cutaway" | "technical") => {
-                    self.finish = Some(Finish::TechnicalCutaway);
-                    Ok(())
-                }
-                _ => Err("The shader is tactile-clay or technical-cutaway.".into()),
-            },
+            "shader" | "look" => {
+                self.look = o.bare().first().and_then(|name| Look::parse(name));
+                self.look.map(|_| ()).ok_or_else(|| "The shader is tactile-clay or technical-cutaway.".into())
+            }
             "units" => {
                 self.units = o.bare().first().map(|u| u.chars().take(12).collect()).unwrap_or_default();
                 Ok(())
@@ -354,7 +348,7 @@ crate::form!(
             return;
         }
         let (cut_line, cut) = draft.cut.map_or((0, None), |(line, cut)| (line, Some(cut)));
-        let made = match compile(&SculptSpec { pieces, cut, finish: draft.finish, units: draft.units }) {
+        let made = match compile(&SculptSpec { pieces, cut, look: draft.look, units: draft.units }) {
             Ok(made) => made,
             Err(RenderError::InvalidInput(why)) => return ir.error(0, why),
             Err(other) => return ir.error(0, other.to_string()),

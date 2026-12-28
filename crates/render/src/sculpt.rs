@@ -7,7 +7,9 @@
 //! real cut face standing, and pulling the scene apart lifts it off like a lid.
 
 use crate::csg::{self, measure_mesh, Mesh, MeshMeasure, PreparedPlaneSlicer, SlicedSolid};
+use crate::geom3d::scene::SCENE_VERSION;
 use crate::sdf::{self, ambient_occlusion, Blend, Field, Primitive};
+use crate::shader3d::Look;
 use crate::{RenderError, RenderResult};
 use glam::{DAffine3, DVec3};
 use serde::Serialize;
@@ -60,27 +62,12 @@ pub struct Cut {
     pub label: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Finish {
-    TactileClay,
-    TechnicalCutaway,
-}
-
-impl Finish {
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::TactileClay => "tactile-clay",
-            Self::TechnicalCutaway => "technical-cutaway",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SculptSpec {
     pub pieces: Vec<Piece>,
     pub cut: Option<Cut>,
     /// Clay for clay and technical for sharp solids when absent.
-    pub finish: Option<Finish>,
+    pub look: Option<Look>,
     /// The unit of length, e.g. `cm`.
     pub units: String,
 }
@@ -99,7 +86,6 @@ pub struct Sculpture {
 pub struct SculptScene {
     pub version: u32,
     pub shader: &'static str,
-    /// Empty until a look is compiled in; the view then draws the scene flat-shaded.
     pub vertex_glsl: String,
     pub fragment_glsl: String,
     pub parts: Vec<ScenePart>,
@@ -269,7 +255,7 @@ pub fn compile(spec: &SculptSpec) -> RenderResult<Sculpture> {
         }
         let mut weight = solids().map(|m| m.positions.len()).sum::<usize>();
         if weight <= MAX_VERTICES {
-            let made = assemble(spec, &models, &sizes);
+            let made = assemble(spec, &models, &sizes)?;
             weight = made.scene.parts.iter().map(|p| p.positions.len() / 3).sum();
             if weight <= MAX_VERTICES {
                 return Ok(shaded(spec, made));
@@ -337,7 +323,7 @@ fn model(piece: &Piece, cut: Option<&Cut>, detail: f64) -> RenderResult<Modelled
     })
 }
 
-fn assemble(spec: &SculptSpec, models: &[Modelled], sizes: &[(MeshMeasure, f64)]) -> Sculpture {
+fn assemble(spec: &SculptSpec, models: &[Modelled], sizes: &[(MeshMeasure, f64)]) -> RenderResult<Sculpture> {
     let (low, high) = models
         .iter()
         .flat_map(|m| [Some(&m.kept.solid), m.off.as_ref().map(|o| &o.solid)])
@@ -351,19 +337,20 @@ fn assemble(spec: &SculptSpec, models: &[Modelled], sizes: &[(MeshMeasure, f64)]
 
     let cut = spec.cut.as_ref().map(|c| (c.normal.normalize_or(DVec3::Y), c));
     let capped = models.iter().any(|m| m.kept.cap_start < m.kept.solid.triangles.len());
+    let clay = models.iter().any(|m| m.clay.is_some());
+    let look = spec.look.unwrap_or(if clay { Look::TactileClay } else { Look::TechnicalCutaway });
+    let shader = look.compiled()?;
     let mut scene = SculptScene {
-        version: 1,
-        shader: "",
-        vertex_glsl: String::new(),
-        fragment_glsl: String::new(),
+        version: SCENE_VERSION,
+        shader: look.id(),
+        vertex_glsl: shader.vertex_glsl.clone(),
+        fragment_glsl: shader.fragment_glsl.clone(),
         parts: Vec::new(),
         callouts: Vec::new(),
         slice_plane: None,
         metrics: SceneMetrics { volume: 0.0, surface_area: 0.0, cap_area: None, units: spec.units.clone() },
         camera: SceneCamera { eye: [0.0; 3], target: round.point(center), fov: FOV },
     };
-    let clay = models.iter().any(|m| m.clay.is_some());
-    scene.shader = spec.finish.unwrap_or(if clay { Finish::TactileClay } else { Finish::TechnicalCutaway }).id();
 
     let away = radius * 1.12 / (FOV.to_radians() / 2.0).sin();
     let view = match cut.filter(|_| capped) {
@@ -448,7 +435,7 @@ fn assemble(spec: &SculptSpec, models: &[Modelled], sizes: &[(MeshMeasure, f64)]
             cutaway: if scene.slice_plane.is_some() { 1.0 } else { 0.0 },
         });
     }
-    Sculpture { scene, cut_missed, reach: radius * 0.35 }
+    Ok(Sculpture { scene, cut_missed, reach: radius * 0.35 })
 }
 
 /// Darkens the creases. Last, and once, since it costs more than all the rest.
@@ -464,7 +451,10 @@ fn shaded(spec: &SculptSpec, mut made: Sculpture) -> Sculpture {
         let field = left.as_ref().filter(|_| !part.cutaway_group).unwrap_or(&whole);
         let points = part.positions.as_chunks::<3>().0.iter().zip(part.normals.as_chunks::<3>().0);
         part.ao = points
-            .map(|(p, n)| hundredths(ambient_occlusion(field, DVec3::from_array(*p), DVec3::from_array(*n), made.reach)))
+            .map(|(p, n)| {
+                let facing = DVec3::from_array(*n).normalize_or(DVec3::Y);
+                hundredths(ambient_occlusion(field, DVec3::from_array(*p), facing, made.reach))
+            })
             .collect();
     }
     made

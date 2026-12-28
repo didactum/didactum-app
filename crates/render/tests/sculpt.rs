@@ -15,7 +15,7 @@ fn spec(solid: Solid, cut: Option<(DVec3, f64)>) -> SculptSpec {
     SculptSpec {
         pieces: vec![Piece { id: "it".into(), label: "It".into(), color: None, solid }],
         cut: cut.map(|(normal, offset)| Cut { normal, offset, label: None }),
-        finish: None,
+        look: None,
         units: "cm".into(),
     }
 }

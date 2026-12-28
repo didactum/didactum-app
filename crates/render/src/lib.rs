@@ -4,8 +4,8 @@
 //! visual-QA (`eyes`) engine for Didactum Living Sheet v1.
 
 pub mod chem;
-pub mod cutaway;
 pub mod csg;
+pub mod cutaway;
 pub mod diagram;
 pub mod eyes;
 pub mod eyes_temporal;
@@ -20,8 +20,6 @@ pub mod shader;
 pub mod shader3d;
 
 /// The vector types the 3D modules take.
-pub use glam;
-
 pub use glam;
 
 use serde::{Deserialize, Serialize};

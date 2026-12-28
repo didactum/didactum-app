@@ -1716,6 +1716,10 @@ fn sculpt_builds_cuts_and_measures_what_the_lines_say() {
     assert_eq!((&scene["shader"], &scene["metrics"]["units"]), (&"technical-cutaway".into(), &"cm".into()));
     near(&scene["metrics"]["volume"], (4.0 - pi / 4.0) / 2.0);
     near(&scene["metrics"]["cap_area"], 1.0);
+    // The viewer reads it as its own, and has the look to draw it with.
+    let read: render::geom3d::scene::MeshScene3D = serde_json::from_value(scene.clone()).unwrap();
+    assert!(read.vertex_glsl.starts_with("#version 300 es") && read.fragment_glsl.starts_with("#version 300 es"));
+    assert!(read.slice_plane.is_some() && read.metrics.is_some());
 
     // Clay, with neither names nor a list of what to blend.
     let (scene, findings) = sculpted("sdf_sphere r:1 at:-0.8,0,0\nsdf_capsule r:0.4 h:3 axis:x\nsmooth_union k:0.25\nshader tactile-clay");

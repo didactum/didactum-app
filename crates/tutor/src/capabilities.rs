@@ -27,7 +27,7 @@ pub struct Capability {
     pub supported_in_stage: bool,
     /// Ids from [`DOMAINS`].
     pub best_for_domains: &'static [&'static str],
-    /// The least markup that renders. Empty until the capability ships.
+    /// The least markup that renders.
     pub lesson_snippet: &'static str,
 }
 
@@ -39,18 +39,6 @@ macro_rules! form_snippet {
             "\n@end\n</script></didactum-stage>"
         )
     };
-}
-
-/// An element or form that is planned: known by name, never offered, never counted.
-const fn planned(id: &'static str, category: Category, best_for_domains: &'static [&'static str]) -> Capability {
-    Capability {
-        id,
-        category,
-        supported_in_lesson: false,
-        supported_in_stage: false,
-        best_for_domains,
-        lesson_snippet: "",
-    }
 }
 
 const fn ready(
@@ -580,11 +568,6 @@ mod tests {
     fn every_offered_element_renders_from_its_snippet_and_is_recognised() {
         let forms: Vec<&str> = stage::registry().entries().iter().map(|(id, _)| *id).collect();
         for c in CAPABILITIES {
-            if !c.supported_in_lesson {
-                assert!(c.lesson_snippet.is_empty() && parse_blend(Some(&json!([c.id]))).is_empty(), "{}", c.id);
-                assert!(detect_modalities("lesson", &format!("<didactum-{0}></didactum-{0}>", c.id)).is_empty());
-                continue;
-            }
             let page = sanitize_explainer_html(c.lesson_snippet);
             assert!(page.errors.is_empty(), "{}: {:?}", c.id, page.errors);
             let found = detect_modalities("lesson", &page.html);
@@ -685,7 +668,7 @@ mod tests {
 
     #[test]
     fn wishes_are_read_leniently() {
-        assert_eq!(parse_blend(Some(&json!(["Game", "@shader.wave", "sculpt", "nope", "game", "quiz", "svg"]))), ids(&["game", "shader.wave", "quiz"]));
+        assert_eq!(parse_blend(Some(&json!(["Game", "@shader.wave", "nope", "game", "quiz", "svg"]))), ids(&["game", "shader.wave", "quiz"]));
         assert_eq!(parse_blend(Some(&json!("lab + solve"))), ids(&["lab", "solve"]));
         assert_eq!(parse_blend(None), Vec::<String>::new());
         assert_eq!(parse_archetype(Some(&json!("Guided proof"))).as_deref(), Some("guided-proof"));
