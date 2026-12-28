@@ -1221,6 +1221,11 @@ dialog::backdrop {
   border-top: 1px solid var(--line);
 }
 
+.drawer-body section:first-of-type h3 {
+  padding-top: 0;
+  border-top: 0;
+}
+
 .hardware {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -1240,34 +1245,70 @@ dialog::backdrop {
   font-variant-numeric: tabular-nums;
 }
 
-.found {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  color: var(--good);
-  font-weight: 600;
+.model-disclosure summary {
+  padding-block: 4px;
+  cursor: pointer;
+  color: var(--ink-muted);
 }
 
 .model-picker {
   display: grid;
-  gap: 8px;
+  gap: 12px;
+  padding-top: 8px;
 }
 
-.model-picker-row {
-  display: flex;
+.model-family {
+  display: grid;
+}
+
+.model-family h4 {
+  padding-bottom: 4px;
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+
+.model-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: 8px;
+  gap: 0 8px;
+  min-height: 44px;
+  margin-inline: -8px;
+  padding: 4px 8px;
+  border-radius: var(--radius-small);
+  text-align: start;
 }
 
-.model-picker-select {
-  flex: 1;
-  min-width: 0;
+.model-row:hover:not(:disabled) {
+  background: var(--accent-soft);
 }
 
-.model-picker-select select {
-  width: 100%;
-  padding-block: 7px;
-  font-size: 13px;
+.model-row strong {
+  overflow-wrap: anywhere;
+  font-weight: 500;
+}
+
+.model-row[aria-pressed='true'] strong {
+  font-weight: 700;
+}
+
+.model-row small {
+  grid-row: 2;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.model-row .icon {
+  grid-area: 1 / 2 / span 2;
+  color: var(--good);
+}
+
+.model-row:disabled {
+  cursor: not-allowed;
+}
+
+.model-row:disabled strong {
+  color: var(--ink-muted);
 }
 
 .install-progress {
@@ -1310,6 +1351,10 @@ dialog::backdrop {
   display: grid;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.engine > span {
+  flex: 1;
 }
 
 .engine small,

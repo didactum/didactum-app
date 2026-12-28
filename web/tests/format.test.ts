@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { aiStatus, groupModelsByFamily, tutorDisplayName } from '../src/lib/format';
+import { aiStatus, tutorDisplayName } from '../src/lib/format';
 import type { OmlxStatus } from '../src/types';
 
 const running = (servedModelName: string | null): OmlxStatus =>
@@ -24,17 +24,6 @@ describe('tutor branding follows the model that is actually loaded', () => {
     expect(tutorDisplayName(null)).toBe('Tutor');
     expect(tutorDisplayName({ ...running('Inkling'), running: false })).toBe('Tutor');
     expect(tutorDisplayName(running(null))).toBe('Tutor');
-  });
-
-  it('groups the catalog Gemma 4, Qwen, Qwen4, Inkling, everything else last', () => {
-    const groups = groupModelsByFamily([
-      { family: 'llama', familyLabel: '' },
-      { family: 'inkling', familyLabel: 'Inkling' },
-      { family: 'qwen4', familyLabel: 'Qwen4' },
-      { family: 'qwen', familyLabel: 'Qwen' },
-      { family: 'gemma4', familyLabel: 'Gemma 4' },
-    ]);
-    expect(groups.map((g) => g.label)).toEqual(['Gemma 4', 'Qwen', 'Qwen4', 'Inkling', 'Other MLX models']);
   });
 });
 

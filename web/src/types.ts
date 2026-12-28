@@ -511,6 +511,9 @@ export interface HardwareProfile {
   tier: string;
 }
 
+/** Lightest first. */
+export type ModelTier = 'fast' | 'balanced' | 'smart' | 'genius';
+
 export interface ModelCatalogItem {
   id: string;
   displayName: string;
@@ -527,6 +530,11 @@ export interface ModelCatalogItem {
   /** This Mac has less memory than `minRamGb`. */
   shortOfRam: boolean;
   fitLabel: string;
+  /** `needs`: this Mac has less than `minRamGb`. This and the tiers are absent from an older app. */
+  fit?: 'great' | 'tight' | 'needs';
+  tier?: ModelTier | null;
+  /** The tiers that mean this model on this Mac. */
+  tierPicks?: ModelTier[];
   installed: boolean;
   localPath: string | null;
 }

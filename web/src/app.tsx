@@ -12,6 +12,7 @@ import { KioskModal } from './components/KioskModal';
 import { LearnerProfileModal } from './components/LearnerProfileModal';
 import { LibraryView } from './components/LibraryView';
 import { LivingSheet } from './components/LivingSheet';
+import { findLocalModel, runnable } from './components/LocalModelPicker';
 import { type LibraryFilter, NavRail } from './components/NavRail';
 import { OmlxSetupModal } from './components/OmlxSetupModal';
 import { type CraftingCanvasProps, CraftingLayer, craftStep } from './components/CraftingCanvas';
@@ -35,7 +36,9 @@ import { useTrail } from './hooks/useTrail';
 import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLocale, t, tn, useLocale } from './i18n';
 import {
   activeCli,
+  applySelection,
   type Bootstrap,
+  cliThinking,
   customReady,
   detectUnified,
   type Engines,
@@ -46,7 +49,7 @@ import {
   provisionTutor,
   tutorName as engineTutorName,
 } from './lib/engines';
-import { aiStatus } from './lib/format';
+import { aiStatus, tierOf, tierPick } from './lib/format';
 import { type Arrival, decideHandover, type PaneFacts } from './lib/handover';
 import { applySkin, applyTheme, parseSkin, readPref, storedSkin, storedTheme, writePref } from './lib/prefs';
 import { setPendingSourceInk, type SourcePage } from './lib/stageFocus';
@@ -54,6 +57,7 @@ import { stewardHint } from './lib/stewardHint';
 import { installErrorReporting } from './lib/telemetry';
 import { turnActive } from './lib/stream';
 import type {
+  AgyEffort,
   ArtifactOriginChat,
   AirDropArrival,
   CastStatus,
@@ -64,6 +68,7 @@ import type {
   LearnerProfile,
   LibraryChanged,
   ModelCatalogItem,
+  ModelTier,
   OmlxStatus,
   PhoneDropAttachedEvent,
   ProfilesState,
@@ -212,7 +217,7 @@ function Studio(props: StudioProps) {
   const cliActive = activeCli(engines) !== null;
   const customActive = customReady(engines);
   const tutorName = engineTutorName(engines && { ...engines, offlineMode }, status);
-  const aiUp = status === null || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
+  const aiUp = status === null || customActive || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
   const [seed] = useState(() => props.boot.then((info) => info?.conversations));
   const chat = useChat(tutorName, aiUp, seed);
   const chatResyncRef = useRef(chat.resync);
@@ -753,29 +758,47 @@ function Studio(props: StudioProps) {
     if (!lockedRef.current) setSetup(true);
   }, []);
 
-  // The Mac's matched model, read while no tutor is running so the setup bar can name it.
-  const [matched, setMatched] = useState<ModelCatalogItem | null>(null);
+  // What this Mac can run, read while no tutor is running: it either starts one or offers one.
+  const [localModels, setLocalModels] = useState<ModelCatalogItem[] | null>(null);
+  const [chosenTier, setChosenTier] = useState<ModelTier | null>(null);
   const [provisioning, setProvisioning] = useState(false);
   useEffect(() => {
-    if (aiUp || cliActive || locked || matched) return;
+    if (aiUp || cliActive || localModels) return;
     let off = false;
-    call<ModelCatalogItem[]>('omlx_models').then((list) => !off && setMatched(hardwareModel(list)), () => {});
+    call<ModelCatalogItem[]>('omlx_models').then((list) => !off && Array.isArray(list) && setLocalModels(runnable(list)), () => {});
     return () => {
       off = true;
     };
-  }, [aiUp, cliActive, locked, matched]);
-  const oneTapSetup = async () => {
-    if (!matched || provisioning) return;
+  }, [aiUp, cliActive, localModels]);
+  const matched = (chosenTier && tierPick(localModels ?? [], chosenTier)) || hardwareModel(localModels);
+  const lastUsed = findLocalModel(localModels ?? [], status?.activeModel);
+  const toWake = lastUsed?.installed ? lastUsed : matched?.installed ? matched : null;
+  const setUpTutor = async (model: ModelCatalogItem) => {
+    if (provisioning) return;
     setProvisioning(true);
     setProgress(null);
     try {
-      await provisionTutor({ model: matched, installed: status?.installed === true, engines, onOmlx: setStatus, onEngines: setEngines });
+      await provisionTutor({ model, installed: status?.installed === true, engines, onOmlx: setStatus, onEngines: setEngines });
+      setLocalModels(null);
     } catch (reason) {
       notify(errorText(reason), 'bad');
       openSetup();
     } finally {
       setProvisioning(false);
     }
+  };
+  // A question asked while the engine is asleep wakes it, once: a failed start is the learner's to retry.
+  const wokenFor = useRef<unknown>(null);
+  useEffect(() => {
+    if (!chat.queued || wokenFor.current === chat.queued || aiUp || cliActive || status?.loading || !toWake) return;
+    wokenFor.current = chat.queued;
+    void setUpTutor(toWake);
+  }, [chat.queued, aiUp, cliActive, status?.loading, toWake]);
+
+  const cliThink = cliThinking(engines);
+  const thinkOnCli = (effort: AgyEffort) => {
+    if (!engines || engines.provider === 'omlx' || engines.provider === 'custom') return;
+    applySelection(engines, { provider: engines.provider, effort }).then(setEngines, (reason) => notify(errorText(reason), 'bad'));
   };
 
   useEffect(() => {
@@ -1908,14 +1931,12 @@ function Studio(props: StudioProps) {
             omlx={status}
             progress={progress}
             theme={theme}
-            skin={skin}
             locked={locked}
             kioskAvailable={kiosk !== null}
             collapsed={railCollapsed}
             onEngines={setEngines}
             onOmlx={setStatus}
             onTheme={changeTheme}
-            onSkin={changeSkin}
             onLanguage={changeLanguage}
             onSwitchLearner={() => setLearnersOpen(true)}
             onLearningProfile={() => setProfileOpen(true)}
@@ -1965,10 +1986,26 @@ function Studio(props: StudioProps) {
               onOpenExplainer={openExplainer}
               onOpenAttachment={openSource}
               onSetupAi={locked ? undefined : openSetup}
-              oneTap={matched && !cliActive ? { model: matched.displayName, busy: provisioning, progress, run: () => void oneTapSetup() } : undefined}
-              thinking={thinking}
-              onThinking={changeThinking}
-              agyActive={cliActive}
+              firstRun={
+                localModels && matched && !toWake && !cliActive
+                  ? {
+                      models: localModels,
+                      model: matched,
+                      tier: chosenTier ?? tierOf(matched),
+                      onTier: setChosenTier,
+                      busy: provisioning,
+                      progress,
+                      run: () => void setUpTutor(matched),
+                    }
+                  : undefined
+              }
+              wake={
+                toWake && !cliActive
+                  ? { busy: provisioning || status?.loading === true, run: () => void setUpTutor(toWake) }
+                  : undefined
+              }
+              thinking={cliActive ? cliThink?.on === true : thinking}
+              onThinking={!cliActive ? changeThinking : cliThink ? () => thinkOnCli(cliThink.next) : undefined}
               agyOfflineBlocked={cliActive && offlineMode}
               castActive={cast?.running === true}
               castDevice={cast?.connectedDevice}
@@ -2279,6 +2316,10 @@ function Studio(props: StudioProps) {
           status={status}
           engines={engines}
           progress={progress}
+          theme={theme}
+          skin={skin}
+          onTheme={changeTheme}
+          onSkin={changeSkin}
           onStatus={setStatus}
           onEngines={setEngines}
           onClearProgress={() => setProgress(null)}

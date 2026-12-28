@@ -2,7 +2,7 @@
 // the library, search and review all work without a model.
 
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { call, errorText } from '../api';
+import { call, errorText, refreshAgyModels } from '../api';
 import { switchUpdateChannel } from '../hooks/useAppUpdate';
 import { t } from '../i18n';
 import {
@@ -11,12 +11,16 @@ import {
   applySelection,
   cliLabel,
   type Engines,
+  fetchEngines,
+  type Selection,
 } from '../lib/engines';
 import {
   aiStatus,
   gigabytes,
   managedExternally as isManagedExternally,
   servedModel,
+  tierLabel,
+  tierOf,
   versionLabel,
 } from '../lib/format';
 import type {
@@ -26,17 +30,31 @@ import type {
   ModelCatalogItem,
   OmlxStatus,
   Settings,
+  Skin,
+  Theme,
   UpdateChannel,
 } from '../types';
 import { CustomServerPicker } from './CustomServerPicker';
 import { Icon } from './Icons';
-import { findLocalModel, LocalModelPicker, isUnsupported } from './LocalModelPicker';
-import { IconButton, Modal, notify, Progress } from './ui';
+import { findLocalModel, LocalModelPicker, runnable } from './LocalModelPicker';
+import { hasTiers, ProviderSwitch, TierPicker, TutorDownload } from './TierPicker';
+import { IconButton, Modal, notify } from './ui';
 
 const CHANNELS = [
   ['stable', 'omlx.channelStable'],
   ['beta', 'omlx.channelBeta'],
   ['nightly', 'omlx.channelNightly'],
+] as const;
+
+const THEMES = [
+  ['light', 'omlx.lightShort'],
+  ['dark', 'omlx.darkShort'],
+] as const;
+
+const SKINS = [
+  ['classic', 'studio.skinClassic'],
+  ['modern', 'studio.skinModern'],
+  ['minimalist', 'studio.skinMinimalist'],
 ] as const;
 
 const MCP_CLIENT_CONFIG = JSON.stringify(
@@ -58,6 +76,10 @@ export function OmlxSetupModal(props: {
   status: OmlxStatus | null;
   engines?: Engines | null;
   progress: InstallProgress | null;
+  theme: Theme;
+  skin: Skin;
+  onTheme: (theme: Theme) => void;
+  onSkin: (skin: Skin) => void;
   onStatus: (status: OmlxStatus) => void;
   onEngines?: (next: Engines) => void;
   onClearProgress: () => void;
@@ -66,6 +88,8 @@ export function OmlxSetupModal(props: {
   const { status, progress } = props;
   const [models, setModels] = useState<ModelCatalogItem[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  /** What the running download is for, as the learner chose it. */
+  const [downloading, setDownloading] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [path, setPath] = useState('');
   const [appUpdate, setAppUpdate] = useState<AppUpdateStatus | null>(null);
@@ -88,8 +112,8 @@ export function OmlxSetupModal(props: {
   const effectiveOffline = status?.offlineMode ?? props.engines?.offlineMode ?? false;
   const effectiveEngines = props.engines ? { ...props.engines, offlineMode: effectiveOffline } : null;
   const cli = activeCli(effectiveEngines);
-  // True only when Didactum itself is actually using local on-device AI (not agy or Claude).
-  const localActive = cli === null && effectiveEngines?.provider !== 'custom';
+  const localShown = !cli || effectiveOffline;
+  const activeId = localShown && effectiveEngines?.provider !== 'custom' ? servedModel(status) : null;
 
   const refresh = async () => {
     try {
@@ -99,7 +123,7 @@ export function OmlxSetupModal(props: {
       props.onStatus(next);
       const list = await call<ModelCatalogItem[]>('omlx_models');
       if (!mountedRef.current) return;
-      setModels(list);
+      setModels(runnable(list));
     } catch (reason) {
       if (mountedRef.current) setError(errorText(reason));
     }
@@ -153,16 +177,31 @@ export function OmlxSetupModal(props: {
     void command('stop', 'omlx_stop');
   };
 
-  const selectLocalModel = (model: ModelCatalogItem) =>
-    run(model.installed ? `model:${model.id}` : `get:${model.repoId}`, () =>
+  const choose = (model: ModelCatalogItem, download: string) => {
+    if (!model.installed) setDownloading(download);
+    void run('model', () =>
       activateLocalModel({
         modelId: model.id,
         model,
         engines: props.engines,
+        installed: status?.installed,
         onOmlx: props.onStatus,
         onEngines: props.onEngines,
       }),
-    );
+    ).finally(() => mountedRef.current && setDownloading(null));
+  };
+
+  const select = (next: Selection) =>
+    run('engine', async () => {
+      if (props.engines) props.onEngines?.(await applySelection(props.engines, next));
+    });
+
+  const reread = () =>
+    run('refresh', async () => {
+      if (props.engines?.agy?.installed) await refreshAgyModels();
+      const found = await fetchEngines();
+      if (found) props.onEngines?.(found);
+    });
 
   const setOffline = (offline: boolean) =>
     run('offline', async () => {
@@ -189,18 +228,7 @@ export function OmlxSetupModal(props: {
     });
 
   const hardware = status?.hardware;
-  const installing = busy === 'install';
   const managedExternally = isManagedExternally(status);
-  const activeLocalId = findLocalModel(models ?? [], servedModel(status))?.id ?? servedModel(status);
-  const [pickedModelId, setPickedModelId] = useState<string>('');
-  const selectedModel =
-    models?.find((m) => m.id === pickedModelId) ??
-    models?.find((m) => m.id === activeLocalId) ??
-    models?.find((m) => m.installed && !isUnsupported(m)) ??
-    models?.find((m) => m.recommendedForHost) ??
-    models?.[0] ??
-    null;
-  const downloadingModel = busy?.startsWith('get:') ? models?.find((m) => `get:${m.repoId}` === busy) ?? null : null;
 
   const headerSubtitle = (() => {
     if (cli && effectiveEngines) {
@@ -225,20 +253,8 @@ export function OmlxSetupModal(props: {
     return u.currentVersion ? t('omlx.appUpdatesBody', { version: u.currentVersion }) : t('omlx.notChecked');
   };
 
-  const bar = (label: string) =>
-    progress && !progress.error ? (
-      <div class="install-progress">
-        <Progress value={progress.percent} label={label} />
-        <p>{progress.message}</p>
-      </div>
-    ) : (
-      <div class="install-progress">
-        <Progress value={null} label={label} />
-      </div>
-    );
-
   return (
-    <Modal label={t('omlx.label')} class="drawer" onClose={props.onClose}>
+    <Modal label={t('omlx.settings')} class="drawer" onClose={props.onClose}>
       <header class="drawer-head">
         <div>
           <h2>{t('omlx.settings')}</h2>
@@ -249,7 +265,7 @@ export function OmlxSetupModal(props: {
 
       <div class="drawer-body">
         {/* Closing the drawer does not stop a transfer: show it when the drawer comes back. */}
-        {busy === null && progress && !progress.done && bar(t('omlx.transfer'))}
+        {busy === null && progress && !progress.done && <TutorDownload label={t('omlx.transfer')} progress={progress} />}
         {(error ?? status?.lastError) && (
           <p ref={alertRef} class="notice bad" role="alert">
             <Icon name="alert" />
@@ -258,149 +274,66 @@ export function OmlxSetupModal(props: {
         )}
 
         <section>
-          <h3>{t('omlx.onDeviceAi')}</h3>
-          {!status?.installed && !managedExternally && (
-            <>
-              <button
-                type="button"
-                class="button primary wide"
-                disabled={busy !== null}
-                onClick={() => void command('install', 'omlx_install')}
-              >
-                <Icon name="download" size={14} />
-                {t('omlx.install')}
-              </button>
-              {installing && bar(t('omlx.installing'))}
-            </>
+          <h3>{t('omlx.tutor')}</h3>
+          {!effectiveOffline && (
+            <ProviderSwitch
+              engines={props.engines ?? null}
+              offline={false}
+              busy={busy !== null}
+              onPick={(provider) => void select({ provider })}
+            />
           )}
-
-          {busy?.startsWith('model:') && progress && !progress.done && bar(t('omlx.installing'))}
-
-          {models === null ? (
-            <p class="rail-hint">{t(managedExternally ? 'omlx.checkingModels' : 'omlx.readingCatalog')}</p>
-          ) : models.length === 0 ? (
-            managedExternally ? (
-              <p class="rail-hint">
-                {status?.activeModel ? t('omlx.serving', { model: status.activeModel }) : t('omlx.waiting')}
-              </p>
-            ) : null
-          ) : (
-            <LocalModelPicker
-              models={models}
-              status={status}
-              selectedId={selectedModel?.id ?? ''}
-              disabled={busy !== null}
-              onPick={(id) => {
-                setPickedModelId(id);
-                const chosen = models.find((m) => m.id === id);
-                if (chosen) void selectLocalModel(chosen);
-              }}
-              downloading={downloadingModel}
-              progress={progress}
-            >
-              {selectedModel && !isUnsupported(selectedModel) && (localActive && activeLocalId === selectedModel.id ? (
-                <span class="found model-picker-status">
-                  <Icon name="check" />
-                  {t('omlx.inUse')}
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  class={`button small ${selectedModel.installed ? 'primary' : ''}`}
-                  disabled={busy !== null}
-                  onClick={() => void selectLocalModel(selectedModel)}
-                >
-                  {t('omlx.useModel')}
-                </button>
-              ))}
-            </LocalModelPicker>
-          )}
-
-          {managedExternally && (
-            <form
-              class="import"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void run('api-key', async () => {
-                  const key = apiKey.trim();
-                  props.onStatus(await call<OmlxStatus>('omlx_set_api_key', { apiKey: key || null }));
-                  setApiKey('');
-                  setApiKeySet(Boolean(key));
-                });
-              }}
-            >
-              <label>
-                {t('omlx.apiKey')}
-                <input
-                  type="password"
-                  value={apiKey}
-                  placeholder={apiKeySet ? '••••••••' : t('omlx.apiKeyPlaceholder')}
-                  autocomplete="off"
-                  spellcheck={false}
-                  onInput={(e) => setApiKey(e.currentTarget.value)}
-                />
-              </label>
-              <button type="submit" class="button" disabled={busy !== null || (!apiKey.trim() && !apiKeySet)}>
-                {apiKey.trim() || !apiKeySet ? t('common.save') : t('omlx.apiKeyClear')}
-              </button>
-            </form>
-          )}
-
-          {(status?.installed || managedExternally) && (
-            <div class="engine">
-              <span>
-                <strong>
-                  {status?.running
-                    ? t(status.loading ? 'omlx.engineLoading' : 'omlx.runningShort')
-                    : t('omlx.stoppedShort')}
-                </strong>
-              </span>
-              {managedExternally ? (
-                <button
-                  type="button"
-                  class="button small"
-                  disabled={busy !== null}
-                  onClick={() => void run('refresh', async () => {})}
-                >
-                  {t('omlx.refresh')}
-                </button>
-              ) : status?.running ? (
-                <button
-                  type="button"
-                  class="button small"
-                  disabled={busy !== null}
-                  onClick={() => void command('stop', 'omlx_stop')}
-                >
-                  {t('omlx.stopEngine')}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  class="button small primary"
-                  disabled={busy !== null && busy !== 'start'}
-                  onClick={() => (busy === 'start' ? cancelStart() : void command('start', 'omlx_start'))}
-                >
-                  {busy === 'start' ? t('omlx.cancelStart') : t('omlx.startEngine')}
-                </button>
-              )}
-            </div>
-          )}
+          {hardware && !hardware.isAppleSilicon && <p class="notice bad">{t('omlx.needsAppleSilicon')}</p>}
+          {localShown &&
+            (models === null ? (
+              <p class="rail-hint">{t('omlx.readingCatalog')}</p>
+            ) : (
+              <>
+                {hasTiers(models) && (
+                  <TierPicker
+                    models={models}
+                    selected={tierOf(findLocalModel(models, activeId))}
+                    disabled={busy !== null}
+                    onPick={(tier, model) => choose(model, t('tier.downloading', { tier: tierLabel(tier) }))}
+                  />
+                )}
+                {downloading && <TutorDownload label={downloading} progress={progress} />}
+                <details class="model-disclosure">
+                  <summary>{t('model.choose')}</summary>
+                  <LocalModelPicker
+                    models={models}
+                    status={status}
+                    activeId={activeId}
+                    disabled={busy !== null}
+                    onPick={(model) => choose(model, t('omlx.downloadingModel', { name: model.displayName }))}
+                  />
+                </details>
+              </>
+            ))}
         </section>
 
-        {props.engines?.custom && props.onEngines && (
-          <section>
-            <CustomServerPicker
-              custom={props.engines.custom}
-              busy={busy !== null}
-              onUse={(next) =>
-                void applySelection(props.engines!, next).then(props.onEngines, (reason) => setError(errorText(reason)))
-              }
-            />
-          </section>
-        )}
-
         <section>
-          <h3>{t('omlx.privacy')}</h3>
+          <h3>{t('omlx.look')}</h3>
+          <div class="toggle">
+            <strong>{t('studio.theme')}</strong>
+            <div class="segmented" role="group" aria-label={t('studio.theme')}>
+              {THEMES.map(([id, label]) => (
+                <button key={id} type="button" aria-pressed={props.theme === id} onClick={() => props.onTheme(id)}>
+                  {t(label)}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div class="toggle">
+            <strong>{t('studio.skin')}</strong>
+            <div class="segmented" role="group" aria-label={t('studio.skin')}>
+              {SKINS.map(([id, label]) => (
+                <button key={id} type="button" aria-pressed={props.skin === id} onClick={() => props.onSkin(id)}>
+                  {t(label)}
+                </button>
+              ))}
+            </div>
+          </div>
           <label class="toggle">
             <span>
               <strong>{t('omlx.strict')}</strong>
@@ -437,35 +370,6 @@ export function OmlxSetupModal(props: {
 
         <section>
           <h3>{t('omlx.appUpdates')}</h3>
-          <div class="toggle">
-            <span>
-              <strong>{t('omlx.channel')}</strong>{' '}
-              {appUpdate?.currentVersion && <span class="badge">v{appUpdate.currentVersion}</span>}
-              {kioskLocked && (
-                <small>
-                  <Icon name="lock" size={12} /> {t('omlx.kioskLocked')}
-                </small>
-              )}
-            </span>
-            <div class="segmented" role="group" aria-label={t('omlx.channel')}>
-              {CHANNELS.map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  aria-pressed={channel === id}
-                  disabled={busy !== null || kioskLocked}
-                  onClick={() => void (channel !== id && follow(id))}
-                >
-                  {t(label)}
-                </button>
-              ))}
-            </div>
-          </div>
-          {channel !== 'stable' && (
-            <button type="button" class="link" disabled={busy !== null || kioskLocked} onClick={() => void follow('stable')}>
-              {t('omlx.returnStable')}
-            </button>
-          )}
           <div class="engine">
             <span>
               <strong>{appUpdateLine(appUpdate)}</strong>
@@ -538,15 +442,71 @@ export function OmlxSetupModal(props: {
         <details class="disclosure">
           <summary>{t('omlx.advanced')}</summary>
           <div class="disclosure-body">
-            <button
-              type="button"
-              class="button small ghost"
-              data-action="copy-mcp"
-              title={t('omlx.copyMcpHint')}
-              onClick={() => void copyMcpConfig()}
-            >
-              {t('omlx.copyMcp')}
-            </button>
+            {props.engines?.custom && props.onEngines && (
+              <CustomServerPicker custom={props.engines.custom} busy={busy !== null} onUse={(next) => void select(next)} />
+            )}
+            <div class="engine">
+              <span>
+                <strong>{t('omlx.engine')}</strong>
+                <small>
+                  {status?.running
+                    ? t(status.loading ? 'omlx.engineLoading' : 'omlx.runningShort')
+                    : t('omlx.stoppedShort')}
+                  {status?.omlxVersion && ` · ${versionLabel(status.omlxVersion)}`}
+                </small>
+              </span>
+              <button type="button" class="button small" disabled={busy !== null} onClick={() => void reread()}>
+                {t('omlx.refresh')}
+              </button>
+              {!status?.installed || managedExternally ? null : status.running ? (
+                <button
+                  type="button"
+                  class="button small"
+                  disabled={busy !== null}
+                  onClick={() => void command('stop', 'omlx_stop')}
+                >
+                  {t('omlx.stopEngine')}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  class="button small primary"
+                  disabled={busy !== null && busy !== 'start'}
+                  onClick={() => (busy === 'start' ? cancelStart() : void command('start', 'omlx_start'))}
+                >
+                  {busy === 'start' ? t('omlx.cancelStart') : t('omlx.startEngine')}
+                </button>
+              )}
+            </div>
+            {managedExternally && (
+              <form
+                class="import"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void run('api-key', async () => {
+                    const key = apiKey.trim();
+                    props.onStatus(await call<OmlxStatus>('omlx_set_api_key', { apiKey: key || null }));
+                    setApiKey('');
+                    setApiKeySet(Boolean(key));
+                  });
+                }}
+              >
+                <label>
+                  {t('omlx.apiKey')}
+                  <input
+                    type="password"
+                    value={apiKey}
+                    placeholder={apiKeySet ? '••••••••' : t('omlx.apiKeyPlaceholder')}
+                    autocomplete="off"
+                    spellcheck={false}
+                    onInput={(e) => setApiKey(e.currentTarget.value)}
+                  />
+                </label>
+                <button type="submit" class="button" disabled={busy !== null || (!apiKey.trim() && !apiKeySet)}>
+                  {apiKey.trim() || !apiKeySet ? t('common.save') : t('omlx.apiKeyClear')}
+                </button>
+              </form>
+            )}
             {hardware && (
               <dl class="hardware">
                 <div>
@@ -567,30 +527,7 @@ export function OmlxSetupModal(props: {
                 </div>
               </dl>
             )}
-            {hardware && !hardware.isAppleSilicon && (
-              <p class="notice bad">{t('omlx.needsAppleSilicon')}</p>
-            )}
-
-            {status?.installed ? (
-              <>
-                <p class="found">
-                  <Icon name="check" />
-                  {t('omlx.onDeviceAi')} {versionLabel(status.omlxVersion) || t('omlx.detected')}
-                </p>
-                {status.baseUrl && <p class="rail-hint">{t('omlx.endpoint', { url: status.baseUrl })}</p>}
-              </>
-            ) : (
-              <div class="stack">
-                <button
-                  type="button"
-                  class="link"
-                  disabled={busy !== null}
-                  onClick={() => void run('detect', async () => {})}
-                >
-                  {t('omlx.detectAgain')}
-                </button>
-              </div>
-            )}
+            {status?.baseUrl && <p class="rail-hint">{t('omlx.endpoint', { url: status.baseUrl })}</p>}
 
             {!managedExternally && (
               <form
@@ -615,6 +552,34 @@ export function OmlxSetupModal(props: {
               </form>
             )}
 
+            <div class="toggle">
+              <span>
+                <strong>{t('omlx.channel')}</strong>
+                {kioskLocked && (
+                  <small>
+                    <Icon name="lock" size={12} /> {t('omlx.kioskLocked')}
+                  </small>
+                )}
+              </span>
+              <div class="segmented" role="group" aria-label={t('omlx.channel')}>
+                {CHANNELS.map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    aria-pressed={channel === id}
+                    disabled={busy !== null || kioskLocked}
+                    onClick={() => void (channel !== id && follow(id))}
+                  >
+                    {t(label)}
+                  </button>
+                ))}
+              </div>
+            </div>
+            {channel !== 'stable' && (
+              <button type="button" class="link" disabled={busy !== null || kioskLocked} onClick={() => void follow('stable')}>
+                {t('omlx.returnStable')}
+              </button>
+            )}
             <form
               class="import"
               onSubmit={(e) => {
@@ -638,6 +603,15 @@ export function OmlxSetupModal(props: {
                 {t('common.save')}
               </button>
             </form>
+            <button
+              type="button"
+              class="button small ghost"
+              data-action="copy-mcp"
+              title={t('omlx.copyMcpHint')}
+              onClick={() => void copyMcpConfig()}
+            >
+              {t('omlx.copyMcp')}
+            </button>
           </div>
         </details>
       </div>

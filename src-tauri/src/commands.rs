@@ -792,6 +792,9 @@ async fn cmd_omlx_download_model(state: &Arc<AppState>, args: Value) -> Result<V
             recommended_for_host: false,
             short_of_ram: false,
             fit_label: "Installed".to_string(),
+            fit: Default::default(),
+            tier: None,
+            tier_picks: Vec::new(),
             installed: true,
             local_path: None,
         });

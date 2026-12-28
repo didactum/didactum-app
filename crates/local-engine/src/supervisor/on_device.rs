@@ -8,20 +8,22 @@ use std::sync::atomic::Ordering as AtomicOrdering;
 use std::time::Duration;
 
 use ::http::Method;
-use protocol::{ModelCatalogItem, OmlxStatus};
+use protocol::{ModelCatalogItem, ModelFit, OmlxStatus};
 
 use super::{
     extract_all_status_models, models_dir_has_model, unsupported_model, BackoffCancel,
     LocalEngineSupervisor,
 };
 use crate::catalog::{
-    family_label, model_catalog_with_pressure, model_family, model_short_name, GEMMA3_FAMILY,
-    GEMMA4_FAMILY, INKLING_FAMILY, QWEN4_FAMILY, QWEN_FAMILY,
+    clean_model_name, family_label, is_compact_memory_constrained, model_catalog_with_pressure,
+    model_family, model_short_name, name_apart,
 };
 use crate::discover::DiscoveredServer;
 use crate::engine::EngineKind;
 use crate::error::{LocalEngineError, Result};
 use crate::http::{self, Server};
+use crate::panel::PANEL_MODEL;
+use crate::tiers;
 
 const SET_ASIDE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Holds the on-device model the learner chose over a connected server, across launches.
@@ -35,15 +37,11 @@ pub(super) struct Detached {
     configured: bool,
 }
 
-/// A picker row.
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PickerModel {
-    #[serde(flatten)]
-    pub item: ModelCatalogItem,
-    /// Nothing here can run this model.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub unsupported: bool,
+/// A picker row in the making.
+struct Row {
+    item: ModelCatalogItem,
+    /// Something here can run this model.
+    runs: bool,
 }
 
 fn missing_engine(model_id: &str) -> LocalEngineError {
@@ -261,25 +259,25 @@ impl LocalEngineSupervisor {
     }
 
     /// The picker: the catalog and local folders, plus what the connected (or set-aside)
-    /// server has. `vision` answers for a model only a server knows. Models nothing here can
-    /// run come last.
+    /// server has, each tier's pick marked. `vision` answers for a model only a server knows.
+    /// A model nothing here can run is left out.
     pub async fn picker_models(
         &self,
         swap_used_mb: Option<u64>,
         memory_pressure: Option<&str>,
         vision: impl Fn(&str) -> bool,
-    ) -> Vec<PickerModel> {
+    ) -> Vec<ModelCatalogItem> {
         let status = self.status();
         let external = self.is_external();
-        let mut models: Vec<PickerModel> = model_catalog_with_pressure(
+        let mut models: Vec<Row> = model_catalog_with_pressure(
             &status.hardware,
             &self.inner.config.models_dir,
             swap_used_mb,
             memory_pressure,
         )
         .into_iter()
-        .map(|item| PickerModel {
-            unsupported: !self.builtin_can_run(&item.repo_id),
+        .map(|item| Row {
+            runs: self.builtin_can_run(&item.repo_id),
             item,
         })
         .collect();
@@ -308,7 +306,12 @@ impl LocalEngineSupervisor {
             // A managed engine lists every folder it sees, runnable or not.
             self.merge(&mut models, id, name, loaded, external, &vision);
         }
-        models.sort_by_key(|m| m.unsupported);
+        let mut models: Vec<ModelCatalogItem> =
+            models.into_iter().filter(|m| m.runs).map(|m| m.item).collect();
+        let constrained =
+            is_compact_memory_constrained(&status.hardware, swap_used_mb, memory_pressure);
+        tiers::assign(&status.hardware, constrained, &mut models, |_| true);
+        name_apart(&mut models);
         models
     }
 
@@ -316,7 +319,7 @@ impl LocalEngineSupervisor {
     /// has it.
     fn merge(
         &self,
-        models: &mut Vec<PickerModel>,
+        models: &mut Vec<Row>,
         server_id: String,
         name: &str,
         loaded: bool,
@@ -349,40 +352,37 @@ impl LocalEngineSupervisor {
                 row.item.installed = true;
                 row.item.fit_label = label;
                 if elsewhere {
-                    row.unsupported = false;
+                    // It runs in that server's memory, not this Mac's.
+                    row.runs = true;
+                    row.item.short_of_ram = false;
+                    row.item.fit = ModelFit::Great;
                 }
             }
             None => {
                 let family = model_family(&server_id);
-                models.insert(
-                    0,
-                    PickerModel {
-                        item: ModelCatalogItem {
-                            id: server_id.clone(),
-                            display_name: server_id.clone(),
-                            short_name: model_short_name(&server_id),
-                            supports_vision: vision(&server_id),
-                            repo_id: server_id,
-                            family: family.to_string(),
-                            family_label: family_label(family).to_string(),
-                            size_gb: 0.0,
-                            min_ram_gb: 0,
-                            recommended_for_host: matches!(
-                                family,
-                                GEMMA4_FAMILY
-                                    | GEMMA3_FAMILY
-                                    | QWEN_FAMILY
-                                    | QWEN4_FAMILY
-                                    | INKLING_FAMILY
-                            ),
-                            short_of_ram: false,
-                            fit_label: label,
-                            installed: true,
-                            local_path: None,
-                        },
-                        unsupported: false,
-                    },
-                );
+                // Two models answering as one stand where this Mac's best single model would.
+                let paired = server_id == PANEL_MODEL;
+                let ram_gb = self.inner.hardware.total_ram_gb;
+                let item = ModelCatalogItem {
+                    id: server_id.clone(),
+                    display_name: clean_model_name(&server_id),
+                    short_name: model_short_name(&server_id),
+                    supports_vision: vision(&server_id),
+                    repo_id: server_id,
+                    family: family.to_string(),
+                    family_label: family_label(family).to_string(),
+                    size_gb: 0.0,
+                    min_ram_gb: 0,
+                    recommended_for_host: false,
+                    short_of_ram: false,
+                    fit_label: label,
+                    fit: ModelFit::Great,
+                    tier: paired.then(|| tiers::recommended_tier(ram_gb)),
+                    tier_picks: Vec::new(),
+                    installed: true,
+                    local_path: None,
+                };
+                models.insert(0, Row { item, runs: true });
             }
         }
     }

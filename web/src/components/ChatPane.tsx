@@ -23,14 +23,14 @@ import type {
   AttachmentRecord,
   ChatMessage,
   ExplainerDetail,
-  InstallProgress,
   PhoneDropSession,
   TrailEntry,
 } from '../types';
 import { hasIcon, Icon } from './Icons';
 import { LessonCard } from './LessonCard';
 import { setPendingSourceInk, takePendingSourceInk, useSourceFocus, useStageFocus } from '../lib/stageFocus';
-import { notify, Progress } from './ui';
+import { type FirstRun, FirstRunCard } from './TierPicker';
+import { notify } from './ui';
 
 interface Starter {
   key: MessageKey;
@@ -496,13 +496,14 @@ export interface ChatPaneProps {
   onOpenAttachment?: (attachmentId: string) => void;
   /** Absent while Kiosk Mode is locked: the engine is not the learner's to configure. */
   onSetupAi?: () => void;
-  /** One tap installs and starts the Mac's matched model; `progress` is its live state. */
-  oneTap?: { model: string; busy: boolean; progress: InstallProgress | null; run: () => void };
-  /** Deep Reasoning: the model thinks before answering. Quick (off) answers sooner. */
+  /** No tutor is on this Mac yet: one tap downloads and starts the chosen tier. */
+  firstRun?: FirstRun;
+  /** A tutor is on this Mac and not running. */
+  wake?: { busy: boolean; run: () => void };
+  /** The tutor reasons before it answers. */
   thinking: boolean;
-  onThinking: (on: boolean) => void;
-  /** True when the on-device `agy` CLI is selected as the active tutor engine. */
-  agyActive?: boolean;
+  /** Absent when the chosen model has no such choice. */
+  onThinking?: (on: boolean) => void;
   /** True when `agy` is selected while Strict Offline Mode is enabled. */
   agyOfflineBlocked?: boolean;
   /** True when the LAN Cast receiver is running so dictated questions also feed Sight. */
@@ -1050,7 +1051,7 @@ export function ChatPane(props: ChatPaneProps) {
                 <Icon name="alert" />
                 <p>
                   {t('chat.failed', { tutor: props.tutorName, error: learnerError(chat.turn.error) }).trim()}
-                  {/model server returned HTTP 40[13]\b/.test(chat.turn.error ?? '') && <> {t('chat.omlxKeyHint')}</>}
+                  {/model server returned HTTP 40[13]\b/.test(chat.turn.error ?? '') && <> {t('chat.accessHint')}</>}
                 </p>
                 <button type="button" class="button" onClick={() => chat.retry(activeExplainer?.id, sourcePage)}>
                   {t('common.tryAgain')}
@@ -1108,33 +1109,26 @@ export function ChatPane(props: ChatPaneProps) {
           </div>
         ))}
         {!props.aiReady &&
-          (!empty || Boolean(props.oneTap) || Boolean(props.agyOfflineBlocked)) &&
-          (props.onSetupAi ? (
-            <button
-              type="button"
-              class="notice setup"
-              disabled={props.oneTap?.busy}
-              onClick={props.oneTap ? props.oneTap.run : props.onSetupAi}
-            >
-              <Icon name="cpu" />
-              <p>
-                {props.oneTap?.busy
-                  ? props.oneTap.progress?.message || t('chat.settingUp', { model: props.oneTap.model })
-                  : props.agyOfflineBlocked
-                    ? t('engine.offlineBlocked')
-                    : t('chat.aiDown')}
-              </p>
-              {props.oneTap?.busy ? (
-                <Progress value={props.oneTap.progress?.percent ?? null} label={t('omlx.transfer')} />
-              ) : (
-                <strong>{props.oneTap ? t('chat.setUpModel', { model: props.oneTap.model }) : t('chat.setUp')}</strong>
-              )}
-            </button>
+          (props.firstRun && props.onSetupAi && !props.agyOfflineBlocked ? (
+            <FirstRunCard {...props.firstRun} />
           ) : (
-            <div class="notice" role="status">
-              <Icon name="cpu" />
-              <p>{props.agyOfflineBlocked ? t('engine.offlineBlocked') : t('chat.aiDown')}</p>
-            </div>
+            (!empty || props.agyOfflineBlocked || props.wake?.busy) && (
+              <div class="notice" role="status">
+                <Icon name="spark" />
+                <p>
+                  {props.agyOfflineBlocked ? t('engine.offlineBlocked') : props.wake?.busy ? t('chat.tutorStarting') : t('chat.aiDown')}
+                </p>
+                {!props.wake?.busy && (props.agyOfflineBlocked ? props.onSetupAi : (props.wake?.run ?? props.onSetupAi)) && (
+                  <button
+                    type="button"
+                    class="button small"
+                    onClick={props.agyOfflineBlocked ? props.onSetupAi : (props.wake?.run ?? props.onSetupAi)}
+                  >
+                    {props.wake && !props.agyOfflineBlocked ? t('chat.startTutor') : t('studio.openSettings')}
+                  </button>
+                )}
+              </div>
+            )
           ))}
         {chat.queued && (
           <div class="queued-chip" role="status" aria-live="polite">
@@ -1399,25 +1393,17 @@ export function ChatPane(props: ChatPaneProps) {
                 <Icon name="mic" size={15} />
                 {voice.listening ? t('chat.micStop') : t('chat.mic')}
               </button>
-              {!props.agyActive && (
-                <span class="segmented reasoning-toggle" role="group" aria-label={t('chat.reasoning')}>
-                  <button
-                    type="button"
-                    aria-pressed={!props.thinking}
-                    title={t('chat.quickTitle')}
-                    onClick={() => props.onThinking(false)}
-                  >
-                    {t('chat.quick')}
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={props.thinking}
-                    title={t('chat.deepTitle')}
-                    onClick={() => props.onThinking(true)}
-                  >
-                    {t('chat.deep')}
-                  </button>
-                </span>
+              {props.onThinking && (
+                <button
+                  type="button"
+                  class="button ghost think-chip"
+                  aria-pressed={props.thinking}
+                  title={t('chat.thinkTitle')}
+                  onClick={() => props.onThinking?.(!props.thinking)}
+                >
+                  <Icon name="spark" size={15} />
+                  {t('chat.think')}
+                </button>
               )}
             </span>
             {busy ? (

@@ -6,7 +6,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::{recorder, script, Route, Server};
-use local_engine::{classify_hardware, EngineKind, LocalEngineConfig, LocalEngineSupervisor, PickerModel};
+use local_engine::{classify_hardware, EngineKind, LocalEngineConfig, LocalEngineSupervisor};
+use protocol::ModelCatalogItem;
 use serde_json::{json, Value};
 
 /// `/health` says loading until `<base>/ready` exists. `MODE` is `managed`; `open`, whose
@@ -336,13 +337,13 @@ fn install_stub(root: &Path, at: &str) {
     script(&root.join(at).join("dade-server"), &stub);
 }
 
-async fn row(supervisor: &LocalEngineSupervisor, id: &str) -> PickerModel {
-    supervisor
-        .picker_models(None, None, |_| true)
-        .await
-        .into_iter()
-        .find(|m| m.item.id == id)
-        .unwrap_or_else(|| panic!("{id} is not in the picker"))
+async fn row(supervisor: &LocalEngineSupervisor, id: &str) -> Option<ModelCatalogItem> {
+    let models = supervisor.picker_models(None, None, |_| true).await;
+    assert!(
+        models.iter().all(|m| m.family_label != "Inkling"),
+        "nothing here runs Inkling"
+    );
+    models.into_iter().find(|m| m.id == id)
 }
 
 #[tokio::test]
@@ -353,7 +354,7 @@ async fn an_on_device_pick_leaves_the_server_and_a_server_pick_returns_to_it() {
     let supervisor = attached(root, &server);
     install_stub(root, "base/bin");
     supervisor.refresh_health().await;
-    assert!(!row(&supervisor, "Qwen3-4B").await.unsupported);
+    assert!(row(&supervisor, "Qwen3-4B").await.is_some());
 
     // What the server has stays there.
     supervisor.set_active_model(SERVED).await.unwrap();
@@ -364,9 +365,11 @@ async fn an_on_device_pick_leaves_the_server_and_a_server_pick_returns_to_it() {
     assert_eq!(supervisor.running_engine(), Some(EngineKind::Dade));
     assert_eq!(status.active_model.as_deref(), Some("Qwen3-4B"));
     // The server's model is still offered, as the server's.
-    let served = row(&supervisor, SERVED).await;
-    assert!(served.item.installed, "{served:?}");
-    assert_eq!(served.item.fit_label, "Ready on Didactum Engine");
+    let served = row(&supervisor, SERVED).await.unwrap();
+    assert!(served.installed, "{served:?}");
+    assert_eq!(served.fit_label, "Ready on Didactum Engine");
+    // It runs in the server's memory, so this Mac's does not rule it out.
+    assert!(!served.short_of_ram && !served.tier_picks.is_empty(), "{served:?}");
 
     // The choice holds at the next launch.
     supervisor.stop().await.unwrap();
@@ -386,7 +389,7 @@ async fn an_on_device_pick_leaves_the_server_and_a_server_pick_returns_to_it() {
 }
 
 #[tokio::test]
-async fn a_model_the_engine_cannot_run_is_marked_and_leaves_the_server_answering() {
+async fn a_model_the_engine_cannot_run_is_left_out_and_leaves_the_server_answering() {
     let server = dade_elsewhere().await;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -394,8 +397,7 @@ async fn a_model_the_engine_cannot_run_is_marked_and_leaves_the_server_answering
     install_stub(root, "base/bin");
     supervisor.refresh_health().await;
 
-    let local = row(&supervisor, "gemma-4-12b").await;
-    assert!(local.item.installed && local.unsupported, "{local:?}");
+    assert!(row(&supervisor, "gemma-4-12b").await.is_none());
 
     let error = supervisor.set_active_model("gemma-4-12b").await.unwrap_err();
     assert_eq!(error.to_string(), UNSUPPORTED);

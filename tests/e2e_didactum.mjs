@@ -488,19 +488,14 @@ async function main() {
     assert.deepEqual(menuControls, { languages: 12, theme: 2 }, 'Studio menu must carry all 12 languages and the theme toggle');
     console.log('[e2e] Single Studio anchor + progressive menu verified (learner, AI tutor, 12 languages, theme, kiosk, AirDrop, settings)');
 
-    // Level 2: Settings & Updates opens the Local AI drawer, showing Connected Engine with NO install/download buttons
+    // Level 2: Settings names the tutor already running and offers no setup.
     await cdp.eval(`document.querySelector('[data-testid="studio-menu"] [data-action="settings"]').click()`, sessionId);
-    const settingsText = await waitFor('Local AI settings drawer', () => cdp.eval(`(() => {
-      const d = document.querySelector('dialog[open]');
-      const txt = d?.textContent || '';
-      return d && /Connected engine/i.test(txt) && txt.includes('inkling-26b-oq4e') ? txt : null;
+    const settingsText = await waitFor('Settings drawer', () => cdp.eval(`(() => {
+      const txt = document.querySelector('dialog[open]')?.textContent || '';
+      return /Your Tutor/.test(txt) && /Inkling/.test(txt) ? txt : null;
     })()`, sessionId));
-    assert.ok(!settingsText.includes('Install oMLX.app'), 'Must NOT offer Install oMLX.app when environment oMLX is detected');
-    assert.ok(!settingsText.includes('Install via uv'), 'Must NOT offer Install via uv when environment oMLX is detected');
-    // Strict Offline Mode's note mentions downloads; what must be absent is a Download button.
-    const downloadButtons = await cdp.eval(`[...document.querySelectorAll('dialog[open] button')].filter((b) => /Download/i.test(b.textContent || '')).length`, sessionId);
-    assert.equal(downloadButtons, 0, 'Must NOT offer Download buttons when environment oMLX is detected');
-    console.log('[e2e] Verified environment-aware Connected engine UI (zero install/download prompts)');
+    assert.ok(!/Set up your tutor|Download & Start/.test(settingsText), 'Must NOT offer setup when a server is already running');
+    console.log('[e2e] Verified Settings names the running tutor (no setup prompts)');
     await cdp.eval(`(() => {
       const closeBtn = document.querySelector('dialog[open] button[aria-label="Close"]');
       closeBtn.click();
