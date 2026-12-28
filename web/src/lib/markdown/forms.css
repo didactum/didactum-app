@@ -65,7 +65,7 @@
 .md .md-steps > li:not(:last-child)::after {
   content: '';
   position: absolute;
-  inset-block: 28px -8px;
+  inset-block: 24px -12px;
   inset-inline-start: 12px;
   border-inline-start: 1px solid var(--line-strong);
 }

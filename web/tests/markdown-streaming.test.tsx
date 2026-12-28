@@ -28,9 +28,10 @@ const mount = (node: preact.ComponentChild, root = document.createElement('div')
 
 /** What the learner reads as prose: code keeps its symbols and formulas are checked apart. */
 function prose(root: Element): string {
-  const copy = root.cloneNode(true) as Element;
-  for (const node of copy.querySelectorAll('code, .dkx-math')) node.remove();
-  return copy.textContent ?? '';
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let out = '';
+  while (walker.nextNode()) if (!walker.currentNode.parentElement!.closest('code, .dkx-math')) out += walker.currentNode.textContent;
+  return out;
 }
 
 const RAW = /\*|~|`|\$|\[!|\]\(|#|\||\\/;
@@ -82,7 +83,7 @@ const REPLY = [
 ].join('\n');
 
 describe('a streaming reply', () => {
-  it('never shows raw markup, never reshapes what is above, and matches a fresh draw', async () => {
+  it('never shows raw markup and never reshapes what is above', async () => {
     const root = mount(<Markdown text="" streaming onOpen={() => {}} />);
     let before: Element[] = [];
     let heading: Element | null = null;
@@ -103,14 +104,6 @@ describe('a streaming reply', () => {
       heading ??= root.querySelector('h3');
       if (heading) expect(root.querySelector('h3'), context).toBe(heading);
 
-      if (end % 7 === 0 || end === REPLY.length) {
-        const fresh = mount(<Markdown text={frame} streaming onOpen={() => {}} />);
-        await act(async () => {});
-        const shape = (el: Element) => el.innerHTML.replace(/(id|aria-controls|aria-labelledby)="[^"]*"/g, '$1');
-        if (fresh.querySelector('button.md-link, button.md-source') || !frame.includes('](')) {
-          expect(shape(root), context).toBe(shape(fresh));
-        }
-      }
     }
     expect(root.querySelectorAll('[role="tab"]')).toHaveLength(2);
     expect(root.querySelector('button.md-link')!.textContent).toBe('Fourier series');
@@ -118,6 +111,16 @@ describe('a streaming reply', () => {
     const shown = root.textContent;
     mount(<Markdown text={REPLY} onOpen={() => {}} />, root);
     expect(root.textContent).toBe(shown);
+  });
+
+  // Blocks are reused between frames, which must never show in what is drawn.
+  it('draws frame after frame what it would draw from scratch', () => {
+    const shape = (el: Element) => el.innerHTML.replace(/(id|aria-controls|aria-labelledby)="[^"]*"/g, '$1');
+    const root = mount(<Markdown text="" streaming />);
+    for (let end = 1; end <= REPLY.length; end++) {
+      mount(<Markdown text={REPLY.slice(0, end)} streaming />, root);
+      if (end % 9 === 0 || end === REPLY.length) expect(shape(root), `frame ${end}`).toBe(shape(mount(<Markdown text={REPLY.slice(0, end)} streaming />)));
+    }
   });
 
   it('is repaired in the chat while it arrives, and left exactly as written once it stops', () => {

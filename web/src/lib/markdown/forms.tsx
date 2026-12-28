@@ -174,8 +174,13 @@ function Stats({ title, body, tail, draw }: FormProps) {
           const { value, label } = stat(last ? healInline(line).text : line);
           return (
             <div>
-              <dt dir="auto">{draw.text(label, false)}</dt>
-              <dd dir="auto">{draw.text(value, false)}</dd>
+              {/* `bdi` keeps each side's reading order while both align with the card. */}
+              <dt>
+                <bdi>{draw.text(label, false)}</bdi>
+              </dt>
+              <dd>
+                <bdi>{draw.text(value, false)}</bdi>
+              </dd>
             </div>
           );
         })}
