@@ -184,6 +184,19 @@ describe('3D viewport', () => {
     expect(c.state().distance).toBeGreaterThan(5);
   });
 
+  it('hides the marker while its anchor is behind the camera', () => {
+    fakeWebGL();
+    const spec = scene();
+    spec.callouts![0]!.anchor = [0.4, 0, 1];
+    const c = mount(true, spec);
+    c.focusPart('core');
+    const marker = host.querySelector<HTMLElement>('.scene3d-marker')!;
+    expect(marker.hidden).toBe(false);
+    for (let i = 0; i < 20; i++) view().dispatchEvent(new KeyboardEvent('keydown', { key: '+' }));
+    expect(c.state().distance).toBeLessThan(1);
+    expect(marker.hidden).toBe(true);
+  });
+
   it('snaps at once and never runs on its own when motion is reduced', () => {
     fakeWebGL();
     const c = mount(true);

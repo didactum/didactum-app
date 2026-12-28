@@ -682,6 +682,8 @@ export function mountScene3D(host: HTMLElement, raw: MeshScene3D, opts: Scene3DM
       const p = apply(model, callout.anchor);
       const w = viewProj[3]! * p[0] + viewProj[7]! * p[1] + viewProj[11]! * p[2] + viewProj[15]!;
       const q = apply(viewProj, p);
+      // Behind the camera, the division would mirror it back onto the screen.
+      marker.hidden = w <= 0;
       marker.style.transform = `translate(${((q[0] / w) * 0.5 + 0.5) * size.width}px, ${((q[1] / w) * 0.5 + 0.5) * size.height}px)`;
     }
   };
