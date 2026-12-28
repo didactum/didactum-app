@@ -16,6 +16,7 @@ import type {
   AudioUtterance,
   CastFrameEvent,
   CastFramePayload,
+  CastDiscoveryResult,
   CastPeer,
   CastSendStatus,
   CastSightState,
@@ -189,8 +190,13 @@ export const recordCastTranscript = (input: {
 export const getCastSpeechStatus = (): Promise<{ available: boolean }> =>
   call<{ available: boolean }>('cast_speech_status');
 
-export const discoverCastPeers = (): Promise<CastPeer[]> =>
-  call<CastPeer[]>('cast_discover_peers');
+export const discoverCastPeers = async (): Promise<CastDiscoveryResult> => {
+  const found = await call<CastDiscoveryResult | CastPeer[]>('cast_discover_peers');
+  // A live-updated page can run on an older app, which answers with the bare peer list.
+  return Array.isArray(found)
+    ? { peers: found, airplayDisplays: [], localNetworkBlocked: false, diagnostic: null }
+    : found;
+};
 
 export const getCastSendStatus = (): Promise<CastSendStatus> =>
   call<CastSendStatus>('cast_send_status');

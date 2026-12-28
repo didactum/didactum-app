@@ -2142,7 +2142,7 @@ fn cast_display_name_for_profile(profile_name: &str) -> String {
         || trimmed.eq_ignore_ascii_case(crate::profiles::DEFAULT_PROFILE_NAME)
         || trimmed.eq_ignore_ascii_case("default")
     {
-        crate::cast::DEFAULT_CAST_DISPLAY_NAME.to_string()
+        crate::cast::default_cast_display_name()
     } else {
         format!("Didactum {trimmed}")
     }
@@ -5986,8 +5986,9 @@ async fn cmd_cast_discover_peers(state: &Arc<AppState>) -> Result<Value, ApiErro
     let local = state.cast.status();
     let local_port = local.running.then_some(local.port).flatten();
     let local_ip = local.running.then_some(local.lan_ip).flatten();
-    let peers = crate::cast_sender::discover_peers(local_port, local_ip).await;
-    to_json(peers)
+    let found =
+        crate::cast_sender::discover_nearby(local_port, local_ip, local.display_name).await;
+    to_json(found)
 }
 
 fn cmd_cast_send_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
@@ -6034,6 +6035,8 @@ fn cmd_open_privacy_settings(state: &Arc<AppState>, args: &Value) -> Result<Valu
         "screen_recording" => {
             "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
         }
+        // Where an AirPlay display is added when casting this Mac to a TV or projector.
+        "displays" => "x-apple.systempreferences:com.apple.Displays-Settings.extension",
         other => {
             return Err(ApiError::bad_request(format!(
                 "Unknown privacy settings pane '{other}'"
@@ -7303,12 +7306,13 @@ mod tests {
     fn cast_display_name_formats_active_profile_and_falls_back_on_default_or_empty() {
         assert_eq!(cast_display_name_for_profile("Sephira"), "Didactum Sephira");
         assert_eq!(cast_display_name_for_profile("  Leo  "), "Didactum Leo");
+        let unnamed = crate::cast::default_cast_display_name();
         assert_eq!(
             cast_display_name_for_profile(crate::profiles::DEFAULT_PROFILE_NAME),
-            "Didactum"
+            unnamed
         );
-        assert_eq!(cast_display_name_for_profile("default"), "Didactum");
-        assert_eq!(cast_display_name_for_profile("   "), "Didactum");
+        assert_eq!(cast_display_name_for_profile("default"), unnamed);
+        assert_eq!(cast_display_name_for_profile("   "), unnamed);
     }
 
     #[test]

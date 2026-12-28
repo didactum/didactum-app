@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import hotBootSource from '../public/hot-boot.js?raw';
-import { call, EVENTS, exportSheetMp4, subscribeEvents } from '../src/api';
+import { call, discoverCastPeers, EVENTS, exportSheetMp4, subscribeEvents } from '../src/api';
 
 const invoke = vi.hoisted(() => vi.fn(async () => 'from-tauri'));
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
@@ -18,6 +18,12 @@ describe('command transport', () => {
       body: '{"idOrSlug":"waves"}',
     });
     expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('reads the bare peer list an older app answers to a live-updated page', async () => {
+    const peer = { name: 'Room Mac', url: 'http://room-mac.local:7788', host: 'room-mac.local', port: 7788, https: false };
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify([peer]), { status: 200 }));
+    await expect(discoverCastPeers()).resolves.toMatchObject({ peers: [peer], airplayDisplays: [], localNetworkBlocked: false });
   });
 
   it('keeps the backend error code and message', async () => {

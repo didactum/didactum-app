@@ -291,7 +291,7 @@ async fn web_cast_pin_auth_self_contained_html_airplay_and_dial_work() {
     assert!(head.to_ascii_lowercase().contains("application-url: http://127.0.0.1:"));
     let desc_xml = String::from_utf8(body).expect("UTF-8 XML");
     assert!(desc_xml.contains("urn:schemas-upnp-org:device-1-0"));
-    assert!(desc_xml.contains("<friendlyName>Didactum</friendlyName>"));
+    assert!(desc_xml.contains("<friendlyName>Didactum "));
 
     // DIAL: GET /apps/Didactum returns valid DIAL service status XML.
     let (code, _, body) = http_request(port, "GET", "/apps/Didactum", &[], &[]).await;

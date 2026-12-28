@@ -889,6 +889,18 @@ export interface CastPeer {
   https: boolean;
 }
 
+export interface AirPlayDisplay {
+  name: string;
+  host: string;
+}
+
+export interface CastDiscoveryResult {
+  peers: CastPeer[];
+  airplayDisplays: AirPlayDisplay[];
+  localNetworkBlocked: boolean;
+  diagnostic: string | null;
+}
+
 export interface CastSendStatus {
   sending: boolean;
   targetName: string | null;
