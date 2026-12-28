@@ -22,6 +22,7 @@ use crate::client::{
 };
 use crate::arc::Arc as LessonArc;
 use crate::error::TutorError;
+use crate::capabilities::Richness;
 use crate::make::{execute_make, execute_plan, queue_make, ToolOutcome, TurnMade, BODY_FIELDS};
 use crate::media::{AttachmentKind, ProcessedAttachment};
 use crate::prompt::{
@@ -3804,6 +3805,8 @@ where
         }
     }
     let mut turn_made = turn_state(&req);
+    // The CLI is gone by the time its lesson is saved: there is no second attempt to ask for.
+    turn_made.richness = Richness::Any;
     let recent_forms = extract_recent_forms(active_prior_stage.as_ref(), &req.history);
     let tier2_tail = build_tier2_context_tail(
         &outline,
@@ -5593,7 +5596,7 @@ beat wait:lie"#;
             &host_made,
             &tx_made,
             move |_sys, _usr, _imgs, mut on_ev| {
-                let page = r#"<didactum_tool>{"name":"make","arguments":{"kind":"explainer","title":"Division","html":"<h1>Division</h1><p>Why zero has no inverse.</p>"}}</didactum_tool>"#;
+                let page = r#"<didactum_tool>{"name":"make","arguments":{"kind":"explainer","title":"Division","html":"<h1>Division</h1><p>Why zero has no inverse.</p><svg></svg>"}}</didactum_tool>"#;
                 let reply = match calls_made.fetch_add(1, Ordering::SeqCst) {
                     0 => broken_stage.to_string(),
                     _ => format!("{broken_stage}\n{page}"),

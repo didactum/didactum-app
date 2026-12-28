@@ -742,6 +742,14 @@ async fn express_never_records_a_reply_to_an_interactive_step() {
     assert_eq!(arc["steps"][0]["learner_replied"], false, "{arc}");
     assert!(arc["steps"][0]["done"].is_null(), "{arc}");
 
+    // A client that can only write text is asked for more twice, then its lesson is kept.
+    let bare = json!({ "kind": "lesson", "title": "Tides", "html": "<h1>Tides</h1><p>The moon pulls.</p>" });
+    let mut saved = Vec::new();
+    for _ in 0..3 {
+        saved.push(client.call("make", bare.clone()).await.expect("make")["ok"] == json!(true));
+    }
+    assert_eq!(saved, [false, false, true]);
+
     sock_server.shutdown().await;
     state.shutdown().await;
 }

@@ -37,6 +37,10 @@ pub struct LibraryOutline {
     /// Open wrong beliefs, most repeated first; the prompt lists them as `[ACTIVE MISCONCEPTIONS]`.
     #[serde(default)]
     pub active_misconceptions: Vec<ActiveMisconception>,
+    /// What the last few lessons were made of, newest first; the prompt lists them as
+    /// `[RECENT FORMATS]`.
+    #[serde(default)]
+    pub recent_formats: Vec<crate::capabilities::RecentFormat>,
 }
 
 /// The names the tutor may file under: the active syllabus' subjects and their units.
@@ -505,6 +509,24 @@ pub struct BuildRequest {
     pub attachment_ids: Vec<String>,
     pub source_refs: Vec<(String, i64)>,
     pub open_explainer_id: Option<String>,
+    /// One of [`crate::capabilities::ARCHETYPES`].
+    pub archetype: Option<String>,
+    /// Up to three ids from [`crate::capabilities::CAPABILITIES`].
+    pub blend: Vec<String>,
+}
+
+impl BuildRequest {
+    /// The brief as a change to a build that is already open, which keeps only words.
+    pub fn as_change(&self) -> String {
+        let mut text = self.brief.trim().to_string();
+        if let Some(archetype) = &self.archetype {
+            text.push_str(&format!("\narchetype: {archetype}"));
+        }
+        if !self.blend.is_empty() {
+            text.push_str(&format!("\nblend: {}", self.blend.join(" + ")));
+        }
+        text
+    }
 }
 
 /// What became of a queued `make`.

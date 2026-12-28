@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::arc::step_has_nothing_to_complete;
+use crate::capabilities::{capability, direction, recent_formats_block, Richness, ARCHETYPES};
 use crate::client::{
     http_status_of, resend_limit, AssistantToolCall, CancelToken, ChatCompletionMessage,
     CompletionResponse, InklingClient, StreamDelta, ToolDefinition,
@@ -273,6 +274,40 @@ pub async fn related_in_library(host: &dyn TutorHost, request: &BuildRequest) ->
     found.into_iter().map(|(_, id, title)| (id, title)).collect()
 }
 
+/// The shape and elements to build with, the syntax for those elements alone, and what the last
+/// lessons looked like. It follows the brief, so the system text stays the same for every build of
+/// a kind and the server keeps it cached. A change that asks for no new shape gets none of this.
+fn push_direction(text: &mut String, input: &BuildInput) {
+    let request = &input.request;
+    let asked = request.archetype.is_some() || !request.blend.is_empty();
+    let page = matches!(request.kind.as_str(), "lesson" | "explainer");
+    let shaped = page || matches!(request.kind.as_str(), "notebook" | "slideshow");
+    if !shaped || (request.update.is_some() && !asked) {
+        return;
+    }
+    let recent = &input.outline.recent_formats;
+    let way = direction(request.archetype.as_deref(), &request.blend, recent, request.subject.as_deref());
+    if page || request.archetype.is_some() {
+        if let Some((id, means)) =
+            ARCHETYPES.iter().find(|(id, _)| way.archetype.as_deref() == Some(*id))
+        {
+            text.push_str(&format!("\narchetype: {id} ({means})"));
+        }
+    }
+    if page {
+        text.push_str(&format!("\nblend: {}", way.blend.join(" + ")));
+        if !asked {
+            text.push_str(" (a fresh start; change it if the brief calls for something else)");
+        }
+        text.push_str("\n\n## Syntax for this blend");
+        for part in way.blend.iter().filter_map(|id| capability(id)) {
+            text.push_str(&format!("\n{}: {}", part.id, part.lesson_snippet));
+        }
+        text.push('\n');
+    }
+    text.push_str(&recent_formats_block(recent));
+}
+
 fn user_message(input: &BuildInput) -> ChatCompletionMessage {
     let request = &input.request;
     let mut text = String::new();
@@ -307,6 +342,7 @@ fn user_message(input: &BuildInput) -> ChatCompletionMessage {
         request.title,
         request.brief.trim()
     ));
+    push_direction(&mut text, input);
     build_user_message(&text, &input.attachments)
 }
 
@@ -514,6 +550,13 @@ impl<'a> Run<'a> {
         let mut turn = TurnMade {
             user_text: self.input.request.user_text.clone(),
             open_explainer_id: self.input.request.open_explainer_id.clone(),
+            blend: self.input.request.blend.clone(),
+            // The last attempt saves whatever renders: a plain lesson beats none.
+            richness: match self.attempts {
+                0 => Richness::Blend,
+                n if n + 1 < MAX_MAKE_ATTEMPTS => Richness::NotBare,
+                _ => Richness::Any,
+            },
             ..TurnMade::default()
         };
         let outcome = execute_make(self.host, &args, self.locale, None, &mut turn).await;
