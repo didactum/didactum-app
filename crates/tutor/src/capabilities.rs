@@ -104,7 +104,8 @@ pub const CAPABILITIES: &[Capability] = &[
         form_snippet!("motion", "step 0 \"Let go\"\nstep 2 \"Land\"\nline floor 40,232 440,232 color:muted\ncircle ball 90,50 r:14\ntext law 300,90 \"Speed grows with time\" size:20\nanim ball y 0.6..2 218 ease:easeIn\nanim law opacity 2..2.6 0->1")),
     ready("math-lab", Category::Simulation, true, &["math"],
         form_snippet!("math.lab", "# one of: lu|qr|eigen|svd|cholesky 2 1; 1 2 · riemann x^2 from 0 to 2 n 8 · newton x^2-2 from 1 · descent x^2+3*y^2 from -2 1.5 lr 0.1\ntransform 2 1; 1 2")),
-    planned("cutaway", Category::Visual, &["engineering", "biology"]),
+    ready("cutaway", Category::Visual, true, &["engineering", "biology", "physics"],
+        form_snippet!("cutaway", "shell case cylinder r:1 h:2 wall:0.1 \"Casing\"\npart rotor cylinder r:0.6 h:1.2 color:copper \"Rotor\" note:\"Turns with the shaft\"\npart shaft cylinder r:0.12 h:3 color:steel \"Shaft\"\nturn rotor,shaft\ncut z at:0")),
     planned("sculpt", Category::Visual, &["biology", "chemistry"]),
 ];
 
@@ -128,6 +129,7 @@ pub const ARCHETYPES: &[(&str, &str)] = &[
 /// that asks. `(archetype, elements, domains)`; the first element carries the lesson.
 const BLENDS: &[(&str, &[&str], &[&str])] = &[
     ("simulation", &["lab", "plot", "solve"], &["physics", "engineering"]),
+    ("dissection", &["cutaway", "stepper", "quiz"], &["engineering", "biology", "physics"]),
     ("dissection", &["svg", "stepper", "quiz"], &["biology", "engineering", "history"]),
     ("contrast-lab", &["plot", "perspectives", "quiz"], &["economics", "math"]),
     ("playable-challenge", &["game", "stepper", "solve"], &["math", "cs", "language"]),
@@ -329,7 +331,7 @@ fn archetype_of(kind: &str, modalities: &[String]) -> Option<&'static str> {
         () if has("audio.strudel") || has("haptics.motif") => "audio-visual",
         () if has("perspectives") && (has("lab") || has("plot")) => "contrast-lab",
         () if has("lab") || has("math-lab") || has("shader.wave") => "simulation",
-        () if has("stepper") && (has("svg") || has("stack") || has("arch.k8s")) => "dissection",
+        () if has("stepper") && (has("svg") || has("stack") || has("cutaway") || has("arch.k8s")) => "dissection",
         () if has("flashcards") && kind != "flashcards" => "field-guide",
         () if has("kinetic") && has("stepper") => "simulation",
         () if has("stepper") && (has("solve") || has("scratchpad")) => "guided-proof",
@@ -681,7 +683,7 @@ mod tests {
 
     #[test]
     fn wishes_are_read_leniently() {
-        assert_eq!(parse_blend(Some(&json!(["Game", "@shader.wave", "cutaway", "nope", "game", "quiz", "svg"]))), ids(&["game", "shader.wave", "quiz"]));
+        assert_eq!(parse_blend(Some(&json!(["Game", "@shader.wave", "sculpt", "nope", "game", "quiz", "svg"]))), ids(&["game", "shader.wave", "quiz"]));
         assert_eq!(parse_blend(Some(&json!("lab + solve"))), ids(&["lab", "solve"]));
         assert_eq!(parse_blend(None), Vec::<String>::new());
         assert_eq!(parse_archetype(Some(&json!("Guided proof"))).as_deref(), Some("guided-proof"));

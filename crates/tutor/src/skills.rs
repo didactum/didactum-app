@@ -594,6 +594,7 @@ pub const BUILTIN_SKILLS: &[AgentSkill] = &[
             "2.5d stack",
             "cross section",
             "volume of revolution",
+            "3d cutaway",
             "phyllotaxis",
         ],
         instructions: md_body(PACKS_MD),

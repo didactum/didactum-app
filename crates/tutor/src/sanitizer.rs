@@ -563,7 +563,7 @@ fn compile_form(attrs: Vec<Attr>, source: &str) -> Result<String, String> {
     if session.log().is_empty() {
         return Err(format!("<{STAGE}> form draws nothing. {STAGE_FIX}"));
     }
-    let ops = serde_json::to_string(session.log()).unwrap_or_else(|_| "[]".to_string());
+    let ops = serde_json::to_string(&stage::page::saved_log(&session)).unwrap_or_else(|_| "[]".to_string());
     let mut attrs = without(attrs, &["data-embedded"]);
     attrs.push(Attr { name: "data-embedded".to_string(), value: Some(String::new()) });
     Ok(format!(
@@ -843,14 +843,19 @@ pub(crate) fn for_each_start_tag(html: &str, mut visit: impl FnMut(usize, usize,
 }
 
 /// A saved page as the model should read it. The compiled log beside each embedded Stage form is
-/// left out: saving compiles it again from the script, and a lab's runs to tens of kilobytes.
+/// left out: saving compiles it again from the script, and a lab's runs to tens of kilobytes. So is
+/// the log of a board that holds a 3D scene, which is all numbers.
 pub(crate) fn without_compiled_stages(html: &str) -> String {
     let mut cuts = Vec::new();
     let mut stage_end = 0;
     for_each_start_tag(html, |start, tag_end, name, raw_attrs| {
         let attrs = parse_attrs(raw_attrs);
-        if name == STAGE && attrs.iter().any(|a| a.name.eq_ignore_ascii_case("data-embedded")) {
-            stage_end = protocol::markup::element_end(html, tag_end, STAGE);
+        if name == STAGE {
+            let end = protocol::markup::element_end(html, tag_end, STAGE);
+            let embedded = attrs.iter().any(|a| a.name.eq_ignore_ascii_case("data-embedded"));
+            if embedded || html[tag_end..end].contains("\"didactum-scene3d\"") {
+                stage_end = end;
+            }
         } else if name == "script" && start < stage_end && attr_value(&attrs, &["type"]) == Some("application/json") {
             cuts.push(start..raw_element_bounds(html, tag_end, "script").1);
         }
@@ -1453,5 +1458,21 @@ mod tests {
         assert!(read.len() < 2_000, "{} bytes", read.len());
         assert!(read.contains("transform 2 1; 1 2") && read.contains("Why it matters."));
         assert!(!read.contains("didactum-math-lab"));
+    }
+
+    /// The model reads a page back to edit it: it must see the assembly it wrote, not the meshes,
+    /// and what it saves must compile to the same page again.
+    #[test]
+    fn a_cutaway_reads_back_as_its_script_and_saves_the_same_again() {
+        let snippet = crate::capabilities::capability("cutaway").unwrap().lesson_snippet;
+        let page = |body: &str| format!("<!doctype html><html lang=\"en\"><head><title>T</title></head><body><main><h1>Motor</h1>{body}</main></body></html>");
+        let saved = sanitize_explainer_html(&page(snippet)).html;
+        assert!(saved.contains("didactum-scene3d") && saved.contains("vertex_glsl"), "compiled in place");
+        let read = without_compiled_stages(&saved);
+        assert!(read.contains("part rotor cylinder") && !read.contains("vertex_glsl"));
+        assert!(read.len() * 20 < saved.len(), "{} of {}", read.len(), saved.len());
+        assert_eq!(sanitize_explainer_html(&read).html, saved);
+        let plain = page("<p>No stage</p>");
+        assert_eq!(without_compiled_stages(&plain), plain);
     }
 }
