@@ -6,6 +6,7 @@ import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EventHandlers } from '../src/api';
 import type {
+  CastDiscoveryResult,
   CastPeer,
   CastSendStatus,
   CastSightState,
@@ -200,6 +201,10 @@ const settle = () =>
 const buttonTexts = (container: Element) =>
   [...container.querySelectorAll('button')].map((b) => (b.textContent ?? '').trim());
 
+function found(over: Partial<CastDiscoveryResult> = {}): CastDiscoveryResult {
+  return { peers: [], airplayDisplays: [], localNetworkBlocked: false, diagnostic: null, ...over };
+}
+
 beforeEach(() => {
   setLocale('en');
   HTMLDialogElement.prototype.showModal = function () {
@@ -240,7 +245,7 @@ beforeEach(() => {
   analyzeCastSightNow.mockReset();
   analyzeCastSightNow.mockResolvedValue({ ...watchingSight, status: 'analyzing' });
   discoverCastPeers.mockReset();
-  discoverCastPeers.mockResolvedValue([]);
+  discoverCastPeers.mockResolvedValue(found());
   getCastSendStatus.mockReset();
   getCastSendStatus.mockResolvedValue(idleSendStatus);
   startCastSend.mockReset();
@@ -465,7 +470,7 @@ describe('CastStage unified Receive + Send UI', () => {
       port: 7788,
       https: false,
     };
-    discoverCastPeers.mockResolvedValue([peer]);
+    discoverCastPeers.mockResolvedValue(found({ peers: [peer] }));
     startCastSend
       .mockResolvedValueOnce({
         ...idleSendStatus,
@@ -922,10 +927,10 @@ describe('CastStage unified Receive + Send UI', () => {
   });
 
   it('shows scanning and empty states in Send mode, and cancels PIN entry on Escape', async () => {
-    let resolvePeers!: (peers: CastPeer[]) => void;
+    let resolvePeers!: (result: CastDiscoveryResult) => void;
     discoverCastPeers.mockImplementation(
       () =>
-        new Promise<CastPeer[]>((resolve) => {
+        new Promise<CastDiscoveryResult>((resolve) => {
           resolvePeers = resolve;
         }),
     );
@@ -956,7 +961,7 @@ describe('CastStage unified Receive + Send UI', () => {
     expect(root.querySelector('.cast-peer-scanning')?.textContent).toContain('Scanning network…');
 
     await act(async () => {
-      resolvePeers([]);
+      resolvePeers(found());
       await Promise.resolve();
     });
     await settle();
@@ -1093,8 +1098,63 @@ describe('CastStage unified Receive + Send UI', () => {
     expect(violations).toEqual([]);
   });
 
+  it('lists Macs and AirPlay displays by name, raises the Local Network card, and keeps addresses folded', async () => {
+    discoverCastPeers.mockResolvedValue(
+      found({
+        peers: [
+          { name: 'Didactum (Room Mac)', url: 'http://room-mac.local:7788', host: 'room-mac.local', port: 7788, https: false },
+        ],
+        airplayDisplays: [{ name: 'Living Room', host: 'Living-Room.local' }],
+      }),
+    );
+    await act(
+      () =>
+        void render(
+          <CastStage
+            status={waitingStatus}
+            frameTick={0}
+            tutorName="Tutor"
+            onStop={() => {}}
+            onAskAboutScreen={() => {}}
+            onBuildDeck={() => {}}
+            initialMode="send"
+          />,
+          root,
+        ),
+    );
+    await settle();
+
+    const panel = root.querySelector('[data-testid="cast-send-panel"]')!;
+    expect(panel.textContent).toContain('Didactum (Room Mac)');
+    expect(panel.textContent).not.toContain('room-mac.local');
+    expect(root.querySelector('.cast-permission-card')).toBeNull();
+    const manual = root.querySelector<HTMLDetailsElement>('details.cast-send-manual')!;
+    expect(manual.open).toBe(false);
+    expect(manual.querySelector('#cast-send-address')).not.toBeNull();
+
+    const display = root.querySelector<HTMLButtonElement>('.cast-airplay .cast-peer-item')!;
+    expect(display.textContent).toBe('Living Room');
+    await act(() => void display.click());
+    expect(call).toHaveBeenCalledWith('open_privacy_settings', { pane: 'displays' });
+
+    // Back from System Settings, a blocked scan raises the card; a later focus clears it.
+    discoverCastPeers.mockResolvedValue(found({ localNetworkBlocked: true }));
+    const refresh = [...root.querySelectorAll<HTMLButtonElement>('.cast-send-section-head button')][0]!;
+    await act(() => void refresh.click());
+    await settle();
+    const fix = root.querySelector<HTMLButtonElement>('.cast-permission-card button')!;
+    expect(fix.textContent).toContain('Open Local Network Settings');
+    await act(() => void fix.click());
+    expect(call).toHaveBeenCalledWith('open_privacy_settings', { pane: 'local_network' });
+
+    discoverCastPeers.mockResolvedValue(found());
+    await act(() => void window.dispatchEvent(new Event('focus')));
+    await settle();
+    expect(root.querySelector('.cast-permission-card')).toBeNull();
+  });
+
   it('offers one-click Local Network Settings recovery when Send Cast hits macOS Local Network block', async () => {
-    discoverCastPeers.mockResolvedValue([]);
+    discoverCastPeers.mockResolvedValue(found());
     startCastSend.mockRejectedValue(
       new Error('macOS blocked Local Network access for Didactum. Open System Settings → Privacy & Security → Local Network.'),
     );

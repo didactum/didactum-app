@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import {
   analyzeCastSightNow,
   call,
+  discoverCastPeers,
   errorText,
   getCastSightStatus,
   listCastSnapshots,
@@ -11,7 +12,7 @@ import {
 import { type MessageKey, t, tn, useLocale } from '../i18n';
 import { ReadAloud } from './ReadAloud';
 import type {
-  CastPeer,
+  CastDiscoveryResult,
   CastSendStatus,
   CastSightState,
   CastSnapshot,
@@ -37,6 +38,17 @@ export interface CastStageProps {
   initialMode?: 'receive' | 'send';
 }
 
+
+const NOTHING_FOUND: CastDiscoveryResult = {
+  peers: [],
+  airplayDisplays: [],
+  localNetworkBlocked: false,
+  diagnostic: null,
+};
+
+function openSettingsPane(pane: 'local_network' | 'screen_recording' | 'displays') {
+  void call('open_privacy_settings', { pane }).catch((err) => notify(errorText(err), 'bad'));
+}
 
 function formatFreshnessAge(analyzedAtSec: number, nowSec: number): string {
   const diff = Math.max(0, nowSec - analyzedAtSec);
@@ -65,7 +77,7 @@ export function CastStage(props: CastStageProps) {
 
   // Unified Send Cast state.
   const [sendStatus, setSendStatus] = useState<CastSendStatus | null>(null);
-  const [peers, setPeers] = useState<CastPeer[]>([]);
+  const [found, setFound] = useState<CastDiscoveryResult>(NOTHING_FOUND);
   const [scanningPeers, setScanningPeers] = useState(false);
   const [manualAddress, setManualAddress] = useState('');
   const [pinInput, setPinInput] = useState('');
@@ -244,17 +256,15 @@ export function CastStage(props: CastStageProps) {
     return () => window.clearInterval(timer);
   }, [sight?.lastAnalyzedAt]);
 
-  // Auto-scan nearby Didactum Macs whenever the user opens Send mode while idle.
+  // Auto-scan nearby Macs and AirPlay displays whenever the user opens Send mode while idle.
   const scanPeers = useCallback(async () => {
     const seq = ++peerScanSeqRef.current;
     setScanningPeers(true);
     try {
-      const found = await call<CastPeer[]>('cast_discover_peers');
-      if (mountedRef.current && seq === peerScanSeqRef.current) {
-        setPeers(Array.isArray(found) ? found : []);
-      }
+      const next = await discoverCastPeers();
+      if (mountedRef.current && seq === peerScanSeqRef.current) setFound(next);
     } catch {
-      if (mountedRef.current && seq === peerScanSeqRef.current) setPeers([]);
+      if (mountedRef.current && seq === peerScanSeqRef.current) setFound(NOTHING_FOUND);
     } finally {
       if (mountedRef.current && seq === peerScanSeqRef.current) setScanningPeers(false);
     }
@@ -267,6 +277,16 @@ export function CastStage(props: CastStageProps) {
       void scanPeers();
     }
   }, [mode, isSending, scanPeers]);
+
+  const { peers, airplayDisplays, localNetworkBlocked } = found;
+
+  // Coming back from System Settings, look again so a granted permission clears the card.
+  useEffect(() => {
+    if (mode !== 'send' || isSending || !localNetworkBlocked) return;
+    const rescan = () => void scanPeers();
+    window.addEventListener('focus', rescan);
+    return () => window.removeEventListener('focus', rescan);
+  }, [mode, isSending, localNetworkBlocked, scanPeers]);
 
   // If a sender disconnects cleanly, clear any selected snapshot and live canvas immediately.
   useEffect(() => {
@@ -678,6 +698,19 @@ export function CastStage(props: CastStageProps) {
                 <h2>{t('cast.sendTitle')}</h2>
               </div>
 
+              {localNetworkBlocked && (
+                <div class="cast-permission-card" role="alert">
+                  <p>{t('cast.localNetworkBlocked')}</p>
+                  <button
+                    type="button"
+                    class="button small primary cast-privacy-btn"
+                    onClick={() => openSettingsPane('local_network')}
+                  >
+                    {t('cast.openLocalNetwork')}
+                  </button>
+                </div>
+              )}
+
               <div class="cast-send-section">
                 <div class="cast-send-section-head">
                   <span class="cast-send-section-label">{t('cast.nearbyDevices')}</span>
@@ -705,23 +738,18 @@ export function CastStage(props: CastStageProps) {
                         type="button"
                         role="listitem"
                         class="cast-peer-item"
-                        title={`${peer.name} (${peer.host}:${peer.port})`}
+                        title={`${peer.host}:${peer.port}`}
                         disabled={sendBusy}
                         onClick={() => void handleStartSend(peer.url, peer.name)}
                       >
-                        <span class="cast-peer-meta">
-                          <span class="cast-peer-name ellipsis" dir="auto">
-                            {peer.name}
-                          </span>
-                          <span class="cast-peer-host ellipsis" dir="ltr">
-                            {peer.host}:{peer.port}
-                          </span>
+                        <span class="cast-peer-name ellipsis" dir="auto">
+                          {peer.name}
                         </span>
                         <Icon name="cast" size={14} />
                       </button>
                     ))}
                   </div>
-                ) : (
+                ) : localNetworkBlocked ? null : (
                   <div class="cast-peer-empty-row">
                     <p class="cast-peer-empty" role="status" aria-live="polite">
                       {t('cast.noPeers')}
@@ -729,43 +757,12 @@ export function CastStage(props: CastStageProps) {
                     <button
                       type="button"
                       class="link cast-privacy-link"
-                      onClick={() => void call('open_privacy_settings', { pane: 'local_network' }).catch(() => {})}
+                      onClick={() => openSettingsPane('local_network')}
                     >
                       {t('cast.openLocalNetwork')}
                     </button>
                   </div>
                 )}
-              </div>
-
-              <div class="cast-send-section">
-                <label class="cast-send-section-label" for="cast-send-address">
-                  {t('cast.manualAddress')}
-                </label>
-                <form
-                  class="cast-send-form"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void handleStartSend(manualAddress);
-                  }}
-                >
-                  <input
-                    ref={addressInputRef}
-                    id="cast-send-address"
-                    type="text"
-                    class="cast-send-input"
-                    dir="ltr"
-                    value={manualAddress}
-                    placeholder={t('cast.addressPlaceholder')}
-                    onInput={(e) => setManualAddress(e.currentTarget.value)}
-                  />
-                  <button
-                    type="submit"
-                    class="button small primary"
-                    disabled={sendBusy || !manualAddress.trim()}
-                  >
-                    {sendBusy ? t('cast.connecting') : t('cast.startSending')}
-                  </button>
-                </form>
 
                 {needsPin && pendingTarget && (
                   <form
@@ -822,7 +819,9 @@ export function CastStage(props: CastStageProps) {
 
                 {(sendError || sendStatus?.error) && (() => {
                   const activeErr = sendError || sendStatus?.error || '';
-                  const needsLocalNet = /local network|no route to host|os error 65/i.test(activeErr);
+                  // The card above already offers Local Network recovery.
+                  const needsLocalNet =
+                    !localNetworkBlocked && /local network|no route to host|os error 65/i.test(activeErr);
                   const needsScreenRec = /screen recording/i.test(activeErr);
                   return (
                     <div class="cast-send-error-wrap" role="alert">
@@ -831,11 +830,7 @@ export function CastStage(props: CastStageProps) {
                         <button
                           type="button"
                           class="button small cast-privacy-btn"
-                          onClick={() =>
-                            void call('open_privacy_settings', {
-                              pane: needsScreenRec ? 'screen_recording' : 'local_network',
-                            }).catch(() => {})
-                          }
+                          onClick={() => openSettingsPane(needsScreenRec ? 'screen_recording' : 'local_network')}
                         >
                           {needsScreenRec ? t('cast.openScreenRecording') : t('cast.openLocalNetwork')}
                         </button>
@@ -844,6 +839,60 @@ export function CastStage(props: CastStageProps) {
                   );
                 })()}
               </div>
+
+              {airplayDisplays.length > 0 && (
+                <div class="cast-send-section cast-airplay">
+                  <span class="cast-send-section-label">{t('cast.airplayDisplays')}</span>
+                  <p class="cast-peer-empty">{t('cast.airplayHint')}</p>
+                  <div class="cast-peer-list" role="list">
+                    {airplayDisplays.map((display) => (
+                      <button
+                        key={display.name}
+                        type="button"
+                        role="listitem"
+                        class="cast-peer-item"
+                        title={display.host}
+                        onClick={() => openSettingsPane('displays')}
+                      >
+                        <span class="cast-peer-name ellipsis" dir="auto">
+                          {display.name}
+                        </span>
+                        <Icon name="settings" size={14} />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <details class="cast-send-section cast-send-manual">
+                <summary class="cast-send-section-label">{t('cast.manualAddress')}</summary>
+                <form
+                  class="cast-send-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleStartSend(manualAddress);
+                  }}
+                >
+                  <input
+                    ref={addressInputRef}
+                    type="text"
+                    id="cast-send-address"
+                    class="cast-send-input"
+                    aria-label={t('cast.manualAddress')}
+                    dir="ltr"
+                    value={manualAddress}
+                    placeholder={t('cast.addressPlaceholder')}
+                    onInput={(e) => setManualAddress(e.currentTarget.value)}
+                  />
+                  <button
+                    type="submit"
+                    class="button small primary"
+                    disabled={sendBusy || !manualAddress.trim()}
+                  >
+                    {sendBusy ? t('cast.connecting') : t('cast.startSending')}
+                  </button>
+                </form>
+              </details>
             </div>
           )
         ) : selectedSnap && selectedSnapSrc ? (

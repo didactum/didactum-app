@@ -80,8 +80,9 @@ pub const LAN_IP_POLL_INTERVAL: Duration = Duration::from_secs(5);
 pub const AIRPLAY_HONEST_FEATURES_MASK: u64 = 0x22;
 /// Screen Mirroring capability bit in AirPlay features bitmask (must remain 0).
 pub const AIRPLAY_SCREEN_MIRRORING_BIT: u64 = 0x80;
-/// Default display name advertised over Bonjour, DIAL, and `/api/cast/info`.
-pub const DEFAULT_CAST_DISPLAY_NAME: &str = "Didactum";
+/// Longest advertised name: 48 characters that still fit one 63-byte Bonjour (DNS) label.
+const MAX_DISPLAY_NAME_CHARS: usize = 48;
+const MAX_DISPLAY_NAME_BYTES: usize = 63;
 /// Fixed default LAN Cast port so Chromebook bookmarks stay stable across restarts.
 pub const DEFAULT_CAST_PORT: u16 = 7788;
 /// Maximum persisted paired devices stored in `cast_trusted_devices.json`.
@@ -746,7 +747,7 @@ impl CastReceiver {
         Self {
             inner: Arc::new(Mutex::new(CastInner {
                 running: false,
-                display_name: DEFAULT_CAST_DISPLAY_NAME.to_string(),
+                display_name: default_cast_display_name(),
                 port: None,
                 lan_ip: None,
                 url: None,
@@ -1302,7 +1303,7 @@ impl CastReceiver {
     }
 
     /// Updates the advertised display name (e.g. `"Didactum Sephira"`, max 48 chars, fallback
-    /// `"Didactum"`). Updates `/api/cast/info`, DIAL `<friendlyName>`, and if currently running,
+    /// [`default_cast_display_name`]). Updates `/api/cast/info`, DIAL `<friendlyName>`, and if currently running,
     /// cleanly restarts `didactum-airplay-bridge` (if active) and Bonjour with the new name.
     pub async fn set_display_name(&self, name: &str) -> CastStatus {
         let sanitized = sanitize_display_name(name);
@@ -5246,15 +5247,15 @@ fn enforce_airplay_trust(
 }
 
 /// Builds the macOS `dns-sd` registration argument lists for honest AirPlay Photo/Slideshow
-/// (never advertising the unsupported Screen Mirroring bit) and `_didactum-cast._tcp` using the
-/// default `"Didactum"` display name.
+/// (never advertising the unsupported Screen Mirroring bit) and `_didactum-cast._tcp` using
+/// [`default_cast_display_name`].
 pub fn build_bonjour_registration_specs(
     port: u16,
     mac_address: &str,
     airplay_policy: AirPlayTrustPolicy,
 ) -> Vec<Vec<String>> {
     build_bonjour_registration_specs_for_display_name(
-        DEFAULT_CAST_DISPLAY_NAME,
+        &default_cast_display_name(),
         port,
         mac_address,
         airplay_policy,
@@ -5393,7 +5394,7 @@ async fn restart_airplay_sidecar(
 }
 
 /// Builds the macOS `dns-sd` registration argument lists advertising `display_name` (sanitized,
-/// max 48 chars, fallback `"Didactum"`) on `_airplay._tcp` and `_didactum-cast._tcp`, while
+/// max 48 chars, fallback [`default_cast_display_name`]) on `_airplay._tcp` and `_didactum-cast._tcp`, while
 /// keeping `AIRPLAY_HONEST_FEATURES_MASK = 0x22` intact.
 pub fn build_bonjour_registration_specs_for_display_name(
     display_name: &str,
@@ -5607,17 +5608,69 @@ pub(crate) fn detect_lan_ipv4() -> Ipv4Addr {
     Ipv4Addr::LOCALHOST
 }
 
-/// Sanitizes a Cast display name (`<= 48` chars, strips control characters, falls back to
-/// `"Didactum"` when blank).
+/// Drops control characters and bounds `raw` to one Bonjour instance name.
+fn bounded_name(raw: &str, max_chars: usize, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for c in raw.trim().chars().filter(|c| !c.is_control()).take(max_chars) {
+        if out.len() + c.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(c);
+    }
+    out.trim_end().to_string()
+}
+
+/// The name macOS calls this computer, when it can be read.
+pub(crate) fn computer_name() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
+            .args(["--get", "ComputerName"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let name = bounded_name(
+                    &String::from_utf8_lossy(&out.stdout),
+                    MAX_DISPLAY_NAME_CHARS,
+                    MAX_DISPLAY_NAME_BYTES,
+                );
+                return (!name.is_empty()).then_some(name);
+            }
+        }
+    }
+    None
+}
+
+/// `"Didactum (<computer>)"`, so two Macs in one room never advertise the same name.
+fn format_default_display_name(computer: Option<&str>) -> String {
+    const PREFIX: &str = "Didactum (";
+    let computer = bounded_name(
+        computer.unwrap_or_default(),
+        MAX_DISPLAY_NAME_CHARS - PREFIX.len() - 1,
+        MAX_DISPLAY_NAME_BYTES - PREFIX.len() - 1,
+    );
+    if computer.is_empty() {
+        "Didactum Mac".to_string()
+    } else {
+        format!("{PREFIX}{computer})")
+    }
+}
+
+/// Default display name advertised over Bonjour, DIAL, and `/api/cast/info`.
+pub fn default_cast_display_name() -> String {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| format_default_display_name(computer_name().as_deref()))
+        .clone()
+}
+
+/// Sanitizes a Cast display name (`<= 48` chars and 63 bytes, strips control characters, falls
+/// back to [`default_cast_display_name`] when blank).
 pub fn sanitize_display_name(raw: &str) -> String {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(48)
-        .collect();
+    let cleaned = bounded_name(raw, MAX_DISPLAY_NAME_CHARS, MAX_DISPLAY_NAME_BYTES);
     if cleaned.is_empty() {
-        DEFAULT_CAST_DISPLAY_NAME.to_string()
+        default_cast_display_name()
     } else {
         cleaned
     }
@@ -6634,6 +6687,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn default_display_name_names_the_computer_within_one_bonjour_label() {
+        assert_eq!(
+            format_default_display_name(Some("  Maya’s MacBook\n")),
+            "Didactum (Maya’s MacBook)"
+        );
+        assert_eq!(format_default_display_name(None), "Didactum Mac");
+        assert_eq!(format_default_display_name(Some(" \t ")), "Didactum Mac");
+        let long = format_default_display_name(Some(&"勉".repeat(40)));
+        assert!(long.len() <= MAX_DISPLAY_NAME_BYTES, "{} bytes", long.len());
+        assert!(long.starts_with("Didactum (勉") && long.ends_with("勉)"));
+    }
+
     #[tokio::test]
     async fn dynamic_display_name_updates_status_info_dial_and_bonjour_specs() {
         let dir = std::env::temp_dir().join(format!(
@@ -6648,14 +6714,15 @@ mod tests {
             tx,
         ));
 
-        assert_eq!(receiver.status().display_name, "Didactum");
-        assert_eq!(sanitize_display_name("   \n\t "), "Didactum");
+        let unnamed = default_cast_display_name();
+        assert_eq!(receiver.status().display_name, unnamed);
+        assert_eq!(sanitize_display_name("   \n\t "), unnamed);
         let long = "Didactum ".to_string() + &"A".repeat(80);
         assert_eq!(sanitize_display_name(&long).chars().count(), 48);
 
         let started = receiver.start(Some(0)).await.expect("start");
         let port = started.port.expect("port");
-        assert_eq!(started.display_name, "Didactum");
+        assert_eq!(started.display_name, unnamed);
 
         let updated = receiver.set_display_name("Didactum Sephira").await;
         assert_eq!(updated.display_name, "Didactum Sephira");
@@ -7015,13 +7082,14 @@ mod tests {
         let mut log_text = String::new();
         for _ in 0..60 {
             log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
-            if log_text.contains("START|Didactum|") {
+            if log_text.contains("START|Didactum") {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        let initial = default_cast_display_name();
         assert!(
-            log_text.contains(&format!("START|Didactum|{}|", expected_sock.display())),
+            log_text.contains(&format!("START|{initial}|{}|", expected_sock.display())),
             "sidecar must spawn with initial display name and socket path, got:\n{log_text}"
         );
 
@@ -7035,7 +7103,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(
-            log_text.contains("SIGTERM|Didactum|SOCK_ALIVE"),
+            log_text.contains(&format!("SIGTERM|{initial}|SOCK_ALIVE")),
             "rename must SIGTERM first sidecar cleanly while socket is live, got:\n{log_text}"
         );
         assert!(

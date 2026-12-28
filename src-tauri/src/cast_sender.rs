@@ -1,5 +1,5 @@
-//! Mac-to-Mac LAN Cast Sender: discovers nearby Didactum receivers over Bonjour
-//! (`_didactum-cast._tcp.local`), pairs with PIN or persisted trust token, streams downscaled
+//! Mac-to-Mac LAN Cast Sender: discovers nearby Didactum receivers and AirPlay displays over
+//! Bonjour (`_didactum-cast._tcp`, `_airplay._tcp`), pairs with PIN or persisted trust token, streams downscaled
 //! screen frames (`<= 1280px` JPEG, adaptive ~5 fps active / 1 fps idle with byte-hash dedup),
 //! and tears down immediately when stopped locally or remotely via `/api/cast/events` SSE.
 
@@ -18,6 +18,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use local_engine::http::{
     collect_limited_body, format_host_port, is_lan_host, BodyReadError, OutboundClient,
+    LOCAL_NETWORK_PERMISSION_MSG,
 };
 #[cfg(test)]
 use local_engine::http::{format_lan_connect_error, sort_connect_addrs};
@@ -29,7 +30,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
-use crate::cast::DEFAULT_CAST_PORT;
+use crate::cast::{computer_name, AIRPLAY_SCREEN_MIRRORING_BIT, DEFAULT_CAST_PORT};
 use crate::state::AppEvent;
 
 pub const EVENT_CAST_SEND_STATUS: &str = "didactum:cast-send-status";
@@ -40,9 +41,15 @@ const IDLE_FRAME_INTERVAL: Duration = Duration::from_millis(1_000);
 const ACTIVE_HOLD_DURATION: Duration = Duration::from_millis(1_200);
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(2_500);
-const DISCOVERY_BROWSE_TIMEOUT: Duration = Duration::from_millis(1_400);
+const DISCOVERY_BROWSE_TIMEOUT: Duration = Duration::from_millis(2_500);
 const DISCOVERY_LOOKUP_TIMEOUT: Duration = Duration::from_millis(1_200);
 const MAX_DISCOVERED_PEERS: usize = 16;
+/// AirPlay instances resolved before filtering: speakers take slots too.
+const MAX_AIRPLAY_INSTANCES: usize = 32;
+const DIDACTUM_SERVICE: &str = "_didactum-cast._tcp";
+const AIRPLAY_SERVICE: &str = "_airplay._tcp";
+/// `kDNSServiceErr_PolicyDenied`: Bonjour refused this app Local Network access.
+const DNSSD_POLICY_DENIED: &str = "-65570";
 const MAX_FRAME_DIM: u32 = 1280;
 const MAX_HTTP_RESPONSE_BYTES: usize = 256 * 1024;
 
@@ -54,6 +61,23 @@ pub struct CastPeer {
     pub host: String,
     pub port: u16,
     pub https: bool,
+}
+
+/// A TV, projector or Mac that accepts AirPlay Screen Mirroring.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AirPlayDisplay {
+    pub name: String,
+    pub host: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CastDiscoveryResult {
+    pub peers: Vec<CastPeer>,
+    pub airplay_displays: Vec<AirPlayDisplay>,
+    pub local_network_blocked: bool,
+    pub diagnostic: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -373,95 +397,115 @@ fn sse_buffer_contains_stop(buf: &str) -> bool {
     false
 }
 
-/* ---------------- Bonjour Peer Discovery (_didactum-cast._tcp.local) ---------------- */
+/* ---------------- Bonjour Discovery (Didactum receivers + AirPlay displays) ---------------- */
 
-/// Parses `dns-sd -B _didactum-cast._tcp local` stdout into unique active instance names.
-pub fn parse_dnssd_browse_output(stdout: &str) -> Vec<String> {
-    let mut names = Vec::new();
+/// Parses `dns-sd -B <service> local` stdout into unique active instance names.
+pub fn parse_dnssd_browse_output(stdout: &str, service: &str) -> Vec<String> {
+    // Bonjour reports each network interface separately, so a name stays until all drop it.
+    let mut seen: Vec<(&str, &str)> = Vec::new();
     for line in stdout.lines() {
-        let trimmed = line.trim();
-        if !trimmed.contains("_didactum-cast._tcp") {
+        // Columns: Timestamp  A/R  Flags  if  Domain  Service Type  Instance Name
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 7 || !matches!(parts[1], "Add" | "Rmv") {
             continue;
         }
-        // Standard macOS dns-sd -B format:
-        // Timestamp  A/R  Flags  if  Domain  Service Type  Instance Name
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() < 7 {
+        // Everything after the service type is the instance name, spaces included.
+        let Some((_, after)) = line.split_once(service) else {
+            continue;
+        };
+        let instance = after.trim_start_matches('.').trim();
+        if instance.is_empty() {
             continue;
         }
-        let action = parts[1];
-        if action != "Add" && action != "Rmv" {
-            continue;
+        let entry = (instance, parts[3]);
+        if parts[1] == "Rmv" {
+            seen.retain(|e| *e != entry);
+        } else if !seen.contains(&entry) {
+            seen.push(entry);
         }
-        // Find the service type token (`_didactum-cast._tcp.` or `_didactum-cast._tcp`),
-        // everything after it is the instance name (which may contain spaces!).
-        if let Some(idx) = line.find("_didactum-cast._tcp") {
-            let after_svc = &line[idx + "_didactum-cast._tcp".len()..];
-            let instance = after_svc.trim_start_matches('.').trim();
-            if instance.is_empty() {
-                continue;
-            }
-            if action == "Rmv" {
-                names.retain(|n| n != instance);
-            } else if !names.iter().any(|n| n == instance) && names.len() < MAX_DISCOVERED_PEERS {
-                names.push(instance.to_string());
-            }
+    }
+    let mut names: Vec<String> = Vec::new();
+    for (name, _) in seen {
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
         }
     }
     names
 }
 
-/// Parses `dns-sd -L <name> _didactum-cast._tcp local` stdout to extract `(host, port)` and
-/// an optional LAN IPv4 address from the TXT record (`ip=<ipv4>`).
-pub fn parse_dnssd_lookup_details(stdout: &str) -> Option<(String, u16, Option<String>)> {
-    let mut found: Option<(String, u16)> = None;
-    let mut txt_ip: Option<String> = None;
+/// One place a Bonjour instance answers, with what its TXT record says about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnssdEndpoint {
+    pub host: String,
+    pub port: u16,
+    /// LAN IPv4 from the `ip=` TXT key.
+    pub txt_ip: Option<String>,
+    /// The AirPlay `features=` Screen Mirroring bit, when the record has one.
+    pub screen_mirroring: Option<bool>,
+}
+
+/// Parses `dns-sd -L <name> <service> local` stdout into every distinct `(host, port)` it lists.
+/// One instance can answer on several hosts and interfaces; each TXT line follows its host line.
+pub fn parse_dnssd_lookup_details(stdout: &str) -> Vec<DnssdEndpoint> {
+    let mut found: Vec<DnssdEndpoint> = Vec::new();
+    let mut current: Option<usize> = None;
     for line in stdout.lines() {
-        if found.is_none() {
-            if let Some(idx) = line.find("can be reached at ") {
-                let rest = &line[idx + "can be reached at ".len()..];
-                if let Some(token) = rest.split_whitespace().next() {
-                    if let Some((raw_host, raw_port)) = token.rsplit_once(':') {
-                        if let Ok(port) = raw_port.parse::<u16>() {
-                            let host = raw_host.trim().trim_end_matches('.').to_string();
-                            if !host.is_empty() && port > 0 {
-                                found = Some((host, port));
-                            }
-                        }
-                    }
-                }
-            }
+        if let Some((_, rest)) = line.split_once("can be reached at ") {
+            current = parse_host_port(rest).map(|(host, port)| {
+                found
+                    .iter()
+                    .position(|e| e.port == port && e.host.eq_ignore_ascii_case(&host))
+                    .unwrap_or_else(|| {
+                        found.push(DnssdEndpoint {
+                            host,
+                            port,
+                            txt_ip: None,
+                            screen_mirroring: None,
+                        });
+                        found.len() - 1
+                    })
+            });
+            continue;
         }
-        if txt_ip.is_none() {
-            for tok in line.split_whitespace() {
-                if let Some(raw_ip) = tok.strip_prefix("ip=") {
-                    if let Ok(v4) = raw_ip.parse::<Ipv4Addr>() {
-                        if !v4.is_loopback() && !v4.is_unspecified() {
-                            txt_ip = Some(v4.to_string());
-                            break;
-                        }
-                    }
-                }
+        let Some(endpoint) = current.and_then(|i| found.get_mut(i)) else {
+            continue;
+        };
+        for tok in line.split_whitespace() {
+            if let Some(v4) = tok
+                .strip_prefix("ip=")
+                .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+                .filter(|v4| !v4.is_loopback() && !v4.is_unspecified())
+            {
+                endpoint.txt_ip = Some(v4.to_string());
+            } else if let Some(features) = tok.strip_prefix("features=") {
+                // `0x<low 32 bits>[,0x<high 32 bits>]`; the mirroring bit is in the low word.
+                let low = features.split(',').next().unwrap_or_default();
+                endpoint.screen_mirroring = u64::from_str_radix(low.trim_start_matches("0x"), 16)
+                    .ok()
+                    .map(|bits| bits & AIRPLAY_SCREEN_MIRRORING_BIT != 0);
             }
         }
     }
-    found.map(|(host, port)| (host, port, txt_ip))
+    found
 }
 
-/// Parses `dns-sd -L <name> _didactum-cast._tcp local` stdout to extract `(host, port)`.
-pub fn parse_dnssd_lookup_output(stdout: &str) -> Option<(String, u16)> {
-    parse_dnssd_lookup_details(stdout).map(|(host, port, _)| (host, port))
+/// The `host.:port` token that follows `can be reached at `.
+fn parse_host_port(rest: &str) -> Option<(String, u16)> {
+    let (raw_host, raw_port) = rest.split_whitespace().next()?.rsplit_once(':')?;
+    let port = raw_port.parse::<u16>().ok().filter(|p| *p > 0)?;
+    let host = raw_host.trim_end_matches('.');
+    (!host.is_empty()).then(|| (host.to_string(), port))
 }
 
 #[cfg(target_os = "macos")]
-async fn run_bounded_dnssd(args: &[&str], budget: Duration) -> String {
+async fn run_bounded_dnssd(args: Vec<String>, budget: Duration) -> String {
     use tokio::io::AsyncReadExt;
 
     let Ok(mut child) = tokio::process::Command::new("/usr/bin/dns-sd")
-        .args(args)
+        .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
     else {
@@ -488,6 +532,14 @@ async fn run_bounded_dnssd(args: &[&str], budget: Duration) -> String {
     };
     let _ = timeout(budget, read_fut).await;
     let _ = child.kill().await;
+    // `dns-sd` reports refusals such as a Local Network denial on stderr.
+    if let Some(err) = child.stderr.take() {
+        let _ = timeout(
+            Duration::from_millis(200),
+            err.take(4 * 1024).read_to_end(&mut collected),
+        )
+        .await;
+    }
     let _ = timeout(Duration::from_millis(200), child.wait()).await;
     String::from_utf8_lossy(&collected).into_owned()
 }
@@ -513,28 +565,7 @@ fn local_hostname_lower() -> Option<String> {
 }
 
 fn local_device_label() -> String {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
-            .args(["--get", "ComputerName"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                let s: String = String::from_utf8_lossy(&out.stdout)
-                    .trim()
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(48)
-                    .collect();
-                if !s.is_empty() {
-                    return s;
-                }
-            }
-        }
-    }
-    "Didactum Mac".to_string()
+    computer_name().unwrap_or_else(|| "Didactum Mac".to_string())
 }
 
 fn is_self_receiver(
@@ -564,8 +595,8 @@ fn is_self_receiver(
 }
 
 /// Probes `GET /api/cast/info` on a candidate `(host, port)` to confirm it is a running Didactum
-/// receiver and fetch its friendly `displayName`.
-pub async fn probe_cast_peer(host: &str, port: u16, fallback_name: &str) -> Option<CastPeer> {
+/// receiver and fetch its friendly `displayName`. The error says why it could not be reached.
+pub async fn probe_cast_peer(host: &str, port: u16, fallback_name: &str) -> Result<CastPeer, String> {
     let base_url = format!("http://{}", format_host_port(host, port));
     let target = ParsedCastTarget {
         base_url: base_url.clone(),
@@ -575,14 +606,13 @@ pub async fn probe_cast_peer(host: &str, port: u16, fallback_name: &str) -> Opti
         embedded_pin: None,
     };
     let (status, body) = send_http(&target, Method::GET, "/api/cast/info", &[], Vec::new(), PROBE_TIMEOUT)
-        .await
-        .ok()?;
+        .await?;
     if !status.is_success() {
-        return None;
+        return Err(format!("Receiver returned HTTP {}", status.as_u16()));
     }
-    let info: Value = serde_json::from_slice(&body).ok()?;
+    let info: Value = serde_json::from_slice(&body).map_err(|e| format!("Unreadable reply: {e}"))?;
     if info.get("running").and_then(Value::as_bool) == Some(false) {
-        return None;
+        return Err("Receiver is not running.".to_string());
     }
     let name = info
         .get("displayName")
@@ -596,7 +626,7 @@ pub async fn probe_cast_peer(host: &str, port: u16, fallback_name: &str) -> Opti
         .get("httpsAvailable")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    Some(CastPeer {
+    Ok(CastPeer {
         name,
         url: base_url,
         host: host.to_string(),
@@ -605,114 +635,240 @@ pub async fn probe_cast_peer(host: &str, port: u16, fallback_name: &str) -> Opti
     })
 }
 
-/// Discovers nearby Didactum Macs advertising `_didactum-cast._tcp.local`, excluding this Mac's
-/// own local receiver if running.
-pub async fn discover_peers(
+type LanFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+#[cfg(any(target_os = "macos", test))]
+type DnssdRun = Box<dyn Fn(Vec<String>, Duration) -> LanFuture<String> + Send + Sync>;
+#[cfg(any(target_os = "macos", test))]
+type PeerProbe =
+    Arc<dyn Fn(String, u16, String) -> LanFuture<Result<CastPeer, String>> + Send + Sync>;
+
+/// The network as discovery sees it; tests answer with captured `dns-sd` output.
+#[cfg(any(target_os = "macos", test))]
+struct Lan {
+    dnssd: DnssdRun,
+    probe: PeerProbe,
+    send_blocked: Box<dyn Fn() -> LanFuture<bool> + Send + Sync>,
+}
+
+/// How this Mac appears on the network, so it never lists itself.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct ThisMac {
+    receiver_port: Option<u16>,
+    lan_ip: Option<String>,
+    mdns_host: Option<String>,
+    /// Its receiver's advertised name and its computer name.
+    names: Vec<String>,
+}
+
+/// Finds nearby Didactum receivers and AirPlay displays, excluding this Mac.
+pub async fn discover_nearby(
     local_receiver_port: Option<u16>,
     local_lan_ip: Option<String>,
-) -> Vec<CastPeer> {
+    local_display_name: String,
+) -> CastDiscoveryResult {
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (local_receiver_port, local_lan_ip);
-        return Vec::new();
+        let _ = (local_receiver_port, local_lan_ip, local_display_name);
+        CastDiscoveryResult::default()
     }
 
     #[cfg(target_os = "macos")]
     {
-        let browse_out =
-            run_bounded_dnssd(&["-B", "_didactum-cast._tcp", "local"], DISCOVERY_BROWSE_TIMEOUT)
-                .await;
-        let instances = parse_dnssd_browse_output(&browse_out);
-        if instances.is_empty() {
-            return Vec::new();
-        }
+        let (mdns_host, computer) =
+            tokio::task::spawn_blocking(|| (local_hostname_lower(), computer_name()))
+                .await
+                .unwrap_or_default();
+        let lan = Lan {
+            dnssd: Box::new(|args, budget| Box::pin(run_bounded_dnssd(args, budget))),
+            probe: Arc::new(|host, port, name| Box::pin(probe_preferring_ipv4(host, port, name))),
+            send_blocked: Box::new(|| Box::pin(lan_send_blocked())),
+        };
+        let this_mac = ThisMac {
+            receiver_port: local_receiver_port,
+            lan_ip: local_lan_ip,
+            mdns_host,
+            names: std::iter::once(local_display_name).chain(computer).collect(),
+        };
+        discover_with(lan, this_mac).await
+    }
+}
 
-        let local_mdns = tokio::task::spawn_blocking(local_hostname_lower)
-            .await
-            .ok()
-            .flatten();
-
-        let mut lookups = JoinSet::new();
-        for inst in instances {
-            lookups.spawn(async move {
-                let out = run_bounded_dnssd(
-                    &["-L", &inst, "_didactum-cast._tcp", "local"],
-                    DISCOVERY_LOOKUP_TIMEOUT,
-                )
-                .await;
-                parse_dnssd_lookup_details(&out).map(|(host, port, txt_ip)| (inst, host, port, txt_ip))
-            });
-        }
-
-        let mut candidates: Vec<(String, String, u16, Option<String>)> = Vec::new();
-        while let Some(res) = lookups.join_next().await {
-            if let Ok(Some((inst, host, port, txt_ip))) = res {
-                let is_self_host = is_self_receiver(
-                    &host,
-                    port,
-                    local_receiver_port,
-                    local_lan_ip.as_deref(),
-                    local_mdns.as_deref(),
-                );
-                let is_self_ip = txt_ip.as_deref().is_some_and(|ip| {
-                    is_self_receiver(
-                        ip,
-                        port,
-                        local_receiver_port,
-                        local_lan_ip.as_deref(),
-                        local_mdns.as_deref(),
-                    )
-                });
-                if is_self_host || is_self_ip {
-                    continue;
-                }
-                let key_exists = candidates.iter().any(|(_, h, p, tip)| {
-                    *p == port
-                        && (h.eq_ignore_ascii_case(&host)
-                            || (txt_ip.is_some() && tip.as_deref() == txt_ip.as_deref()))
-                });
-                if !key_exists {
-                    candidates.push((inst, host, port, txt_ip));
-                }
+/// Probes a peer and, when it was named by host, swaps in its IPv4 address so starting a cast
+/// skips mDNS re-resolution.
+#[cfg(target_os = "macos")]
+async fn probe_preferring_ipv4(host: String, port: u16, name: String) -> Result<CastPeer, String> {
+    let mut peer = probe_cast_peer(&host, port, &name).await?;
+    if host.parse::<IpAddr>().is_err() {
+        if let Ok(Ok(addrs)) = timeout(
+            Duration::from_millis(400),
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await
+        {
+            if let Some(v4) = addrs.into_iter().find_map(|sa| match sa {
+                SocketAddr::V4(v4) if !v4.ip().is_loopback() => Some(v4.ip().to_string()),
+                _ => None,
+            }) {
+                peer.url = format!("http://{}", format_host_port(&v4, port));
+                peer.host = v4;
             }
         }
+    }
+    Ok(peer)
+}
 
-        let mut probes = JoinSet::new();
-        for (inst, host, port, txt_ip) in candidates {
-            probes.spawn(async move {
-                if let Some(ip) = txt_ip {
-                    if let Some(peer) = probe_cast_peer(&ip, port, &inst).await {
-                        return Some(peer);
-                    }
-                }
-                let mut peer = probe_cast_peer(&host, port, &inst).await?;
-                // Prefer direct IPv4 in the returned peer URL when resolvable so clicking a
-                // discovered peer skips mDNS re-resolution on cast start.
-                if host.parse::<IpAddr>().is_err() {
-                    if let Ok(Ok(addrs)) =
-                        timeout(Duration::from_millis(400), tokio::net::lookup_host((host.as_str(), port))).await
-                    {
-                        if let Some(v4) = addrs.into_iter().find_map(|sa| match sa {
-                            SocketAddr::V4(v4) if !v4.ip().is_loopback() => Some(v4.ip().to_string()),
-                            _ => None,
-                        }) {
-                            peer.url = format!("http://{}", format_host_port(&v4, port));
-                            peer.host = v4;
-                        }
-                    }
-                }
-                Some(peer)
+/// Whether macOS refuses this app's local network traffic, which Bonjour can report as plain
+/// silence: a refused app gets `EHOSTUNREACH` even for an empty datagram to the mDNS group.
+#[cfg(target_os = "macos")]
+async fn lan_send_blocked() -> bool {
+    // Offline, the same error only means there is no network to reach.
+    let lan_ip = tokio::task::spawn_blocking(crate::cast::detect_lan_ipv4)
+        .await
+        .unwrap_or(Ipv4Addr::LOCALHOST);
+    if !lan_ip.is_private() && !lan_ip.is_link_local() {
+        return false;
+    }
+    let Ok(socket) = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await else {
+        return false;
+    };
+    let sent = socket.send_to(&[], (Ipv4Addr::new(224, 0, 0, 251), 5353)).await;
+    sent.is_err_and(|err| local_engine::http::is_local_network_block_io("mdns.local", &err))
+}
+
+#[cfg(any(target_os = "macos", test))]
+async fn resolve_instances(
+    lan: &Lan,
+    service: &'static str,
+    instances: Vec<String>,
+) -> Vec<(String, Vec<DnssdEndpoint>)> {
+    let mut lookups = JoinSet::new();
+    for name in instances {
+        let args = vec!["-L".into(), name.clone(), service.into(), "local".into()];
+        let out = (lan.dnssd)(args, DISCOVERY_LOOKUP_TIMEOUT);
+        lookups.spawn(async move { (name, parse_dnssd_lookup_details(&out.await)) });
+    }
+    let mut resolved = lookups.join_all().await;
+    resolved.sort_by_key(|(name, _)| name.to_lowercase());
+    resolved
+}
+
+#[cfg(any(target_os = "macos", test))]
+async fn discover_with(lan: Lan, this_mac: ThisMac) -> CastDiscoveryResult {
+    let browse = |service: &str| {
+        let args = vec!["-B".into(), service.into(), "local".into()];
+        (lan.dnssd)(args, DISCOVERY_BROWSE_TIMEOUT)
+    };
+    let (didactum_out, airplay_out) =
+        tokio::join!(browse(DIDACTUM_SERVICE), browse(AIRPLAY_SERVICE));
+    let mut blocked = [&didactum_out, &airplay_out]
+        .iter()
+        .any(|out| out.contains(DNSSD_POLICY_DENIED));
+
+    let mut didactum = parse_dnssd_browse_output(&didactum_out, DIDACTUM_SERVICE);
+    let mut airplay = parse_dnssd_browse_output(&airplay_out, AIRPLAY_SERVICE);
+    // Didactum receivers also answer on `_airplay._tcp`; they belong in the Didactum list only.
+    airplay.retain(|name| !didactum.contains(name) && !this_mac.names.contains(name));
+    didactum.truncate(MAX_DISCOVERED_PEERS);
+    airplay.truncate(MAX_AIRPLAY_INSTANCES);
+    let (didactum, airplay) = tokio::join!(
+        resolve_instances(&lan, DIDACTUM_SERVICE, didactum),
+        resolve_instances(&lan, AIRPLAY_SERVICE, airplay),
+    );
+
+    let is_self = |host: &str, port: u16| {
+        is_self_receiver(
+            host,
+            port,
+            this_mac.receiver_port,
+            this_mac.lan_ip.as_deref(),
+            this_mac.mdns_host.as_deref(),
+        )
+    };
+    let mut candidates: Vec<(String, DnssdEndpoint)> = Vec::new();
+    for (name, endpoints) in didactum {
+        for endpoint in endpoints {
+            if is_self(&endpoint.host, endpoint.port)
+                || endpoint.txt_ip.as_deref().is_some_and(|ip| is_self(ip, endpoint.port))
+            {
+                continue;
+            }
+            let known = candidates.iter().any(|(_, c)| {
+                c.port == endpoint.port
+                    && (c.host.eq_ignore_ascii_case(&endpoint.host)
+                        || (endpoint.txt_ip.is_some() && c.txt_ip == endpoint.txt_ip))
             });
-        }
-
-        let mut peers = Vec::new();
-        while let Some(res) = probes.join_next().await {
-            if let Ok(Some(peer)) = res {
-                peers.push(peer);
+            if !known {
+                candidates.push((name.clone(), endpoint));
             }
         }
-        peers.sort_by_key(|a| a.name.to_lowercase());
-        peers
+    }
+
+    let mut probes = JoinSet::new();
+    for (name, endpoint) in candidates {
+        let probe = Arc::clone(&lan.probe);
+        probes.spawn(async move {
+            let by_ip = match endpoint.txt_ip {
+                Some(ip) => Some(probe(ip, endpoint.port, name.clone()).await),
+                None => None,
+            };
+            match by_ip {
+                Some(Ok(peer)) => Ok(peer),
+                Some(Err(ip_err)) => probe(endpoint.host, endpoint.port, name).await.map_err(|err| {
+                    if ip_err.contains(LOCAL_NETWORK_PERMISSION_MSG) {
+                        ip_err
+                    } else {
+                        err
+                    }
+                }),
+                None => probe(endpoint.host, endpoint.port, name).await,
+            }
+        });
+    }
+    let mut peers: Vec<CastPeer> = Vec::new();
+    while let Some(res) = probes.join_next().await {
+        match res {
+            Ok(Ok(peer)) => {
+                if !peers.iter().any(|p| p.url == peer.url) {
+                    peers.push(peer);
+                }
+            }
+            Ok(Err(err)) => {
+                blocked |= err.contains(LOCAL_NETWORK_PERMISSION_MSG);
+                tracing::debug!(error = %err, "cast peer did not answer");
+            }
+            Err(err) => tracing::debug!(error = %err, "cast peer probe did not finish"),
+        }
+    }
+    peers.sort_by_key(|p| p.name.to_lowercase());
+
+    let airplay_displays = airplay
+        .into_iter()
+        .filter_map(|(name, endpoints)| {
+            let own = endpoints.iter().any(|e| {
+                this_mac
+                    .mdns_host
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(&e.host))
+            });
+            // Speakers advertise AirPlay without the Screen Mirroring bit.
+            let display = endpoints.iter().find(|e| e.screen_mirroring != Some(false))?;
+            (!own).then(|| AirPlayDisplay {
+                name,
+                host: display.host.clone(),
+            })
+        })
+        .take(MAX_DISCOVERED_PEERS)
+        .collect();
+
+    // A receiver that answered proves access, so one stale record's "no route" raises nothing.
+    let local_network_blocked = peers.is_empty() && (blocked || (lan.send_blocked)().await);
+    CastDiscoveryResult {
+        peers,
+        airplay_displays,
+        local_network_blocked,
+        diagnostic: local_network_blocked.then(|| LOCAL_NETWORK_PERMISSION_MSG.to_string()),
     }
 }
 
@@ -1507,7 +1663,7 @@ mod tests {
  9:30:00.120  Add        2   6 local.               _didactum-cast._tcp. Staying Mac
  9:30:00.140  Rmv        0   6 local.               _didactum-cast._tcp. Ephemeral Mac
 ";
-        assert_eq!(parse_dnssd_browse_output(browse), vec!["Staying Mac"]);
+        assert_eq!(parse_dnssd_browse_output(browse, DIDACTUM_SERVICE), vec!["Staying Mac"]);
     }
 
     #[tokio::test]
@@ -1599,7 +1755,7 @@ Timestamp     A/R    Flags  if Domain               Service Type         Instanc
  9:30:00.120  Add        2   6 local.               _didactum-cast._tcp. Didactum Teacher Mac
  9:30:00.140  Rmv        0   6 local.               _didactum-cast._tcp. Didactum Old
 ";
-        let instances = parse_dnssd_browse_output(browse);
+        let instances = parse_dnssd_browse_output(browse, DIDACTUM_SERVICE);
         assert_eq!(instances, vec!["Didactum Sephira", "Didactum Teacher Mac"]);
 
         let lookup = "\
@@ -1608,8 +1764,8 @@ Lookup Didactum Sephira._didactum-cast._tcp.local
  path=/cast version=1
 ";
         assert_eq!(
-            parse_dnssd_lookup_output(lookup),
-            Some(("sephira-mac.local".to_string(), 7788))
+            parse_dnssd_lookup_details(lookup),
+            vec![endpoint("sephira-mac.local", 7788, None)]
         );
 
         assert!(is_self_receiver(
@@ -1765,7 +1921,7 @@ Lookup Didactum Sephira._didactum-cast._tcp.local
         );
         assert_eq!(
             parse_dnssd_lookup_details(&with_ip),
-            Some(("study-host.local".to_string(), 7788, Some(sample_ip)))
+            vec![endpoint("study-host.local", 7788, Some(sample_ip))]
         );
 
         let without_ip = "\
@@ -1774,8 +1930,140 @@ Lookup Didactum Sephira._didactum-cast._tcp.local
 ";
         assert_eq!(
             parse_dnssd_lookup_details(without_ip),
-            Some(("learner-mac.local".to_string(), 7788, None))
+            vec![endpoint("learner-mac.local", 7788, None)]
         );
+    }
+
+    fn endpoint(host: &str, port: u16, txt_ip: Option<String>) -> DnssdEndpoint {
+        DnssdEndpoint {
+            host: host.to_string(),
+            port,
+            txt_ip,
+            screen_mirroring: None,
+        }
+    }
+
+    #[test]
+    fn dnssd_lookup_keeps_every_host_an_instance_answers_on() {
+        let first = Ipv4Addr::new(192, 168, 1, 42).to_string();
+        let second = Ipv4Addr::new(192, 168, 1, 43).to_string();
+        let lookup = format!(
+            "Lookup Didactum._didactum-cast._tcp.local\n\
+             9:30:01.000  Didactum._didactum-cast._tcp.local. can be reached at room-a.local.:7788 (interface 15) Flags: 1\n \
+             path=/cast version=1 ip={first}\n\
+             9:30:01.000  Didactum._didactum-cast._tcp.local. can be reached at room-a.local.:7788 (interface 7) Flags: 1\n \
+             path=/cast version=1 ip={first}\n\
+             9:30:01.001  Didactum._didactum-cast._tcp.local. can be reached at room-b.local.:7790 (interface 7)\n \
+             path=/cast version=1 ip={second}\n"
+        );
+        assert_eq!(
+            parse_dnssd_lookup_details(&lookup),
+            vec![
+                endpoint("room-a.local", 7788, Some(first)),
+                endpoint("room-b.local", 7790, Some(second)),
+            ]
+        );
+    }
+
+    /// A LAN made of `dns-sd` output in the shape macOS prints, where `room-mac.local` runs
+    /// Didactum and `failure` is what connecting to it returns.
+    fn scripted_lan(failure: Option<String>) -> Lan {
+        let dnssd = |args: Vec<String>, _: Duration| -> LanFuture<String> {
+            let add = |service: &str, name: &str| {
+                format!("16:51:27.841  Add        3  15 local.               {service}.       {name}\n")
+            };
+            let at = |host: &str, port: u16, txt: &str| {
+                format!("16:51:40.457  x can be reached at {host}.:{port} (interface 15) Flags: 1\n {txt}\n")
+            };
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = match args.as_slice() {
+                ["-B", DIDACTUM_SERVICE, _] => add(DIDACTUM_SERVICE, "Didactum (Room Mac)"),
+                ["-B", AIRPLAY_SERVICE, _] => [
+                    "Living Room",
+                    "Hall Soundbar",
+                    "Didactum (Room Mac)",
+                    "Didactum (This Mac)",
+                    "This Mac",
+                ]
+                .map(|name| add(AIRPLAY_SERVICE, name))
+                .concat(),
+                ["-L", "Didactum (Room Mac)", DIDACTUM_SERVICE, _] => {
+                    at("room-mac.local", 7788, "path=/cast version=1")
+                }
+                ["-L", "Living Room", ..] => at(
+                    "Living-Room.local",
+                    7000,
+                    "features=0x4A7FDFD5,0x3C177FDE model=AppleTV14,1",
+                ),
+                ["-L", "Hall Soundbar", ..] => at(
+                    "hall-soundbar.local",
+                    7000,
+                    r"features=0x445F8A00,0x1C340 model=Hall\ Soundbar",
+                ),
+                _ => String::new(),
+            };
+            Box::pin(async move { out })
+        };
+        Lan {
+            dnssd: Box::new(dnssd),
+            probe: Arc::new(move |host, port, name| {
+                let result = match &failure {
+                    Some(err) => Err(err.clone()),
+                    None => Ok(CastPeer {
+                        name,
+                        url: format!("http://{host}:{port}"),
+                        host,
+                        port,
+                        https: false,
+                    }),
+                };
+                Box::pin(async move { result })
+            }),
+            send_blocked: Box::new(|| Box::pin(async { false })),
+        }
+    }
+
+    fn this_mac() -> ThisMac {
+        ThisMac {
+            names: vec!["Didactum (This Mac)".into(), "This Mac".into()],
+            ..ThisMac::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_lists_airplay_displays_apart_from_speakers_didactum_and_this_mac() {
+        let found = discover_with(scripted_lan(None), this_mac()).await;
+        let peers: Vec<&str> = found.peers.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(peers, ["Didactum (Room Mac)"]);
+        assert_eq!(
+            found.airplay_displays,
+            vec![AirPlayDisplay {
+                name: "Living Room".into(),
+                host: "Living-Room.local".into(),
+            }]
+        );
+        assert!(!found.local_network_blocked);
+        assert_eq!(found.diagnostic, None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn discovery_reports_a_local_network_block_instead_of_dropping_the_peer() {
+        let lan_ip = Ipv4Addr::new(192, 168, 1, 42).to_string();
+        let unreachable = std::io::Error::from_raw_os_error(65);
+        let failure = format_lan_connect_error(&lan_ip, &format!("{lan_ip}:7788"), &unreachable);
+
+        let found = discover_with(scripted_lan(Some(failure)), this_mac()).await;
+        assert!(found.peers.is_empty());
+        assert!(found.local_network_blocked);
+        assert_eq!(found.diagnostic.as_deref(), Some(LOCAL_NETWORK_PERMISSION_MSG));
+        let wire = serde_json::to_value(&found).expect("wire");
+        assert_eq!(wire["localNetworkBlocked"], true);
+        assert_eq!(wire["airplayDisplays"][0]["name"], "Living Room");
+
+        // Any other failure is not a permission problem.
+        let refused = discover_with(scripted_lan(Some("Connection refused".into())), this_mac()).await;
+        assert!(!refused.local_network_blocked);
     }
 
     #[test]
