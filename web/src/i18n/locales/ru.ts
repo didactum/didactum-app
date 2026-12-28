@@ -62,7 +62,7 @@ export const ru: Messages = {
   'ai.otherModels': 'На этом Mac',
   'tier.label': 'Скорость наставника',
   'tier.fast': 'Быстрый',
-  'tier.balanced': 'Сбалансированный',
+  'tier.balanced': 'Баланс',
   'tier.smart': 'Умный',
   'tier.genius': 'Гений',
   'tier.downloading': 'Скачивание наставника «{tier}»',

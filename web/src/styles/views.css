@@ -1221,6 +1221,11 @@ dialog::backdrop {
   border-top: 1px solid var(--line);
 }
 
+.drawer-body section:first-of-type h3 {
+  padding-top: 0;
+  border-top: 0;
+}
+
 .hardware {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -1346,6 +1351,10 @@ dialog::backdrop {
   display: grid;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.engine > span {
+  flex: 1;
 }
 
 .engine small,

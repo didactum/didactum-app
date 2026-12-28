@@ -2800,18 +2800,20 @@ button.studio-row:hover:not(:disabled) {
 }
 
 .tier-picker {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  display: flex;
+  flex-wrap: nowrap;
 }
 
 .tier-picker button {
   display: grid;
+  flex: 1 1 auto;
   align-content: center;
   justify-items: center;
   min-width: 0;
   min-height: 36px;
   padding: 4px 2px;
   font-size: 12px;
+  text-align: center;
 }
 
 .tier-picker .ellipsis {
