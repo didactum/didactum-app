@@ -1614,3 +1614,72 @@ fn put_as_token_compiles_to_diagram_node_not_slider() {
         "explicit slider handle must keep its bounds and label: {scene:?}"
     );
 }
+
+fn motion(script: &str) -> (Session, Option<serde_json::Value>) {
+    let mut s = Session::new("motion");
+    s.feed(&format!("@motion\n{script}\n@end\n"));
+    s.finish();
+    let film = s.scene().iter().find_map(|(_, op)| match op {
+        Op::Embed { id, tag: KitTag::DidactumMotion, json } if id == "motion.motion" => Some(json.clone()),
+        _ => None,
+    });
+    (s, film)
+}
+
+#[test]
+fn motion_form_bakes_every_kind_of_shape_and_move_it_teaches() {
+    let (s, film) = motion(concat!(
+        "view 480 270\nduration 6\n",
+        "step 0 \"Swing\"\nstep 3 \"Ride\"\n",
+        "path hill 40,200 160, 80 320,140 440,90\n",
+        "circle ball 40,200 r:12 fill:good\n",
+        "text name \"Rider: 1\" on:ball 0,-26 size:18\n",
+        "limb arm 240,260 bones:110,100 reach:ball pole:0,260\n",
+        "rect bar 90,40 w:80 h:16 corner:3\n",
+        "arrow push 60,240 120,240 color:bad width:4\n",
+        "circle dot 380,210 r:3\nrepeat ring dot count:6 layout:ring radius:24 stagger:0.1\n",
+        "anim bar rotate 0 .. 2.4 -20 -> 20 swing:3\n",
+        "anim ring scale 0..0.6 0->1 ease:spring(160, 14)\n",
+        "anim push end 1..2 160,240\n",
+        "along ball hill 3..5.5 heading:on\n",
+    ));
+    assert!(s.findings().is_empty(), "{:?}", s.findings());
+    let film = film.unwrap();
+    let parts = film["parts"].as_array().unwrap();
+    let ids: Vec<&str> = parts.iter().map(|p| p["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["hill", "ball", "name", "arm", "bar", "push", "ring.0", "ring.1", "ring.2", "ring.3", "ring.4", "ring.5"]);
+    let by = |id: &str| parts.iter().find(|p| p["id"] == id).unwrap();
+    assert_eq!(by("name")["text"], "Rider: 1", "a colon in quotes is words, not an option");
+    assert!(by("name")["run"]["x"].is_array() && by("arm")["run"]["jx"].is_array(), "what rides or reaches is baked too");
+    let turn = by("bar")["run"]["rotate"].as_array().unwrap();
+    assert_eq!((turn[1].as_f64(), turn.last().unwrap().as_f64()), (Some(-20.0), Some(20.0)));
+    assert_eq!(by("push")["stroke"][0][1], "bad", "colour on an arrow is its stroke");
+    let steps: Vec<_> = film["steps"].as_array().unwrap().iter().map(|s| (s["label"].as_str().unwrap(), s["t"].as_f64().unwrap(), s["rest"].as_f64().unwrap())).collect();
+    assert_eq!(steps, [("Swing", 0.0, 2.999), ("Ride", 3.0, 6.0 - 0.001)]);
+
+    // Nothing learners never see goes out: a block written in one go is one film, not one a line.
+    let sent = s.log().iter().flat_map(|d| &d.ops).filter(|op| matches!(op, Op::Embed { .. })).count();
+    assert_eq!(sent, 1);
+}
+
+#[test]
+fn motion_form_passes_on_what_the_eyes_see_and_what_the_script_gets_wrong() {
+    for (script, line, severity, want) in [
+        ("circle a 60,60\nanim a pos 0.5..2.5 420,200 ease:linear\nanim a r 3..4 20", 2, Severity::Warn, "Easing: "),
+        ("text a 240,60 \"Read me\" size:7\nanim a opacity 0..1 0->1", 2, Severity::Error, "SmallText: "),
+        ("circle a 60,60\nduration 5", 1, Severity::Error, "Still: "),
+        ("circle a 60,60\nanim b pos 0..1 9,9", 3, Severity::Error, "\"b\""),
+        ("circle a 60,60\nanim a glow 0..1 9", 3, Severity::Error, "fix: use one of pos"),
+        ("circle a 60,60 fill:blurple\nanim a r 0..1 20", 2, Severity::Warn, "fix: fill:"),
+    ] {
+        let (s, _) = motion(script);
+        let found = s.findings();
+        assert!(
+            found.iter().any(|f| (f.line == line || want.starts_with("Still")) && f.severity == severity && f.message.contains(want)),
+            "{script}\n{found:?}"
+        );
+    }
+    let (s, film) = motion("say \"Watch.\"\ncircle a 60,60\nanim a r 0..1 20\nwobble a");
+    assert!(film.is_some() && s.findings().iter().all(|f| f.message.starts_with("Skipped")), "{:?}", s.findings());
+    assert!(motion("").1.is_none());
+}

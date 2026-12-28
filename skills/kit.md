@@ -45,10 +45,10 @@ OFFLINE STUDY KIT CRAFT
 - `<didactum-scratchpad data-prompt="Check?"></didactum-scratchpad>`, `<didactum-perspectives><section data-label="Intuition">...</section></didactum-perspectives>`
 - `<didactum-lab type="physics|trace|reaction|nodes">` (`params`+`x`/`y`/`duration`, `code`/`steps`/`heap`, `reactants`/`available`, `nodes`+`expr`).
 
-3. MOTION, SOLIDS & STAGE FORMS
+3. SOLIDS & STAGE FORMS
 <didactum-kinetic><script type="application/json">{"bg":"theme","sliders":[{"name":"n","min":3,"max":48}],"shapes":[{"id":"d","kind":"circle","r":5}],"repeats":[{"id":"s","source":"d","count":3,"layout":"ring","radius":90}],"reacts":[{"target":"s","on":"slider","slider":"n","doKind":"count"}]}</script></didactum-kinetic>
 <didactum-stack><script type="application/json">{"bg":"theme","revolve":{"expr":"sqrt(x)","from":0,"to":4}}</script></didactum-stack>
-- Stage form, one action per line (or `shader.wave`, `audio.strudel`, `haptics.motif`, `mermaid`, `arch.k8s`):
+- Stage form, an action a line (or `motion`, `shader.wave`, `audio.strudel`, `haptics.motif`, `mermaid`, `arch.k8s`):
 <didactum-stage><script type="text/x-didactum-form">
 @chem.molecule
 atom o O
@@ -62,8 +62,8 @@ atom o O
 
 5. DOMAIN -> BLEND (text alone is refused)
 - Math: stack+stepper+solve, game+solve
-- Physics, engineering: lab+plot+solve, svg+stepper
-- Bio, anatomy: svg+stepper+quiz, kinetic+perspectives
+- Physics, engineering: lab+plot+solve, motion+solve
+- Bio, anatomy: svg+stepper+quiz, motion+perspectives
 - Chem: chem.molecule+lab+solve
 - Waves, music: shader.wave+audio.strudel+quiz
 - History, economics: mermaid+perspectives+quiz
