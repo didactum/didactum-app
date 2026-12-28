@@ -23,6 +23,7 @@ import type {
 import { takeRestored, useCheckpoint } from '../lib/checkpoint';
 import { Icon } from './Icons';
 import { LessonMenu, OrganizePopover } from './OrganizePopover';
+import { canRemix, RemixStyle } from './RemixStyle';
 import { formatTimelineWhen, Timeline } from './Timeline';
 import { IconButton, MasteryRing, notify } from './ui';
 
@@ -1516,6 +1517,14 @@ export function ExplainerStage(props: ExplainerStageProps) {
                       <Icon name="mic" size={14} />
                       <span>{t('teachBack.action')}</span>
                     </button>
+                    {canRemix(detail.kind) && (
+                      <RemixStyle
+                        onRemix={(prompt) => {
+                          closeMenu();
+                          props.onAskTutor(prompt, detail);
+                        }}
+                      />
+                    )}
                     {detail.kind === 'cheatsheet' && (
                       <button
                         type="button"
