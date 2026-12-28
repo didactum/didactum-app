@@ -1,5 +1,5 @@
 //! Deterministic compact `[STAGE]` interaction summary formatter for feeding learner moves
-//! (bet choice, lie spotted/missed, slider trace, generic action) back into `log_mastery`.
+//! (prediction choice, lie spotted/missed, slider trace, generic action) back into `log_mastery`.
 use serde::{Deserialize, Serialize};
 
 const MAX_FIELD_CHARS: usize = 160;
@@ -95,7 +95,7 @@ pub fn format_stage_interaction(stage_id: &str, event: &StageInteraction) -> Str
     let sid = token(stage_id);
     match event {
         StageInteraction::Bet { id, choice, value, truth, gap } => {
-            let mut out = format!("[STAGE] {sid} bet id={}", token(id));
+            let mut out = format!("[STAGE] {sid} prediction id={}", token(id));
             if let Some(c) = choice {
                 out.push_str(&format!(" choice={}", token(c)));
             }

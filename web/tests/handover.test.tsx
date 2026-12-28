@@ -62,7 +62,8 @@ describe('decideHandover', () => {
       ['another chat’s background build', { view: 'library', conversationId: 'c2' }, { background: true, conversationId: 'c1', fromTurn: false }, 'hold'],
       ['a build over the live sheet', { view: 'sheet', conversationId: 'c1' }, { background: true, conversationId: 'c1', fromTurn: false }, 'follow'],
       ['a build over an untouched stage board', { view: 'stage', inUse: false, conversationId: 'c1' }, { background: true, conversationId: 'c1', fromTurn: false }, 'follow'],
-      ['a build over a clicked stage board', { view: 'stage', inUse: true, conversationId: 'c1' }, { background: true, conversationId: 'c1', fromTurn: false }, 'follow'],
+      ['a build over an answered board', { view: 'stage', inUse: true, board: true, conversationId: 'c1' }, { background: true, conversationId: 'c1', fromTurn: false }, 'follow'],
+      ['a build over a lesson in use', { view: 'stage', inUse: true, conversationId: 'c1' }, { background: true, conversationId: 'c1', fromTurn: false }, 'hold'],
       ['a build while typing in a stage input', { view: 'stage', typing: true, conversationId: 'c1' }, { background: true, conversationId: 'c1', fromTurn: false }, 'hold'],
       ['a build while casting', { view: 'sheet', casting: true, conversationId: 'c1' }, { background: true, conversationId: 'c1', fromTurn: false }, 'hold'],
       ['a build while in review', { view: 'review', conversationId: 'c1' }, { background: true, conversationId: 'c1', fromTurn: false }, 'hold'],
@@ -477,7 +478,7 @@ describe('App handover', () => {
     // Hold button is active while the interim board is open and shows non-gambling copy.
     const holdBtn = root.querySelector('button.stage-bet-hold');
     expect(holdBtn).not.toBeNull();
-    expect(holdBtn!.textContent).toBe('Show explanation');
+    expect(holdBtn!.textContent).toBe('Skip & show explanation');
 
     // Background lesson build for the active conversation completes -> opens automatically and clears hold.
     await emitLibraryChanged({

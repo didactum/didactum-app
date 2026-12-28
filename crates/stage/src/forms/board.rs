@@ -100,7 +100,7 @@ crate::form!(
         id: "board",
         senses: Senses::VISUAL.and(Senses::MOTION).and(Senses::INTERACTIVE),
         renderer: RendererKind::Scene,
-        when_to_use: "Sketch any idea as labelled things, arrows, handles, bets, lies and word-anchored cues.",
+        when_to_use: "Sketch any idea as labelled things, arrows, handles, predictions, lies and word-anchored cues.",
         keywords: &["draw", "sketch", "diagram", "whiteboard", "show me"],
         syntax_hint: "put ID \"Label\" [rel OF] [as:handle feel:heavy|sticky|snap|detent] · link A -> B \"lbl\" · write ID \"text\" · mark ID NAME|lie why:\"…\"|reveal · set ID feel:… · sound rise|fall · say \"… [w]{a}\" · drop ID · trailing @a",
         example: "put sun \"Sun\"\nput earth \"Earth\" right-of sun\nlink sun -> earth \"sunlight\"\nsay \"The tilt makes [summer]{s}.\"\nmark earth spotlight @s",

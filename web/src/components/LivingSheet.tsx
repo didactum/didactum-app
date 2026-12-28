@@ -20,6 +20,9 @@ import {
   type SheetAuthoringEvent,
   type VisualPulseDescriptor,
 } from '../../../runtime/src/living-sheet/index.ts';
+import { t } from '../i18n';
+import { kindLabel } from '../lib/format';
+import { IconButton } from './ui';
 import './living-sheet.css';
 
 export interface LiveSheetOpItem {
@@ -84,6 +87,8 @@ export interface LivingSheetProps {
   onOpenKcMap?: (bounds: BoundingBox | null) => void;
   onTeachBack?: (sheetId: string) => void;
   onOpenPinnedArtifact?: (artifact: PinnedStudyKitArtifact) => void;
+  /** Leaves the sheet; without it there is no Close button. */
+  onClose?: () => void;
   onToggleExpand?: (expanded: boolean) => void;
   onControlChange?: (ev: ControlChangeEvent) => void;
   onAuthoringEvent?: (ev: SheetAuthoringEvent) => void;
@@ -110,9 +115,9 @@ function formatMs(ms: number): string {
 }
 
 function formatVersionLabel(branchId: string): string {
-  if (branchId === 'main') return 'Original';
+  if (branchId === 'main') return t('sheet.original');
   const match = /^remix-(\d+)$/i.exec(branchId);
-  if (match) return `Remix ${match[1]}`;
+  if (match) return t('sheet.remixN', { n: match[1]! });
   return branchId;
 }
 
@@ -232,7 +237,7 @@ function SheetIcon({ name }: { name: 'play' | 'pause' | 'prev' | 'next' | 'ink' 
 export function LivingSheet(props: LivingSheetProps) {
   const {
     sheetId,
-    title = 'Living Sheet',
+    title = t('sheet.name'),
     liveOps = [],
     controlOps = [],
     fields = [],
@@ -250,6 +255,7 @@ export function LivingSheet(props: LivingSheetProps) {
     onOpenKcMap,
     onTeachBack,
     onOpenPinnedArtifact,
+    onClose,
     onToggleExpand,
     onControlChange,
     onAuthoringEvent,
@@ -281,7 +287,7 @@ export function LivingSheet(props: LivingSheetProps) {
     [externalClock, initialMuted],
   );
   const authoring = useMemo(() => new SheetAuthoringEngine(), []);
-  const controlSurface = useMemo(() => new ControlSurface(), []);
+  const controlSurface = useMemo(() => new ControlSurface({ lock: t('sheet.lock'), prediction: t('sheet.prediction'), answer: t('sheet.answer') }), []);
 
   const [camTransform, setCamTransform] = useState<CameraTransform>(() => camera.transform);
   const [viewport, setViewport] = useState<{ width: number; height: number }>({
@@ -418,7 +424,7 @@ export function LivingSheet(props: LivingSheetProps) {
     const unsub = audioClock.onVisualPulse((pulse) => {
       setLastVisualPulse(pulse);
       if (pulse.muted && pulse.label) {
-        setLiveAnnouncement(`Visual cue: ${pulse.label}`);
+        setLiveAnnouncement(pulse.label);
       }
     });
     return unsub;
@@ -452,7 +458,7 @@ export function LivingSheet(props: LivingSheetProps) {
           modality: ev.modality,
         });
         setLiveAnnouncement(
-          `Prediction revealed on ${ev.controlId}: guess ${ev.betReveal.learnerValue}, truth ${ev.betReveal.truthValue}, gap ${ev.betReveal.gap}.`,
+          t('sheet.revealed', { guess: ev.betReveal.learnerValue, truth: ev.betReveal.truthValue }),
         );
       }
       onControlChange?.(ev);
@@ -548,16 +554,16 @@ export function LivingSheet(props: LivingSheetProps) {
         setInternalExpanded(next);
       }
       onToggleExpand?.(next);
-      setLiveAnnouncement(next ? 'Expanded Living Sheet focus view.' : 'Exited Living Sheet focus view.');
+      setLiveAnnouncement(next ? t('stage.focus') : title);
     },
-    [controlledExpanded, onToggleExpand],
+    [controlledExpanded, onToggleExpand, title],
   );
 
   const handlePlayPause = useCallback(() => {
     if (!showTimeline && fields.length > 0) {
       setMotionPaused((paused) => {
         const nextPaused = !paused;
-        setLiveAnnouncement(nextPaused ? 'Animation paused.' : 'Animation playing.');
+        setLiveAnnouncement(t(nextPaused ? 'stage.deckPause' : 'stage.deckPlay'));
         return nextPaused;
       });
       return;
@@ -568,7 +574,7 @@ export function LivingSheet(props: LivingSheetProps) {
     if (nowPlaying) audioClock.start(next.timelineMs);
     else audioClock.pause();
     onTimelineChange?.(next);
-    setLiveAnnouncement(nowPlaying ? 'Narration playing.' : 'Narration paused.');
+    setLiveAnnouncement(t(nowPlaying ? 'stage.deckPlay' : 'stage.deckPause'));
   }, [showTimeline, fields.length, timelineFork, audioClock, onTimelineChange]);
 
   const handleBeatStep = useCallback(
@@ -576,7 +582,7 @@ export function LivingSheet(props: LivingSheetProps) {
       const next = timelineFork.stepBeat(delta);
       setTimelineState(next);
       onTimelineChange?.(next);
-      setLiveAnnouncement(`Beat ${next.beat} of ${next.maxBeat}.`);
+      setLiveAnnouncement(t('sheet.step', { n: next.beat, total: next.maxBeat }));
     },
     [timelineFork, onTimelineChange],
   );
@@ -604,7 +610,7 @@ export function LivingSheet(props: LivingSheetProps) {
     setDagState(nextDag);
     authoring.recordRemixFork({ branchId: nextBranch, parentRev: fromRev });
     onForkBranch?.(nextDag);
-    setLiveAnnouncement(`Created ${formatVersionLabel(nextBranch)}.`);
+    setLiveAnnouncement(t('sheet.showing', { name: formatVersionLabel(nextBranch) }));
   }, [timelineFork, authoring, onForkBranch]);
 
   const handleSwitchBranch = useCallback(
@@ -612,14 +618,14 @@ export function LivingSheet(props: LivingSheetProps) {
       const nextDag = timelineFork.switchBranch(branchId);
       setDagState(nextDag);
       onForkBranch?.(nextDag);
-      setLiveAnnouncement(`Switched to ${formatVersionLabel(branchId)}.`);
+      setLiveAnnouncement(t('sheet.showing', { name: formatVersionLabel(branchId) }));
     },
     [timelineFork, onForkBranch],
   );
 
   const handleResetView = useCallback(() => {
     camera.setTransform({ x: 0, y: 0, scale: 1 }, true);
-    setLiveAnnouncement('Reset view to center.');
+    setLiveAnnouncement(t('sheet.center'));
   }, [camera]);
 
   const handleOpenKcMap = useCallback(() => {
@@ -628,7 +634,7 @@ export function LivingSheet(props: LivingSheetProps) {
       camera.fitBounds(bounds, 48, viewport, true);
     }
     onOpenKcMap?.(bounds);
-    setLiveAnnouncement('Opened KC Map overview.');
+    setLiveAnnouncement(t('sheet.map'));
   }, [islandLayout, camera, viewport, onOpenKcMap]);
 
   // Attach infinite camera listeners (wheel/pinch/drag/dblclick/keyboard) to root element.
@@ -636,7 +642,7 @@ export function LivingSheet(props: LivingSheetProps) {
     const el = rootRef.current;
     if (!el) return;
 
-    const unsubCam = camera.subscribe((t) => setCamTransform(t));
+    const unsubCam = camera.subscribe((next) => setCamTransform(next));
     const detach = camera.attach(
       el,
       () => {
@@ -707,8 +713,8 @@ export function LivingSheet(props: LivingSheetProps) {
   }, [inkMode, authoring]);
 
   // World-space placement: horizontally centered around world x=0, vertically optically centered
-  // when shorter than the viewport or anchored cleanly below the whisper header when taller.
-  const topSafePx = 66;
+  // when shorter than the viewport or anchored below its top edge when taller.
+  const topSafePx = 24;
   const bottomSafePx = showBottomDock ? 96 : 28;
   const usableHeight = Math.max(200, viewport.height - topSafePx - bottomSafePx);
   const stageOverflows = stageHeight > usableHeight;
@@ -741,97 +747,91 @@ export function LivingSheet(props: LivingSheetProps) {
       data-pulse-kind={pulseKind ?? undefined}
       data-compact={String(isCompactViewport)}
     >
-      {/* Quiet floating top bar: editorial title + compact icon capsule (never wraps or clips) */}
-      <header class="ls-whisper-bar">
-        <div class="ls-sheet-identity">
-          <h2 class="ls-sheet-title">{title}</h2>
+      <header class="stage-head ls-head">
+        <div class="crumbs">
+          <h2 class="ls-sheet-title" dir="auto" title={title}>
+            {title}
+          </h2>
         </div>
-
-        <div class="ls-whisper-actions" role="toolbar" aria-label="Sheet tools">
+        <div class="stage-actions" role="toolbar" aria-label={t('sheet.tools')}>
           {isCameraMoved && (
             <button
               type="button"
-              class="ls-icon-btn"
+              class="icon-button"
               data-action="reset-view"
-              aria-label="Center view"
-              title="Center view"
+              aria-label={t('sheet.center')}
+              title={t('sheet.center')}
               onClick={handleResetView}
             >
               <SheetIcon name="reset" />
             </button>
           )}
-
           <button
             type="button"
-            class="ls-icon-btn"
+            class="icon-button"
             data-action="open-kc-map"
-            aria-label="Concept map"
-            title="Concept map"
+            aria-label={t('sheet.map')}
+            title={t('sheet.map')}
             onClick={handleOpenKcMap}
           >
             <SheetIcon name="map" />
           </button>
-
           {onTeachBack && (
             <button
               type="button"
-              class="ls-icon-btn ls-icon-btn-labeled"
+              class="icon-button"
               data-action="teach-back"
-              aria-label="Teach back"
-              title="Explain this back in your own words"
+              aria-label={t('teachBack.action')}
+              title={t('teachBack.action')}
               onClick={() => onTeachBack(sheetId)}
             >
               <SheetIcon name="teach" />
-              {!isCompactViewport && <span class="ls-btn-label">Teach back</span>}
             </button>
           )}
-
           <button
             type="button"
-            class="ls-icon-btn"
+            class="icon-button"
             data-action="toggle-ink"
-            aria-label={inkMode ? 'Stop sketching' : 'Sketch on sheet'}
-            title={inkMode ? 'Stop sketching' : 'Sketch on sheet'}
+            aria-label={t(inkMode ? 'sheet.sketchStop' : 'sheet.sketch')}
+            title={t(inkMode ? 'sheet.sketchStop' : 'sheet.sketch')}
             aria-pressed={inkMode}
             onClick={() => setInkMode((v) => !v)}
           >
             <SheetIcon name="ink" />
           </button>
-
           <button
             type="button"
-            class="ls-icon-btn"
+            class="icon-button"
             data-action="toggle-mute"
-            aria-label={muted ? 'Unmute audio' : 'Mute audio'}
-            title={muted ? 'Unmute audio' : 'Mute audio'}
+            aria-label={t(muted ? 'sheet.unmute' : 'sheet.mute')}
+            title={t(muted ? 'sheet.unmute' : 'sheet.mute')}
             aria-pressed={muted}
             onClick={() => setMuted((m) => !m)}
           >
             <SheetIcon name={muted ? 'muted' : 'audio'} />
           </button>
-
           <button
             type="button"
-            class="ls-icon-btn"
+            class="icon-button"
             data-action="fork-branch"
-            aria-label="Remix sheet"
-            title="Create an editable remix copy"
+            aria-label={t('sheet.remix')}
+            title={t('sheet.remix')}
             onClick={handleForkBranch}
           >
             <SheetIcon name="remix" />
           </button>
-
           <button
             type="button"
-            class="ls-icon-btn"
+            class="icon-button"
             data-action="toggle-expand"
-            aria-label={expanded ? 'Exit focus view' : 'Expand sheet'}
-            title={expanded ? 'Exit focus view (Esc)' : 'Expand sheet (⌘⇧F)'}
+            aria-label={t(expanded ? 'stage.leaveFocus' : 'stage.focus')}
+            title={t(expanded ? 'stage.leaveFocus' : 'stage.focus')}
             aria-pressed={expanded}
             onClick={() => setExpandedState(!expanded)}
           >
             <SheetIcon name={expanded ? 'collapse' : 'expand'} />
           </button>
+          {onClose && <IconButton icon="close" class="ls-close" label={t('stage.close')} onClick={onClose} />}
         </div>
       </header>
 
@@ -884,7 +884,7 @@ export function LivingSheet(props: LivingSheetProps) {
                             class="ls-op-svg"
                             data-svg-kind={item.svgKind ?? 'svg'}
                             src={item.svgDataUri}
-                            alt={item.altLabel || item.label || 'Visual figure'}
+                            alt={item.altLabel || item.label || t('sheet.figure')}
                             width={item.width}
                             height={item.height}
                           />
@@ -921,8 +921,8 @@ export function LivingSheet(props: LivingSheetProps) {
                         type="button"
                         class="ls-field-motion-btn"
                         data-action="play-pause"
-                        aria-label={isPlayingVisual ? 'Pause motion' : 'Play motion'}
-                        title={isPlayingVisual ? 'Pause motion (Space)' : 'Play motion (Space)'}
+                        aria-label={t(isPlayingVisual ? 'stage.deckPause' : 'stage.deckPlay')}
+                        title={t(isPlayingVisual ? 'stage.deckPause' : 'stage.deckPlay')}
                         onClick={handlePlayPause}
                       >
                         <SheetIcon name={isPlayingVisual ? 'pause' : 'play'} />
@@ -949,13 +949,13 @@ export function LivingSheet(props: LivingSheetProps) {
                   <aside
                     key={artifact.id}
                     class="ls-pinned-artifact"
-                    aria-label={`Pinned ${artifact.kind}: ${artifact.title}`}
+                    aria-label={t('sheet.pinned', { title: artifact.title })}
                     data-artifact-id={artifact.id}
                     data-artifact-kind={artifact.kind}
                     data-readonly="true"
                   >
                     <div class="ls-pinned-header">
-                      <span class="ls-pinned-badge">Read-only · {artifact.kind}</span>
+                      <span class="ls-pinned-badge">{t('sheet.readOnly')} · {artifact.kind === 'note' ? kindLabel('notebook') : kindLabel(artifact.kind)}</span>
                       {artifact.sourceLabel && <span class="ls-pinned-badge">{artifact.sourceLabel}</span>}
                     </div>
                     <h4 class="ls-pinned-title">{artifact.title}</h4>
@@ -967,7 +967,7 @@ export function LivingSheet(props: LivingSheetProps) {
                         data-action="open-pinned-artifact"
                         onClick={() => onOpenPinnedArtifact(artifact)}
                       >
-                        Open full lesson
+                        {t('sheet.openFull')}
                       </button>
                     )}
                   </aside>
@@ -1002,8 +1002,8 @@ export function LivingSheet(props: LivingSheetProps) {
                 type="button"
                 class="ls-transport-btn ls-transport-primary"
                 data-action="play-pause"
-                aria-label={isPlayingVisual ? 'Pause' : 'Play'}
-                title={isPlayingVisual ? 'Pause (Space)' : 'Play (Space)'}
+                aria-label={t(isPlayingVisual ? 'stage.deckPause' : 'stage.deckPlay')}
+                title={t(isPlayingVisual ? 'stage.deckPause' : 'stage.deckPlay')}
                 onClick={handlePlayPause}
               >
                 <SheetIcon name={isPlayingVisual ? 'pause' : 'play'} />
@@ -1013,8 +1013,8 @@ export function LivingSheet(props: LivingSheetProps) {
                 type="button"
                 class="ls-transport-btn"
                 data-action="beat-prev"
-                aria-label="Previous step"
-                title="Previous step"
+                aria-label={t('sheet.prev')}
+                title={t('sheet.prev')}
                 onClick={() => handleBeatStep(-1)}
               >
                 <SheetIcon name="prev" />
@@ -1023,7 +1023,7 @@ export function LivingSheet(props: LivingSheetProps) {
               <input
                 type="range"
                 class="ls-timeline-scrubber"
-                aria-label="Lesson timeline"
+                aria-label={t('sheet.scrub')}
                 min={0}
                 max={Math.max(100, timelineState.durationMs)}
                 step={100}
@@ -1035,8 +1035,8 @@ export function LivingSheet(props: LivingSheetProps) {
                 type="button"
                 class="ls-transport-btn"
                 data-action="beat-next"
-                aria-label="Next step"
-                title="Next step"
+                aria-label={t('sheet.next')}
+                title={t('sheet.next')}
                 onClick={() => handleBeatStep(1)}
               >
                 <SheetIcon name="next" />
@@ -1053,7 +1053,7 @@ export function LivingSheet(props: LivingSheetProps) {
             <div class="ls-fork-bar" data-section="fork-dag">
               <select
                 class="ls-fork-select"
-                aria-label="Sheet version"
+                aria-label={t('sheet.version')}
                 value={dagState.branchId}
                 onChange={(ev) => handleSwitchBranch((ev.currentTarget as HTMLSelectElement).value)}
               >

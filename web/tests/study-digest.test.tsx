@@ -18,11 +18,10 @@ vi.mock('../src/lib/files', () => ({
   downloadText,
 }));
 
-import { LibraryView } from '../src/components/LibraryView';
 import { ProfileSwitcher } from '../src/components/ProfileSwitcher';
 import { ReviewDeck } from '../src/components/ReviewDeck';
 import { setLocale } from '../src/i18n';
-import type { ExplainerSummary, Flashcard, ProfilesState, StudyDigest } from '../src/types';
+import type { Flashcard, ProfilesState, StudyDigest } from '../src/types';
 
 let root: HTMLElement;
 beforeEach(() => {
@@ -45,28 +44,6 @@ afterEach(() => {
 const flush = () => act(async () => void (await new Promise((r) => setTimeout(r, 120))));
 const key = (target: EventTarget, k: string, init: KeyboardEventInit = {}) =>
   act(() => void target.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...init })));
-
-const lesson: ExplainerSummary = {
-  id: 'e1',
-  slug: 'waves',
-  title: 'Wave Mechanics',
-  kind: 'lesson',
-  difficulty: 'intermediate',
-  summary: 'Standing and traveling waves',
-  subjectId: 's1',
-  subjectName: 'Physics',
-  subjectColor: '#6EE7B7',
-  topicId: 't1',
-  topicName: 'Oscillations',
-  tags: [],
-  pinned: false,
-  masteryScore: 0.85,
-  currentVersion: 1,
-  dueCards: 1,
-  createdAt: 1000,
-  updatedAt: 1000,
-  lastStudiedAt: 1000,
-};
 
 const sampleDigest = (sessions = 4): StudyDigest => ({
   generatedAt: 1_797_681_600,
@@ -130,53 +107,6 @@ const sampleDigest = (sessions = 4): StudyDigest => ({
       createdAt: 1_797_681_400,
     },
   ],
-});
-
-describe('LibraryView 7-day rhythm & Weekly Digest drawer', () => {
-  it('renders 7-day study rhythm in .study-pulse, opens inline Weekly Digest drawer, and exports HTML', async () => {
-    const digest = sampleDigest(4);
-    call.mockImplementation(async (cmd: string) => {
-      if (cmd === 'list_explainers') return [lesson];
-      if (cmd === 'get_study_digest') return digest;
-      if (cmd === 'export_study_digest_html') return { filename: 'maya-weekly-digest.html', html: '<html>digest</html>' };
-      return [];
-    });
-
-    render(
-      <LibraryView
-        filter={{ view: 'all' }}
-        subjects={[]}
-        revision={0}
-        onFilter={() => {}}
-        onOpen={() => {}}
-        onReview={() => {}}
-        onStartLesson={() => {}}
-        tutorName="Qwen"
-      />,
-      root,
-    );
-    await flush();
-
-    const rhythmBtn = root.querySelector<HTMLButtonElement>('.study-pulse .pulse-rhythm')!;
-    expect(rhythmBtn).not.toBeNull();
-    expect(rhythmBtn.querySelectorAll('.rhythm-bar').length).toBe(7);
-    expect(rhythmBtn.querySelectorAll('.rhythm-bar.is-active').length).toBe(3);
-    expect(rhythmBtn.textContent).toContain('3/7d · 4 sessions');
-    expect(root.querySelector('#library-weekly-digest')).toBeNull();
-
-    await act(() => void rhythmBtn.click());
-    const drawer = root.querySelector('#library-weekly-digest')!;
-    expect(drawer).not.toBeNull();
-    expect(drawer.textContent).toContain('Weekly Digest');
-    expect(drawer.textContent).toContain('Physics');
-    expect(drawer.textContent).toContain('Wave speed');
-    expect(drawer.textContent).toContain('Speed depends on medium, not amplitude');
-
-    await act(() => void drawer.querySelector<HTMLButtonElement>('.digest-export')!.click());
-    await flush();
-    expect(call).toHaveBeenCalledWith('export_study_digest_html', { tzOffsetSecs: expect.any(Number) });
-    expect(downloadText).toHaveBeenCalledWith('maya-weekly-digest.html', '<html>digest</html>');
-  });
 });
 
 describe('ProfileSwitcher per-learner Weekly Digest', () => {

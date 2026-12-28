@@ -20,7 +20,7 @@ STAGE PACKS & REGISTERED FORMS
 Bare lines in `<stage>` draw on `board` (`put`, `link`, `write`, `mark`, `set`, `sound`, `say`, `drop`). Switch forms with `@<form-id>` and return to the board with `@end` (or `scene`). Only use the 14 registered forms below.
 
 REGISTERED FORMS
-- `board`: labelled things, links, handles, bets (`beat wait:ID`), lie hunts (`mark ID lie why:"..."`), and word-anchored cues (`@a`)
+- `board`: labelled things, links, handles, predictions (`beat wait:ID`), lie hunts (`mark ID lie why:"..."`), and word-anchored cues (`@a`)
 - `arch.k8s`: Kubernetes traffic topology (`deploy NAME xREPLICAS`, `svc NAME -> DEPLOY`, `ingress HOST -> SVC`, `fail NAME`)
 - `audio.strudel`: pitched rhythms and intervals (`note "c4 e4 ~ g4" [cycle:MS] [voice:sine|square|triangle] [@anchor]`)
 - `chem.molecule`: small molecules as atoms and bonds (`atom ID ELEMENT`, `bond A B [2|3]`)
@@ -106,4 +106,4 @@ revolve expr:"sqrt(x)" from:0 to:4 slices:18 color:#38bdf8
 @end
 </stage>
 
-Standalone `<stage>` boards tell a multi-beat story (`>= 3` beats with bets/reveals or audio); full multi-section lessons belong in `make` (`kit`). Stable IDs tween across `beat`s; vary forms across boards.
+Standalone `<stage>` boards tell a multi-beat story (`>= 3` beats with predictions/reveals or audio); full multi-section lessons belong in `make` (`kit`). Stable IDs tween across `beat`s; vary forms across boards.

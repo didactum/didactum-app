@@ -107,29 +107,6 @@ ul.unit-launch,
   white-space: nowrap;
 }
 
-.pulse-rhythm {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.rhythm-bars {
-  display: inline-flex;
-  align-items: flex-end;
-  gap: 2px;
-  height: 12px;
-}
-
-.rhythm-bar {
-  width: 3px;
-  border-radius: 1.5px;
-  background: var(--line-strong);
-}
-
-.rhythm-bar.is-active {
-  background: var(--good);
-}
-
 .digest-drawer {
   display: grid;
   gap: 14px;

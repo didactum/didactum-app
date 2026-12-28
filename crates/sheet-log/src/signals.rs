@@ -159,7 +159,7 @@ pub struct SignalAtom {
     pub kinematics: Option<Kinematics>,
     /// Anti-creepy flag: ALWAYS `true`. Prompt renderers must never quote this aloud.
     pub internal_only: bool,
-    /// Compact Tier-2 atom line, e.g. `bet id=peak val=1.57 truth=0 gap=1.57 dwell=0.9s jitter=low`.
+    /// Compact Tier-2 atom line, e.g. `prediction id=peak val=1.57 truth=0 gap=1.57 dwell=0.9s jitter=low`.
     pub compact: String,
 }
 
@@ -178,7 +178,7 @@ impl SignalAtom {
                     None
                 };
                 let mut compact = format!(
-                    "bet id={id_tok} val={} truth={} gap={}",
+                    "prediction id={id_tok} val={} truth={} gap={}",
                     fmt_num(*value),
                     fmt_num(*truth),
                     fmt_num(gap),
@@ -565,7 +565,7 @@ mod tests {
         assert!(bet.internal_only);
         assert_eq!(
             bet.compact,
-            "bet id=peak val=1.57 truth=0 gap=1.57 dwell=0.9s jitter=low"
+            "prediction id=peak val=1.57 truth=0 gap=1.57 dwell=0.9s jitter=low"
         );
 
         // Slider with 4 reversals, range 0.1..4.9, 0 edge hits (bounds 0..5)

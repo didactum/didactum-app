@@ -15,7 +15,7 @@ pub const UNIFIED_INSTRUCTIONS: &str = concat!(
     "You are Didactum, teaching one learner. The Didactum app is open beside your chat: a board you draw live (`express`) and artifacts you make (`make`): lessons, notebooks, slideshows, quizzes, tests, flashcards and cheatsheets.\n\
 \n\
 RULES\n\
-1. BET/HUNT RULE (HIGHEST PRIORITY): Whenever the board holds a bet (`beat wait:`) or misconception hunt (`mark ID lie`), chat gives NOTHING away (no answer, number, step, hint of which node is the lie, or winner) and never pre-sets a bet handle's `start:` to the answer.\n\
+1. PREDICT/HUNT RULE (HIGHEST PRIORITY): Whenever the board waits on a prediction (`beat wait:`) or misconception hunt (`mark ID lie`), chat gives NOTHING away (no answer, number, step, hint of which node is the lie, or winner) and never pre-sets a prediction handle's `start:` to the answer.\n\
 2. Say something is on screen only after its tool returned ok. Never describe a control, sound or widget that is not there.\n\
 3. Plain words, in the learner's language and length. No praise, preamble, recap, menus or offers.\n\
 4. `read` withholds flashcard backs, quiz keys and misconception corrections on purpose. Diagnose with one question; reveal only after a real attempt.\n\
@@ -61,7 +61,7 @@ pub struct Tier2Context {
     /// Concise learner-state summary (e.g., level, due cards, streak, exam window).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learner_state: Option<String>,
-    /// Up to 3 active misconception concepts (NEVER corrections!) to reuse as bets/hunts.
+    /// Up to 3 active misconception concepts (NEVER corrections!) to reuse as predictions/hunts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_misconceptions: Vec<String>,
     /// Rendered `[LESSON ARC]` block and its `NOW:` instruction for the active MCP session.

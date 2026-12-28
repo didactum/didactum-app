@@ -88,7 +88,7 @@ describe('syllabus coverage surfaces', () => {
     await act(async () => void (await new Promise((r) => setTimeout(r, 120))));
     expect(root.textContent).toContain('Syllabus 1/3');
     expect(root.querySelectorAll('.library-head :is(button, select)').length).toBeLessThanOrEqual(9);
-    await act(async () => void root.querySelector<HTMLButtonElement>('.pulse-coverage')!.click());
+    await act(async () => void [...root.querySelectorAll('button')].find((b) => b.textContent === 'Syllabus 1/3')!.click());
     expect(onSyllabus).toHaveBeenCalled();
     const unit = [...root.querySelectorAll('.unit-launch button')].find((b) => b.textContent === 'Optics') as HTMLElement;
     await act(async () => void unit.click());

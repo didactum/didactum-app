@@ -33,119 +33,24 @@
   transition: box-shadow var(--motion-fast) var(--ease);
 }
 
-/* ---- Quiet floating header (single-line, icon-first, never clips at compact widths) ---- */
+/* ---- Header: the Stage's own bar ---- */
 
-.ls-whisper-bar {
-  position: absolute;
-  top: 12px;
-  inset-inline: 16px;
+.living-sheet .ls-head {
   z-index: 12;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  pointer-events: none;
-}
-
-.living-sheet[data-compact='true'] .ls-whisper-bar {
-  inset-inline: 10px;
-  gap: 6px;
-}
-
-.living-sheet[data-compact='true'] .ls-sheet-title {
-  font-size: 13px;
-  padding: 3px 6px;
-}
-
-.living-sheet[data-compact='true'] .ls-icon-btn {
-  height: 26px;
-  min-width: 26px;
-  padding: 0 5px;
-}
-
-.ls-sheet-identity {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-  max-width: 100%;
-  flex: 1 1 auto;
-  overflow: hidden;
-  pointer-events: auto;
+  padding: 8px 12px 4px;
+  background: var(--canvas);
 }
 
 .ls-sheet-title {
+  min-width: 0;
   margin: 0;
-  padding: 4px 10px;
-  border-radius: var(--radius-pill);
-  background: var(--canvas);
+  overflow: hidden;
+  color: var(--ink);
   font-family: var(--font-display);
-  font-size: 14px;
+  font-size: 18px;
   font-weight: var(--heading-weight);
   letter-spacing: var(--heading-tracking);
-  color: var(--ink);
-  min-width: 0;
-  max-width: 100%;
-  overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ls-whisper-actions {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  flex-shrink: 0;
-  gap: 2px;
-  padding: 3px;
-  border-radius: var(--radius-pill);
-  background: var(--card);
-  border: 1px solid var(--line);
-  box-shadow: var(--card-shadow);
-  pointer-events: auto;
-}
-
-.ls-icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  height: 28px;
-  min-width: 28px;
-  padding: 0 7px;
-  border: 0;
-  border-radius: var(--radius-pill);
-  background: transparent;
-  color: var(--ink-muted);
-  font-family: var(--font-body);
-  font-size: 12px;
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    background-color var(--motion-fast) var(--ease),
-    color var(--motion-fast) var(--ease);
-}
-
-.ls-icon-btn-labeled {
-  padding: 0 10px;
-}
-
-.ls-icon-btn:hover:not(:disabled) {
-  background: var(--card-hover);
-  color: var(--ink);
-}
-
-.ls-icon-btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
-}
-
-.ls-icon-btn[aria-pressed='true'] {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-
-.ls-btn-label {
   white-space: nowrap;
 }
 
@@ -754,7 +659,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .ls-icon-btn,
   .ls-transport-btn,
   .ls-world {
     transition: none !important;

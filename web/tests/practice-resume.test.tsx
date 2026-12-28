@@ -143,6 +143,7 @@ describe('paused review', () => {
       if (cmd === 'forge_trap_exam') {
         return [{ misconceptionId: 'm1', explainerId: 'e1', concept: 'Refraction', options: [{ text: 'No', isTrap: true }], correctIndex: 0 }];
       }
+      if (cmd === 'explainer_action') return { recorded: true };
       if (cmd.startsWith('list_')) return [];
       throw new Error(`unmocked ${cmd}`);
     });
@@ -161,7 +162,20 @@ describe('paused review', () => {
     await flush();
     expect(root.querySelector('.review')).toBeNull();
 
-    // A check started from the lesson runs beside the paused queue.
+    // With a queue paused the header offers only that; a check started from the lesson's quiz runs beside it.
+    await flush();
+    expect(button('Trap Check · 1')).toBeUndefined();
+    let port: MessagePort | undefined;
+    const page = { postMessage: (_data: unknown, _target: string, ports?: MessagePort[]) => void (port ??= ports?.[0]) };
+    Object.defineProperty(root.querySelector('iframe')!, 'contentWindow', { value: page, configurable: true });
+    window.dispatchEvent(
+      new MessageEvent('message', { source: page as unknown as Window, data: { type: 'didactum:hello', explainerId: 'e1' } }),
+    );
+    const payload = { kind: 'quiz_submit', score: 1, correctCount: 1, totalCount: 1, missedConcepts: [] };
+    await act(async () => {
+      port!.postMessage({ type: 'didactum:action', requestId: 'q', envelope: { name: 'quiz_submit', payload } });
+      await new Promise((r) => setTimeout(r, 50));
+    });
     await flush();
     await act(() => button('Trap Check · 1').click());
     await flush();

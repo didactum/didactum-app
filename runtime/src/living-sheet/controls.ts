@@ -271,7 +271,20 @@ interface InternalBetGate {
  * `_applied` vs post-gate op boundary (non-leaking scrubbing), guaranteed snap redraws,
  * and ghost-bet + truth + gap bracket rendering.
  */
+/** The words the controls show, in the learner's language. */
+export interface ControlLabels {
+  lock: string;
+  prediction: string;
+  answer: string;
+}
+
 export class ControlSurface {
+  private readonly _labels: ControlLabels;
+
+  constructor(labels: ControlLabels = { lock: 'Lock prediction', prediction: 'Prediction', answer: 'Answer' }) {
+    this._labels = labels;
+  }
+
   private readonly _specs = new Map<string, ControlSpec>();
   private readonly _values = new Map<string, ControlValue>();
   private readonly _notes = new Map<string, string>();
@@ -635,7 +648,7 @@ export class ControlSurface {
         'data-role': 'commit-bet',
         hidden: '',
       },
-      'Lock prediction',
+      this._labels.lock,
     );
 
     let pointerActive = false;
@@ -801,11 +814,11 @@ export class ControlSurface {
         revealLayer.removeAttribute('hidden');
         ghostEl.style.left = `${betPct.toFixed(2)}%`;
         ghostEl.setAttribute('data-bet-value', formatNum(reveal.learnerValue));
-        ghostEl.textContent = `Prediction ${formatNum(reveal.learnerValue)}`;
+        ghostEl.textContent = `${this._labels.prediction} ${formatNum(reveal.learnerValue)}`;
 
         truthEl.style.left = `${truthPct.toFixed(2)}%`;
         truthEl.setAttribute('data-truth-value', formatNum(reveal.truthValue));
-        truthEl.textContent = `Truth ${formatNum(reveal.truthValue)}`;
+        truthEl.textContent = `${this._labels.answer} ${formatNum(reveal.truthValue)}`;
 
         gapEl.style.left = `${loPct.toFixed(2)}%`;
         gapEl.style.width = `${widthPct.toFixed(2)}%`;

@@ -2292,6 +2292,58 @@ async fn queued_make_ends_the_turn() {
     assert_eq!(output.content, "");
 }
 
+/// The board stays up only if no `make` runs in the turn: the lesson being built owns the Stage.
+#[tokio::test]
+async fn a_make_takes_down_any_board_drawn_in_the_same_turn() {
+    let board = "<stage>\nscene \"Leaf\"\nput sun \"Sun\"\nbeat wait:guess\n</stage>\nWhere does the mass come from?";
+    let brief = json!({"kind":"lesson","title":"Photosynthesis","brief":"where a tree's mass comes from"});
+    let find = json!({"query":"photosynthesis"});
+    let words = || sse_reply(json!({"content":"Where does the mass come from?"}), "stop");
+    let cases = [
+        ("board beside the make", vec![tool_reply("make", brief.clone(), board)], 0),
+        ("board a round before the make", vec![
+            tool_reply("search_library", find, board),
+            tool_reply("make", brief.clone(), "Building it."),
+        ], 1),
+        ("board a round after the make", vec![
+            tool_reply("make", brief, ""),
+            sse_reply(json!({"content": board}), "stop"),
+            words(),
+        ], 0),
+    ];
+    for (label, bodies, saved) in cases {
+        let (url, _) = spawn_sse_script(bodies).await;
+        let host = MockHost { queue: Some(Arc::default()), ..MockHost::default() };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let req = TurnRequest {
+            conversation_id: "conv".to_string(),
+            history: Vec::new(),
+            user_text: "Build me a lesson on photosynthesis".to_string(),
+            attachments: Vec::new(),
+            active_explainer: None,
+            trail: Vec::new(),
+            cancel: CancelToken::new(),
+        };
+        let output = engine_at(&url).run_turn(req, &host, &tx).await.unwrap();
+        // What the Stage shows once every event is in, as the window folds them.
+        let mut on_stage: Vec<String> = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let TutorStreamEvent::StageOps { delta, .. } = event {
+                let id = delta["stageId"].as_str().unwrap().to_string();
+                if delta["dropped"] == json!(true) {
+                    on_stage.retain(|s| *s != id);
+                } else {
+                    on_stage.push(id);
+                }
+            }
+        }
+        assert!(on_stage.is_empty(), "{label}: {on_stage:?} still on the Stage");
+        assert_eq!(host.state.lock().unwrap().saved_stages.len(), saved, "{label}");
+        assert_eq!(host.queue.as_ref().unwrap().queued.lock().unwrap().len(), 1, "{label}");
+        assert!(!output.content.is_empty(), "{label}: the words around the board stay");
+    }
+}
+
 #[tokio::test]
 async fn make_with_a_body_still_saves_in_the_turn() {
     let full = json!({"kind":"flashcards","title":"Inverses","cards":[{"front":"3 x 4","back":"12"}]});

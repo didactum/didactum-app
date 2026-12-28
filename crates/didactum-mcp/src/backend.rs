@@ -305,9 +305,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Distilled behavioral atom returned when `express` waits on a learner gate (`beat wait:` / `lie` / `play`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LearnerAtom {
-    /// Atom category: `"bet"`, `"lie"`, `"explore"`, or `"action"`.
+    /// Atom category: `"prediction"`, `"lie"`, `"explore"`, or `"action"`.
     pub kind: String,
-    /// Compact distilled representation (e.g. `bet id=slope value=1.57 gap=1.57`).
+    /// Compact distilled representation (e.g. `prediction id=slope value=1.57 gap=1.57`).
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interaction: Option<StageInteraction>,
@@ -687,7 +687,7 @@ impl InMemoryBackend {
         self
     }
 
-    /// Injects a learner interaction (bet, lie hunt, slider trace, or action) for `sheet_id` and
+    /// Injects a learner interaction (prediction, lie hunt, slider trace, or action) for `sheet_id` and
     /// immediately wakes any `express` call currently waiting on that sheet's gate.
     pub fn submit_learner_interaction(&self, sheet_id: &str, interaction: StageInteraction) {
         let atom = distill_interaction(sheet_id, interaction);
@@ -1888,7 +1888,7 @@ impl SheetHostBackend for ControlSockBackend {
 
 fn distill_interaction(sheet_id: &str, interaction: StageInteraction) -> LearnerAtom {
     let kind = match &interaction {
-        StageInteraction::Bet { .. } => "bet",
+        StageInteraction::Bet { .. } => "prediction",
         StageInteraction::LieHunt { .. } => "lie",
         StageInteraction::SliderTrace { .. } => "explore",
         StageInteraction::Action { .. } => "action",

@@ -78,6 +78,15 @@ describe('<LivingSheet /> unified canvas UI', () => {
     expect(pinnedCard?.textContent).toContain('Legacy Wave Quiz');
   });
 
+  it('Close leaves the sheet, and stands only where there is somewhere to go', async () => {
+    const onClose = vi.fn();
+    const close = (el: HTMLElement) => el.querySelector<HTMLButtonElement>('.stage-head .ls-close');
+    expect(close(await mountSheet({ sheetId: 'sheet-pinned' }))).toBeNull();
+    const el = await mountSheet({ sheetId: 'sheet-close', onClose });
+    await act(async () => close(el)!.click());
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it('strictly separates narration timeline scrubber from fork branch DAG selector', async () => {
     const timelineEvents: number[] = [];
     const forkEvents: Array<{ branchId: string; parentRev: string | null }> = [];
@@ -136,7 +145,7 @@ describe('<LivingSheet /> unified canvas UI', () => {
 
     const el = await mountSheet({
       sheetId: 'sheet-interactive',
-      title: 'Projectile Bet',
+      title: 'Projectile',
       maxBeat: 3,
       controlOps: [
         {
@@ -187,7 +196,7 @@ describe('<LivingSheet /> unified canvas UI', () => {
       el.dispatchEvent(new KeyboardEvent('keydown', { key: ']', bubbles: true }));
     });
     expect(el.querySelector('[data-role="timeline-readout"]')?.textContent).toContain('1/3');
-    expect(el.querySelector('[aria-live="polite"]')?.textContent).toContain('Beat 1 of 3');
+    expect(el.querySelector('[aria-live="polite"]')?.textContent).toContain('Step 1 of 3');
 
     // Keyboard ArrowRight on bet handle does NOT early-commit; Enter commits and reveals gap!
     const handleInput = el.querySelector<HTMLInputElement>('[data-control-id="peak"] input[type="range"]')!;
@@ -276,18 +285,18 @@ describe('<LivingSheet /> unified canvas UI', () => {
 
     const destroysBeforePause = destroySpy.mock.calls.length;
     const pauseBtn = el.querySelector<HTMLButtonElement>('button[data-action="play-pause"]')!;
-    expect(pauseBtn.getAttribute('aria-label')).toBe('Pause motion');
+    expect(pauseBtn.getAttribute('aria-label')).toBe('Pause');
     await act(async () => {
       pauseBtn.click();
     });
-    expect(pauseBtn.getAttribute('aria-label')).toBe('Play motion');
+    expect(pauseBtn.getAttribute('aria-label')).toBe('Play');
     // Pausing MUST NOT destroy & recreate the shader renderer (which would wipe `k=9` back to `6`)!
     expect(destroySpy.mock.calls.length).toBe(destroysBeforePause);
 
     await act(async () => {
       pauseBtn.click();
     });
-    expect(pauseBtn.getAttribute('aria-label')).toBe('Pause motion');
+    expect(pauseBtn.getAttribute('aria-label')).toBe('Pause');
     expect(destroySpy.mock.calls.length).toBe(destroysBeforePause);
 
     // 2. Narrated sheet (`hasTimeline=true`): scrubbing while paused stays pinned to scrubbed time!

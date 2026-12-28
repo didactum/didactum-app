@@ -556,6 +556,13 @@ body,
   color: var(--ink-muted);
 }
 
+/* On a narrow Stage the title and Watch are what the dock keeps. */
+@media (max-width: 760px) {
+  .pane-line-title + .pane-line-label {
+    display: none;
+  }
+}
+
 .pane-line-count,
 .pane-line-elapsed {
   color: var(--ink-muted);
@@ -564,18 +571,56 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
-.draft-page {
+.stage-view {
+  position: relative;
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+
+.stage-under {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+}
+
+/* The canvas lies over the lesson it may replace, so one fades through the other. */
+.crafting-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: grid;
+  background: var(--canvas);
+  animation: crafting-in 220ms var(--ease) both;
+}
+
+.crafting-layer.leaving {
+  opacity: 0;
+  pointer-events: none;
+  animation: crafting-out 220ms var(--ease) both;
+}
+
+@keyframes crafting-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes crafting-out {
+  from {
+    opacity: 1;
+  }
+}
+
+.crafting {
   display: flex;
-  flex-direction: column;
-  justify-content: center;
   min-width: 0;
   min-height: 0;
   overflow: auto;
   padding: 48px 32px;
-  background: var(--canvas);
 }
 
-.draft-page-inner {
+.crafting-inner {
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -584,59 +629,148 @@ body,
   min-width: 0;
 }
 
-.draft-page-label {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 0;
-  font-size: 14px;
+.crafting-stay {
+  align-self: flex-start;
+  max-width: 100%;
+  min-height: 32px;
+  overflow: hidden;
   color: var(--ink-muted);
+  font-size: 14px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.draft-page-title {
+.crafting-stay:hover {
+  color: var(--ink);
+  text-decoration: underline;
+}
+
+.crafting-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   margin: 0;
-  font-size: 24px;
-  line-height: 1.3;
+  color: var(--ink-muted);
+  font-size: 14px;
+}
+
+.crafting-shimmer {
+  mask-image: linear-gradient(100deg, #000 40%, rgb(0 0 0 / 45%) 50%, #000 60%);
+  mask-size: 300% 100%;
+  animation: crafting-shimmer 2.4s linear infinite;
+}
+
+@keyframes crafting-shimmer {
+  from {
+    mask-position: 100% 0;
+  }
+  to {
+    mask-position: 0% 0;
+  }
+}
+
+.crafting-title {
+  margin: 0;
   min-block-size: 1.3em;
   color: var(--ink);
+  font-size: 24px;
+  line-height: 1.3;
   letter-spacing: -0.015em;
   overflow-wrap: break-word;
 }
 
-.draft-page-outline {
-  margin: 0;
-  padding-inline-start: 22px;
+.crafting-steps {
   display: flex;
-  flex-direction: column;
-  gap: 10px;
-  font-size: 16px;
-  line-height: 1.45;
-  color: var(--ink);
-}
-
-.draft-page-outline li {
-  animation: draft-line-in 150ms ease-out both;
-  overflow-wrap: break-word;
-}
-
-@keyframes draft-line-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
-
-.draft-page-count {
+  flex-wrap: wrap;
+  gap: 8px 24px;
   margin: 0;
-  font-size: 14px;
+  padding: 0;
   color: var(--ink-muted);
+  font-size: 14px;
+  list-style: none;
+}
+
+.crafting-steps li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.crafting-steps li[data-state='active'] {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.crafting-step-mark {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 
-.draft-page-back {
-  align-self: flex-start;
+.crafting-steps li[data-state='active'] .crafting-step-mark {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.crafting-steps li[data-state='done'] .crafting-step-mark {
+  border-color: var(--good);
+  color: var(--good);
+}
+
+.crafting-outline {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  color: var(--ink);
+  font-size: 16px;
+  line-height: 1.45;
+  list-style: none;
+}
+
+.crafting-outline li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  animation: crafting-in 150ms ease-out both;
+}
+
+.crafting-outline .icon {
+  flex: none;
+  align-self: center;
+  color: var(--good);
+}
+
+.crafting-outline li[data-state='active'] .icon {
+  color: var(--accent);
+  animation: crafting-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes crafting-pulse {
+  50% {
+    opacity: 0.4;
+  }
+}
+
+.crafting-count {
+  margin: 0;
+  color: var(--ink-muted);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.crafting-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-top: 8px;
 }
 
@@ -1136,37 +1270,128 @@ button.tool-pill:hover {
   background: var(--accent-soft);
 }
 
-/* A background build's card: one row, with its own buttons inside. */
-.tool-pill.build-pill button {
-  display: inline-flex;
+/* The lesson a build makes. While it is written the bar runs along its lower edge. */
+.lesson-card {
+  position: relative;
+  display: flex;
   align-items: center;
-  gap: 8px;
-  min-width: 0;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: inherit;
-  font: inherit;
-  text-align: start;
-  cursor: pointer;
-}
-
-.tool-pill.build-pill:has(> button:only-child:hover) {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-}
-
-.tool-pill.build-pill .build-pill-line {
+  gap: 12px;
+  width: 100%;
+  max-width: 420px;
+  min-height: 64px;
+  padding: 12px;
   overflow: hidden;
-  color: var(--ink-muted);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-card);
+  background: var(--card);
+  font-size: 14px;
+  line-height: 1.4;
+}
+
+.lesson-card:has(> .lesson-card-open) {
+  padding: 0;
+}
+
+.lesson-card-open {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 64px;
+  padding: 12px;
+  text-align: start;
+}
+
+.lesson-card-open:hover {
+  background: var(--card-hover);
+}
+
+.lesson-card-open:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.lesson-card-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-small);
+  background: color-mix(in srgb, var(--subject, var(--ink-muted)) 24%, transparent);
+  color: var(--ink);
+}
+
+.lesson-card[data-state='failed'] .lesson-card-icon {
+  color: var(--bad);
+}
+
+.lesson-card-text {
+  flex: 1;
+  display: grid;
+  min-width: 0;
+}
+
+.lesson-card-title {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  hyphens: auto;
+  overflow-wrap: break-word;
+}
+
+.lesson-card-about {
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: var(--ink-muted);
+  font-size: 12px;
 }
 
-.tool-pill.build-pill .build-pill-action {
+.lesson-card-action {
   flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   color: var(--accent);
+  font-size: 12px;
   font-weight: 600;
+}
+
+.lesson-card .craft-progress {
+  position: absolute;
+  inset-inline: 0;
+  inset-block-end: 0;
+}
+
+.craft-progress {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+}
+
+.craft-progress > span {
+  height: 3px;
+  background: var(--line);
+}
+
+.craft-progress > span[data-state='done'] {
+  background: var(--accent);
+}
+
+.craft-progress > span[data-state='active'] {
+  background: var(--accent);
+  animation: crafting-pulse 1.6s ease-in-out infinite;
+}
+
+.rail-ready {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin-inline-start: auto;
+  border-radius: 50%;
+  background: var(--good);
 }
 
 .chat-waiting {
@@ -1449,34 +1674,44 @@ button.tool-pill:hover {
   max-width: 100%;
 }
 
-.stage-actions .review-pill {
+.stage-head .review-pill {
+  flex: none;
   white-space: nowrap;
 }
 
-.stage-actions .stage-jump {
-  max-width: min(220px, 24cqi);
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+.popover.lesson-menu {
+  gap: 4px;
+  width: min(240px, calc(100cqi - 16px));
+  padding: 8px;
 }
 
-.lesson-menu {
+.lesson-menu-sub {
   display: grid;
   gap: 4px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--line);
+  padding-inline-start: 24px;
 }
 
-.lesson-menu-bar {
-  display: flex;
+.stage-version {
+  flex: none;
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-bottom: 2px;
+  gap: 4px;
+  min-height: 28px;
+  margin-inline-start: 8px;
+  padding: 0 8px;
+  border-radius: 999px;
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.stage-version:hover {
+  background: var(--card-hover);
+  color: var(--ink);
 }
 
 .lesson-menu .stage-zoom {
+  justify-self: start;
   margin-inline: 0;
   background: var(--card);
 }
@@ -1897,10 +2132,21 @@ button.tool-pill:hover {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .chat-waiting span,
-  .draft-page-outline li {
+  .chat-waiting span {
     animation: none;
     opacity: 1;
+  }
+
+  .crafting-layer,
+  .crafting-shimmer,
+  .crafting-outline li,
+  .crafting-outline li[data-state='active'] .icon,
+  .craft-progress > span[data-state='active'] {
+    animation: none;
+  }
+
+  .crafting-shimmer {
+    mask-image: none;
   }
 }
 

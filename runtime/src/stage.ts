@@ -119,7 +119,7 @@ const STAGE_UI: Record<
   Locale,
   { spotLie: string; reveal: string; cont: string; lock: string; play: string; pause: string; step: string }
 > = {
-  en: { spotLie: 'Spot the lie on the board.', reveal: 'Reveal', cont: 'Continue', lock: 'Lock in', play: 'Play', pause: 'Pause', step: 'Step' },
+  en: { spotLie: 'Spot the lie on the board.', reveal: 'Reveal', cont: 'Continue', lock: 'Lock prediction', play: 'Play', pause: 'Pause', step: 'Step' },
   es: { spotLie: 'Encuentra la afirmación falsa en el tablero.', reveal: 'Mostrar', cont: 'Continuar', lock: 'Confirmar', play: 'Reproducir', pause: 'Pausar', step: 'Paso' },
   'zh-Hans': { spotLie: '在画板上找出错误的那一项。', reveal: '显示答案', cont: '继续', lock: '确定', play: '播放', pause: '暂停', step: '第' },
   hi: { spotLie: 'बोर्ड पर गलत कथन पहचानें।', reveal: 'दिखाएँ', cont: 'आगे बढ़ें', lock: 'पक्का करें', play: 'चलाएँ', pause: 'रोकें', step: 'चरण' },

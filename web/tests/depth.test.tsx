@@ -548,7 +548,7 @@ describe('explainer stage', () => {
     return pagePort!;
   };
 
-  it('keeps <= 6 inline header controls, shows MasteryRing beside title, and moves tools + links out of OrganizePopover', async () => {
+  it('keeps <= 5 right-hand header controls, shows MasteryRing beside title, and moves tools + links out of OrganizePopover', async () => {
     const detail = makeDetail({
       dueCards: 3,
       versions: [{ version: 1, note: 'v1', createdAt: 0 }, { version: 2, note: 'v2', createdAt: 0 }],
@@ -563,7 +563,7 @@ describe('explainer stage', () => {
 
     // MasteryRing is visible beside the lesson title without opening any popover.
     expect(root.querySelector('.stage-head .mastery-ring')?.getAttribute('aria-label')).toBe('Mastery 42%');
-    expect(root.querySelectorAll('.stage-head button').length).toBeLessThanOrEqual(6);
+    expect(root.querySelectorAll('.stage-actions button').length).toBeLessThanOrEqual(5);
     expect(root.querySelector('.stage-head [aria-label="Export offline lesson"]')).toBeNull();
     expect(root.querySelector('.stage-head .stage-zoom')).toBeNull();
 
@@ -575,7 +575,8 @@ describe('explainer stage', () => {
 
     // Lesson actions menu holds ZoomControl, Pin, Export, Restart, and Organize/Delete.
     await act(() => void root.querySelector<HTMLButtonElement>('.organize-toggle')!.click());
-    const menu = root.querySelector('.organize')!;
+    await act(() => void root.querySelector<HTMLButtonElement>('[data-action="export"]')!.click());
+    const menu = root.querySelector('.lesson-menu')!;
     expect(menu.querySelector('.mastery-ring')).toBeNull();
     expect(menu.querySelector('.lesson-links')).toBeNull();
     expect(menu.querySelector('.stage-zoom')).not.toBeNull();
@@ -586,7 +587,7 @@ describe('explainer stage', () => {
     expect(props.onReview).toHaveBeenCalledWith('e1');
   });
 
-  it('keeps primary jump in the header and secondary links in the footer', async () => {
+  it('keeps every link in the footer, the way back first', async () => {
     const detail = makeDetail({
       masteryScore: 0,
       dueCards: 0,
@@ -599,9 +600,8 @@ describe('explainer stage', () => {
     );
     const props = renderStage(detail);
     await flush();
-    expect(root.querySelectorAll('.stage-head button').length).toBeLessThanOrEqual(6);
-    expect([...root.querySelectorAll<HTMLButtonElement>('.stage-head .link-chip')].map((c) => c.textContent)).toEqual(['← Prereq: Sine']);
-    expect([...root.querySelectorAll<HTMLButtonElement>('.stage-foot .link-chip')].map((c) => c.textContent)).toEqual(['Next: Fourier →']);
+    expect(root.querySelectorAll('.stage-actions button').length).toBeLessThanOrEqual(5);
+    expect([...root.querySelectorAll<HTMLButtonElement>('.link-chip')].map((c) => c.textContent)).toEqual(['← Prereq: Sine', 'Next: Fourier →']);
     expect(props.onOpenLink).not.toHaveBeenCalled();
   });
 

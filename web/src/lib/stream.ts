@@ -122,8 +122,8 @@ export const newTurn = (): LiveTurn => ({
 });
 
 /**
- * Defense-in-depth bet-hold guard: splits prose into its first sentence and the held remainder
- * so a stray LLM slip cannot spoil an active `beat wait:ID` bet or lie hunt before commitment.
+ * Splits prose into its first sentence and the held remainder, so a slip in chat cannot spoil a
+ * prediction or lie hunt. Only for a reply whose board is on the Stage and still waiting.
  */
 export function splitBetHold(text: string): { first: string; rest: string } {
   const trimmed = text.trimStart();
@@ -161,6 +161,11 @@ export function reduceTurn(turn: LiveTurn, event: TutorEvent): LiveTurn {
     case 'stage_ops':
       if (event.delta.refused === true) {
         return { ...turn, stageOps: [], betGateActive: false, text: '' };
+      }
+      // The turn builds the real thing instead: its board goes, the words around it stay.
+      if (event.delta.dropped === true) {
+        const stageOps = (turn.stageOps ?? []).filter((d) => d.stageId !== event.delta.stageId);
+        return { ...turn, stageOps, betGateActive: Boolean(turn.betGateActive && stageOps.length) };
       }
       return {
         ...turn,

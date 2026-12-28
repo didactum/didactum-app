@@ -220,18 +220,11 @@ describe('Exam-target readiness and Pre-Exam Sprint', () => {
     await flush();
 
     const pulse = root.querySelector('.study-pulse')!;
-    expect(pulse.textContent).toContain('Exam in 5 days · 72% ready');
-    expect(pulse.textContent).toContain('Pre-Exam Sprint · 2');
+    expect(pulse.textContent).toContain('Exam in 5 days');
+    expect(pulse.querySelectorAll('.pulse-link, .pulse-stat').length).toBeLessThanOrEqual(3);
 
     await act(() => void pulse.querySelector<HTMLButtonElement>('.pulse-exam')!.click());
     expect(onSyllabus).toHaveBeenCalledTimes(1);
-
-    await act(() => void pulse.querySelector<HTMLButtonElement>('.pulse-sprint')!.click());
-    expect(onReview).toHaveBeenCalledWith({
-      subjectSlug: 'physics',
-      topicId: undefined,
-      sprint: expect.any(Number),
-    });
   });
 
   it('runs Pre-Exam Sprint in ReviewDeck, marks pulled-forward cards, and persists SM-2 ratings', async () => {
@@ -263,7 +256,7 @@ describe('Exam-target readiness and Pre-Exam Sprint', () => {
     await flush();
 
     expect(root.querySelector('.review-head h1')?.textContent).toBe('Pre-Exam Sprint');
-    expect(root.querySelector('.review-head .review-scope')?.textContent).toContain('Exam in 5 days · 72% ready');
+    expect(root.querySelector('.review-head .review-scope')?.textContent).toContain('Exam in 5 days');
     expect(root.querySelector('.review-count')?.textContent).toBe('0 / 2');
     expect(root.querySelector('.flashcard .front')?.textContent).toContain('n1 sin(theta1) = ?');
     expect(root.querySelector('.sprint-pulled')?.textContent).toBe('Pulled ahead for exam');

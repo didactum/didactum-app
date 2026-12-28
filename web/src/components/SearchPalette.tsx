@@ -101,7 +101,6 @@ export function toggleFacet(query: string, facet: string): string {
 export interface PaletteQuickAction {
   id: string;
   label: string;
-  meta: string;
   icon: IconName;
   keywords: string;
   run: () => void;
@@ -121,7 +120,7 @@ export function matchQuickActions(
   }
   const terms = stripped.toLowerCase().split(/\s+/).filter(Boolean);
   return actions.filter((action) => {
-    const haystack = `${action.label} ${action.meta} ${action.keywords}`.toLowerCase();
+    const haystack = `${action.label} ${action.keywords}`.toLowerCase();
     return terms.every((term) => haystack.includes(term));
   });
 }
@@ -161,7 +160,6 @@ export function SearchPalette(props: {
     allActions.push({
       id: 'voice',
       label: props.voiceListening ? t('chat.micStop') : t('chat.mic'),
-      meta: 'Voice',
       icon: 'mic',
       keywords: 'voice mic microphone dictate speak listen toggle',
       run: props.onToggleVoice,
@@ -170,8 +168,7 @@ export function SearchPalette(props: {
   if (props.onOpenKcMap) {
     allActions.push({
       id: 'kc-map',
-      label: t('nav.graph'),
-      meta: 'KC Map',
+      label: t('sheet.map'),
       icon: 'graph',
       keywords: 'kc map concept graph zoom out knowledge overview',
       run: props.onOpenKcMap,
@@ -181,7 +178,6 @@ export function SearchPalette(props: {
     allActions.push({
       id: 'teach-back',
       label: t('teachBack.action'),
-      meta: 'Sheet',
       icon: 'spark',
       keywords: 'teach back explain memory sheet active recall',
       run: props.onTeachBack,
@@ -190,8 +186,7 @@ export function SearchPalette(props: {
   if (props.onExportMp4) {
     allActions.push({
       id: 'export-mp4',
-      label: 'Export Sheet MP4',
-      meta: 'Video',
+      label: t('search.exportVideo'),
       icon: 'download',
       keywords: 'export sheet mp4 video render movie download',
       run: props.onExportMp4,
@@ -200,8 +195,7 @@ export function SearchPalette(props: {
   if (props.onOpenEngines) {
     allActions.push({
       id: 'engines',
-      label: 'Settings & Engines',
-      meta: 'Settings',
+      label: t('studio.openSettings'),
       icon: 'settings',
       keywords: 'settings engines model setup local cloud preferences',
       run: props.onOpenEngines,
@@ -211,7 +205,6 @@ export function SearchPalette(props: {
     allActions.push({
       id: 'profile',
       label: t('profile.title'),
-      meta: 'Profile',
       icon: 'user',
       keywords: 'profile learner preferences language',
       run: props.onOpenProfile,
@@ -221,7 +214,6 @@ export function SearchPalette(props: {
     allActions.push({
       id: 'kiosk',
       label: t('app.kioskShortcut'),
-      meta: 'Kiosk',
       icon: 'lock',
       keywords: 'kiosk lock exam mode educator',
       run: props.onOpenKiosk,
@@ -385,7 +377,6 @@ export function SearchPalette(props: {
                 <div>
                   <p class="hit-title ellipsis" dir="auto">{row.action.label}</p>
                 </div>
-                <span class="hit-meta palette-action-badge">{row.action.meta}</span>
               </li>
             );
           }

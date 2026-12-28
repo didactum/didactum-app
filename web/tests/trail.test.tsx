@@ -260,6 +260,8 @@ describe('conversation trail', () => {
     );
     await flush();
 
+    await vi.waitFor(() => expect(root.querySelector('.stage-version')).not.toBeNull());
+    await act(() => void root.querySelector<HTMLButtonElement>('.stage-version')!.click());
     const timeline = root.querySelector<HTMLElement>('.timeline')!;
     expect(timeline).not.toBeNull();
     const whenNow = timeline.querySelector('.timeline-when')!.textContent;

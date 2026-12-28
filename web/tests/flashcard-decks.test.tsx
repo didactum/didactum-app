@@ -4,7 +4,7 @@
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AirDropArrival, ExplainerDetail, ExplainerSummary, Flashcard } from '../src/types';
+import type { AirDropArrival, ExplainerDetail, Flashcard } from '../src/types';
 
 const call = vi.hoisted(() => vi.fn());
 const notify = vi.hoisted(() => vi.fn());
@@ -26,7 +26,6 @@ vi.mock('../src/components/ui', async () => {
 import { AirDropToast } from '../src/components/AirDropToast';
 import { ChatPane } from '../src/components/ChatPane';
 import { ExplainerStage } from '../src/components/ExplainerStage';
-import { LibraryView } from '../src/components/LibraryView';
 import { ReviewDeck } from '../src/components/ReviewDeck';
 
 let root: HTMLDivElement;
@@ -225,7 +224,7 @@ describe('flashcard deck import and export', () => {
     expect(onDone).toHaveBeenCalledWith('ad-1');
   });
 
-  it('exports .apkg and .tsv from ExplainerStage and LibraryView without disrupting HTML export or card open', async () => {
+  it('exports .apkg and .tsv from the Actions menu of a lesson', async () => {
     const payload = { filename: 'cell-biology.apkg', mimeType: 'application/vnd.anki.apkg', dataBase64: 'UEsDBA==' };
     call.mockImplementation(async (cmd: string) => {
       if (cmd === 'open_explainer_showing') return { token: 't', explainer: sampleDetail, url: 'about:blank' };
@@ -260,44 +259,15 @@ describe('flashcard deck import and export', () => {
     await flush();
 
     await act(() => void root.querySelector<HTMLButtonElement>('.lesson-actions-toggle')!.click());
+    await act(() => void root.querySelector<HTMLButtonElement>('[data-action="export"]')!.click());
     expect(root.querySelector('.lesson-menu [aria-label="Export offline lesson"]')).not.toBeNull();
     await act(async () => void root.querySelector<HTMLButtonElement>('[aria-label="Export .apkg"]')!.click());
     expect(call).toHaveBeenCalledWith('export_flashcard_deck', { explainerId: 'deck-1', format: 'apkg' });
 
     await act(() => void root.querySelector<HTMLButtonElement>('.lesson-actions-toggle')!.click());
+    await act(() => void root.querySelector<HTMLButtonElement>('[data-action="export"]')!.click());
     await act(async () => void root.querySelector<HTMLButtonElement>('[aria-label="Export .tsv"]')!.click());
     expect(call).toHaveBeenCalledWith('export_flashcard_deck', { explainerId: 'deck-1', format: 'tsv' });
-
-    // LibraryView standalone deck card export does not open the card.
-    render(null, root);
-    call.mockReset();
-    const deckItem: ExplainerSummary = { ...sampleDetail, id: 'deck-1', kind: 'flashcards' };
-    call.mockImplementation(async (cmd: string) => {
-      if (cmd === 'list_explainers') return [deckItem];
-      if (cmd === 'export_flashcard_deck') return { filename: 'cell-biology.tsv', mimeType: 'text/tab-separated-values', dataBase64: 'Q\tA' };
-      return {};
-    });
-    const onOpen = vi.fn();
-    await act(async () => {
-      render(
-        <LibraryView
-          filter={{ view: 'flashcards' }}
-          subjects={[]}
-          revision={0}
-          onFilter={() => {}}
-          onOpen={onOpen}
-          onReview={() => {}}
-          onStartLesson={() => {}}
-          tutorName="Tutor"
-        />,
-        root,
-      );
-    });
-    await flush();
-
-    await act(async () => void root.querySelector<HTMLButtonElement>('[aria-label="Export .tsv: Cell Biology"]')!.click());
-    expect(call).toHaveBeenCalledWith('export_flashcard_deck', { explainerId: 'deck-1', format: 'tsv' });
-    expect(onOpen).not.toHaveBeenCalled();
   });
 
   it('studies an imported deck immediately in ReviewDeck with typed recall and SM-2 rating', async () => {

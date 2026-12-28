@@ -362,7 +362,7 @@ fn pedagogy_stage_interaction_formatter_is_compact_deterministic_and_leak_safe()
             gap: Some(1.5704),
         },
     );
-    assert_eq!(bet, "[STAGE] s1 bet id=bet choice=top value=1.57 truth=0 gap=1.57");
+    assert_eq!(bet, "[STAGE] s1 prediction id=bet choice=top value=1.57 truth=0 gap=1.57");
 
     // Pre-reveal lie miss must NOT leak `why`.
     let lie_hidden = format_stage_interaction(
@@ -426,7 +426,7 @@ fn pedagogy_stage_interaction_formatter_is_compact_deterministic_and_leak_safe()
     );
     assert_eq!(
         multi,
-        "[STAGE] s1 action id=game value=\"gave up\" moves=5\n[STAGE] s1 bet id=b1 choice=even truth=odd"
+        "[STAGE] s1 action id=game value=\"gave up\" moves=5\n[STAGE] s1 prediction id=b1 choice=even truth=odd"
     );
 }
 
