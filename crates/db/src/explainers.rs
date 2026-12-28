@@ -1155,6 +1155,7 @@ pub(crate) fn load_explainer_detail(
         links,
         flashcards,
         recent_quizzes,
+        origin_chat: crate::trail::origin_chat(conn, explainer_id)?,
     })
 }
 

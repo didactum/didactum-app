@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use protocol::types::{
-    ChatMessage, Difficulty, ExplainerDetail, ExplainerKind, ExplainerSummary, SearchHit, SearchQuery,
+    ArtifactOriginChat, ConversationMatch, ConversationWindow, ChatMessage, Difficulty, ExplainerDetail, ExplainerKind, ExplainerSummary, SearchHit, SearchQuery,
     StudyStats, Subject, Topic, TutorStreamEvent,
 };
 use serde_json::{json, Value};
@@ -13,7 +13,7 @@ use tutor::{
     AttachmentKind, BoxFuture, BuildControl, BuildInput, BuildNote, BuildPhase, BuildQueue,
     BuildReceipt, BuildRequest, CancelToken, CreateExplainerRequest, CreateFlashcardsRequest,
     LessonBuilderAgent, SaveGate,
-    CreateQuizRequest, ExplainerReadResult, ExplainerWriteResult, FlashcardsWriteResult,
+    CreateQuizRequest, ExplainerReadResult, DIDACTUM_STATIC_SYSTEM_PROMPT, ExplainerWriteResult, FlashcardsWriteResult,
     InklingClient, InklingClientConfig, LibraryOutline, LinkConceptsRequest, LinkConceptsResult,
     LogMasteryRequest, LogMasteryResult, OrganizeLibraryRequest, OrganizeLibraryResult,
     PatchExplainerRequest, ProcessedAttachment, RecoveryCause, SaveStageSessionRequest,
@@ -37,6 +37,7 @@ struct HostState {
 struct MockHost {
     state: Arc<Mutex<HostState>>,
     queue: Option<Arc<FakeQueue>>,
+    origin_chat: Option<ArtifactOriginChat>,
 }
 
 #[derive(Default)]
@@ -60,6 +61,40 @@ impl BuildQueue for FakeQueue {
 }
 
 impl TutorHost for MockHost {
+    fn read_conversation<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        around_message_id: Option<&'a str>,
+        _window: usize,
+    ) -> BoxFuture<'a, Result<ConversationWindow, TutorError>> {
+        Box::pin(async move {
+            Ok(ConversationWindow {
+                conversation_id: conversation_id.to_string(),
+                title: format!("around {}", around_message_id.unwrap_or("latest")),
+                total_messages: 0,
+                messages: Vec::new(),
+            })
+        })
+    }
+
+    fn search_conversations<'a>(
+        &'a self,
+        query: Option<&'a str>,
+        _explainer_id: Option<&'a str>,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<ConversationMatch>, TutorError>> {
+        Box::pin(async move {
+            Ok(vec![ConversationMatch {
+                conversation_id: "chat_found".to_string(),
+                title: query.unwrap_or_default().to_string(),
+                updated_at: 0,
+                message_id: None,
+                snippet: String::new(),
+                linked_explainers: Vec::new(),
+            }])
+        })
+    }
+
     fn builds(&self) -> Option<&dyn BuildQueue> {
         self.queue.as_deref().map(|q| q as &dyn BuildQueue)
     }
@@ -306,6 +341,7 @@ impl TutorHost for MockHost {
     ) -> BoxFuture<'_, Result<ExplainerReadResult, TutorError>> {
         let id = explainer_id.to_string();
         let state = self.state.clone();
+        let origin_chat = self.origin_chat.clone();
         Box::pin(async move {
             let (title, slug, html) = {
                 let guard = state.lock().unwrap();
@@ -358,6 +394,7 @@ impl TutorHost for MockHost {
                     links: Vec::new(),
                     flashcards: Vec::new(),
                     recent_quizzes: Vec::new(),
+                    origin_chat,
                 },
                 html,
             })
@@ -2372,4 +2409,65 @@ async fn builder_agent_researches_and_steers_mid_flight() {
     for phase in [BuildPhase::Researching, BuildPhase::Drafting] {
         assert!(phases.contains(&phase), "never reported {phase:?}");
     }
+}
+
+#[tokio::test]
+async fn an_open_lesson_from_another_chat_is_a_pointer_the_tutor_follows_with_tools() {
+    let (url, seen) = spawn_sse_script(vec![
+        tool_reply("search_conversations", json!({"query":"tides"}), ""),
+        tool_reply(
+            "read_conversation",
+            json!({"conversation_id":"chat_then","around_message_id":"msg_then"}),
+            "",
+        ),
+        sse_reply(json!({"content":"Because the moon pulls."}), "stop"),
+    ])
+    .await;
+    let cid = "0b6f2a54-9c1e-4d7b-8a3f-2e5c7d9b1a60";
+    let mid = "7d1c4e88-3b2a-4f96-a5d0-6c9e8f217b34";
+    let host = MockHost {
+        origin_chat: Some(ArtifactOriginChat {
+            conversation_id: cid.to_string(),
+            conversation_title: "Why tides?".to_string(),
+            message_id: Some(mid.to_string()),
+        }),
+        ..MockHost::default()
+    };
+    let open = host.get_explainer("exp_keep").await.unwrap().detail.summary;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut req = TurnRequest {
+        conversation_id: "conv_now".to_string(),
+        history: Vec::new(),
+        user_text: "Why did we explain it that way?".to_string(),
+        attachments: Vec::new(),
+        active_explainer: Some(open),
+        trail: Vec::new(),
+        cancel: CancelToken::new(),
+    };
+    engine_at(&url).run_turn(req.clone(), &host, &tx).await.unwrap();
+
+    let requests = seen.lock().unwrap().clone();
+    assert_eq!(requests[0]["messages"][0]["content"], json!(DIDACTUM_STATIC_SYSTEM_PROMPT));
+    let pointer = |request: &Value| {
+        let message = request["messages"].as_array().unwrap().last().unwrap();
+        let sent = message["content"].as_str().expect("text turn");
+        let lines = sent.lines().skip_while(|l| !l.starts_with("- Open on Stage:"));
+        lines.take(2).collect::<Vec<_>>().join("\n")
+    };
+    let away = pointer(&requests[0]);
+    assert!(away.contains(&format!("origin_chat={cid} origin_msg={mid} (different from current chat")));
+    let ids_and_title = open_ids_len(&away, &["exp_keep", "Sample", cid, mid]);
+    assert!(away.len() - ids_and_title <= 180, "pointer words grew: {away}");
+    assert!(requests[1].to_string().contains("chat_found"));
+    assert!(requests[2].to_string().contains("around msg_then"));
+
+    // In the chat that made it there is nothing to point away to.
+    req.conversation_id = cid.to_string();
+    engine_at(&url).run_turn(req, &host, &tx).await.unwrap();
+    let home = pointer(seen.lock().unwrap().last().unwrap());
+    assert!(home.contains("origin_chat=") && !home.contains("different from"));
+}
+
+fn open_ids_len(pointer: &str, parts: &[&str]) -> usize {
+    parts.iter().filter(|p| pointer.contains(**p)).map(|p| p.len()).sum()
 }

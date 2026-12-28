@@ -133,6 +133,56 @@ pub struct ExplainerDetail {
     pub links: Vec<ExplainerLink>,
     pub flashcards: Vec<Flashcard>,
     pub recent_quizzes: Vec<QuizAttempt>,
+    pub origin_chat: Option<ArtifactOriginChat>,
+}
+
+/// The chat, and the reply in it, that made this artifact (or the first chat that opened it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactOriginChat {
+    pub conversation_id: String,
+    pub conversation_title: String,
+    pub message_id: Option<String>,
+}
+
+/// A bounded slice of one past chat, as plain text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationWindow {
+    pub conversation_id: String,
+    pub title: String,
+    pub total_messages: usize,
+    pub messages: Vec<ConversationTurn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationTurn {
+    pub id: String,
+    pub role: String,
+    pub timestamp: i64,
+    pub text: String,
+    pub artifacts: Vec<ConversationArtifact>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationArtifact {
+    pub explainer_id: String,
+    pub title: String,
+    pub kind: ExplainerKind,
+}
+
+/// One past chat that matched a search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationMatch {
+    pub conversation_id: String,
+    pub title: String,
+    pub updated_at: i64,
+    pub message_id: Option<String>,
+    pub snippet: String,
+    pub linked_explainers: Vec<ConversationArtifact>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

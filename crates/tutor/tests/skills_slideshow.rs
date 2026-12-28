@@ -421,6 +421,7 @@ impl TutorHost for DeckHost {
                     links: Vec::new(),
                     flashcards: Vec::new(),
                     recent_quizzes: Vec::new(),
+                    origin_chat: None,
                 },
                 html: saved.html.clone(),
             })
@@ -551,7 +552,7 @@ async fn a_slideshow_turn_auto_loads_the_skill_compiles_the_deck_and_patches_one
     for body in bodies.iter() {
         assert_eq!(body["messages"][0], bodies[0]["messages"][0]);
         assert_eq!(body["tools"], bodies[0]["tools"]);
-        assert_eq!(body["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 13);
     }
     let tool_results: Vec<Value> = bodies[1]["messages"]
         .as_array()

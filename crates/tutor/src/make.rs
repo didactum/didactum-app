@@ -2079,6 +2079,7 @@ mod tests {
                         flashcards: vec![],
                         links: vec![],
                         recent_quizzes: vec![],
+                        origin_chat: None,
                     },
                     html,
                 })

@@ -7,8 +7,9 @@ use std::pin::Pin;
 use protocol::constants::limits;
 use protocol::locale::Locale;
 use protocol::types::{
-    BuildState, Difficulty, ExplainerDetail, ExplainerKind, ExplainerSummary, LearnerProfile, LinkRelation,
-    SearchHit, SearchQuery, SearchScope, StudyStats, Subject,
+    BuildState, ConversationMatch, ConversationWindow, Difficulty, ExplainerDetail, ExplainerKind,
+    ExplainerSummary, LearnerProfile, LinkRelation, SearchHit, SearchQuery, SearchScope,
+    StudyStats, Subject,
 };
 use protocol::validation::{is_slug, slugify};
 use serde::{Deserialize, Serialize};
@@ -616,6 +617,26 @@ pub trait TutorHost: Send + Sync {
         req: LogMasteryRequest,
     ) -> BoxFuture<'_, Result<LogMasteryResult, TutorError>>;
 
+    /// A bounded slice of one chat. Hosts that store chats override this.
+    fn read_conversation<'a>(
+        &'a self,
+        _conversation_id: &'a str,
+        _around_message_id: Option<&'a str>,
+        _window: usize,
+    ) -> BoxFuture<'a, Result<ConversationWindow, TutorError>> {
+        Box::pin(async { Err(TutorError::Host("past chats are not available here".into())) })
+    }
+
+    /// Past chats by words, by artifact, or both. Hosts that store chats override this.
+    fn search_conversations<'a>(
+        &'a self,
+        _query: Option<&'a str>,
+        _explainer_id: Option<&'a str>,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<ConversationMatch>, TutorError>> {
+        Box::pin(async { Err(TutorError::Host("past chats are not available here".into())) })
+    }
+
     /// One model call finished. Hosts that keep diagnostics override this; it must not block.
     fn record_inference(&self, _sample: InferenceSample) {}
 
@@ -715,7 +736,9 @@ pub const TOOL_LOG_MASTERY: &str = "log_mastery";
 pub const TOOL_MAKE: &str = "make";
 pub const TOOL_ORGANIZE_LIBRARY: &str = "organize_library";
 pub const TOOL_PLAN: &str = "plan";
+pub const TOOL_READ_CONVERSATION: &str = "read_conversation";
 pub const TOOL_SAVE_LEARNER_PROFILE: &str = "save_learner_profile";
+pub const TOOL_SEARCH_CONVERSATIONS: &str = "search_conversations";
 pub const TOOL_SEARCH_LIBRARY: &str = "search_library";
 pub const TOOL_SHOW: &str = "show";
 
@@ -746,7 +769,7 @@ pub(crate) fn artifact_tool_def(name: &str, board_note: &str) -> ToolDefinition 
     ToolDefinition::function_ordered(name, description, parameters, &order)
 }
 
-/// Return all 10 Didactum tutor tool definitions in deterministic alphabetical order
+/// Return all Didactum tutor tool definitions in deterministic alphabetical order
 /// with canonical sorted JSON schema keys for maximum oMLX SSD KV prefix cache hits.
 pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
     let builtin_playbooks: Vec<&str> = all_skills().iter().map(|s| s.id).collect();
@@ -1017,6 +1040,37 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                     "subject": { "type": "string" },
                     "tag": { "type": "string" },
                     "topic": { "type": "string" }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            TOOL_READ_CONVERSATION,
+            "Read a short stretch of an earlier chat, such as the one that made the open lesson. Read only.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["conversation_id"],
+                "properties": {
+                    "conversation_id": { "type": "string" },
+                    "around_message_id": {
+                        "type": "string",
+                        "description": "Center on this message; omit for the latest turns."
+                    },
+                    "window": { "type": "integer", "minimum": 1, "maximum": 16 }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            TOOL_SEARCH_CONVERSATIONS,
+            "Find earlier chats by words, by the artifact they made or opened, or both. Give query or explainer_id. Read only.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": [],
+                "properties": {
+                    "query": { "type": "string", "description": "A few words the chat would contain." },
+                    "explainer_id": { "type": "string", "description": "Explainer ID or slug." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 10 }
                 }
             }),
         ),
@@ -2804,6 +2858,34 @@ pub fn parse_get_explainer_args(args: &Value) -> Result<String, String> {
         .to_string())
 }
 
+/// `(conversation_id, around_message_id, window)`; a window of 0 means the default.
+pub fn parse_read_conversation_args(
+    args: &Value,
+) -> Result<(String, Option<String>, usize), String> {
+    let conversation_id =
+        required_nonempty_alias(args, &["conversation_id", "conversationId", "id"])?
+            .trim()
+            .to_string();
+    let around = optional_trimmed_alias(args, &["around_message_id", "aroundMessageId", "message_id"])
+        .filter(|s| !s.is_empty());
+    let window = parse_u64_lenient(args.get("window")).unwrap_or(0) as usize;
+    Ok((conversation_id, around, window))
+}
+
+/// `(query, explainer_id, limit)`, with at least one of the first two.
+pub fn parse_search_conversations_args(
+    args: &Value,
+) -> Result<(Option<String>, Option<String>, usize), String> {
+    let query = optional_trimmed_alias(args, &["query", "q"]).filter(|s| !s.is_empty());
+    let explainer_id = optional_trimmed_alias(args, &["explainer_id", "explainerId"])
+        .filter(|s| !s.is_empty());
+    if query.is_none() && explainer_id.is_none() {
+        return Err("search_conversations needs a query or an explainer_id".to_string());
+    }
+    let limit = parse_u64_lenient(args.get("limit")).unwrap_or(5) as usize;
+    Ok((query, explainer_id, limit))
+}
+
 pub fn parse_show_args(args: &Value) -> Result<ShowRequest, String> {
     let artifact = optional_trimmed_alias(args, &["artifact", "explainer_id", "explainerId", "id"]);
     let slide = match args.get("slide").filter(|v| !v.is_null()) {
@@ -3463,7 +3545,7 @@ mod tests {
     #[test]
     fn tool_schemas_are_sorted_and_byte_stable() {
         let defs = tutor_tool_definitions();
-        assert_eq!(defs.len(), 11);
+        assert_eq!(defs.len(), 13);
         let names: Vec<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
         assert_eq!(
             names,
@@ -3476,7 +3558,9 @@ mod tests {
                 "make",
                 "organize_library",
                 "plan",
+                "read_conversation",
                 "save_learner_profile",
+                "search_conversations",
                 "search_library",
                 "show",
             ]

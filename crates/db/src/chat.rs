@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
+use protocol::text::truncate_chars;
 use protocol::types::{
-    AttachmentRecord, ChatMessage, Conversation, ExplainerSourceLink,
+    AttachmentRecord, ChatMessage, Conversation, ConversationTurn, ConversationWindow,
+    ExplainerSourceLink,
     SourceLessonLink, SourcePageWork, SourceWorkState, ToolCallRecord,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -11,12 +13,41 @@ use crate::db::{
     new_id, now_secs, resolve_explainer_id, resolve_subject_id, DidactumDb,
 };
 use crate::error::DbError;
+use crate::html_text::chat_plain_text;
 use crate::recall::live_mastery_sql;
 
 /// Maximum persisted notes size per source page.
 pub const MAX_SOURCE_NOTES_BYTES: usize = 128 * 1024;
 /// Maximum persisted freehand ink JSON size per source page.
 pub const MAX_SOURCE_INK_BYTES: usize = 512 * 1024;
+
+/// Turns [`DidactumDb::read_conversation_window`] returns when the caller names no size.
+pub const DEFAULT_WINDOW_TURNS: usize = 8;
+const MAX_WINDOW_TURNS: usize = 16;
+/// Characters of message text one window may carry, shared across its turns.
+pub const MAX_WINDOW_CHARS: usize = 4_000;
+
+/// Cuts `texts` to `budget` characters in total: short turns stay whole and the long ones share
+/// what is left, so no turn in the window goes missing.
+fn fit_to_budget(texts: &mut [String], budget: usize) {
+    let mut order: Vec<(usize, usize)> = texts
+        .iter()
+        .enumerate()
+        .map(|(i, text)| (text.chars().count(), i))
+        .collect();
+    order.sort_unstable();
+    let (mut left, mut waiting) = (budget, order.len());
+    for (len, i) in order {
+        let share = left / waiting;
+        if len > share {
+            let mut cut = truncate_chars(&texts[i], share.saturating_sub(1));
+            cut.push('…');
+            texts[i] = cut;
+        }
+        left -= len.min(share);
+        waiting -= 1;
+    }
+}
 
 /// Input payload for [`DidactumDb::append_message`].
 #[derive(Debug, Clone)]
@@ -408,6 +439,91 @@ impl DidactumDb {
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(msgs)
+        })
+    }
+
+    /// A bounded, plain-text slice of one chat: the `window` turns around `around_message_id`,
+    /// or the latest ones. Never more than [`MAX_WINDOW_CHARS`] characters of text.
+    pub fn read_conversation_window(
+        &self,
+        conversation_id: &str,
+        around_message_id: Option<&str>,
+        window: usize,
+    ) -> Result<ConversationWindow, DbError> {
+        let window = match window {
+            0 => DEFAULT_WINDOW_TURNS,
+            n => n.min(MAX_WINDOW_TURNS),
+        };
+        self.read(|conn| {
+            let title: String = conn
+                .query_row(
+                    "SELECT title FROM conversations WHERE id = ?1 AND deleted_at IS NULL",
+                    params![conversation_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    DbError::NotFound(format!("conversation '{conversation_id}' not found"))
+                })?;
+
+            let ids: Vec<String> = conn
+                .prepare(
+                    "SELECT id FROM messages
+                     WHERE conversation_id = ?1 AND role IN ('user', 'assistant')
+                     ORDER BY created_at ASC, rowid ASC",
+                )?
+                .query_map(params![conversation_id], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+
+            let last_start = ids.len().saturating_sub(window);
+            let start = match around_message_id {
+                None => last_start,
+                Some(anchor) => ids
+                    .iter()
+                    .position(|id| id == anchor)
+                    .ok_or_else(|| {
+                        DbError::NotFound(format!("message '{anchor}' is not in this chat"))
+                    })?
+                    .saturating_sub(window / 2)
+                    .min(last_start),
+            };
+
+            let artifacts = crate::trail::trail_artifacts(conn, conversation_id)?;
+            let mut turn_stmt = conn
+                .prepare("SELECT role, content, created_at FROM messages WHERE id = ?1")?;
+            let mut messages = Vec::new();
+            for id in ids.iter().skip(start).take(window) {
+                let (role, content, timestamp): (String, String, i64) = turn_stmt
+                    .query_row(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                let mut made: Vec<_> = Vec::new();
+                for (message_id, artifact) in &artifacts {
+                    if message_id.as_deref() == Some(id) && made.len() < 4 && !made.contains(artifact)
+                    {
+                        made.push(artifact.clone());
+                    }
+                }
+                messages.push(ConversationTurn {
+                    id: id.clone(),
+                    role,
+                    timestamp,
+                    text: chat_plain_text(&content),
+                    artifacts: made,
+                });
+            }
+
+            let mut texts: Vec<String> =
+                messages.iter_mut().map(|m| std::mem::take(&mut m.text)).collect();
+            fit_to_budget(&mut texts, MAX_WINDOW_CHARS);
+            for (message, text) in messages.iter_mut().zip(texts) {
+                message.text = text;
+            }
+
+            Ok(ConversationWindow {
+                conversation_id: conversation_id.to_string(),
+                title,
+                total_messages: ids.len(),
+                messages,
+            })
         })
     }
 

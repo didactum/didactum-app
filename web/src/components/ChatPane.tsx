@@ -135,6 +135,8 @@ const TOOLS = new Set([
   'link_concepts',
   'search_library',
   'get_explainer',
+  'read_conversation',
+  'search_conversations',
   'log_mastery',
   'save_learner_profile',
   'express',
@@ -299,7 +301,7 @@ function BuildPill({
 const HIDDEN_TOOLS = new Set(['load_skill', 'plan', 'show']);
 
 /** Lookups and bookkeeping the learner never asked to see: only their running state shows. */
-const PLUMBING = new Set(['search_library', 'get_explainer', 'log_mastery', 'save_learner_profile', 'inspect_attachment', 'create_subject']);
+const PLUMBING = new Set(['search_library', 'get_explainer', 'read_conversation', 'search_conversations', 'log_mastery', 'save_learner_profile', 'inspect_attachment', 'create_subject']);
 
 /** A `make` folded into a build that already has its card: it saved nothing and names nothing. */
 const foldedMake = (tool: ToolActivity) => tool.name === 'make' && !tool.build && !tool.explainerId && !tool.summary.trim();
@@ -385,7 +387,7 @@ function Message({
 }) {
   if (message.role === 'user') {
     return (
-      <article class="msg msg-user" aria-label={t('chat.you')}>
+      <article class="msg msg-user" data-message-id={message.id} aria-label={t('chat.you')}>
         {message.attachments.length > 0 && (
           <div class="chips">
             {message.attachments.map((a) => (
@@ -405,7 +407,7 @@ function Message({
   const parts = holdActive ? splitBetHold(message.content) : null;
   const visibleText = parts ? parts.first : message.content;
   return (
-    <article class="msg msg-tutor" aria-label={tutorName}>
+    <article class="msg msg-tutor" data-message-id={message.id} aria-label={tutorName}>
       {message.reasoning && <Thinking text={message.reasoning} live={false} />}
       {tools.filter(shown).map((tool) => {
         let entry: TrailEntry | undefined;
@@ -538,7 +540,12 @@ export interface ChatPaneProps {
   /** What to call the tutor in copy: the loaded model's family, or `Tutor`. */
   tutorName: string;
   mode?: 'studio' | 'review' | 'graph';
-  activeExplainer: { id: string; title: string; hint?: string } | null;
+  activeExplainer: { id: string; title: string; hint?: string; originChatId?: string } | null;
+  /** A saved turn to scroll to and highlight once its chat is on screen. */
+  jumpToMessageId?: string;
+  onJumped?: () => void;
+  /** Set after a jump to a lesson's original chat: the way back. */
+  returnTo?: { title: string; onBack: () => void; onDismiss: () => void };
   /** Used when no lesson is on the Stage (e.g. reviewing flashcards in ReviewDeck). */
   fallbackExplainerId?: string;
   trail?: TrailEntry[];
@@ -664,6 +671,8 @@ export function ChatPane(props: ChatPaneProps) {
   const messagesRef = useRef(chat.messages);
   messagesRef.current = chat.messages;
   const pinned = useRef(true);
+  // While a jump scrolls, following the newest message would cancel it.
+  const jumpingUntil = useRef(0);
   const busy = turnActive(chat.turn);
   const uploading = chat.attachments.some((a) => !a.record);
   const hasInput = chat.draft.trim() !== '' || chat.attachments.length > 0;
@@ -731,12 +740,29 @@ export function ChatPane(props: ChatPaneProps) {
   // Follow the stream unless the student has scrolled up to read.
   useLayoutEffect(() => {
     const el = scroller.current;
-    if (el && pinned.current) el.scrollTop = el.scrollHeight;
+    if (el && pinned.current && Date.now() >= jumpingUntil.current) el.scrollTop = el.scrollHeight;
   });
   useEffect(() => {
     pinned.current = true;
     setAway(false);
   }, [chat.activeId]);
+  useEffect(() => {
+    const id = props.jumpToMessageId;
+    if (!id) return;
+    const turn = [...(scroller.current?.querySelectorAll<HTMLElement>('[data-message-id]') ?? [])].find(
+      (node) => node.dataset.messageId === id,
+    );
+    if (!turn) return;
+    pinned.current = false;
+    jumpingUntil.current = Date.now() + 1800;
+    const still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    // A turn taller than the pane is read from its first line.
+    const block = turn.offsetHeight > (scroller.current?.clientHeight ?? 0) ? 'start' : 'center';
+    turn.scrollIntoView({ behavior: still ? 'auto' : 'smooth', block: turn.offsetHeight ? block : 'center' });
+    turn.classList.add('msg-flash');
+    setTimeout(() => turn.classList.remove('msg-flash'), 1800);
+    props.onJumped?.();
+  }, [props.jumpToMessageId, chat.messages]);
   useEffect(() => {
     if (chat.focusRequest) input.current?.focus();
   }, [chat.focusRequest]);
@@ -749,6 +775,7 @@ export function ChatPane(props: ChatPaneProps) {
 
   const stageFocus = useStageFocus();
   const stageNow = activeExplainer && stageFocus?.explainerId === activeExplainer.id ? stageFocus : null;
+  const fromEarlierChat = !!activeExplainer?.originChatId && activeExplainer.originChatId !== chat.activeId;
   const stageAt = stageNow?.slide
     ? t('chat.stageSlide', { n: stageNow.slide })
     : stageNow?.step
@@ -1001,6 +1028,25 @@ export function ChatPane(props: ChatPaneProps) {
         });
       }}
     >
+      {props.returnTo && (
+        <div class="chat-return">
+          <button type="button" class="chat-return-back" onClick={props.returnTo.onBack}>
+            <Icon name="chevron" size={13} />
+            <span class="ellipsis" dir="auto">
+              {t('chat.backTo', { title: props.returnTo.title })}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="context-clear"
+            aria-label={t('common.dismiss')}
+            title={t('common.dismiss')}
+            onClick={props.returnTo.onDismiss}
+          >
+            <Icon name="close" size={11} />
+          </button>
+        </div>
+      )}
       <div
         class="chat-scroll"
         ref={scroller}
@@ -1209,8 +1255,13 @@ export function ChatPane(props: ChatPaneProps) {
           ) : activeExplainer ? (
             <p class="composer-context">
               <Icon name="link" size={12} />
-              <span class="ellipsis">
-                {stageAt ? t('chat.askingAt', { title: activeExplainer.title, at: stageAt }) : t('chat.asking', { title: activeExplainer.title })}
+              {/* "from earlier chat" is the point of the line, so it wraps instead of being cut. */}
+              <span class={fromEarlierChat ? 'context-wrap' : 'ellipsis'}>
+                {fromEarlierChat
+                  ? t('chat.viewingEarlier', { title: activeExplainer.title })
+                  : stageAt
+                    ? t('chat.askingAt', { title: activeExplainer.title, at: stageAt })
+                    : t('chat.asking', { title: activeExplainer.title })}
               </span>
               <button
                 type="button"

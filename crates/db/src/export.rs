@@ -425,6 +425,7 @@ mod tests {
             links: vec![],
             flashcards: vec![],
             recent_quizzes: vec![],
+            origin_chat: None,
         };
         let raw_html = "<!doctype html><html><head><title>Board</title></head><body><didactum-stage data-ir=\"1\"><script type=\"application/json\">[]</script></didactum-stage></body></html>";
         let fake_stage_js = r#"function esc(s){return s.replace(/<!--/g,"\\u003c!--");}const t=`<script>${x}</script>`;"#;

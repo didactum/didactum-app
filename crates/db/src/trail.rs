@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
-use protocol::text::{collapse_whitespace, containment, content_tokens};
-use protocol::types::{ExplainerKind, TrailEntry, TrailOrigin};
+use protocol::text::{clip, collapse_whitespace, containment, content_tokens};
+use protocol::types::{
+    ArtifactOriginChat, ConversationArtifact, ExplainerKind, TrailEntry, TrailOrigin,
+};
 use rusqlite::{params, types::ValueRef, Connection, OptionalExtension, Row};
 use serde_json::Value;
 
@@ -425,6 +427,70 @@ fn is_missing_schema_object(err: &rusqlite::Error, needle: &str) -> bool {
         rusqlite::Error::SqlInputError { msg, .. } => msg.contains(needle),
         _ => false,
     }
+}
+
+/// The live chat that first made the artifact, else the first one that opened it.
+pub(crate) fn origin_chat(
+    conn: &Connection,
+    explainer_id: &str,
+) -> Result<Option<ArtifactOriginChat>, DbError> {
+    let found = conn
+        .query_row(
+            "SELECT t.conversation_id, c.title, m.id
+             FROM conversation_trail t
+             JOIN conversations c ON c.id = t.conversation_id
+             LEFT JOIN messages m ON m.id = t.message_id AND m.conversation_id = t.conversation_id
+             WHERE t.explainer_id = ?1 AND c.deleted_at IS NULL
+             ORDER BY (t.origin = 'made') DESC, t.created_at ASC, t.rowid ASC
+             LIMIT 1",
+            params![explainer_id],
+            |r| {
+                Ok(ArtifactOriginChat {
+                    conversation_id: r.get(0)?,
+                    conversation_title: r.get(1)?,
+                    message_id: r.get(2)?,
+                })
+            },
+        )
+        .optional();
+    match found {
+        Ok(origin) => Ok(origin),
+        // A read-only database from before the trail or soft delete has no origin to offer.
+        Err(e)
+            if is_missing_schema_object(&e, "no such table")
+                || is_missing_schema_object(&e, "no such column") =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The live artifacts on a chat's trail in order, each with the reply that made or opened it.
+pub(crate) fn trail_artifacts(
+    conn: &Connection,
+    conversation_id: &str,
+) -> Result<Vec<(Option<String>, ConversationArtifact)>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT t.message_id, e.id, e.title, e.kind
+         FROM conversation_trail t
+         JOIN explainers e ON e.id = t.explainer_id
+         WHERE t.conversation_id = ?1 AND e.deleted_at IS NULL
+         ORDER BY t.seq ASC",
+    )?;
+    let rows = stmt.query_map(params![conversation_id], |r| {
+        let title: String = r.get(2)?;
+        let kind: String = r.get(3)?;
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            ConversationArtifact {
+                explainer_id: r.get(1)?,
+                title: clip(&title, 80),
+                kind: crate::explainers::decode_explainer_kind(&kind),
+            },
+        ))
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 /// [`DidactumDb::record_trail`] inside the caller's transaction, for a given reply.
