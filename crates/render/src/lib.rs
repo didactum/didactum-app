@@ -14,11 +14,14 @@ pub mod ink;
 pub mod math;
 pub mod motion;
 pub mod music;
+pub mod sculpt;
 pub mod sdf;
 pub mod shader;
 pub mod shader3d;
 
 /// The vector types the 3D modules take.
+pub use glam;
+
 pub use glam;
 
 use serde::{Deserialize, Serialize};
