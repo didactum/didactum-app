@@ -51,7 +51,13 @@ const norm = (s: string) => s.trim().toLowerCase();
 
 /** A link names a library item by id, slug or title: `lesson:fourier`, `/explainer/ab12`, or just its label. */
 export function resolveLibraryLink(items: ExplainerSummary[], href: string, label: string): ExplainerSummary | null {
-  const key = norm(decodeURIComponent(href.replace(/^[a-z]+:\/*|^\/+/i, '').replace(/^(?:explainers?|lessons?|quizzes|quiz|decks?|flashcards?|cheatsheets?)\//i, '')));
+  let path = href.replace(/^[a-z]+:\/*|^\/+/i, '').replace(/^(?:explainers?|lessons?|quizzes|quiz|decks?|flashcards?|cheatsheets?)\//i, '');
+  try {
+    path = decodeURIComponent(path);
+  } catch {
+    // A half-streamed or stray `%` is matched as written.
+  }
+  const key = norm(path);
   const byKey = items.find((i) => i.id === key || norm(i.slug) === key || norm(i.title) === key);
   return byKey ?? items.find((i) => norm(i.title) === norm(label)) ?? null;
 }

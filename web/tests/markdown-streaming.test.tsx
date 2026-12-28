@@ -113,6 +113,45 @@ describe('a streaming reply', () => {
     expect(root.textContent).toBe(shown);
   });
 
+  it('survives a percent-encoded link arriving a character at a time', async () => {
+    const reply = '[Fourier series](lesson:fourier), [Café](https://example.org/Caf%C3%A9) and [waves](lesson:Fourier%20series) at 100%.';
+    const root = mount(<Markdown text="" streaming onOpen={() => {}} />);
+    for (let end = 1; end <= reply.length; end++) {
+      mount(<Markdown text={reply.slice(0, end)} streaming onOpen={() => {}} />, root);
+      await act(async () => {});
+    }
+    expect([...root.querySelectorAll('button.md-link')].map((b) => b.textContent)).toEqual(['Fourier series', 'waves']);
+    // A finished reply may carry a stray `%` too.
+    expect(() => mount(<Markdown text="[half](Caf%C)" onOpen={() => {}} />, root)).not.toThrow();
+  });
+
+  it('repairs a formatted form title or tab name while it is the last thing written', () => {
+    const reply = [
+      '> [!NOTE] **Important** rule',
+      '',
+      '> [!STEPS] Derive $v = f\\lambda$',
+      '',
+      '> [!TABS] *Two* views',
+      '> ### **Intuitive**',
+      '> a',
+      '> ### `Formal`',
+      '',
+      '> [!SOURCES] **Reading**',
+      '',
+      '> [!PROS] **Fast**',
+    ].join('\n');
+    const root = mount(<Markdown text="" streaming />);
+    for (let end = 1; end <= reply.length; end++) {
+      mount(<Markdown text={reply.slice(0, end)} streaming />, root);
+      expect(prose(root), `frame ${end}`).not.toMatch(RAW);
+      // Nor is a heading ever drawn with no words in it.
+      for (const name of root.querySelectorAll('.md-callout-label, .md-form-title, .md-sources-label, h4, [role="tab"]')) {
+        expect(name.textContent, `frame ${end}`).not.toBe('');
+      }
+    }
+    expect([...root.querySelectorAll('strong')].map((e) => e.textContent)).toEqual(['Important', 'Intuitive', 'Reading', 'Fast']);
+  });
+
   // Blocks are reused between frames, which must never show in what is drawn.
   it('draws frame after frame what it would draw from scratch', () => {
     const shape = (el: Element) => el.innerHTML.replace(/(id|aria-controls|aria-labelledby)="[^"]*"/g, '$1');

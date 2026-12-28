@@ -46,11 +46,18 @@ function split(lines: string[], marker: RegExp): { intro: string[]; parts: Secti
   return { intro, parts };
 }
 
+/** Whether a heading has a word to show yet: a lone `**` still arriving does not. */
+const named = (title: string, tail: boolean): boolean => (tail ? healInline(title).text : title) !== '';
+
+const SECTION = /^(?:#{1,6}\s+(.+?)|\*\*([^*]+?):?\*\*:?)\s*$/;
+
 /** A tab or column starts at a heading, or at a line that is only bold. */
 function sections(body: string[], tail: boolean) {
-  // A bold name still being typed waits, rather than showing up in the section before it.
-  const lines = tail && /^\*\*[^*\n]{0,24}\*?$/.test(body[body.length - 1] ?? '') ? body.slice(0, -1) : body;
-  return split(lines, /^(?:#{1,6}\s+(.+?)|\*\*([^*]+?):?\*\*:?)\s*$/);
+  const last = body[body.length - 1] ?? '';
+  const header = SECTION.exec(last);
+  // A name still being typed waits, rather than showing up in the section before it.
+  const waiting = tail && (/^\*\*[^*\n]{0,24}\*?$/.test(last) || (!!header && !named(header[1] ?? header[2]!, true)));
+  return split(waiting ? body.slice(0, -1) : body, SECTION);
 }
 
 const STEP_MARKERS = [/^\d{1,3}[.)]\s+(.*)$/, /^[-*+]\s+(.*)$/, /^#{2,6}\s+(.*)$/];
@@ -86,10 +93,10 @@ function stat(line: string): { value: string; label: string } {
 const plain = (nodes: Inline[]): string =>
   nodes.map((n) => (n.kind === 'link' ? n.label : n.kind === 'math' ? n.source : 'children' in n ? plain(n.children) : n.text)).join('');
 
-function Title({ text, draw }: { text: string; draw: Draw }) {
-  return text ? (
+function Title({ text, tail, draw }: { text: string; tail: boolean; draw: Draw }) {
+  return named(text, tail) ? (
     <p class="md-form-title" dir="auto">
-      {draw.text(text, false)}
+      {draw.text(text, tail)}
     </p>
   ) : null;
 }
@@ -114,7 +121,7 @@ function Tabs({ title, body, tail, draw }: FormProps) {
   };
   return (
     <div class="md-form">
-      <Title text={title} draw={draw} />
+      <Title text={title} tail={tail && !body.length} draw={draw} />
       {draw.blocks(intro, tail && !parts.length)}
       {parts.length > 0 && (
         <div class="md-tabs">
@@ -131,7 +138,7 @@ function Tabs({ title, body, tail, draw }: FormProps) {
                 onClick={() => setChosen(i)}
                 dir="auto"
               >
-                {draw.text(part.label, false)}
+                {draw.text(part.label, tail && i === parts.length - 1 && !part.lines.length)}
               </button>
             ))}
           </div>
@@ -150,7 +157,7 @@ function Steps({ title, body, tail, draw }: FormProps) {
   const { intro, items: list } = steps(body);
   return (
     <div class="md-form">
-      <Title text={title} draw={draw} />
+      <Title text={title} tail={tail && !body.length} draw={draw} />
       {draw.blocks(intro, tail && !list.length)}
       <ol class="md-steps" aria-label={word('steps')}>
         {list.map((lines, i) => (
@@ -167,7 +174,7 @@ function Stats({ title, body, tail, draw }: FormProps) {
   const lines = items(body).filter((line) => !/^\|?[\s:|-]+\|?$/.test(line));
   return (
     <div class="md-form">
-      <Title text={title} draw={draw} />
+      <Title text={title} tail={tail && !body.length} draw={draw} />
       <dl class="md-stats">
         {lines.map((line, i) => {
           const last = tail && i === lines.length - 1;
@@ -197,9 +204,12 @@ function Sources({ title, body, tail, draw }: FormProps) {
     if (links.length > 1) return links.map((link) => ({ label: link.label, link }));
     return [{ label: plain(nodes), link: links[0] }];
   });
+  const open = tail && !body.length;
   return (
     <div class="md-sources">
-      <span class="md-sources-label">{title || word('sources')}</span>
+      <span class="md-sources-label" dir="auto">
+        {named(title, open) ? draw.text(title, open) : word('sources')}
+      </span>
       <ul>
         {chips.map(({ label, link }) => {
           const href = safeHref(link?.href);
@@ -237,7 +247,7 @@ function Note({ type, title, body, tail, draw }: FormProps & { type: keyof typeo
     <div class={`md-callout md-${type}`} role="note" aria-label={word(type)}>
       <p class="md-callout-label" dir="auto">
         <Icon name={ICONS[type]} size={14} />
-        {title ? draw.text(title, false) : word(type)}
+        {named(title, tail && !body.length) ? draw.text(title, tail && !body.length) : word(type)}
       </p>
       <div class="md-body">{draw.blocks(body, tail)}</div>
     </div>
@@ -273,7 +283,9 @@ export function Compare({ columns, tail, draw }: { columns: Column[]; tail: bool
     <div class="md-compare">
       {shown.map(({ tone, title, body, last }) => (
         <section class={tone ? `md-column md-${tone}` : 'md-column'}>
-          {(title || tone) && <h4 dir="auto">{title ? draw.text(title, false) : word(tone!)}</h4>}
+          {(tone || named(title, last && !body.length)) && (
+            <h4 dir="auto">{named(title, last && !body.length) ? draw.text(title, last && !body.length) : word(tone!)}</h4>
+          )}
           <div class="md-body">{draw.blocks(body, last)}</div>
         </section>
       ))}
