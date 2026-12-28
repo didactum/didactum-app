@@ -69,6 +69,9 @@ fn two_balls_melt_into_one_skin_with_a_dark_crease() {
     assert!(clay.mesh.is_watertight_manifold());
     assert_eq!((t.components, t.genus()), (1, 0));
     assert!(clay.normals.iter().all(|n| n.is_finite() && (n.length() - 1.0).abs() < 1e-9));
+    // The seam fills by a quarter of the melt: 0.7 across where a hard join would leave 0.6.
+    let seam = clay.mesh.positions.iter().filter(|p| p.x.abs() < 0.1).map(|p| p.y.hypot(p.z)).fold(f64::MAX, f64::min);
+    assert!((seam - (1.0625f64.powi(2) - 0.64).sqrt()).abs() < 0.01, "{seam}");
 
     let shade = |field: &Field, clay: &ClayMesh| -> Vec<(f64, f64)> {
         clay.mesh
