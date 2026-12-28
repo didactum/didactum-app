@@ -756,7 +756,9 @@ export function ChatPane(props: ChatPaneProps) {
     pinned.current = false;
     jumpingUntil.current = Date.now() + 1800;
     const still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    turn.scrollIntoView({ behavior: still ? 'auto' : 'smooth', block: 'center' });
+    // A turn taller than the pane is read from its first line.
+    const block = turn.offsetHeight > (scroller.current?.clientHeight ?? 0) ? 'start' : 'center';
+    turn.scrollIntoView({ behavior: still ? 'auto' : 'smooth', block: turn.offsetHeight ? block : 'center' });
     turn.classList.add('msg-flash');
     setTimeout(() => turn.classList.remove('msg-flash'), 1800);
     props.onJumped?.();
@@ -773,6 +775,7 @@ export function ChatPane(props: ChatPaneProps) {
 
   const stageFocus = useStageFocus();
   const stageNow = activeExplainer && stageFocus?.explainerId === activeExplainer.id ? stageFocus : null;
+  const fromEarlierChat = !!activeExplainer?.originChatId && activeExplainer.originChatId !== chat.activeId;
   const stageAt = stageNow?.slide
     ? t('chat.stageSlide', { n: stageNow.slide })
     : stageNow?.step
@@ -1028,9 +1031,7 @@ export function ChatPane(props: ChatPaneProps) {
       {props.returnTo && (
         <div class="chat-return">
           <button type="button" class="chat-return-back" onClick={props.returnTo.onBack}>
-            <span class="chat-return-arrow" aria-hidden="true">
-              ←
-            </span>
+            <Icon name="chevron" size={13} />
             <span class="ellipsis" dir="auto">
               {t('chat.backTo', { title: props.returnTo.title })}
             </span>
@@ -1254,8 +1255,9 @@ export function ChatPane(props: ChatPaneProps) {
           ) : activeExplainer ? (
             <p class="composer-context">
               <Icon name="link" size={12} />
-              <span class="ellipsis">
-                {activeExplainer.originChatId && activeExplainer.originChatId !== chat.activeId
+              {/* "from earlier chat" is the point of the line, so it wraps instead of being cut. */}
+              <span class={fromEarlierChat ? 'context-wrap' : 'ellipsis'}>
+                {fromEarlierChat
                   ? t('chat.viewingEarlier', { title: activeExplainer.title })
                   : stageAt
                     ? t('chat.askingAt', { title: activeExplainer.title, at: stageAt })
