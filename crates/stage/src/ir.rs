@@ -112,6 +112,7 @@ pub enum KitTag {
     DidactumStack,
     DidactumMotion,
     DidactumMathLab,
+    DidactumScene3d,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
