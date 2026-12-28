@@ -289,8 +289,7 @@ pub fn build_tier2_context_tail(
     recent_forms: &[String],
     arc: Option<&Arc>,
     trail: &[TrailEntry],
-    origin: Option<&ArtifactOriginChat>,
-    current_chat: &str,
+    origin: Option<(&ArtifactOriginChat, &str)>,
 ) -> String {
     let mut tail = String::with_capacity(1536);
     push_learner_profile(&mut tail, profile);
@@ -341,7 +340,7 @@ pub fn build_tier2_context_tail(
     }
 
     if let Some(active) = active_explainer {
-        push_open_on_stage(&mut tail, active, origin, current_chat);
+        push_open_on_stage(&mut tail, active, origin);
     }
 
     push_conversation_trail(&mut tail, trail);
@@ -358,13 +357,13 @@ pub fn build_tier2_context_tail(
     tail
 }
 
-/// Points at the open artifact and the chat that made it. Ids only: the tutor reads the lesson or
+/// Points at the open artifact and, with `origin` as `(its chat, the current chat id)`, at the
+/// chat that made it. Ids only: the tutor reads the lesson or
 /// the chat with a tool when the question needs it, so neither rides in every prompt.
 fn push_open_on_stage(
     prompt: &mut String,
     active: &ExplainerSummary,
-    origin: Option<&ArtifactOriginChat>,
-    current_chat: &str,
+    origin: Option<(&ArtifactOriginChat, &str)>,
 ) {
     prompt.push_str(&format!(
         "- Open on Stage: explainer_id={} title=\"{}\" kind={} v{}\n",
@@ -373,7 +372,7 @@ fn push_open_on_stage(
         active.kind.as_str(),
         active.current_version
     ));
-    let Some(origin) = origin else {
+    let Some((origin, current_chat)) = origin else {
         return;
     };
     prompt.push_str(&format!("  origin_chat={}", origin.conversation_id));
@@ -459,7 +458,7 @@ pub fn build_system_prompt_with_profile(
     profile: Option<&LearnerProfile>,
 ) -> String {
     let tail =
-        build_tier2_context_tail(outline, active_explainer, profile, &[], None, &[], None, "");
+        build_tier2_context_tail(outline, active_explainer, profile, &[], None, &[], None);
     let mut prompt = String::with_capacity(DIDACTUM_STATIC_SYSTEM_PROMPT.len() + tail.len());
     prompt.push_str(DIDACTUM_STATIC_SYSTEM_PROMPT);
     prompt.push_str(&tail);
@@ -743,7 +742,6 @@ mod tests {
             None,
             &[],
             None,
-            "",
         );
         assert!(tail.contains("[LEARNER PROFILE]"));
         assert!(tail.contains("nurse"));
@@ -783,7 +781,7 @@ mod tests {
             entry(9, "e7", long_title, TrailOrigin::Made, false),
         ];
         let tail = build_tier2_context_tail(
-            &LibraryOutline::default(), None, None, &[], None, &trail, None, "",
+            &LibraryOutline::default(), None, None, &[], None, &trail, None,
         );
         assert!(tail.contains("[THIS CONVERSATION]"));
         assert!(!tail.contains("explainer_id=e1"), "must keep only the last 6 live artifacts");

@@ -231,8 +231,7 @@ impl TutorEngine {
             &recent_forms,
             arc.as_ref(),
             &req.trail,
-            open_origin(active_explainer_read.as_ref()),
-            &conv_id,
+            open_origin(active_explainer_read.as_ref(), &conv_id),
         ) + &builds_block(host).await;
         append_text(&mut user_message, &tier2_tail);
         let guard_ctx = AnswerGuardContext::extract(
@@ -912,8 +911,12 @@ impl TutorEngine {
     }
 }
 
-fn open_origin(read: Option<&ExplainerReadResult>) -> Option<&ArtifactOriginChat> {
-    read.and_then(|r| r.detail.origin_chat.as_ref())
+/// The open artifact's origin chat, paired with the chat being answered.
+fn open_origin<'a>(
+    read: Option<&'a ExplainerReadResult>,
+    current_chat: &'a str,
+) -> Option<(&'a ArtifactOriginChat, &'a str)> {
+    read.and_then(|r| r.detail.origin_chat.as_ref()).map(|origin| (origin, current_chat))
 }
 
 /// What the tools need to know about the turn that calls them.
@@ -3757,8 +3760,7 @@ where
         &recent_forms,
         arc.as_ref(),
         &req.trail,
-        open_origin(active_explainer_read.as_ref()),
-        &conv_id,
+        open_origin(active_explainer_read.as_ref(), &conv_id),
     ) + &builds_block(host).await;
     let (system_part, mut user_part) = build_external_prompt_parts(
         &system_prompt,
