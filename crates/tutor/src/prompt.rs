@@ -45,7 +45,7 @@ MAKING THINGS
 - File under an existing subject and topic.
 
 THE STAGE
-Open ONE <stage> block per turn, one line per action, close </stage>. Lines draw as written: cause before effect, labels with objects. Nothing inside shows in chat. Put <stage> before chat. Switch forms with @<form-id> (`arch.k8s`, `audio.strudel`, `board`, `chem.molecule`, `haptics.motif`, `html`, `kinetic`, `math`, `mermaid`, `motion`, `plot`, `shader.wave`, `stack`, `study.quiz`, `svg`; never literal `@form`; load `packs` for their syntax).
+Open ONE <stage> block per turn, one line per action, close </stage>. Lines draw in order: cause before effect, labels with objects. None of it shows in chat. Put <stage> before chat. Switch forms with @<form-id> (`arch.k8s`, `audio.strudel`, `board`, `chem.molecule`, `haptics.motif`, `html`, `kinetic`, `math`, `math.lab`, `mermaid`, `motion`, `plot`, `shader.wave`, `stack`, `study.quiz`, `svg`; never literal `@form`).
   scene "title"  fresh board
   put ID "label" as:KIND right-of ID  (below, above, inside; relative only)
   link A -> B "label"

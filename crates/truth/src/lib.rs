@@ -17,17 +17,25 @@
 //!   while explicitly annotating `2D depiction != 3D conformer`).
 //! - **Physics Conservation ([`physics`]):** Energy, 1D/3D momentum, charge, and mass conservation
 //!   across state transitions with SI dimensional checking and tolerances.
+//! - **Math Labs ([`linalg`], [`calc_lab`]):** step-traced small-matrix factorisations, Riemann
+//!   sums, root finding and gradient descent, each with its residual.
 
 #![forbid(unsafe_code)]
 
+pub mod calc_lab;
 pub mod cas;
 pub mod chem;
 pub mod classify;
+pub mod linalg;
 pub mod numeric;
 pub mod physics;
 pub mod types;
 pub mod units;
 
+pub use calc_lab::{
+    fundamental_theorem, gradient_descent, newton, riemann, secant, CalcError, Descent,
+    DescentPoint, DescentStatus, Riemann, RootIteration, RootStatus, RootTrace, Rule, Strip,
+};
 pub use cas::{
     diff, eval_simplify, expand, factor, taylor, to_latex, verify_derivation_step,
     verify_equivalence, verify_math_lie, CasError, SymcasEngine,
@@ -38,6 +46,10 @@ pub use chem::{
     ChemError, ChemicalFormula, SmilesAnalysis, DEPICTION_2D_NOTE,
 };
 pub use classify::{classify_line, verify_batch};
+pub use linalg::{
+    cholesky, format_number, lu, qr, svd, symmetric_eigen, transform_geometry, Cholesky, Eigen,
+    Eigen2, Geometry2, LinalgError, Lu, Matrix, NamedMatrix, Qr, StepTrace, Svd,
+};
 pub use numeric::{
     eval, eval_map, find_extrema, find_roots, find_steepest_points, sample_2d_field, sample_curve,
     vars, CurvePoint, ExmexNumericEngine, Extremum, ExtremumKind, Field2D, NumericError,

@@ -831,3 +831,179 @@ didactum-slide .stage-motion-figure {
     outline-offset: 2px;
   }
 }
+
+/* Math lab: derive, steps, visualize, check. */
+didactum-math-lab {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  overflow-y: auto;
+  color: var(--dk-fg, #f2efe4);
+}
+
+.ds-embeds.is-full-bleed > didactum-math-lab {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.ml {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: 0.75rem;
+  text-align: start;
+}
+
+.ml h3,
+.ml h4,
+.ml p,
+.ml figure {
+  margin: 0;
+}
+
+.ml-tabs,
+.ml-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+}
+
+.ml button {
+  min-height: 2.25rem;
+  padding: 0.3rem 0.8rem;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--dk-line, #3a4f46);
+  border-radius: 0.5rem;
+  cursor: pointer;
+}
+
+.ml button[aria-selected='true'],
+.ml button[type='submit'] {
+  color: var(--dk-on-accent, #14231d);
+  background: var(--dk-accent, #f7d16c);
+  border-color: var(--dk-accent, #f7d16c);
+}
+
+.ml button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.ml button:focus-visible,
+.ml input:focus-visible {
+  outline: 2px solid var(--dk-accent, #f7d16c);
+  outline-offset: 2px;
+}
+
+.ml [role='tabpanel']:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.ml-derive {
+  margin: 0;
+  padding-inline-start: 1.4rem;
+  line-height: 1.55;
+}
+
+.ml-step,
+.ml-matrices {
+  display: flex;
+  gap: 0.6rem;
+}
+
+.ml-step {
+  flex-direction: column;
+}
+
+.ml-matrices {
+  flex-wrap: wrap;
+  overflow-x: auto;
+}
+
+.ml-matrices table {
+  border-inline: 2px solid var(--dk-muted, #a9bbb0);
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.ml-matrices td {
+  padding: 0.15rem 0.5rem;
+  text-align: end;
+}
+
+.ml-matrices figcaption,
+.ml-error {
+  color: var(--dk-muted, #a9bbb0);
+  font-size: 0.85em;
+}
+
+.ml-canvas {
+  display: block;
+  width: 100%;
+  height: clamp(13rem, 42vh, 22rem);
+}
+
+.ml-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.ml-grid-controls {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.3rem 1rem;
+}
+
+.ml-bar > .ml-slider {
+  flex: 1 1 10rem;
+}
+
+.ml-slider {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  min-width: 0;
+}
+
+.ml-slider input {
+  flex: 1 1 0;
+  min-width: 0;
+  accent-color: var(--dk-accent, #f7d16c);
+}
+
+.ml-slider output {
+  min-width: 3.5rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.ml-readout {
+  font-variant-numeric: tabular-nums;
+  white-space: pre-wrap;
+}
+
+.ml-check input {
+  min-height: 2.25rem;
+  margin: 0.5rem 0.4rem 0.5rem 0;
+  padding: 0.3rem 0.6rem;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--dk-line, #3a4f46);
+  border-radius: 0.5rem;
+}
+
+.ml-feedback[data-result='right'] strong {
+  color: var(--dk-good, #8fd694);
+}
+
+.ml-feedback[data-result='wrong'] strong {
+  color: var(--dk-bad, #ff9b8a);
+}

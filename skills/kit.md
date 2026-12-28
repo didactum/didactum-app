@@ -25,7 +25,7 @@ triggers:
   - teach me
 ---
 OFFLINE STUDY KIT CRAFT
-`make` `kind: "lesson"` for offline HTML pages (lessons, labs, games), `"explainer"` for one figure. Match the skin, never a bare black box. Before an `update`, `get_explainer` unless given.
+`make` `kind: "lesson"` for offline HTML pages (labs, games), `"explainer"` for one figure. Match the skin, never a black box. Before an `update`, `get_explainer` unless given.
 
 1. OFFLINE, THEME & FILING
 - `<!doctype html>`, zero network (no CDNs, `http(s)://`, `//`, `<iframe>`).
@@ -33,7 +33,7 @@ OFFLINE STUDY KIT CRAFT
 - Tokens: `--dk-bg/surface/fg/muted/accent/on-accent/line/good/bad` (>=7:1); read `state.colors`/`getComputedStyle` on `<canvas>`.
 - The pane is ~520px: group in `.dk-panel`, columns in `.dk-cols`, never `repeat(3,1fr)`.
 - Never redeclare `--dk-*`, set a page background or name classes `dk-`.
-- One custom `<canvas>` centrepiece per lesson; other visuals and checks use Study Kit elements.
+- One custom `<canvas>` centrepiece per lesson; the rest are Study Kit elements.
 
 2. STUDY KIT ELEMENTS (JSON in `<script type="application/json">`)
 <didactum-quiz><script type="application/json">[{"q":"Slope of x(t)?","options":["Velocity","Mass"],"answer":0,"explanation":"Rise over run.","concept":"velocity"}]</script></didactum-quiz>
@@ -48,7 +48,7 @@ OFFLINE STUDY KIT CRAFT
 3. SOLIDS & STAGE FORMS
 <didactum-kinetic><script type="application/json">{"bg":"theme","sliders":[{"name":"n","min":3,"max":48}],"shapes":[{"id":"d","kind":"circle","r":5}],"repeats":[{"id":"s","source":"d","count":3,"layout":"ring","radius":90}],"reacts":[{"target":"s","on":"slider","slider":"n","doKind":"count"}]}</script></didactum-kinetic>
 <didactum-stack><script type="application/json">{"bg":"theme","revolve":{"expr":"sqrt(x)","from":0,"to":4}}</script></didactum-stack>
-- Stage form, an action a line (or `motion`, `shader.wave`, `audio.strudel`, `haptics.motif`, `mermaid`, `arch.k8s`):
+- Stage form, an action a line (or `math.lab`, `motion`, `shader.wave`, `audio.strudel`, `haptics.motif`, `mermaid`, `arch.k8s`):
 <didactum-stage><script type="text/x-didactum-form">
 @chem.molecule
 atom o O
@@ -61,7 +61,7 @@ atom o O
 - Layout: `minmax(0,1fr)`, `min-width:0; overflow-wrap:break-word`, >=10% SVG margins.
 
 5. DOMAIN -> BLEND (text alone is refused)
-- Math: stack+stepper+solve, game+solve
+- Math: math-lab+solve, stack+stepper+solve, game+solve
 - Physics, engineering: lab+plot+solve, motion+solve
 - Bio, anatomy: svg+stepper+quiz, motion+perspectives
 - Chem: chem.molecule+lab+solve

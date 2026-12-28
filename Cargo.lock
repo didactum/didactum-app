@@ -6274,6 +6274,7 @@ dependencies = [
  "render",
  "serde",
  "serde_json",
+ "truth",
 ]
 
 [[package]]

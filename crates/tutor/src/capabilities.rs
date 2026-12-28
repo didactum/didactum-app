@@ -102,7 +102,8 @@ pub const CAPABILITIES: &[Capability] = &[
         form_snippet!("arch.k8s", "deploy web x3\nsvc web-svc -> web\ningress shop.example -> web-svc\nfail web")),
     ready("motion", Category::Visual, true, &["physics", "biology", "history"],
         form_snippet!("motion", "step 0 \"Let go\"\nstep 2 \"Land\"\nline floor 40,232 440,232 color:muted\ncircle ball 90,50 r:14\ntext law 300,90 \"Speed grows with time\" size:20\nanim ball y 0.6..2 218 ease:easeIn\nanim law opacity 2..2.6 0->1")),
-    planned("math-lab", Category::Simulation, &["math"]),
+    ready("math-lab", Category::Simulation, true, &["math"],
+        form_snippet!("math.lab", "# one of: lu|qr|eigen|svd|cholesky 2 1; 1 2 · riemann x^2 from 0 to 2 n 8 · newton x^2-2 from 1 · descent x^2+3*y^2 from -2 1.5 lr 0.1\ntransform 2 1; 1 2")),
     planned("cutaway", Category::Visual, &["engineering", "biology"]),
     planned("sculpt", Category::Visual, &["biology", "chemistry"]),
 ];
@@ -144,6 +145,7 @@ const BLENDS: &[(&str, &[&str], &[&str])] = &[
     ("audio-visual", &["audio.strudel", "plot", "scratchpad"], &["music", "waves"]),
     ("visual-story", &["motion", "perspectives", "quiz"], &["physics", "biology", "history"]),
     ("simulation", &["motion", "plot", "solve"], &["physics", "engineering"]),
+    ("simulation", &["math-lab", "stepper", "solve"], &["math"]),
 ];
 
 /// Word beginnings in a subject's name, and the domains they mean.
@@ -200,6 +202,7 @@ fn canonical(raw: &str) -> String {
         "audio" => "audio.strudel",
         "haptics" => "haptics.motif",
         "k8s" => "arch.k8s",
+        "math.lab" | "math_lab" => "math-lab",
         other => other,
     }
     .to_string()
@@ -325,7 +328,7 @@ fn archetype_of(kind: &str, modalities: &[String]) -> Option<&'static str> {
         () if has("game") => "playable-challenge",
         () if has("audio.strudel") || has("haptics.motif") => "audio-visual",
         () if has("perspectives") && (has("lab") || has("plot")) => "contrast-lab",
-        () if has("lab") || has("shader.wave") => "simulation",
+        () if has("lab") || has("math-lab") || has("shader.wave") => "simulation",
         () if has("stepper") && (has("svg") || has("stack") || has("arch.k8s")) => "dissection",
         () if has("flashcards") && kind != "flashcards" => "field-guide",
         () if has("kinetic") && has("stepper") => "simulation",
@@ -585,7 +588,8 @@ mod tests {
             // Saving a page again changes nothing.
             assert_eq!(sanitize_explainer_html(&page.html).html, page.html, "{}", c.id);
             if c.supported_in_stage {
-                assert!(forms.contains(&c.id) || forms.contains(&format!("study.{}", c.id).as_str()), "{}", c.id);
+                let names = [c.id.to_string(), c.id.replace('-', "."), format!("study.{}", c.id)];
+                assert!(names.iter().any(|n| forms.contains(&n.as_str())), "{}", c.id);
             }
         }
         for (archetype, blend, _) in BLENDS {

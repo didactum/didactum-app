@@ -58,6 +58,7 @@ const KIT_MD: &str = include_str!("../../../skills/kit.md");
 const COACH_MD: &str = include_str!("../../../skills/coach.md");
 const MATERIAL_MD: &str = include_str!("../../../skills/material.md");
 const SLIDESHOW_MD: &str = include_str!("../../../skills/slideshow.md");
+const MATH_LAB_MD: &str = include_str!("../../../skills/math_lab.md");
 
 const BUILTIN_MARKDOWN_SOURCES: &[(&str, &str)] = &[
     ("packs", PACKS_MD),
@@ -66,6 +67,7 @@ const BUILTIN_MARKDOWN_SOURCES: &[(&str, &str)] = &[
     ("coach", COACH_MD),
     ("material", MATERIAL_MD),
     ("slideshow", SLIDESHOW_MD),
+    ("math_lab", MATH_LAB_MD),
 ];
 
 const fn slice_str(s: &'static str, start: usize, end: usize) -> &'static str {
@@ -689,6 +691,31 @@ pub const BUILTIN_SKILLS: &[AgentSkill] = &[
         ],
         instructions: md_body(SLIDESHOW_MD),
     },
+    AgentSkill {
+        id: md_field(MATH_LAB_MD, "id"),
+        title: md_field(MATH_LAB_MD, "name"),
+        summary: md_field(MATH_LAB_MD, "summary"),
+        aliases: &[
+            "matrix-lab",
+            "calc-lab",
+        ],
+        triggers: &[
+            "math lab",
+            "eigenvalue",
+            "eigenvalues",
+            "eigenvector",
+            "matrix decomposition",
+            "lu decomposition",
+            "gram-schmidt",
+            "svd",
+            "cholesky",
+            "linear transformation",
+            "riemann sum",
+            "newton's method",
+            "gradient descent",
+        ],
+        instructions: md_body(MATH_LAB_MD),
+    },
 ];
 
 /// Every built-in playbook, in deterministic index order.
@@ -887,7 +914,7 @@ mod tests {
         let ids: Vec<&str> = verified.all().iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             &ids[..BUILTIN_SKILLS.len()],
-            &["packs", "sound", "kit", "coach", "material", "slideshow"],
+            &["packs", "sound", "kit", "coach", "material", "slideshow", "math-lab"],
             "built-in playbooks must stay first in deterministic order"
         );
         assert_eq!(&ids[BUILTIN_SKILLS.len()..], &["01-lab-report", "code-tracer"]);
@@ -936,7 +963,7 @@ mod tests {
         );
         assert_eq!(registry.all().len(), BUILTIN_SKILLS.len());
 
-        for expected_id in ["packs", "sound", "kit", "coach", "material", "slideshow"] {
+        for expected_id in ["packs", "sound", "kit", "coach", "material", "slideshow", "math-lab"] {
             let spec = registry
                 .find(expected_id)
                 .unwrap_or_else(|| panic!("expected playbook '{expected_id}' to be loaded"));
