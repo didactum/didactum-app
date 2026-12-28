@@ -337,7 +337,7 @@ impl Session {
                     self.closed.push(Finding {
                         severity: Severity::Error,
                         line: self.line_no,
-                        message: "beat wait: requires a non-empty action/bet ID, e.g. beat wait:bet."
+                        message: "beat wait: requires the ID of a handle or action, e.g. beat wait:guess."
                             .into(),
                     });
                 } else {

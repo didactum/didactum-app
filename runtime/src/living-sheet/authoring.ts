@@ -62,7 +62,7 @@ export interface DistilledSignalAtom {
   kinematics?: PointerKinematics;
   /** Anti-creepy flag: ALWAYS `true`. Prompt renderers must never quote aloud. */
   internalOnly: true;
-  /** Compact Tier-2 text atom, e.g. `bet id=peak val=1.5 truth=0 gap=1.5`. */
+  /** Compact Tier-2 text atom, e.g. `prediction id=peak val=1.5 truth=0 gap=1.5`. */
   compact: string;
   /** Neutral confidence weight (`1.0` whenever `kinematics` is `undefined`). */
   confidenceFactor: number;
@@ -491,7 +491,7 @@ export class SheetAuthoringEngine {
       kinematics,
     });
 
-    let compact = `bet id=${cleanId(opts.controlId)} val=${fmtNum(opts.learnerValue)} truth=${fmtNum(opts.truthValue)} gap=${fmtNum(gap)}`;
+    let compact = `prediction id=${cleanId(opts.controlId)} val=${fmtNum(opts.learnerValue)} truth=${fmtNum(opts.truthValue)} gap=${fmtNum(gap)}`;
     if (kinematics) {
       compact += ` dwell=${fmtNum(kinematics.dwellMs / 1000)}s jitter=${kinematics.jitter === 'medium' ? 'med' : kinematics.jitter}`;
     }

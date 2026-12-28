@@ -120,7 +120,7 @@ async fn mcp_initialize_and_tutor_scope_exposes_exact_5_t5_tools_no_aim() {
         .as_str()
         .expect("instructions must be set");
     assert_eq!(instructions, UNIFIED_INSTRUCTIONS);
-    assert!(instructions.contains("BET/HUNT RULE"));
+    assert!(instructions.contains("PREDICT/HUNT RULE"));
     assert!(instructions.contains(include_str!("../../../skills/teach.md")));
     assert!(result["capabilities"]["tools"].is_object());
     assert!(result["capabilities"]["resources"].is_object());
@@ -314,8 +314,8 @@ async fn express_wait_for_learner_returns_distilled_behavioral_atoms() {
     let sc = res.structured_content.expect("structured");
     let atoms = sc["learner_atoms"].as_array().expect("learner_atoms");
     assert_eq!(atoms.len(), 1);
-    assert_eq!(atoms[0]["kind"], "bet");
-    assert!(atoms[0]["summary"].as_str().unwrap().contains("bet id=slope"));
+    assert_eq!(atoms[0]["kind"], "prediction");
+    assert!(atoms[0]["summary"].as_str().unwrap().contains("prediction id=slope"));
 }
 
 #[tokio::test]
@@ -897,7 +897,7 @@ async fn mcp_resources_subscriptions_and_prompts_over_jsonrpc() {
         .as_str()
         .unwrap();
     assert!(prompt_text.contains("Fourier Series"));
-    assert!(prompt_text.contains("BET/HUNT RULE"));
+    assert!(prompt_text.contains("PREDICT/HUNT RULE"));
 }
 
 #[test]

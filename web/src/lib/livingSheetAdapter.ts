@@ -464,6 +464,9 @@ function buildControlSpec(op: Record<string, unknown>, kindHint: string, fallbac
   return null;
 }
 
+/** The gate op a board is written with now, then the names saved boards still use. */
+const PREDICTION_GATES = new Set(['prediction_gate', 'prediction', 'bet_gate', 'bet']);
+const PREDICTION_WAITS = new Set(['prediction', 'predict', 'guess', 'bet']);
 const CONTROL_KINDS = new Set(['handle', 'slider', 'toggle', 'vector', 'token', 'rule']);
 
 function extractOpsFromDelta(delta: Record<string, unknown>): Record<string, unknown>[] {
@@ -650,7 +653,7 @@ export function adaptLiveStageOps(
         continue;
       }
 
-      // 2. Direct ControlGateOp forms (`control`, `bet_gate`, `set`, `note_text`).
+      // 2. Direct ControlGateOp forms (`control`, `prediction_gate` and its saved alias `bet_gate`, `set`, `note_text`).
       if (norm === 'control' && isRecord(op.spec)) {
         const specKind = asString(op.spec.kind) ?? '';
         const spec = buildControlSpec(op.spec, specKind, `ctrl-${++autoCounter}`);
@@ -662,7 +665,7 @@ export function adaptLiveStageOps(
         continue;
       }
 
-      if (norm === 'bet_gate' || norm === 'bet') {
+      if (PREDICTION_GATES.has(norm)) {
         const targetControlId =
           asString(op.targetControlId) ??
           asString(op.target_control_id) ??
@@ -680,7 +683,7 @@ export function adaptLiveStageOps(
             op: 'bet_gate',
             betId: asString(op.betId) ?? asString(op.bet_id) ?? asString(op.id) ?? `bet-${++autoCounter}`,
             targetControlId,
-            prompt: asString(op.prompt) ?? 'Commit your prediction',
+            prompt: asString(op.prompt) ?? 'Make your prediction',
             hiddenTruth,
             ...(step !== undefined ? { step } : {}),
           });
@@ -726,7 +729,8 @@ export function adaptLiveStageOps(
         const n = asFiniteNumber(op.n) ?? asFiniteNumber(op.beat);
         if (n !== undefined && n > maxBeat) maxBeat = Math.round(n);
         const wait = asString(op.wait)?.toLowerCase();
-        if (wait === 'bet' || wait === 'lie' || wait === 'predict') {
+        const predicts = wait !== undefined && PREDICTION_WAITS.has(wait);
+        if (predicts || wait === 'lie') {
           hasBetGate = true;
           const targetControlId =
             asString(op.targetControlId) ??
@@ -737,12 +741,12 @@ export function adaptLiveStageOps(
             asFiniteNumber(op.hiddenTruth) ??
             asFiniteNumber(op.answer) ??
             asFiniteNumber(op.truth);
-          if (wait === 'bet' && targetControlId && hiddenTruth !== undefined) {
+          if (predicts && targetControlId && hiddenTruth !== undefined) {
             controlOps.push({
               op: 'bet_gate',
               betId: asString(op.betId) ?? `bet-beat-${n ?? ++autoCounter}`,
               targetControlId,
-              prompt: asString(op.prompt) ?? 'Make your prediction first',
+              prompt: asString(op.prompt) ?? 'Make your prediction',
               hiddenTruth,
             });
           }

@@ -24,6 +24,7 @@ vi.mock('../src/lib/speech', async (importOriginal) => {
 
 let root: HTMLDivElement;
 let chatApi: ReturnType<typeof useChat>;
+let predictionOnStage = true;
 
 function Harness() {
   chatApi = useChat('Tutor', true);
@@ -33,6 +34,7 @@ function Harness() {
       aiReady={true}
       tutorName="Tutor"
       activeExplainer={null}
+      predictionOnStage={predictionOnStage && chatApi.liveStageOps.length > 0}
       onOpenExplainer={() => {}}
       thinking={false}
       onThinking={() => {}}
@@ -41,6 +43,7 @@ function Harness() {
 }
 
 beforeEach(async () => {
+  predictionOnStage = true;
   call.mockReset();
   speakText.mockReset();
   speakText.mockResolvedValue(true);
@@ -57,8 +60,30 @@ afterEach(() => {
 });
 
 describe('ChatPane bet-hold gating', () => {
+  it('never cuts a reply short when its board is not on the Stage, or was taken down', async () => {
+    const gate = { stageId: 's1', seq: 1, ir: 1, frame: '', ops: [{ op: 'gate', n: 1, wait: 'guess' }] };
+    const text = 'Your lesson is on the way. Where does the mass come from?';
+    const stageOps = (delta: Record<string, unknown>, bet_gate: boolean) =>
+      chatApi.handleEvent({ type: 'stage_ops', conversation_id: 'c1', delta, bet_gate });
+
+    predictionOnStage = false;
+    await act(async () => {
+      stageOps(gate, true);
+      chatApi.handleEvent({ type: 'text_delta', conversation_id: 'c1', delta: text });
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    expect(root.textContent).toContain('Where does the mass come from?');
+    expect(root.querySelector('button.stage-bet-hold')).toBeNull();
+
+    predictionOnStage = true;
+    await act(() => void stageOps({ stageId: 's1', seq: 0, ops: [{ op: 'clear' }], dropped: true }, false));
+    expect(chatApi.liveStageOps).toEqual([]);
+    expect(root.textContent).toContain('Where does the mass come from?');
+    expect(root.querySelector('button.stage-bet-hold')).toBeNull();
+  });
+
   it('holds prose past sentence 1 during live stream, persists hold across done settle, and releases on revealBetGate', async () => {
-    const fullText = 'Make your bet on the board first. The secret answer is 42.';
+    const fullText = 'Make your prediction on the board first. The secret answer is 42.';
     const savedAssistant: ChatMessage = {
       id: 'msg-assistant-1',
       conversationId: 'c1',
@@ -94,7 +119,7 @@ describe('ChatPane bet-hold gating', () => {
     });
 
     expect(chatApi.turn?.status).toBe('streaming');
-    expect(root.textContent).toContain('Make your bet on the board first.');
+    expect(root.textContent).toContain('Make your prediction on the board first.');
     expect(root.textContent).not.toContain('The secret answer is 42.');
     const liveBtn = root.querySelector('button.stage-bet-hold');
     expect(liveBtn).not.toBeNull();
@@ -113,7 +138,7 @@ describe('ChatPane bet-hold gating', () => {
     expect(chatApi.turn).toBeUndefined();
     expect(chatApi.messages).toHaveLength(1);
     expect(chatApi.heldBetMessageId).toBe('msg-assistant-1');
-    expect(root.textContent).toContain('Make your bet on the board first.');
+    expect(root.textContent).toContain('Make your prediction on the board first.');
     expect(root.textContent).not.toContain('The secret answer is 42.');
     const settledBtn = root.querySelector('button.stage-bet-hold') as HTMLButtonElement | null;
     expect(settledBtn).not.toBeNull();
@@ -130,7 +155,7 @@ describe('ChatPane bet-hold gating', () => {
     await act(async () => {
       copyBtn!.click();
     });
-    expect(writeText).toHaveBeenCalledWith('Make your bet on the board first.');
+    expect(writeText).toHaveBeenCalledWith('Make your prediction on the board first.');
     expect(writeText).not.toHaveBeenCalledWith(fullText);
 
     const readBtn = root.querySelector('button.read-aloud') as HTMLButtonElement | null;
@@ -139,7 +164,7 @@ describe('ChatPane bet-hold gating', () => {
       readBtn!.click();
     });
     expect(speakText).toHaveBeenCalledTimes(1);
-    expect(speakText.mock.calls[0]?.[0]).toBe('Make your bet on the board first.');
+    expect(speakText.mock.calls[0]?.[0]).toBe('Make your prediction on the board first.');
 
     // 3. Learner commits on the board (or clicks reveal) -> `revealBetGate` lifts the hold.
     await act(() => {

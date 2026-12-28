@@ -137,7 +137,7 @@ export const es: Messages = {
   'chat.remove': 'Quitar {name}',
   'chat.you': 'Tú',
   'chat.stopped': 'Detenido.',
-  'chat.betHoldReveal': 'Mostrar explicación',
+  'chat.betHoldReveal': 'Omitir y mostrar explicación',
   'chat.emptyTitle': '¿Qué vamos a estudiar?',
   'chat.failed': '{tutor} no pudo responder. {error}',
   'chat.lessonFailed': 'La lección no se cargó.',

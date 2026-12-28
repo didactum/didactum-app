@@ -137,7 +137,7 @@ export const ko: Messages = {
   'chat.remove': '{name} 제거',
   'chat.you': '나',
   'chat.stopped': '중지됨.',
-  'chat.betHoldReveal': '설명 보기',
+  'chat.betHoldReveal': '건너뛰고 설명 보기',
   'chat.emptyTitle': '무엇을 공부할까요?',
   'chat.failed': '{tutor}이(가) 답하지 못했습니다. {error}',
   'chat.lessonFailed': '레슨을 불러오지 못했어요.',

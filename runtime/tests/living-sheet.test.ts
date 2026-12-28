@@ -1085,7 +1085,7 @@ describe('6. SheetAuthoringEngine (Ink, Drag Distillation, Non-Pointer Parity, E
     expect(betAtom.kinematics).toBeUndefined();
     expect(betAtom.confidenceFactor).toBe(1.0);
     expect(betAtom.compact).not.toContain('dwell=');
-    expect(betAtom.compact).toContain('bet id=peak val=3 truth=5 gap=2');
+    expect(betAtom.compact).toContain('prediction id=peak val=3 truth=5 gap=2');
 
     // Post-reveal dragging on `peak` emits spontaneous `explore` atom!
     engine.recordDragSample({ controlId: 'peak', param: 'peak', value: 4, min: 0, max: 10, tMs: 100, modality: 'pointer' });

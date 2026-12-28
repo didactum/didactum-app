@@ -64,4 +64,4 @@ react orb on:beat do:pulse amount:1.15 sound:pop
 </stage>
 
 BUDGET
-Every sound adds information or confirms an action. No music under speech. Never rely on sound alone (Stage starts silent until first gesture; learners may be muted or deaf). Detents arrive only after a bet reveal.
+Every sound adds information or confirms an action. No music under speech. Never rely on sound alone (Stage starts silent until first gesture; learners may be muted or deaf). Detents arrive only after a prediction is revealed.

@@ -33,7 +33,7 @@ Choose `form` (or omit it and blend `@form` blocks in one script) by what the le
 - a shape, labelled drawing or geometric argument -> svg (or board)\n\
 - a derivation, line by line -> math (LaTeX)\n\
 - how a quantity changes or compares -> plot (Vega-Lite JSON)\n\
-- something to try by hand: drag, type, bet, predict -> html (or board handles)\n\
+- something to try by hand: drag, type, predict -> html (or board handles)\n\
 For these, call `express` straight away. For anything heard, felt, played, GPU-rendered, animated (`kinetic`), stacked in 2.5D (`stack`), simulated, or drawn in a field's notation, call `find` first; do not imitate it in svg, mermaid or html.\n\n\
 Pass `id`, `edit`, `form` and `source` (`edit` defaults to \"create\"). When `source` holds a `beat wait:`, `lie` or `play` gate and `wait_for_learner` is not false, the reply names the gate the learner must act on.";
 
@@ -97,7 +97,7 @@ fn t5_tool_specs() -> Vec<Value> {
                     },
                     "wait_for_learner": {
                         "type": "boolean",
-                        "description": "When true (default if `source` includes a `beat wait:` / `lie` / `play` gate), waits for learner interaction atoms (`bet ...`, `lie ...`, `explore ...`) before returning."
+                        "description": "When true (default if `source` includes a `beat wait:` / `lie` / `play` gate), waits for learner interaction atoms (`prediction ...`, `lie ...`, `explore ...`) before returning."
                     }
                 }
             }
@@ -220,7 +220,7 @@ fn t5_tool_specs() -> Vec<Value> {
                     "subject": { "type": "string", "description": "Subject name (e.g. 'Physics', 'Calculus')." },
                     "topic": { "type": "string", "description": "Topic or concept slug." },
                     "concept": { "type": "string", "description": "Concept being assessed (required for 'mastery')." },
-                    "belief": { "type": "string", "description": "Learner's stated or demonstrated belief / wrong bet." },
+                    "belief": { "type": "string", "description": "Learner's stated or demonstrated belief / wrong prediction." },
                     "correction": { "type": "string", "description": "Private ground-truth correction stored for future probing (never leaked by `read`)." },
                     "mastery": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Estimated mastery score in 0.0..=1.0." },
                     "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Confidence in 0.0..=1.0." },

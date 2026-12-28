@@ -137,7 +137,7 @@ export const id: Messages = {
   'chat.remove': 'Hapus {name}',
   'chat.you': 'Anda',
   'chat.stopped': 'Dihentikan.',
-  'chat.betHoldReveal': 'Tampilkan penjelasan',
+  'chat.betHoldReveal': 'Lewati & tampilkan penjelasan',
   'chat.emptyTitle': 'Mau belajar apa?',
   'chat.failed': '{tutor} tidak bisa menjawab. {error}',
   'chat.lessonFailed': 'Pelajaran itu gagal dimuat.',

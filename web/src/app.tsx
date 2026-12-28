@@ -88,7 +88,7 @@ function formatStageEvidence(ctx?: StageContext): string {
     return ctx?.missedConcepts?.length ? `${base}, missed: ${ctx.missedConcepts.join(', ')}` : base;
   }
   const waitMatch = /\bwait:[^\s=]+=([^\s]+)/.exec(stage);
-  if (waitMatch) return `bet ${waitMatch[1]}`;
+  if (waitMatch) return `prediction ${waitMatch[1]}`;
   return 'gate passed';
 }
 
@@ -237,7 +237,7 @@ function Studio(props: StudioProps) {
   fromGraphRef.current = fromGraph;
   const graphMemory = useRef<GraphMemory | null>(null);
   const [paneArrivals, setPaneArrivals] = useState<Arrival[]>([]);
-  // After a bet on a board: what comes next, offered once the board has finished explaining.
+  // After a prediction on a board: what comes next, offered once the board has finished explaining.
   const [afterBet, setAfterBet] = useState<{ conversationId: string; revealed: boolean; next?: Arrival } | null>(null);
   const afterBetRef = useRef(afterBet);
   afterBetRef.current = afterBet;
@@ -1840,6 +1840,7 @@ function Studio(props: StudioProps) {
           <div class="studio" style={{ '--chat-width': `${chatWidth}px` }}>
             <ChatPane
               lessonBuilds={lessonBuilds}
+              predictionOnStage={showLivingSheet && mode === 'studio' && !source}
               chat={chat}
               aiReady={status === null || ready}
               tutorName={tutorName}
@@ -2023,7 +2024,7 @@ function Studio(props: StudioProps) {
                     chat.revealBetGate?.();
                     void call('stage_pulse', { kind: ev.betReveal ? 'snap' : 'tick' }).catch(() => {});
                     const summary = ev.betReveal
-                      ? `bet ${ev.betReveal.learnerValue}, truth ${ev.betReveal.truthValue}`
+                      ? `prediction ${ev.betReveal.learnerValue}, truth ${ev.betReveal.truthValue}`
                       : 'gate passed';
                     submitBoardEvidence(summary);
                   }

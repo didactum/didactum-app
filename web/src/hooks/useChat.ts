@@ -396,6 +396,10 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
       if (opens) closedTurns.current.delete(id);
       if (event.type === 'stage_ops') setRpcStageOps([]);
       patchTurns((all) => ({ ...all, [id]: reduceTurn(all[id] ?? newTurn(), event) }));
+      // A reply that starts a build and draws nothing leaves the board of an earlier reply behind.
+      if (event.type === 'tool_finished' && event.record.build && !turnsRef.current[id]?.stageOps?.length) {
+        setSettledStage((held) => (held?.id === id ? null : held));
+      }
       if (ending) {
         const nextStatus = turnsRef.current[id]?.status;
         if (nextStatus === 'done' || nextStatus === 'stopped') {

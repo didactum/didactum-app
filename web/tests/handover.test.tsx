@@ -477,7 +477,7 @@ describe('App handover', () => {
     // Hold button is active while the interim board is open and shows non-gambling copy.
     const holdBtn = root.querySelector('button.stage-bet-hold');
     expect(holdBtn).not.toBeNull();
-    expect(holdBtn!.textContent).toBe('Show explanation');
+    expect(holdBtn!.textContent).toBe('Skip & show explanation');
 
     // Background lesson build for the active conversation completes -> opens automatically and clears hold.
     await emitLibraryChanged({

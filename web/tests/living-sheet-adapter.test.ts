@@ -155,7 +155,7 @@ describe('adaptLiveStageOps', () => {
     const gate = res.controlOps.find((o) => o.op === 'bet_gate');
     expect(gate).toBeDefined();
     if (gate && gate.op === 'bet_gate') {
-      expect(gate.prompt).toBe('Make your prediction first');
+      expect(gate.prompt).toBe('Make your prediction');
       expect(gate.prompt).not.toMatch(/\bbet\b/i);
     }
   });

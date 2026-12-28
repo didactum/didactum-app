@@ -197,7 +197,7 @@ pub fn list_prompts() -> Vec<Prompt> {
     vec![
         Prompt::new(
             "living_sheet",
-            Some("Teach a concept using an interactive multi-sensory Living Sheet with a bet or misconception hunt."),
+            Some("Teach a concept using an interactive multi-sensory Living Sheet with a prediction or misconception hunt."),
             Some(vec![
                 PromptArgument::new("topic")
                     .with_description("Concept or question to build a Living Sheet around.")
@@ -213,7 +213,7 @@ pub fn list_prompts() -> Vec<Prompt> {
         .with_title("Socratic Tutor"),
         Prompt::new(
             "diagnose_misconception",
-            Some("Probe one open misconception with a targeted bet or lie-hunt before revealing."),
+            Some("Probe one open misconception with a targeted prediction or lie-hunt before revealing."),
             Some(vec![
                 PromptArgument::new("concept")
                     .with_description("Concept to probe; defaults to the most repeated open misconception.")
@@ -253,7 +253,7 @@ pub fn get_prompt(name: &str, args: Option<&Map<String, Value>>) -> Result<GetPr
                 format!(
                     "{UNIFIED_INSTRUCTIONS}\n\n\
                      Create a concise, multi-sensory Living Sheet for {topic} using `express`. \
-                     Include one real commitment step (`beat wait:` bet or `mark ID lie`) and keep chat leak-free until the learner acts."
+                     Include one real commitment step (a `beat wait:` prediction or `mark ID lie`) and keep chat leak-free until the learner acts."
                 ),
             )
         }
@@ -274,7 +274,7 @@ pub fn get_prompt(name: &str, args: Option<&Map<String, Value>>) -> Result<GetPr
                 format!(
                     "{UNIFIED_INSTRUCTIONS}\n\n\
                      Call `read(view=\"misconceptions\")` and focus on {target}. \
-                     Design a Living Sheet lie-hunt or bet that exposes what the learner believes, wait for their move, \
+                     Design a Living Sheet lie-hunt or prediction that exposes what the learner believes, wait for their move, \
                      and log the outcome with `record(kind=\"mastery\", ...)`."
                 ),
             )

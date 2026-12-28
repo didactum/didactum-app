@@ -454,9 +454,11 @@ function Live({
   tutorName,
   onRetry,
   onRevealBetGate,
+  predictionOnStage,
   builds,
 }: {
   builds?: LessonBuilds;
+  predictionOnStage?: boolean;
   turn: LiveTurn;
   onOpen: (id: string, version?: number) => void;
   tutorName: string;
@@ -480,7 +482,7 @@ function Live({
     return () => clearInterval(id);
   }, [active]);
 
-  const holdActive = Boolean(turn.betGateActive && !turn.betGateRevealed && turn.text);
+  const holdActive = Boolean(predictionOnStage && turn.betGateActive && !turn.betGateRevealed && turn.text);
   const parts = holdActive ? splitBetHold(turn.text) : null;
   const showWaiting =
     active &&
@@ -534,6 +536,8 @@ export interface ChatPaneProps {
   chat: Chat;
   /** Lessons being written behind this chat. */
   lessonBuilds?: LessonBuilds;
+  /** This chat's board is on the Stage: only then may a reply hold back past its first sentence. */
+  predictionOnStage?: boolean;
   aiReady: boolean;
   /** What to call the tutor in copy: the loaded model's family, or `Tutor`. */
   tutorName: string;
@@ -1035,7 +1039,7 @@ export function ChatPane(props: ChatPaneProps) {
                 onOpen={props.onOpenExplainer}
                 onOpenAttachment={props.onOpenAttachment}
                 tutorName={props.tutorName}
-                betHoldActive={chat.heldBetMessageId === m.id}
+                betHoldActive={props.predictionOnStage && chat.heldBetMessageId === m.id}
                 onRevealBetGate={() => chat.revealBetGate?.()}
                 onRetry={!chat.turn && i === chat.messages.length - 1 ? () => chat.retry(activeExplainer?.id, sourcePage) : undefined}
               />
@@ -1047,6 +1051,7 @@ export function ChatPane(props: ChatPaneProps) {
               <Live
                 builds={props.lessonBuilds}
                 turn={chat.turn}
+                predictionOnStage={props.predictionOnStage}
                 onOpen={props.onOpenExplainer}
                 tutorName={props.tutorName}
                 onRetry={() => chat.retry(activeExplainer?.id, sourcePage)}
