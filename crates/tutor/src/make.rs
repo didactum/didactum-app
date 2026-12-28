@@ -7,6 +7,7 @@ use protocol::types::{Difficulty, ExplainerKind, LinkRelation, ToolCallRecord};
 use serde_json::{json, Value};
 
 use crate::arc::Arc;
+use crate::capabilities::{parse_archetype, parse_blend, richness_problem, Richness};
 use crate::tools::{
     BuildQueue, BuildReceipt, BuildRequest,
     compile_cheatsheet_html, compile_flashcards_html, compile_notebook_html,
@@ -37,11 +38,29 @@ pub struct TurnMade {
     pub user_text: String,
     /// The lesson open when the turn began.
     pub open_explainer_id: Option<String>,
+    /// The elements the brief asked the page to blend.
+    pub blend: Vec<String>,
+    /// How rich a page still has to be to be saved; eased by every refusal.
+    pub richness: Richness,
 }
 
 impl TurnMade {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Refuses a page that is only text, or that drops the blend it was asked for.
+    fn check_richness(&mut self, kind: ExplainerKind, html: &str, args: &Value) -> Result<(), String> {
+        let subject = optional_trimmed(args, "subject");
+        // A page sent whole carries its blend with it.
+        let asked = if self.blend.is_empty() { parse_blend(args.get("blend")) } else { self.blend.clone() };
+        match richness_problem(kind, html, &asked, subject.as_deref(), self.richness) {
+            Some(problem) => {
+                self.richness = self.richness.eased();
+                Err(problem)
+            }
+            None => Ok(()),
+        }
     }
 }
 
@@ -310,6 +329,8 @@ pub(crate) async fn queue_make(
         attachment_ids: Vec::new(),
         source_refs: Vec::new(),
         open_explainer_id: turn.open_explainer_id.clone(),
+        archetype: parse_archetype(args.get("archetype")),
+        blend: parse_blend(args.get("blend")),
     };
     let receipt = match queue.enqueue(request).await {
         Ok(receipt) => receipt,
@@ -423,9 +444,9 @@ pub async fn execute_make(
     };
 
     let (outcome, saved_as_update) = if let Some(target_id) = update_id {
-        execute_make_update(host, &target_id, kind, args, locale).await
+        execute_make_update(host, &target_id, kind, args, locale, turn).await
     } else {
-        execute_make_new(host, kind, args, locale).await
+        execute_make_new(host, kind, args, locale, turn).await
     };
 
     if outcome.record.ok && !saved_as_update {
@@ -676,11 +697,15 @@ async fn execute_make_new(
     kind: ExplainerKind,
     args: &Value,
     locale: Locale,
+    turn: &mut TurnMade,
 ) -> (ToolOutcome, bool) {
     match kind {
         ExplainerKind::Lesson | ExplainerKind::Explainer => {
             match tallied(host, |t| parse_make_html_args(args, kind, t)) {
                 Ok((req, warnings)) => {
+                    if let Err(fix) = turn.check_richness(kind, &req.html, args) {
+                        return (make_refusal(fix), false);
+                    }
                     if let WriteCheckVerdict::SaveAsUpdate { explainer_id, title } =
                         host.judge_write(None, kind, Some(&req.title), &req.html).await
                     {
@@ -924,6 +949,7 @@ async fn execute_make_update(
     kind: ExplainerKind,
     args: &Value,
     locale: Locale,
+    turn: &mut TurnMade,
 ) -> (ToolOutcome, bool) {
     match kind {
         ExplainerKind::Lesson | ExplainerKind::Explainer => {
@@ -933,6 +959,9 @@ async fn execute_make_update(
             }
             match tallied(host, |t| parse_patch_explainer_args_tallied(&patch_args, t)) {
                 Ok((req, warnings)) => {
+                    if let Err(fix) = turn.check_richness(kind, &req.html, args) {
+                        return (make_refusal(fix), true);
+                    }
                     if let WriteCheckVerdict::SaveAsNew { instead_of_title } = host
                         .judge_write(Some(target_id), kind, req.title.as_deref(), &req.html)
                         .await
@@ -2151,7 +2180,7 @@ mod tests {
             &json!({
                 "kind": "lesson",
                 "title": "Ohm's Law",
-                "html": "<article><h1>Ohm's Law</h1><script src=\"https://evil.example/x.js\"></script><iframe src=\"https://evil.example/f\"></iframe><p>V = IR</p></article>"
+                "html": "<article><h1>Ohm's Law</h1><script src=\"https://evil.example/x.js\"></script><iframe src=\"https://evil.example/f\"></iframe><p>V = IR</p><svg viewBox='0 0 9 9'></svg></article>"
             }),
             DEFAULT_LOCALE,
             None,
@@ -2209,7 +2238,7 @@ mod tests {
             &json!({
                 "kind": "lesson",
                 "title": "Sin Derivative",
-                "html": "<article><h1>d/dx sin x</h1><p>cos x</p></article>"
+                "html": "<article><h1>d/dx sin x</h1><p>cos x</p><svg viewBox='0 0 9 9'></svg></article>"
             }),
             DEFAULT_LOCALE,
             None,
@@ -2373,7 +2402,7 @@ mod tests {
                 "kind": "lesson",
                 "update": "exp-old",
                 "title": "Roman Aqueducts",
-                "html": "<article><h1>Roman Aqueducts</h1><p>Gravity channels</p></article>"
+                "html": "<article><h1>Roman Aqueducts</h1><p>Gravity channels</p><svg viewBox='0 0 9 9'></svg></article>"
             }),
             DEFAULT_LOCALE,
             None,
@@ -2402,7 +2431,7 @@ mod tests {
             &json!({
                 "kind": "lesson",
                 "title": "Photosynthesis Revised",
-                "html": "<article><h1>Photosynthesis</h1><p>Sunlight into glucose</p></article>"
+                "html": "<article><h1>Photosynthesis</h1><p>Sunlight into glucose</p><svg viewBox='0 0 9 9'></svg></article>"
             }),
             DEFAULT_LOCALE,
             None,
@@ -2508,7 +2537,7 @@ mod tests {
                 "title": "Photosynthesis Overview",
                 "subject": "Biology",
                 "topic": "Plant Cells",
-                "html": "<article><h1>Photosynthesis Overview</h1><p>Chlorophyll in thylakoid membranes absorbs solar photons and splits water while the chloroplast stroma runs the Calvin cycle to fix carbon dioxide into glucose.</p></article>"
+                "html": "<article><h1>Photosynthesis Overview</h1><p>Chlorophyll in thylakoid membranes absorbs solar photons and splits water while the chloroplast stroma runs the Calvin cycle to fix carbon dioxide into glucose.</p><svg viewBox='0 0 9 9'></svg></article>"
             }),
             DEFAULT_LOCALE,
             None,
@@ -2659,7 +2688,7 @@ mod tests {
                 "title": "Photosynthesis Lab",
                 "subject": "Biology",
                 "topic": "Plant Cells",
-                "html": "<article><h1>Photosynthesis Lab</h1><p>Chlorophyll pigments in thylakoid membranes absorb sunlight photons and split water while rubisco in the chloroplast stroma fixes carbon dioxide in the Calvin cycle.</p></article>"
+                "html": "<article><h1>Photosynthesis Lab</h1><p>Chlorophyll pigments in thylakoid membranes absorb sunlight photons and split water while rubisco in the chloroplast stroma fixes carbon dioxide in the Calvin cycle.</p><svg viewBox='0 0 9 9'></svg></article>"
             }),
             DEFAULT_LOCALE,
             None,

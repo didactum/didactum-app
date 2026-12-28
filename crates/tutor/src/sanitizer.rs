@@ -3,6 +3,8 @@ use serde_json::Value;
 
 use protocol::validation::slugify;
 
+use crate::capabilities::FORM_SCRIPT;
+
 use protocol::quiz;
 use protocol::markup::{
     attr_value, closing_tag_name, comment_end, contains_start_tag, decode_entities, emit_attrs,
@@ -435,7 +437,7 @@ pub fn normalize_and_validate_study_kit(html: &str) -> StudyKitValidation {
                 i = raw_end;
                 continue;
             }
-            if KIT_ELEMENTS.contains(&lower.as_str()) || lower == DECK {
+            if KIT_ELEMENTS.contains(&lower.as_str()) || lower == DECK || lower == STAGE {
                 let (inner, element_end) = if self_closing {
                     ("", tag_end)
                 } else {
@@ -453,6 +455,19 @@ pub fn normalize_and_validate_study_kit(html: &str) -> StudyKitValidation {
                 };
                 let attrs = parse_attrs(attrs_str);
                 let mut notes = Vec::new();
+                if lower == STAGE {
+                    match compile_embedded_stage(attrs, inner) {
+                        Some(Ok(element)) => out.push_str(&element),
+                        Some(Err(message)) => {
+                            result.errors.push(message);
+                            out.push_str(&html[i..element_end]);
+                        }
+                        // A saved board, or one drawn by script: not ours to rewrite.
+                        None => out.push_str(&html[i..element_end]),
+                    }
+                    i = element_end;
+                    continue;
+                }
                 if lower == DECK {
                     out.push_str(&rewrite_deck(attrs, inner, &mut notes, &mut result.errors));
                     result.warnings.extend(notes);
@@ -477,6 +492,48 @@ pub fn normalize_and_validate_study_kit(html: &str) -> StudyKitValidation {
 
     result.html = out;
     result
+}
+
+const STAGE: &str = "didactum-stage";
+const STAGE_FIX: &str = "Fix: <didactum-stage><script type=\"text/x-didactum-form\">\n@chem.molecule\natom o O\natom h H\nbond o h\n@end\n</script></didactum-stage>, one action per line.";
+
+/// Compiles the Stage form a lesson carries in `<didactum-stage>` into the delta log the player
+/// reads. The script stays beside it, so a later version edits the form and it is compiled again.
+/// `None` when the element holds no form script.
+fn compile_embedded_stage(attrs: Vec<Attr>, inner: &str) -> Option<Result<String, String>> {
+    let mut source = None;
+    for_each_start_tag(inner, |_, end, name, script_attrs| {
+        if name == "script"
+            && source.is_none()
+            && attr_value(&parse_attrs(script_attrs), &["type"]) == Some(FORM_SCRIPT)
+        {
+            source = Some(inner[end..raw_element_bounds(inner, end, "script").0].trim());
+        }
+    });
+    let source = source?;
+    let mut session = stage::Session::new("embedded");
+    session.feed(source);
+    session.finish();
+    let problem = session
+        .findings()
+        .into_iter()
+        .find(|f| f.severity == stage::Severity::Error || f.message.starts_with("Skipped "))
+        .map(|f| f.message);
+    if let Some(problem) = problem {
+        return Some(Err(format!("<{STAGE}> form does not draw: {problem} {STAGE_FIX}")));
+    }
+    if session.log().is_empty() {
+        return Some(Err(format!("<{STAGE}> form draws nothing. {STAGE_FIX}")));
+    }
+    let ops = serde_json::to_string(session.log()).unwrap_or_else(|_| "[]".to_string());
+    let mut attrs = without(attrs, &["data-embedded"]);
+    attrs.push(Attr { name: "data-embedded".to_string(), value: Some(String::new()) });
+    Some(Ok(format!(
+        "<{STAGE}{}>\n<script type=\"{FORM_SCRIPT}\">\n{source}\n</script>\n<script type=\"application/json\">{}</script>\n<noscript>\n{}</noscript>\n</{STAGE}>",
+        emit_attrs(&attrs),
+        stage::page::escape_script(&ops),
+        stage::page::transcript(session.scene()),
+    )))
 }
 
 fn without(attrs: Vec<Attr>, names: &[&str]) -> Vec<Attr> {
@@ -721,7 +778,7 @@ fn is_ratio(raw: &str) -> bool {
 
 /// Visit every start tag outside comments and `<script>`/`<style>` text:
 /// `visit(tag_start, tag_end, lowercase_name, attrs)`.
-fn for_each_start_tag(html: &str, mut visit: impl FnMut(usize, usize, &str, &str)) {
+pub(crate) fn for_each_start_tag(html: &str, mut visit: impl FnMut(usize, usize, &str, &str)) {
     let bytes = html.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;

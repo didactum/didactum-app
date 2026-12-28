@@ -861,6 +861,27 @@ impl AppTutorHost {
             .await_render(explainer_id, version, std::time::Duration::from_millis(450))
             .await
     }
+
+    /// What the newest lessons were made of, read from their saved pages.
+    fn recent_formats(&self, recent: &[protocol::types::ExplainerSummary]) -> Vec<tutor::RecentFormat> {
+        let mut lessons: Vec<_> =
+            recent.iter().filter(|e| tutor::RecentFormat::varies(e.kind)).collect();
+        // The list puts pinned lessons first, and studying one moves it up; neither makes it new.
+        lessons.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+        lessons
+            .into_iter()
+            .take(tutor::MAX_RECENT_FORMATS)
+            .filter_map(|e| {
+                let page = self
+                    .profile
+                    .blobs
+                    .read_explainer_file(&e.id, e.current_version, "index.html")
+                    .ok()?;
+                let html = String::from_utf8_lossy(&page.bytes);
+                Some(tutor::RecentFormat::read(&e.title, e.kind, &html))
+            })
+            .collect()
+    }
 }
 
 impl BuildQueue for AppTutorHost {
@@ -979,12 +1000,14 @@ impl TutorHost for AppTutorHost {
                     Vec::new()
                 }
             };
+            let recent_formats = self.recent_formats(&recent_explainers);
             Ok(LibraryOutline {
                 subjects,
                 recent_explainers,
                 stats,
                 syllabus,
                 active_misconceptions,
+                recent_formats,
             })
         })
     }
@@ -2605,7 +2628,7 @@ mod tests {
         let (dir, state) = init_trail_test_state("didactum-judge-write-host").await;
         let profile = state.profiles.active();
         let conv = profile.db.create_conversation("Science", None, None).expect("conv");
-        let photo_html = "<!doctype html><html><head><title>Photosynthesis in Plants</title></head><body><article><h1>Photosynthesis in Plants</h1><p>Green plants absorb sunlight using chlorophyll molecules inside chloroplasts, converting carbon dioxide and water into glucose sugar and releasing oxygen gas into Earth's atmosphere during every bright daytime growth cycle.</p></article></body></html>";
+        let photo_html = "<!doctype html><html><head><title>Photosynthesis in Plants</title></head><body><article><h1>Photosynthesis in Plants</h1><p>Green plants absorb sunlight using chlorophyll molecules inside chloroplasts, converting carbon dioxide and water into glucose sugar and releasing oxygen gas into Earth's atmosphere during every bright daytime growth cycle.</p><svg viewBox='0 0 9 9'></svg></article></body></html>";
         let lesson = state
             .persist_new_lesson(
                 &profile.db,
@@ -2636,7 +2659,7 @@ mod tests {
 
         // 1. Updating the photosynthesis lesson with an unrelated 30-word Roman aqueducts page
         //    leaves the photosynthesis lesson untouched at v1 and creates a second artifact.
-        let rome_html = "<!doctype html><html><head><title>Roman Aqueduct Engineering</title></head><body><article><h1>Roman Aqueduct Engineering</h1><p>Ancient Roman engineers built arched masonry bridges and gentle gravity channels across deep mountain valleys to deliver clean spring water into bustling urban bathhouses, fountains, and public cisterns across imperial provinces.</p></article></body></html>";
+        let rome_html = "<!doctype html><html><head><title>Roman Aqueduct Engineering</title></head><body><article><h1>Roman Aqueduct Engineering</h1><p>Ancient Roman engineers built arched masonry bridges and gentle gravity channels across deep mountain valleys to deliver clean spring water into bustling urban bathhouses, fountains, and public cisterns across imperial provinces.</p><svg viewBox='0 0 9 9'></svg></article></body></html>";
         let mut turn = tutor::TurnMade::new();
         let rerouted_new = tutor::execute_make(
             &host,

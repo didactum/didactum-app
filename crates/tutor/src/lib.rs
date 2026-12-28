@@ -3,6 +3,7 @@
 pub mod answer_guard;
 pub mod arc;
 pub mod build;
+pub mod capabilities;
 pub mod client;
 pub mod docx;
 pub mod engine;
@@ -29,6 +30,7 @@ pub use build::{
     BuildControl, BuildError, BuildInput, BuildOutcome, LessonBuilderAgent, SaveGate,
     MAX_BUILDER_TURNS, STEER_PREFIX,
 };
+pub use capabilities::{RecentFormat, Richness, MAX_RECENT_FORMATS};
 pub use make::{execute_make, execute_plan, ToolOutcome, TurnMade};
 pub use client::{
     canonicalize_json, canonicalize_schema_preserving_properties, http_status_of,

@@ -28,6 +28,17 @@ didactum-stage [hidden] {
   box-sizing: border-box;
 }
 
+/* One figure inside a lesson, not the whole page. */
+didactum-stage[data-embedded],
+didactum-stage[data-embedded] .ds-shell {
+  min-height: 0;
+}
+
+didactum-stage[data-embedded] .ds-shell {
+  padding: 0;
+  background: none;
+}
+
 .ds-head {
   display: flex;
   align-items: baseline;

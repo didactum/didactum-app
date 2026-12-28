@@ -87,6 +87,8 @@ struct ControlSockContext {
     known_sheets: Mutex<Vec<String>>,
     recent_forms: Mutex<sheet_log::FormHistory>,
     conversation_id: Mutex<Option<String>>,
+    /// How rich the next lesson must be: every refusal asks this client for less.
+    richness: Mutex<tutor::Richness>,
 }
 
 /// Ensures the active MCP session has a persistent conversation row so its artifacts have a trail
@@ -150,6 +152,7 @@ impl ControlSockServer {
             known_sheets: Mutex::new(Vec::new()),
             recent_forms: Mutex::new(sheet_log::FormHistory::new()),
             conversation_id: Mutex::new(None),
+            richness: Mutex::default(),
         });
 
         tracing::info!(
@@ -1661,6 +1664,7 @@ async fn dispatch_control_sock_rpc(
                 move_past_passive_step(&ctx.state, arc_ref);
             }
             let mut turn = tutor::TurnMade::new();
+            turn.richness = *ctx.richness.lock().unwrap_or_else(PoisonError::into_inner);
             let outcome = tutor::execute_make(
                 &host,
                 &req.params,
@@ -1669,6 +1673,8 @@ async fn dispatch_control_sock_rpc(
                 &mut turn,
             )
             .await;
+            *ctx.richness.lock().unwrap_or_else(PoisonError::into_inner) =
+                if outcome.record.ok { tutor::Richness::default() } else { turn.richness };
             if outcome.record.ok {
                 if let Some(eid) = outcome.record.explainer_id.as_deref() {
                     let db = ctx.state.db();

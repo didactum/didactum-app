@@ -5,6 +5,7 @@ use protocol::types::{
 };
 
 use crate::arc::Arc;
+use crate::capabilities::recent_formats_block;
 use crate::skills::SkillRegistry;
 use crate::tools::{ActiveMisconception, BuildNote, BuildPhase, LibraryOutline, SyllabusOutline};
 
@@ -38,6 +39,7 @@ MAKING THINGS
 - `make` briefs a builder that writes every kind except the board while you two keep talking. A board is a <stage> block in your reply and draws live.
 - One new artifact per turn; flashcards or a cheatsheet may come with it.
 - `brief`: what to teach, their level, the misconception to hit, what to show. Never the artifact itself.
+- `archetype` and `blend` (2-3 elements): what the idea needs and [RECENT FORMATS] lacks.
 - No <stage> beside a `make`: it is taken down. Give one question it will settle. Say ready only after [BUILDS].
 - If ok:false, fix and retry once; else say so, not the error.
 - File under an existing subject and topic.
@@ -77,29 +79,44 @@ Copy the craft, never the shape.
 Learner: what is the derivative of sin x?
 $\cos x$: the slope of sine at every point. At $x = 0$ the curve climbs fastest, and $\cos 0 = 1$.
 
-Learner: teach me why you can't divide by zero
-(call `plan`: goal "Why division by zero is not allowed"; steps: explore board "A proof that 2 = 1", explain notebook "What dividing undoes", practise quiz "Spot the illegal step", keep flashcards "Division rules")
+Learner: how do polygons lead to pi?
 <stage>
-scene "A proof that 2 = 1"
-write s1 "$a = b$"
-write s2 "$a^2 = ab$" below s1
-write s3 "$a^2 - b^2 = ab - b^2$" below s2
-write s4 "$(a+b)(a-b) = b(a-b)$" below s3
-write s5 "$a + b = b$" below s4
-write s6 "$2 = 1$" below s5
-mark s5 lie why:"Reached by dividing by a - b, which is 0."
-say "Six steps. Each looks legal. One is not. Tap it."
-beat wait:lie
-say "Step five divides both sides by a minus b. Which is [zero]{z}."
-write s4 "$(a+b)\cdot 0 = b\cdot 0$" @z
-mark s5 reveal @z
-sound fall @z
+scene "Corners into a curve"
+@kinetic
+slider n 3..48 = 3 label:"Corners"
+shape dot circle r:5
+repeat ring dot count:3 layout:ring radius:90
+react ring on:slider:n do:count
+@end
 </stage>
-We hunt the bad step, see why it is illegal, practise spotting it, and keep the rules. One of these six steps is illegal: find it on the board.
+Drag until you stop seeing corners.
 
-Next turn, [LESSON ARC] ends: NOW: Step 1 is done (found the lie after 2 misses). Make step 2 (explain, notebook): "What dividing undoes".
-Multiply 5 by 0. What could undo it?
-(call `make`: kind "notebook", step 2, title "What dividing undoes", brief: undo 3 x 4, then try 3 x 0; last two unaided)"##,
+Learner: where does the oxygen from a plant come from?
+<stage>
+scene "Inside a leaf"
+put leaf "Leaf"
+put c "Chloroplast" inside leaf
+put o "Oxygen" right-of leaf
+link c -> o "splits water"
+say "It is torn out of [water]{w}, not carbon dioxide."
+mark c spotlight @w
+</stage>
+
+Learner: heavy things fall faster, right?
+<stage>
+scene "Dropped on the Moon"
+put h "Hammer"
+put f "Feather" right-of h
+write c "The hammer lands first" below h
+mark c lie why:"With no air, both gain speed equally."
+beat wait:lie
+mark c reveal
+</stage>
+Same height, no air. Tap the false line.
+
+[LESSON ARC] ends: NOW: Make step 2 (explain, lesson): "Why it balances".
+Where would you sit to lift a friend twice your weight?
+(call `make`: kind "lesson", step 2, title "Why it balances", archetype "simulation", blend ["lab", "plot", "solve"], brief: find the distance, then the rule)"##,
 );
 
 /// The `[BUILDS]` block of the Tier-2 tail: what the builder is writing and what it has
@@ -348,6 +365,7 @@ pub fn build_tier2_context_tail(
     push_misconceptions(&mut tail, &outline.active_misconceptions);
     push_analogy_bridges(&mut tail, &outline.recent_explainers);
     push_recent_forms(&mut tail, recent_forms);
+    tail.push_str(&recent_formats_block(&outline.recent_formats));
     if let Some(arc) = arc {
         tail.push('\n');
         tail.push_str(&arc.render_tail());
@@ -767,6 +785,25 @@ mod tests {
     }
 
     #[test]
+    fn recent_formats_ride_in_the_tail_and_leave_the_cached_system_alone() {
+        let read = crate::capabilities::RecentFormat::read;
+        let outline = LibraryOutline {
+            recent_formats: vec![
+                read("Waves", protocol::ExplainerKind::Lesson, "<didactum-plot></didactum-plot><didactum-quiz></didactum-quiz>"),
+                read("Orbits", protocol::ExplainerKind::Notebook, "<didactum-stepper></didactum-stepper><didactum-solve></didactum-solve>"),
+            ],
+            ..Default::default()
+        };
+        let plain = build_tier2_context_tail(&LibraryOutline::default(), None, None, &[], None, &[], None);
+        let tail = build_tier2_context_tail(&outline, None, None, &[], None, &[], None);
+        let block = &tail[tail.find("\n[RECENT FORMATS]\n").expect("block")..];
+        assert!(block.contains("lesson simulation: plot+quiz; notebook guided-proof: stepper+solve"), "{block}");
+        assert!(tail.len() - plain.len() <= 220, "{} bytes", tail.len() - plain.len());
+        assert!(!plain.contains("[RECENT FORMATS]"));
+        assert_eq!(build_system_prompt_for_turn(&outline, None, None, "hi"), DIDACTUM_STATIC_SYSTEM_PROMPT);
+    }
+
+    #[test]
     fn conversation_trail_renders_last_six_live_artifacts_oldest_first_when_non_empty() {
         let entry = |seq: i64, id: &str, title: &str, origin: TrailOrigin, deleted: bool| TrailEntry {
             id: format!("t-{seq}"),
@@ -917,12 +954,16 @@ mod tests {
             compiled_examples.push(s);
             cursor = &after_open[close + "</stage>".len()..];
         }
-        assert_eq!(compiled_examples.len(), 1, "expected 1 <stage> example in prompt");
+        assert_eq!(compiled_examples.len(), 3, "expected 3 <stage> examples in prompt");
 
-        // Verify Example 1 has a hidden lie and a reveal op.
-        let ex1_scene = compiled_examples[0].scene();
-        assert!(ex1_scene.iter().any(|(_, op)| matches!(op, stage::Op::Mark { target, mark, hidden: true, .. } if target == "s5" && mark == "lie")));
-        assert!(ex1_scene.iter().any(|(_, op)| matches!(op, stage::Op::Mark { target, mark, .. } if target == "s5" && mark == "reveal")));
+        // Three different crafts: a rig to run, a thing opened up, a wrong belief to catch.
+        let holds = |at: usize, want: fn(&stage::Op) -> bool| {
+            compiled_examples[at].scene().iter().any(|(_, op)| want(op))
+        };
+        assert!(holds(0, |op| matches!(op, stage::Op::Embed { tag: stage::ir::KitTag::DidactumKinetic, .. })));
+        assert!(holds(1, |op| matches!(op, stage::Op::Say { .. })));
+        assert!(holds(2, |op| matches!(op, stage::Op::Mark { mark, hidden: true, .. } if mark == "lie")));
+        assert!(holds(2, |op| matches!(op, stage::Op::Mark { mark, .. } if mark == "reveal")));
 
         // 3. Every verb taught in THE STAGE compiles cleanly through stage::Session.
         let mut verbs = stage::Session::new("prompt-verbs");

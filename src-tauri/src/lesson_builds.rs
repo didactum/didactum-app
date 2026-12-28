@@ -220,7 +220,7 @@ impl LessonBuilds {
                 .map_err(internal)?
                 .filter(|b| b.conversation_id == conversation_id)
                 .ok_or_else(|| format!("There is no build \"{id}\" in this chat."))?;
-            let more = request.brief.trim().to_string();
+            let more = request.as_change();
             match parent.state {
                 BuildState::Queued => {
                     if let Some(row) = db

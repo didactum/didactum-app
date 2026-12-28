@@ -14,7 +14,7 @@ use tutor::{
     BuildReceipt, BuildRequest, CancelToken, CreateExplainerRequest, CreateFlashcardsRequest,
     LessonBuilderAgent, SaveGate,
     CreateQuizRequest, ExplainerReadResult, DIDACTUM_STATIC_SYSTEM_PROMPT, ExplainerWriteResult, FlashcardsWriteResult,
-    InklingClient, InklingClientConfig, LibraryOutline, LinkConceptsRequest, LinkConceptsResult,
+    InklingClient, InklingClientConfig, LibraryOutline, LinkConceptsRequest, LinkConceptsResult, RecentFormat,
     LogMasteryRequest, LogMasteryResult, OrganizeLibraryRequest, OrganizeLibraryResult,
     PatchExplainerRequest, ProcessedAttachment, RecoveryCause, SaveStageSessionRequest,
     StreamTimeouts, TurnOutput, TurnRequest, TutorEngine, TutorError, TutorHost,
@@ -184,6 +184,7 @@ impl TutorHost for MockHost {
                 }),
                 syllabus: None,
                 active_misconceptions: Vec::new(),
+                recent_formats: Vec::new(),
             })
         })
     }
@@ -936,7 +937,7 @@ async fn external_turn_executes_multiple_didactum_tool_organize_library_calls_wi
                     r#"tool>{"name":"organize_library","arguments":{"action":"delete_item","explainer_id":"exp_dup_1"}}</didactum_"#,
                     "tool>",
                     r#"<didactum_tool>{"name":"organize_library","arguments":{"action":"update_item","explainer_id":"exp_keep","title":"Standing Waves Masterclass"}}</didactum_tool>"#,
-                    r#"<didactum_tool>{"name":"make","arguments":{"kind":"lesson","update":"exp_keep","title":"Standing Waves Masterclass","html":"<!doctype html><html><body><h1>Masterclass</h1></body></html>"}}</didactum_tool>"#,
+                    r#"<didactum_tool>{"name":"make","arguments":{"kind":"lesson","update":"exp_keep","title":"Standing Waves Masterclass","html":"<!doctype html><html><body><h1>Masterclass</h1><canvas></canvas></body></html>"}}</didactum_tool>"#,
                     "Everything is tidy now.",
                 ] {
                     emit(tutor::ExternalDelta::Text(chunk.to_string()));
@@ -2387,20 +2388,31 @@ async fn build_flashcards(
     bodies: Vec<String>,
     control: &FakeControl,
 ) -> (tutor::BuildOutcome, MockHost, Vec<Value>) {
+    let request = BuildRequest {
+        kind: "flashcards".to_string(),
+        title: "Inverses".to_string(),
+        brief: "undo multiplying".to_string(),
+        ..BuildRequest::default()
+    };
+    build(request, Vec::new(), bodies, control).await
+}
+
+async fn build(
+    request: BuildRequest,
+    recent_formats: Vec<RecentFormat>,
+    bodies: Vec<String>,
+    control: &FakeControl,
+) -> (tutor::BuildOutcome, MockHost, Vec<Value>) {
     let (url, seen) = spawn_sse_script(bodies).await;
     let host = MockHost::default();
+    let outline = LibraryOutline { recent_formats, ..host.list_library_outline().await.unwrap() };
     let input = BuildInput {
-        request: BuildRequest {
-            kind: "flashcards".to_string(),
-            title: "Inverses".to_string(),
-            brief: "undo multiplying".to_string(),
-            ..BuildRequest::default()
-        },
+        request,
         recent: Vec::new(),
         attachments: Vec::new(),
         base: None,
         source: None,
-        outline: host.list_library_outline().await.unwrap(),
+        outline,
         profile: None,
         related: Vec::new(),
     };
@@ -2411,6 +2423,137 @@ async fn build_flashcards(
         .unwrap();
     let requests = seen.lock().unwrap().clone();
     (outcome, host, requests)
+}
+
+fn page(html: &str) -> String {
+    tool_reply("make", json!({"kind":"lesson","title":"Pendulums","html":html}), "")
+}
+
+/// What the builder was told apart from its fixed system text.
+fn told(request: &Value) -> String {
+    request["messages"][1]["content"].as_str().expect("one user message").to_string()
+}
+
+fn lesson_brief(blend: &[&str]) -> BuildRequest {
+    BuildRequest {
+        kind: "lesson".to_string(),
+        title: "Pendulums".to_string(),
+        brief: "why the period ignores the mass".to_string(),
+        subject: Some("Physics".to_string()),
+        blend: blend.iter().map(|id| id.to_string()).collect(),
+        ..BuildRequest::default()
+    }
+}
+
+const BARE: &str = "<h1>Pendulums</h1><p>Mass cancels.</p><ul><li>So does size.</li></ul>";
+const PLOT: &str = "<didactum-plot data-fn=\"sin(x)\"></didactum-plot>";
+const SOLVE: &str = "<didactum-solve data-answer=\"2\">Period?</didactum-solve>";
+
+#[tokio::test]
+async fn a_bare_lesson_is_sent_back_with_the_blend_it_was_asked_for() {
+    let control = FakeControl::default();
+    let mut request = lesson_brief(&["plot", "solve"]);
+    request.archetype = Some("guided-proof".to_string());
+    let last = RecentFormat::read("Springs", ExplainerKind::Lesson, "<didactum-lab></didactum-lab>");
+    let full = format!("<h1>Pendulums</h1>{PLOT}{SOLVE}");
+    let (_, host, requests) =
+        build(request, vec![last], vec![page(BARE), page(&full)], &control).await;
+
+    // The syntax for this blend, and for nothing else.
+    let told = told(&requests[0]);
+    assert!(told.contains("archetype: guided-proof (") && told.contains("blend: plot + solve"), "{told}");
+    assert!(told.contains("[RECENT FORMATS]\nlesson simulation: lab\n"), "{told}");
+    for part in tutor::capabilities::CAPABILITIES.iter().filter(|c| c.supported_in_lesson) {
+        let wanted = ["plot", "solve"].contains(&part.id);
+        assert_eq!(told.contains(part.lesson_snippet), wanted, "{}", part.id);
+    }
+    let refusal = requests[1]["messages"].to_string();
+    assert!(refusal.contains("text only. fix: carry the idea with plot, solve"), "{refusal}");
+    assert_eq!(*control.refusals.lock().unwrap(), 1);
+    assert_eq!(host.state.lock().unwrap().created_explainers.len(), 1);
+}
+
+#[tokio::test]
+async fn richness_is_asked_for_and_never_costs_the_lesson() {
+    // One element where two were asked for: sent back once, then saved.
+    let thin = format!("<h1>Pendulums</h1>{SOLVE}");
+    let control = FakeControl::default();
+    let (_, host, requests) =
+        build(lesson_brief(&["kinetic", "solve"]), Vec::new(), vec![page(&thin), page(&thin)], &control).await;
+    assert!(requests[1]["messages"].to_string().contains("fix: add kinetic"));
+    assert_eq!(host.state.lock().unwrap().created_explainers.len(), 1);
+
+    // A model that only ever writes text still leaves the learner with a lesson.
+    let control = FakeControl::default();
+    let (_, host, requests) =
+        build(lesson_brief(&[]), Vec::new(), vec![page(BARE), page(BARE), page(BARE)], &control).await;
+    assert_eq!((requests.len(), *control.refusals.lock().unwrap()), (3, 2));
+    assert_eq!(host.state.lock().unwrap().created_explainers.len(), 1);
+}
+
+#[tokio::test]
+async fn three_lessons_in_a_row_are_briefed_three_ways() {
+    let mut recent: Vec<RecentFormat> = Vec::new();
+    let mut blends = Vec::new();
+    for _ in 0..3 {
+        let used: Vec<Vec<String>> = recent.iter().map(|f| f.modalities.clone()).collect();
+        let (archetype, blend) =
+            tutor::capabilities::suggest_fresh_blends(&used, Some("Physics")).remove(0);
+        let html: String = blend
+            .iter()
+            .filter_map(|id| tutor::capabilities::capability(id))
+            .map(|c| c.lesson_snippet)
+            .collect();
+        let control = FakeControl::default();
+        let (_, host, requests) =
+            build(lesson_brief(&[]), recent.clone(), vec![page(&html)], &control).await;
+        let told = told(&requests[0]);
+        assert!(told.contains(&format!("archetype: {archetype} (")), "{told}");
+        assert!(told.contains(&format!("blend: {}", blend.join(" + "))), "{told}");
+        let saved = host.state.lock().unwrap().created_explainers[0].html.clone();
+        let made = RecentFormat::read("Pendulums", ExplainerKind::Lesson, &saved);
+        blends.push(made.modalities.clone());
+        recent.insert(0, made);
+    }
+    assert!(blends[0] != blends[1] && blends[1] != blends[2] && blends[0] != blends[2], "{blends:?}");
+}
+
+#[tokio::test]
+async fn make_takes_an_archetype_and_a_blend_or_neither() {
+    let plain = json!({"kind":"lesson","title":"Pendulums","brief":"the period"});
+    let mut shaped = plain.clone();
+    shaped["archetype"] = json!("contrast-lab");
+    shaped["blend"] = json!(["lab", "didactum-perspectives", "hologram"]);
+    let mut queued = Vec::new();
+    for brief in [shaped, plain] {
+        let (_, host, _) = turn_on_queue_host(vec![tool_reply("make", brief, "Watch the string.")]).await;
+        queued.push(host.queue.unwrap().queued.lock().unwrap()[0].clone());
+    }
+    assert_eq!(queued[0].archetype.as_deref(), Some("contrast-lab"));
+    assert_eq!(queued[0].blend, ["lab", "perspectives"]);
+    assert_eq!((queued[1].archetype.as_deref(), queued[1].blend.len()), (None, 0));
+    // A build stored before these fields existed still loads.
+    let stored: BuildRequest = serde_json::from_value(json!({"kind":"lesson","title":"Old"})).unwrap();
+    assert_eq!((stored.archetype, stored.blend.len()), (None, 0));
+}
+
+#[test]
+fn make_offers_exactly_what_the_registry_can_render() {
+    let make = tutor::foreground_tool_definitions()
+        .into_iter()
+        .find(|d| d.function.name == "make")
+        .unwrap();
+    let schema = make.function.parameters;
+    let listed = |v: &Value| -> Vec<String> { serde_json::from_value(v["enum"].clone()).unwrap() };
+    let elements: Vec<&str> = tutor::capabilities::CAPABILITIES
+        .iter()
+        .filter(|c| c.supported_in_lesson)
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(listed(&schema["properties"]["blend"]["items"]), elements);
+    let shapes: Vec<&str> = tutor::capabilities::ARCHETYPES.iter().map(|(id, _)| *id).collect();
+    assert_eq!(listed(&schema["properties"]["archetype"]), shapes);
+    assert!(!schema["required"].to_string().contains("blend"));
 }
 
 fn cards(front: &str) -> Value {
