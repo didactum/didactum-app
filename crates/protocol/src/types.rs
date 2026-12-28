@@ -580,6 +580,31 @@ pub struct HardwareProfile {
     pub tier: String,
 }
 
+/// How much thinking a tutor model does for its size, lightest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelTier {
+    Fast,
+    Balanced,
+    Smart,
+    Genius,
+}
+
+impl ModelTier {
+    pub const ALL: [Self; 4] = [Self::Fast, Self::Balanced, Self::Smart, Self::Genius];
+}
+
+/// How a model sits in this Mac's memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelFit {
+    #[default]
+    Great,
+    Tight,
+    /// This Mac has less than `min_ram_gb`.
+    Needs,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelCatalogItem {
@@ -599,6 +624,14 @@ pub struct ModelCatalogItem {
     #[serde(default)]
     pub short_of_ram: bool,
     pub fit_label: String,
+    #[serde(default)]
+    pub fit: ModelFit,
+    /// The tier this model belongs to; `None` when neither its name nor its size says.
+    #[serde(default)]
+    pub tier: Option<ModelTier>,
+    /// The tiers that resolve to this model on this Mac.
+    #[serde(default)]
+    pub tier_picks: Vec<ModelTier>,
     pub installed: bool,
     pub local_path: Option<String>,
 }

@@ -6,23 +6,27 @@
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
-use protocol::{HardwareProfile, ModelCatalogItem};
+use protocol::{HardwareProfile, ModelCatalogItem, ModelFit, ModelTier};
 
+use crate::engine::{DadeEngine, LocalEngine};
 use crate::error::{LocalEngineError, Result};
-use crate::hardware::{free_disk_bytes, TIER_BALANCED, TIER_COMPACT, TIER_HIGH, TIER_UNSUPPORTED};
+use crate::hardware::{free_disk_bytes, TIER_COMPACT, TIER_UNSUPPORTED};
+use crate::tiers;
 
 /// RAM bracket edges (GiB). A "24 GB" Mac reports 24.0; the half-gigabyte slack keeps a
 /// machine that reports a hair under its marketing size in its own bracket.
-const BRACKET_16: f64 = 15.5;
-const BRACKET_24: f64 = 23.5;
-const BRACKET_36: f64 = 35.5;
-const BRACKET_48: f64 = 47.5;
+pub(crate) const BRACKET_16: f64 = 15.5;
+pub(crate) const BRACKET_24: f64 = 23.5;
+pub(crate) const BRACKET_36: f64 = 35.5;
+pub(crate) const BRACKET_48: f64 = 47.5;
 
 /// Swap usage threshold (MB) above which 16 GB compact Macs are likely to hit HTTP 507
 /// on 6+ GB models unless the learner closes other apps or picks the 3.1 GB model.
 pub const COMPACT_HIGH_SWAP_MB: u64 = 2048;
-/// Repo id of the ultra-compact 4-bit VLM recommended for 8 GB Macs and swap-constrained 16 GB Macs.
-pub const ULTRA_COMPACT_REPO_ID: &str = "mlx-community/Qwen3.5-4B-MLX-4bit";
+/// The largest download (GB) offered without a warning while such a Mac is short of memory.
+const COMPACT_CONSTRAINED_MAX_GB: f64 = 4.0;
+/// The model for 8 GB Macs and swap-constrained 16 GB Macs.
+pub const LIGHT_REPO_ID: &str = "mlx-community/Qwen3.5-4B-MLX-4bit";
 
 /// Two model families for one RAM bracket (GiB, `[min, max)`): one leads, one checks.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -43,7 +47,7 @@ pub const DUAL_MODEL_TIERS: [DualModelTier; 3] = [
     DualModelTier {
         min_ram_gb: BRACKET_16,
         max_ram_gb: BRACKET_24,
-        lead: ULTRA_COMPACT_REPO_ID,
+        lead: LIGHT_REPO_ID,
         verifier: "mlx-community/gemma-3-4b-it-4bit",
     },
     DualModelTier {
@@ -67,6 +71,8 @@ pub const INKLING_FAMILY: &str = "inkling";
 pub const QWEN4_FAMILY: &str = "qwen4";
 pub const GEMMA3_FAMILY: &str = "gemma3";
 pub const LLAMA_FAMILY: &str = "llama";
+pub const MISTRAL_FAMILY: &str = "mistral";
+pub const MUSE_GLIMMER_FAMILY: &str = "muse_glimmer";
 
 /// True when `lower` holds `base`, an optional `-`, then `tail` (`gemma4`/`gemma-4`).
 fn has_versioned(lower: &str, base: &str, tail: &str) -> bool {
@@ -88,8 +94,7 @@ pub(crate) fn is_qwen_3_5(lower: &str) -> bool {
     })
 }
 
-/// Return the canonical model family (`"gemma4"`, `"gemma3"`, `"qwen4"`, `"qwen"`, `"llama"`,
-/// `"inkling"`, or `"mlx"`).
+/// The model's architecture family (`"gemma4"`, `"qwen"`, `"mistral"`, …), or `"mlx"`.
 pub fn model_family(model_id: &str) -> &'static str {
     let lower = model_id.to_ascii_lowercase();
     if has_versioned(&lower, "gemma", "4") {
@@ -102,6 +107,10 @@ pub fn model_family(model_id: &str) -> &'static str {
         INKLING_FAMILY
     } else if has_versioned(&lower, "gemma", "3") {
         GEMMA3_FAMILY
+    } else if lower.contains("glimmer") {
+        MUSE_GLIMMER_FAMILY
+    } else if ["mistral", "ministral", "nemochonk"].iter().any(|n| lower.contains(n)) {
+        MISTRAL_FAMILY
     } else if lower.contains("llama") {
         LLAMA_FAMILY
     } else {
@@ -109,17 +118,24 @@ pub fn model_family(model_id: &str) -> &'static str {
     }
 }
 
-/// Return a short display name for a model identifier (`"Gemma 4"`, `"Qwen4"`, `"Qwen 3.5"`,
-/// `"Qwen"`, `"Inkling"`, or the clean leaf name for custom MLX models).
+/// What the tutor is called while this model serves (`"Gemma 4"`, `"Qwen 3.5"`, `"Inkling"`),
+/// or the folder name for a model of no known family.
 pub fn model_short_name(model_id: &str) -> String {
+    let lower = model_id.to_ascii_lowercase();
     match model_family(model_id) {
         GEMMA4_FAMILY => "Gemma 4".to_string(),
         GEMMA3_FAMILY => "Gemma 3".to_string(),
         LLAMA_FAMILY => "Llama".to_string(),
-        QWEN4_FAMILY => "Qwen4".to_string(),
-        QWEN_FAMILY if is_qwen_3_5(&model_id.to_ascii_lowercase()) => "Qwen 3.5".to_string(),
+        QWEN4_FAMILY => "Qwen 4".to_string(),
+        QWEN_FAMILY if is_qwen_3_5(&lower) => "Qwen 3.5".to_string(),
         QWEN_FAMILY => "Qwen".to_string(),
         INKLING_FAMILY => "Inkling".to_string(),
+        MISTRAL_FAMILY if lower.contains("nemochonk") || has_versioned(&lower, "mistral", "5") => {
+            "Mistral 5".to_string()
+        }
+        MISTRAL_FAMILY => "Mistral".to_string(),
+        MUSE_GLIMMER_FAMILY => "Muse Glimmer".to_string(),
+        _ if model_id == crate::panel::PANEL_MODEL => "Paired tutor".to_string(),
         _ => {
             let trimmed = model_id.trim().trim_end_matches('/');
             let leaf = trimmed.rsplit('/').next().unwrap_or(trimmed).trim();
@@ -132,127 +148,231 @@ pub fn model_short_name(model_id: &str) -> String {
     }
 }
 
-/// The brand name of a [`model_family`], empty for families the catalog does not know.
+/// The five families the picker groups by. Every release of a family reads the same; empty for
+/// any other.
 pub fn family_label(family: &str) -> &'static str {
     match family {
-        GEMMA4_FAMILY => "Gemma 4",
-        GEMMA3_FAMILY => "Gemma 3",
-        LLAMA_FAMILY => "Llama",
-        QWEN_FAMILY => "Qwen",
-        QWEN4_FAMILY => "Qwen4",
+        GEMMA4_FAMILY | GEMMA3_FAMILY => "Gemma",
         INKLING_FAMILY => "Inkling",
+        MISTRAL_FAMILY => "Mistral",
+        QWEN_FAMILY | QWEN4_FAMILY => "Qwen",
+        MUSE_GLIMMER_FAMILY => "Muse Glimmer",
         _ => "",
+    }
+}
+
+/// A build detail in a folder name that tells a learner nothing: format, precision, tuning.
+fn is_build_detail(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    let digits_then = |s: &str, tail: &str| {
+        s.strip_suffix(tail)
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '.'))
+    };
+    let quant = lower.strip_prefix('o').unwrap_or(&lower);
+    matches!(
+        &*lower,
+        "mlx" | "it" | "instruct" | "chat" | "qat" | "mtp" | "text" | "bf16" | "fp16" | "mxfp4"
+            | "mxfp8" | "nvfp4" | "dwq" | "optiq"
+    ) || digits_then(&lower, "bit")
+        || lower.strip_prefix('a').is_some_and(|rest| digits_then(rest, "b"))
+        || quant
+            .strip_prefix('q')
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// A folder name as a learner reads it: `gemma-4-12B-it-MLX-4bit` is `Gemma 4 · 12B`. A model
+/// of no known family keeps its own name.
+pub(crate) fn clean_model_name(model_id: &str) -> String {
+    let leaf = model_id.rsplit('/').next().unwrap_or(model_id);
+    if model_family(leaf) == "mlx" {
+        return model_short_name(model_id);
+    }
+    let mut words: Vec<String> = Vec::new();
+    let mut size = None;
+    for token in leaf.replace("-bit", "bit").replace("3_5", "3.5").split(['-', '_', ' ']) {
+        let number = token.strip_suffix(['b', 'B']).unwrap_or("");
+        if token.is_empty() || is_build_detail(token) {
+            continue;
+        }
+        if size.is_none() && number.parse::<f64>().is_ok() {
+            size = Some(token.to_ascii_uppercase());
+            continue;
+        }
+        // `Qwen3.5` reads `Qwen 3.5`.
+        let letters = token.find(|c: char| c.is_ascii_digit()).unwrap_or(token.len());
+        let (name, version) = if ["qwen", "gemma"].contains(&&*token[..letters].to_ascii_lowercase()) {
+            token.split_at(letters)
+        } else {
+            (token, "")
+        };
+        let mut chars = name.chars();
+        words.extend(chars.next().map(|c| format!("{}{}", c.to_uppercase(), chars.as_str())));
+        if !version.is_empty() {
+            words.push(version.to_string());
+        }
+    }
+    let name = words.join(" ");
+    match size {
+        Some(size) => format!("{name} · {size}"),
+        None => name,
+    }
+}
+
+/// Two builds of one model would read the same: the ones outside the catalog add their size.
+pub(crate) fn name_apart(items: &mut [ModelCatalogItem]) {
+    let names: Vec<String> = items.iter().map(|m| m.display_name.clone()).collect();
+    for item in items.iter_mut() {
+        let twins = names.iter().filter(|n| **n == item.display_name).count();
+        if twins > 1 && item.size_gb > 0.0 && catalog_entry(&item.repo_id).is_none() {
+            item.display_name.push_str(&format!(" · {:.1} GB", item.size_gb));
+        }
     }
 }
 
 /// A downloadable catalog model. Sizes are the published repository sizes (GB).
 #[derive(Debug, Clone, Copy)]
 pub struct CatalogEntry {
-    pub tier: &'static str,
+    pub tier: ModelTier,
     pub family: &'static str,
     pub repo_id: &'static str,
     pub display_name: &'static str,
     pub size_gb: f64,
+    /// The least memory it runs in at all.
     pub min_ram_gb: u32,
+    /// The least memory it runs in with room for the learner's other apps.
+    pub comfort_ram_gb: u32,
     pub supports_vision: bool,
-    /// The host RAM bracket (GiB, `[min, max)`) this entry is the one recommendation for.
-    /// The brackets tile the whole range, so every supported Mac gets exactly one.
-    pub min_recommend_ram_gb: f64,
-    pub max_recommend_ram_gb: f64,
 }
 
-/// Repository ids and sizes were checked against huggingface.co on 2026-12-26. `dade-server`
-/// loads every one of them.
-pub const INKLING_CATALOG: [CatalogEntry; 8] = [
+/// The catalog, best first within each tier. Repository ids and sizes were checked against
+/// huggingface.co on 2026-12-28. `dade-server` loads all of them except Inkling, which is
+/// offered only where a connected server has it.
+pub const CATALOG: [CatalogEntry; 12] = [
     CatalogEntry {
-        tier: TIER_COMPACT,
+        tier: ModelTier::Fast,
         family: QWEN_FAMILY,
-        repo_id: ULTRA_COMPACT_REPO_ID,
-        display_name: "Qwen 3.5 4B · Ultra-Compact (4-bit)",
+        repo_id: LIGHT_REPO_ID,
+        display_name: "Qwen 3.5 · 4B",
         size_gb: 3.06,
         min_ram_gb: 8,
+        comfort_ram_gb: 8,
         supports_vision: true,
-        min_recommend_ram_gb: 0.0,
-        max_recommend_ram_gb: BRACKET_16,
     },
     CatalogEntry {
-        tier: TIER_COMPACT,
-        family: QWEN_FAMILY,
-        repo_id: "mlx-community/Qwen3.5-2B-MLX-4bit",
-        display_name: "Qwen 3.5 2B · Panel (4-bit)",
-        size_gb: 1.75,
-        min_ram_gb: 8,
-        supports_vision: true,
-        min_recommend_ram_gb: 0.0,
-        max_recommend_ram_gb: 0.0,
-    },
-    CatalogEntry {
-        tier: TIER_COMPACT,
-        family: LLAMA_FAMILY,
-        repo_id: "mlx-community/Llama-3.2-3B-Instruct-4bit",
-        display_name: "Llama 3.2 3B · Panel (4-bit)",
-        size_gb: 1.82,
-        min_ram_gb: 8,
-        supports_vision: false,
-        min_recommend_ram_gb: 0.0,
-        max_recommend_ram_gb: 0.0,
-    },
-    CatalogEntry {
-        tier: TIER_COMPACT,
-        family: QWEN_FAMILY,
-        repo_id: "mlx-community/Qwen3.5-9B-MLX-4bit",
-        display_name: "Qwen 3.5 9B · Compact (4-bit)",
-        size_gb: 5.98,
-        min_ram_gb: 16,
-        supports_vision: true,
-        min_recommend_ram_gb: BRACKET_16,
-        max_recommend_ram_gb: BRACKET_24,
-    },
-    CatalogEntry {
-        tier: TIER_COMPACT,
+        tier: ModelTier::Fast,
         family: GEMMA3_FAMILY,
         repo_id: "mlx-community/gemma-3-4b-it-4bit",
-        display_name: "Gemma 3 4B · Panel (4-bit)",
+        display_name: "Gemma 3 · 4B",
         size_gb: 3.44,
         min_ram_gb: 8,
+        comfort_ram_gb: 16,
         supports_vision: true,
-        min_recommend_ram_gb: 0.0,
-        max_recommend_ram_gb: 0.0,
     },
     CatalogEntry {
-        tier: TIER_BALANCED,
-        family: GEMMA3_FAMILY,
-        repo_id: "mlx-community/gemma-3-12b-it-4bit",
-        display_name: "Gemma 3 12B · Balanced (4-bit)",
-        size_gb: 8.07,
+        tier: ModelTier::Fast,
+        family: QWEN_FAMILY,
+        repo_id: "mlx-community/Qwen3.5-2B-MLX-4bit",
+        display_name: "Qwen 3.5 · 2B",
+        size_gb: 1.75,
+        min_ram_gb: 8,
+        comfort_ram_gb: 8,
+        supports_vision: true,
+    },
+    CatalogEntry {
+        tier: ModelTier::Balanced,
+        family: QWEN_FAMILY,
+        repo_id: "mlx-community/Qwen3.5-9B-MLX-4bit",
+        display_name: "Qwen 3.5 · 9B",
+        size_gb: 5.98,
         min_ram_gb: 16,
+        comfort_ram_gb: 16,
         supports_vision: true,
-        min_recommend_ram_gb: BRACKET_24,
-        max_recommend_ram_gb: BRACKET_36,
     },
     CatalogEntry {
-        tier: TIER_HIGH,
+        tier: ModelTier::Balanced,
+        family: MISTRAL_FAMILY,
+        repo_id: "mlx-community/Mistral-7B-Instruct-v0.3-4bit",
+        display_name: "Mistral · 7B",
+        size_gb: 4.08,
+        min_ram_gb: 16,
+        comfort_ram_gb: 16,
+        supports_vision: false,
+    },
+    CatalogEntry {
+        tier: ModelTier::Smart,
         family: GEMMA4_FAMILY,
         repo_id: "mlx-community/gemma-4-26b-a4b-it-4bit",
-        display_name: "Gemma 4 26B-A4B · High precision (4-bit)",
+        display_name: "Gemma 4 · 26B",
         size_gb: 15.37,
         min_ram_gb: 24,
+        comfort_ram_gb: 36,
         supports_vision: true,
-        min_recommend_ram_gb: BRACKET_36,
-        max_recommend_ram_gb: BRACKET_48,
     },
     CatalogEntry {
-        tier: TIER_HIGH,
+        tier: ModelTier::Smart,
+        family: GEMMA3_FAMILY,
+        repo_id: "mlx-community/gemma-3-12b-it-4bit",
+        display_name: "Gemma 3 · 12B",
+        size_gb: 8.07,
+        min_ram_gb: 16,
+        comfort_ram_gb: 24,
+        supports_vision: true,
+    },
+    CatalogEntry {
+        tier: ModelTier::Smart,
+        family: INKLING_FAMILY,
+        repo_id: "mlx-community/Inkling-2-Mini-oQ4e-mtp",
+        display_name: "Inkling 2 · Mini",
+        size_gb: 16.87,
+        min_ram_gb: 24,
+        comfort_ram_gb: 36,
+        supports_vision: true,
+    },
+    CatalogEntry {
+        tier: ModelTier::Smart,
+        family: MISTRAL_FAMILY,
+        repo_id: "mlx-community/Mistral-Small-24B-Instruct-2501-4bit",
+        display_name: "Mistral Small · 24B",
+        size_gb: 13.28,
+        min_ram_gb: 24,
+        comfort_ram_gb: 32,
+        supports_vision: false,
+    },
+    CatalogEntry {
+        tier: ModelTier::Genius,
         family: QWEN4_FAMILY,
         repo_id: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
-        display_name: "Qwen4 35B-A3B · High-Capacity VLM (4-bit)",
+        display_name: "Qwen 4 · 35B",
         size_gb: 35.22,
         min_ram_gb: 48,
+        comfort_ram_gb: 48,
         supports_vision: true,
-        min_recommend_ram_gb: BRACKET_48,
-        max_recommend_ram_gb: f64::INFINITY,
+    },
+    CatalogEntry {
+        tier: ModelTier::Genius,
+        family: MUSE_GLIMMER_FAMILY,
+        repo_id: "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit",
+        display_name: "Muse Glimmer 1.5 · 30B",
+        size_gb: 19.54,
+        min_ram_gb: 32,
+        comfort_ram_gb: 36,
+        supports_vision: true,
+    },
+    CatalogEntry {
+        tier: ModelTier::Genius,
+        family: MISTRAL_FAMILY,
+        repo_id: "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        display_name: "Mistral 5 · 95B",
+        size_gb: 63.33,
+        min_ram_gb: 64,
+        comfort_ram_gb: 96,
+        supports_vision: true,
     },
 ];
+
+pub(crate) fn catalog_entry(repo_id: &str) -> Option<&'static CatalogEntry> {
+    CATALOG.iter().find(|e| e.repo_id == repo_id)
+}
 
 /// A complete model folder found under the models directory.
 #[derive(Debug, Clone)]
@@ -276,7 +396,7 @@ pub fn model_catalog(hw: &HardwareProfile, models_dir: &Path) -> Vec<ModelCatalo
 ///
 /// On a 16 GB compact Mac experiencing heavy swap usage (`>= 2 GiB`) or non-normal
 /// memory pressure, 6+ GB models routinely fail to load (HTTP 507); warn before download and
-/// steer unloaded hosts toward Qwen 3.5 4B (3.1 GB).
+/// steer Macs with nothing downloaded toward Qwen 3.5 4B (3.1 GB).
 pub fn model_catalog_with_pressure(
     hw: &HardwareProfile,
     models_dir: &Path,
@@ -284,23 +404,13 @@ pub fn model_catalog_with_pressure(
     memory_pressure: Option<&str>,
 ) -> Vec<ModelCatalogItem> {
     let mut local = scan_models_dir(models_dir);
-    let mut items = Vec::with_capacity(INKLING_CATALOG.len() + local.len());
-    let compact_constrained = is_compact_memory_constrained(hw, swap_used_mb, memory_pressure);
-    for entry in INKLING_CATALOG {
+    let mut items = Vec::with_capacity(CATALOG.len() + local.len());
+    for entry in CATALOG {
         let name = entry.repo_id.rsplit('/').next().unwrap_or(entry.repo_id);
         let found = local
             .iter()
             .position(|m| m.id == name && (m.relative == name || m.relative == entry.repo_id))
             .map(|index| local.remove(index));
-        let recommended = if hw.tier == TIER_UNSUPPORTED {
-            false
-        } else if compact_constrained {
-            entry.repo_id == ULTRA_COMPACT_REPO_ID
-        } else {
-            entry.max_recommend_ram_gb > entry.min_recommend_ram_gb
-                && hw.total_ram_gb >= entry.min_recommend_ram_gb
-                && hw.total_ram_gb < entry.max_recommend_ram_gb
-        };
         items.push(ModelCatalogItem {
             id: name.to_string(),
             display_name: entry.display_name.to_string(),
@@ -311,17 +421,12 @@ pub fn model_catalog_with_pressure(
             size_gb: entry.size_gb,
             min_ram_gb: entry.min_ram_gb,
             supports_vision: found.as_ref().map_or(entry.supports_vision, |m| m.supports_vision),
-            recommended_for_host: recommended,
+            recommended_for_host: false,
             short_of_ram: short_of_ram(hw, entry.min_ram_gb),
-            fit_label: fit_label(
-                hw,
-                entry.size_gb,
-                entry.min_ram_gb,
-                recommended,
-                found.is_some(),
-                swap_used_mb,
-                memory_pressure,
-            ),
+            fit_label: String::new(),
+            fit: ModelFit::Great,
+            tier: Some(entry.tier),
+            tier_picks: Vec::new(),
             installed: found.is_some(),
             local_path: found.map(|m| m.path.display().to_string()),
         });
@@ -334,21 +439,20 @@ pub fn model_catalog_with_pressure(
         }
         let mut item = local_item(&model);
         item.short_of_ram = short_of_ram(hw, item.min_ram_gb);
-        item.fit_label = fit_label(
-            hw,
-            item.size_gb,
-            item.min_ram_gb,
-            false,
-            true,
-            swap_used_mb,
-            memory_pressure,
-        );
         items.push(item);
+    }
+    let constrained = is_compact_memory_constrained(hw, swap_used_mb, memory_pressure);
+    tiers::assign(hw, constrained, &mut items, |item| {
+        DadeEngine.supports_model(&item.repo_id, item.local_path.as_deref().map(Path::new))
+    });
+    for item in &mut items {
+        item.fit = model_fit(hw, item, constrained);
+        item.fit_label = fit_label(hw, item, swap_used_mb, constrained);
     }
     items
 }
 
-fn is_compact_memory_constrained(
+pub(crate) fn is_compact_memory_constrained(
     hw: &HardwareProfile,
     swap_used_mb: Option<u64>,
     memory_pressure: Option<&str>,
@@ -365,21 +469,15 @@ fn local_item(model: &LocalModel) -> ModelCatalogItem {
     let size_gb = (model.size_bytes as f64 / 1e9 * 100.0).round() / 100.0;
     let min_ram_gb = (model.size_bytes as f64 / (1u64 << 30) as f64 / 0.65).ceil() as u32;
     let family = match model_family(&model.id) {
-        f @ (GEMMA4_FAMILY | GEMMA3_FAMILY | LLAMA_FAMILY | QWEN_FAMILY | QWEN4_FAMILY
-        | INKLING_FAMILY) => f.to_string(),
-        _ => match model
-            .model_type
-            .as_deref()
-            .map(model_family)
-            .filter(|&f| f != "mlx")
-        {
-            Some(f) => f.to_string(),
-            None => model.model_type.clone().unwrap_or_else(|| "mlx".into()),
+        "mlx" => match model.model_type.as_deref().map(model_family) {
+            Some(f) if f != "mlx" => f.to_string(),
+            _ => model.model_type.clone().unwrap_or_else(|| "mlx".into()),
         },
+        family => family.to_string(),
     };
     ModelCatalogItem {
         id: model.id.clone(),
-        display_name: model.id.clone(),
+        display_name: clean_model_name(&model.id),
         repo_id: model.relative.clone(),
         short_name: model_short_name(&model.id),
         family_label: family_label(&family).to_string(),
@@ -390,50 +488,66 @@ fn local_item(model: &LocalModel) -> ModelCatalogItem {
         recommended_for_host: false,
         short_of_ram: false,
         fit_label: "Local model".to_string(),
+        fit: ModelFit::Great,
+        tier: tiers::tier_for_size(size_gb),
+        tier_picks: Vec::new(),
         installed: true,
         local_path: Some(model.path.display().to_string()),
     }
 }
 
-fn short_of_ram(hw: &HardwareProfile, min_ram_gb: u32) -> bool {
+pub(crate) fn short_of_ram(hw: &HardwareProfile, min_ram_gb: u32) -> bool {
     hw.total_ram_gb + 0.5 < f64::from(min_ram_gb)
+}
+
+fn model_fit(hw: &HardwareProfile, item: &ModelCatalogItem, constrained: bool) -> ModelFit {
+    let too_big_now = !item.installed && constrained && item.size_gb > COMPACT_CONSTRAINED_MAX_GB;
+    if item.short_of_ram {
+        ModelFit::Needs
+    } else if too_big_now || !fits_comfortably(hw, item) {
+        ModelFit::Tight
+    } else {
+        ModelFit::Great
+    }
+}
+
+/// Whether the model leaves the learner's other apps room to work.
+pub(crate) fn fits_comfortably(hw: &HardwareProfile, item: &ModelCatalogItem) -> bool {
+    match catalog_entry(&item.repo_id) {
+        Some(entry) => !short_of_ram(hw, entry.comfort_ram_gb),
+        None => item.size_gb <= hw.recommended_ram_budget_gb * (1u64 << 30) as f64 / 1e9,
+    }
 }
 
 fn fit_label(
     hw: &HardwareProfile,
-    size_gb: f64,
-    min_ram_gb: u32,
-    recommended: bool,
-    installed: bool,
+    item: &ModelCatalogItem,
     swap_used_mb: Option<u64>,
-    memory_pressure: Option<&str>,
+    constrained: bool,
 ) -> String {
     if hw.tier == TIER_UNSUPPORTED {
         return "Needs an Apple Silicon Mac on macOS 15 or later".to_string();
     }
-    let short_of_ram = short_of_ram(hw, min_ram_gb);
-    let budget_gb = hw.recommended_ram_budget_gb * (1u64 << 30) as f64 / 1e9;
-    let compact_constrained = is_compact_memory_constrained(hw, swap_used_mb, memory_pressure);
-    let mut label = if !installed && compact_constrained && size_gb >= 5.0 {
-        if let Some(mb) = swap_used_mb.filter(|mb| *mb >= COMPACT_HIGH_SWAP_MB) {
-            format!(
-                "Tight right now ({:.1} GB swap in use): close other apps or try Qwen 3.5 4B (3.1 GB)",
-                mb as f64 / 1024.0
-            )
-        } else {
-            "Tight right now (high memory pressure): close other apps or try Qwen 3.5 4B (3.1 GB)"
-                .to_string()
-        }
-    } else if recommended && short_of_ram {
-        format!("Best option here, but tight below {min_ram_gb} GB RAM")
-    } else if recommended {
+    let ModelCatalogItem {
+        size_gb,
+        min_ram_gb,
+        installed,
+        ..
+    } = *item;
+    let mut label = if !installed && constrained && size_gb > COMPACT_CONSTRAINED_MAX_GB {
+        let why = match swap_used_mb.filter(|mb| *mb >= COMPACT_HIGH_SWAP_MB) {
+            Some(mb) => format!("{:.1} GB swap in use", mb as f64 / 1024.0),
+            None => "high memory pressure".to_string(),
+        };
+        format!("Tight right now ({why}): close other apps or try Qwen 3.5 4B (3.1 GB)")
+    } else if item.recommended_for_host {
         "Recommended for your Mac".to_string()
-    } else if short_of_ram {
-        format!("Needs {min_ram_gb} GB RAM")
-    } else if size_gb <= budget_gb {
-        "Fits comfortably".to_string()
     } else {
-        "Tight fit: close other apps".to_string()
+        match item.fit {
+            ModelFit::Needs => format!("Needs {min_ram_gb} GB RAM"),
+            ModelFit::Tight => "Tight fit: close other apps".to_string(),
+            ModelFit::Great => "Fits comfortably".to_string(),
+        }
     };
     if !installed && hw.free_disk_gb < size_gb {
         label.push_str(&format!(" · free up {size_gb:.0} GB of disk first"));
@@ -449,7 +563,7 @@ pub fn scan_models_dir(models_dir: &Path) -> Vec<LocalModel> {
         let Some(name) = file_name(&entry) else {
             continue;
         };
-        if entry.join("config.json").is_file() {
+        if entry.join("config.json").is_file() || native_mistral(&entry).is_some() {
             found.extend(inspect_model(&entry, name.clone(), name));
             continue;
         }
@@ -483,6 +597,7 @@ fn file_name(path: &Path) -> Option<String> {
 
 fn inspect_model(path: &Path, id: String, relative: String) -> Option<LocalModel> {
     let size_bytes = validate_model_dir(path).ok()?;
+    let native = native_mistral(path);
     let config = read_json(&path.join("config.json"));
     Some(LocalModel {
         id,
@@ -491,15 +606,28 @@ fn inspect_model(path: &Path, id: String, relative: String) -> Option<LocalModel
         size_bytes,
         model_type: config
             .as_ref()
-            .and_then(|c| c.get("model_type")?.as_str().map(str::to_string)),
+            .and_then(|c| c.get("model_type")?.as_str().map(str::to_string))
+            .or_else(|| native.is_some().then(|| NATIVE_MISTRAL_TYPE.to_string())),
         supports_vision: config
             .as_ref()
-            .is_some_and(|c| c.get("vision_config").is_some()),
+            .is_some_and(|c| c.get("vision_config").is_some())
+            || native.is_some_and(|p| p.get("vision_encoder").is_some()),
     })
 }
 
 fn read_json(path: &Path) -> Option<serde_json::Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+pub(crate) const NATIVE_MISTRAL_TYPE: &str = "mistral_large5";
+
+/// The `params.json` of a native Mistral 5 release, which ships no `config.json`.
+pub(crate) fn native_mistral(dir: &Path) -> Option<serde_json::Value> {
+    if dir.join("config.json").exists() {
+        return None;
+    }
+    read_json(&dir.join("params.json"))
+        .filter(|p| p.get("hybrid_layer_pattern").is_some() && p.get("gdp").is_some())
 }
 
 /// Check that `path` is a complete MLX model folder and return its weight bytes.
@@ -509,7 +637,8 @@ pub fn validate_model_dir(path: &Path) -> Result<u64> {
     if !path.is_dir() {
         return Err(invalid("not a folder".into()));
     }
-    if read_json(&path.join("config.json")).is_none_or(|c| !c.is_object()) {
+    let described = read_json(&path.join("config.json")).is_some_and(|c| c.is_object());
+    if !described && native_mistral(path).is_none() {
         return Err(invalid("missing or unreadable config.json".into()));
     }
 

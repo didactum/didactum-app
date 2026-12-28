@@ -5,6 +5,7 @@ use local_engine::{
     classify_hardware, import_local_model_dir, model_catalog, model_catalog_with_pressure,
     model_family, model_short_name, DadeEngine, LocalEngineError, DUAL_MODEL_TIERS,
 };
+use protocol::{HardwareProfile, ModelCatalogItem, ModelFit, ModelTier};
 
 const GIB: u64 = 1 << 30;
 
@@ -24,7 +25,6 @@ fn every_ram_bracket_recommends_exactly_one_model() {
     ] {
         let hw = classify_hardware("arm64", "26.1", ram * GIB, Some(0), 500 * GIB);
         let catalog = model_catalog(&hw, empty.path());
-        assert_eq!(catalog.len(), 8, "catalog must expose all 8 models");
         let recommended: Vec<String> = catalog
             .iter()
             .filter(|m| m.recommended_for_host)
@@ -83,7 +83,7 @@ fn every_ram_bracket_recommends_exactly_one_model() {
 }
 
 #[test]
-fn compact_host_under_swap_pressure_recommends_ultra_compact_and_warns_before_download() {
+fn compact_host_under_swap_pressure_recommends_the_light_model_and_warns_before_download() {
     let empty = tempfile::tempdir().unwrap();
     let hw16 = classify_hardware("arm64", "27.0", 16 * GIB, Some(0), 90 * GIB);
     let constrained = model_catalog_with_pressure(&hw16, empty.path(), Some(3802), Some("normal"));
@@ -115,14 +115,17 @@ fn model_identity_helpers_and_local_qwen4_detection() {
     assert_eq!(model_family("mlx-community/Inkling-2-Mini-oQ4e-mtp"), "inkling");
     assert_eq!(model_family("my-org/Llama-3.2-8B-4bit"), "llama");
     assert_eq!(model_family("mlx-community/gemma-3-4b-it-4bit"), "gemma3");
+    assert_eq!(model_family("mlx-community/Mistral-7B-Instruct-v0.3-4bit"), "mistral");
+    assert_eq!(model_family("mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit"), "muse_glimmer");
+    assert_eq!(model_short_name("mistralai/NemoChonk-Nano-95B-A7B-Preview"), "Mistral 5");
 
     assert_eq!(model_short_name("lmstudio-community/gemma-4-12B-it-MLX-4bit"), "Gemma 4");
     assert_eq!(model_short_name("gemma-4-12B-it-MLX-4bit"), "Gemma 4");
     assert_eq!(model_short_name("mlx-community/Qwen3.5-9B-MLX-4bit"), "Qwen 3.5");
     assert_eq!(model_short_name("Qwen3_5-9B"), "Qwen 3.5");
     assert_eq!(model_short_name("Qwen-2.5-7B"), "Qwen");
-    assert_eq!(model_short_name("Qwen4-35B-A3B-oQ4e-mtp"), "Qwen4");
-    assert_eq!(model_short_name("mlx-community/Qwen4-35B-A3B-oQ4e-mtp"), "Qwen4");
+    assert_eq!(model_short_name("Qwen4-35B-A3B-oQ4e-mtp"), "Qwen 4");
+    assert_eq!(model_short_name("mlx-community/Qwen4-35B-A3B-oQ4e-mtp"), "Qwen 4");
     assert_eq!(model_short_name("Inkling-2-Mini-oQ4e-mtp"), "Inkling");
     assert_eq!(model_short_name("my-org/Llama-3.2-8B-4bit"), "Llama");
     // Every spelling of a family reads the same.
@@ -132,7 +135,7 @@ fn model_identity_helpers_and_local_qwen4_detection() {
     assert_eq!(model_short_name("Qwen35-9B"), "Qwen 3.5");
     assert_eq!(model_short_name("Gemma4-12B"), "Gemma 4");
     assert_eq!(model_short_name("GEMMA-4-12B"), "Gemma 4");
-    assert_eq!(model_short_name("qwen-4B"), "Qwen4");
+    assert_eq!(model_short_name("qwen-4B"), "Qwen 4");
     assert_eq!(model_short_name("Qwen-2.5-7B"), "Qwen");
     assert_eq!(model_short_name("gemma-3-4b"), "Gemma 3");
 
@@ -146,6 +149,7 @@ fn model_identity_helpers_and_local_qwen4_detection() {
     let catalog = model_catalog(&hw, &models);
     let item = catalog.iter().find(|m| m.id == "Custom-Qwen4-9B").unwrap();
     assert_eq!(item.family, "qwen4");
+    assert_eq!(item.display_name, "Custom Qwen 4 · 9B");
     let gemma_item = catalog.iter().find(|m| m.id == "Custom-Gemma-4-12B").unwrap();
     assert_eq!(gemma_item.family, "gemma4");
 }
@@ -199,7 +203,7 @@ fn local_folders_are_validated_imported_and_marked_installed() {
         .filter(|m| m.installed)
         .map(|m| m.id)
         .collect();
-    assert_eq!(installed, ["My-Finetune", "Inkling-2-Mini-oQ4e-mtp"]);
+    assert_eq!(installed, ["Inkling-2-Mini-oQ4e-mtp", "My-Finetune"]);
 
     // A second import never overwrites an installed model.
     write_model(&source, &BOTH);
@@ -210,16 +214,145 @@ fn local_folders_are_validated_imported_and_marked_installed() {
 }
 
 #[test]
-fn the_engine_runs_every_catalog_model_and_both_panel_members_are_listed() {
+fn the_engine_runs_every_catalog_model_but_inkling_and_lists_the_panel_members() {
     let empty = tempfile::tempdir().unwrap();
-    let hw = classify_hardware("arm64", "26.1", 64 * GIB, Some(0), 500 * GIB);
-    let catalog = model_catalog(&hw, empty.path());
+    let catalog = model_catalog(&mac(64), empty.path());
     for m in &catalog {
-        assert!(DadeEngine.supports_model(&m.repo_id, None), "{}", m.repo_id);
+        let runs = DadeEngine.supports_model(&m.repo_id, None);
+        assert_eq!(runs, m.family != "inkling", "{}", m.repo_id);
     }
     for tier in DUAL_MODEL_TIERS {
         for member in [tier.lead, tier.verifier] {
-            assert!(catalog.iter().any(|m| m.repo_id == member), "{member}");
+            // Llama still checks on an 8 GB Mac that has it, and is not offered to new learners.
+            let listed = catalog.iter().any(|m| m.repo_id == member);
+            assert_eq!(listed, !member.contains("Llama"), "{member}");
         }
     }
+}
+
+fn mac(ram: u64) -> HardwareProfile {
+    classify_hardware("arm64", "26.1", ram * GIB, Some(0), 500 * GIB)
+}
+
+/// Fast, Balanced, Smart and Genius as this catalog resolves them, by display name.
+fn picks(catalog: &[ModelCatalogItem]) -> [Option<&str>; 4] {
+    ModelTier::ALL.map(|tier| {
+        let mut names = catalog.iter().filter(|m| m.tier_picks.contains(&tier));
+        let first = names.next().map(|m| &*m.display_name);
+        assert!(names.next().is_none(), "{tier:?} has one pick");
+        first
+    })
+}
+
+#[test]
+fn every_mac_resolves_the_four_tiers() {
+    let empty = tempfile::tempdir().unwrap();
+    let (fast, balanced) = (Some("Qwen 3.5 · 4B"), Some("Qwen 3.5 · 9B"));
+    let (gemma12, gemma26) = (Some("Gemma 3 · 12B"), Some("Gemma 4 · 26B"));
+    let (glimmer, qwen4) = (Some("Muse Glimmer 1.5 · 30B"), Some("Qwen 4 · 35B"));
+    for (ram, want, recommended) in [
+        (8, [fast, None, None, None], fast),
+        (16, [fast, balanced, gemma12, None], balanced),
+        (24, [fast, balanced, gemma12, None], gemma12),
+        (36, [fast, balanced, gemma26, glimmer], gemma26),
+        (48, [fast, balanced, gemma26, qwen4], qwen4),
+        (64, [fast, balanced, gemma26, qwen4], qwen4),
+    ] {
+        let catalog = model_catalog(&mac(ram), empty.path());
+        assert_eq!(picks(&catalog), want, "{ram} GB");
+        let named = catalog.iter().find(|m| m.recommended_for_host);
+        assert_eq!(named.map(|m| &*m.display_name), recommended, "{ram} GB");
+    }
+}
+
+#[test]
+fn a_16_gb_mac_deep_in_swap_starts_balanced_light_unless_it_has_the_model() {
+    let root = tempfile::tempdir().unwrap();
+    let under = |swap, pressure| {
+        model_catalog_with_pressure(&mac(16), root.path(), Some(swap), Some(pressure))
+    };
+    for catalog in [under(3802, "normal"), under(0, "critical")] {
+        assert_eq!(picks(&catalog)[1], Some("Qwen 3.5 · 4B"));
+        let big = catalog.iter().find(|m| m.display_name == "Qwen 3.5 · 9B").unwrap();
+        assert_eq!(big.fit, ModelFit::Tight);
+    }
+    assert_eq!(picks(&under(100, "normal"))[1], Some("Qwen 3.5 · 9B"));
+
+    // Swapping is what a loaded 6 GB model looks like: it is no reason to download another.
+    let dir = root.path().join("mlx-community/Qwen3.5-9B-MLX-4bit");
+    write_model(&dir, &BOTH);
+    std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen3_5"}"#).unwrap();
+    let catalog = under(3802, "normal");
+    assert_eq!(picks(&catalog)[1], Some("Qwen 3.5 · 9B"));
+    assert!(catalog.iter().any(|m| m.recommended_for_host && m.installed));
+}
+
+#[test]
+fn a_tier_uses_what_is_on_disk_before_it_downloads() {
+    let root = tempfile::tempdir().unwrap();
+    let install = |repo: &str, gb: f64, config: &str| {
+        let dir = root.path().join(repo);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), config).unwrap();
+        let weights = std::fs::File::create(dir.join("model.safetensors")).unwrap();
+        weights.set_len((gb * 1e9) as u64).unwrap();
+    };
+    let at = |ram| model_catalog(&mac(ram), root.path());
+
+    // Lower-ranked and already here beats best and 15 GB away.
+    install("mlx-community/gemma-3-12b-it-4bit", 8.07, r#"{"model_type":"gemma3"}"#);
+    install("mlx-community/Mistral-7B-Instruct-v0.3-4bit", 4.08, r#"{"model_type":"mistral"}"#);
+    let catalog = at(36);
+    assert_eq!(picks(&catalog)[1..3], [Some("Mistral · 7B"), Some("Gemma 3 · 12B")]);
+    let smart = catalog.iter().find(|m| m.recommended_for_host).unwrap();
+    assert!(smart.installed, "the recommendation needs no download");
+
+    // A build from outside the catalog counts by its weight; one this Mac cannot hold does not.
+    install("someone/Qwen4-35B-A3B-3bit", 24.0, r#"{"model_type":"qwen4_moe"}"#);
+    assert_eq!(picks(&at(48))[3], Some("Qwen 4 · 35B"));
+    let genius = at(48).into_iter().find(|m| m.tier_picks == [ModelTier::Genius]);
+    assert_eq!(genius.unwrap().id, "Qwen4-35B-A3B-3bit");
+    assert_eq!(picks(&at(16))[3], None);
+
+    // Neither the learner's own model nor one the engine refuses is ever chosen for them.
+    install("My-Finetune", 3.0, r#"{"model_type":"llama"}"#);
+    install("google/gemma-4-e2b", 3.0, r#"{"model_type":"gemma4"}"#);
+    let light = at(16).into_iter().find(|m| m.tier_picks == [ModelTier::Fast]);
+    assert_eq!(light.unwrap().display_name, "Qwen 3.5 · 4B");
+}
+
+#[test]
+fn the_catalog_speaks_plainly_and_covers_the_five_families() {
+    let empty = tempfile::tempdir().unwrap();
+    let catalog = model_catalog(&mac(24), empty.path());
+    let families: std::collections::BTreeSet<&str> =
+        catalog.iter().map(|m| &*m.family_label).collect();
+    let five = ["Gemma", "Inkling", "Mistral", "Muse Glimmer", "Qwen"];
+    assert_eq!(families.into_iter().collect::<Vec<_>>(), five);
+    for m in &catalog {
+        for jargon in ["bit", "Panel", "VLM", "Compact", "Capacity", "A3B", "A4B", "MLX", "(", "_"] {
+            assert!(!m.display_name.contains(jargon), "{}", m.display_name);
+        }
+    }
+    let fit = |name: &str| catalog.iter().find(|m| m.display_name == name).unwrap().fit;
+    assert_eq!(fit("Qwen 3.5 · 9B"), ModelFit::Great);
+    assert_eq!(fit("Gemma 4 · 26B"), ModelFit::Tight);
+    assert_eq!(fit("Qwen 4 · 35B"), ModelFit::Needs);
+}
+
+#[test]
+fn a_native_mistral_release_is_a_complete_model() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("mistralai/NemoChonk-Nano-95B-A7B-Preview");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("consolidated-00001-of-00001.safetensors"), b"weights").unwrap();
+    let installed = || {
+        let catalog = model_catalog(&mac(64), root.path());
+        catalog.iter().any(|m| m.installed && m.display_name == "Mistral 5 · 95B")
+    };
+    std::fs::write(dir.join("params.json"), r#"{"dim":3072}"#).unwrap();
+    assert!(!installed(), "some other params.json");
+    let params = r#"{"hybrid_layer_pattern":"M-M*E","gdp":{},"vision_encoder":{}}"#;
+    std::fs::write(dir.join("params.json"), params).unwrap();
+    assert!(installed());
 }

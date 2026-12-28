@@ -18,7 +18,7 @@ use protocol::{HardwareProfile, OmlxStatus};
 use rand::RngCore;
 
 use crate::cleanup;
-use crate::catalog::{model_family, model_short_name, scan_models_dir, validate_model_dir, GEMMA4_FAMILY, INKLING_FAMILY, QWEN4_FAMILY, QWEN_FAMILY, GEMMA3_FAMILY};
+use crate::catalog::{family_label, model_family, model_short_name, scan_models_dir, validate_model_dir};
 use crate::discover::{
     self, discover_running_omlx, probe_candidates, DiscoveredServer, DiscoveryCandidate,
 };
@@ -38,7 +38,6 @@ use crate::progress::{emit, emit_error, ProgressSink};
 mod on_device;
 
 use on_device::{engine_name, Detached};
-pub use on_device::PickerModel;
 
 /// A server fault, reported to the observer set with [`LocalEngineSupervisor::set_fault_observer`].
 /// Numbers and kinds only: never log text, paths or prompts.
@@ -1241,16 +1240,7 @@ impl LocalEngineSupervisor {
                         state
                             .loaded_models
                             .iter()
-                            .find(|m| {
-                                matches!(
-                                    model_family(m),
-                                    GEMMA4_FAMILY
-                                        | GEMMA3_FAMILY
-                                        | QWEN4_FAMILY
-                                        | QWEN_FAMILY
-                                        | INKLING_FAMILY
-                                )
-                            })
+                            .find(|m| !family_label(model_family(m)).is_empty())
                             .cloned()
                     })
                     .or_else(|| state.loaded_models.first().cloned());

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use super::{
     executable, health_fields, DetectedBinary, HealthProbe, LaunchConfig, LaunchSpec, LocalEngine,
 };
-use crate::catalog::is_qwen_3_5;
+use crate::catalog::{is_qwen_3_5, native_mistral, NATIVE_MISTRAL_TYPE};
 
 const DADE_SERVER: &str = "dade-server";
 
@@ -99,10 +99,7 @@ fn read_json(path: &Path) -> Option<serde_json::Value> {
 /// A drafter is not a servable model.
 fn declared_type(dir: &Path) -> Option<(String, bool)> {
     let Some(config) = read_json(&dir.join("config.json")) else {
-        // A native Mistral 5 release describes itself in `params.json` alone.
-        let params = read_json(&dir.join("params.json"))?;
-        let native = params.get("hybrid_layer_pattern").is_some() && params.get("gdp").is_some();
-        return native.then(|| ("mistral_large5".into(), true));
+        return native_mistral(dir).map(|_| (NATIVE_MISTRAL_TYPE.into(), true));
     };
     if config.get("dflash_config").is_some() {
         return Some(("dflash".into(), false));

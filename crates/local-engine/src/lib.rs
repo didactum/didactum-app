@@ -16,6 +16,7 @@ mod process;
 mod progress;
 pub mod remote;
 pub mod supervisor;
+mod tiers;
 
 pub use catalog::{
     dual_model_tier, family_label, import_local_model_dir, model_catalog, model_catalog_with_pressure, model_family, model_short_name, DualModelTier, DUAL_MODEL_TIERS,
@@ -33,6 +34,6 @@ pub use http::{post_json, PostOutcome};
 pub use panel::sync_dual_panel;
 pub use progress::ProgressSink;
 pub use supervisor::{
-    FaultObserver, LogRing, LocalEngineConfig, LocalEngineFault, LocalEngineSupervisor, PickerModel, LOG_RING_LINES,
+    FaultObserver, LogRing, LocalEngineConfig, LocalEngineFault, LocalEngineSupervisor, LOG_RING_LINES,
     SERVER_KEY_REJECTED,
 };
