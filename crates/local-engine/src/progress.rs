@@ -41,6 +41,18 @@ pub(crate) fn emit_error(sink: &ProgressSink, error: &LocalEngineError) {
     });
 }
 
+pub(crate) fn emit_cancelled(sink: &ProgressSink, message: impl Into<String>) {
+    sink(InstallProgress {
+        stage: "cancelled".to_string(),
+        message: message.into(),
+        percent: None,
+        bytes_done: None,
+        bytes_total: None,
+        done: true,
+        error: None,
+    });
+}
+
 /// Byte-progress callback that reports at most once per percent.
 pub(crate) fn byte_progress(
     sink: ProgressSink,

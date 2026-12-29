@@ -1311,11 +1311,75 @@ dialog::backdrop {
   color: var(--ink-muted);
 }
 
+.model-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-inline: -8px;
+}
+
+.model-item > .model-row {
+  flex: 1;
+  min-width: 0;
+  margin-inline: 0;
+}
+
+.model-delete-btn {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-small);
+  color: var(--ink-muted);
+  transition: color var(--motion-fast) var(--ease), background-color var(--motion-fast) var(--ease);
+}
+
+.model-delete-btn:hover:not(:disabled) {
+  color: var(--bad);
+  background: var(--accent-soft);
+}
+
+.model-delete-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.model-delete-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.model-storage-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.model-storage-size {
+  font-variant-numeric: tabular-nums;
+}
+
 .install-progress {
   display: grid;
   gap: 5px;
   font-size: 12px;
   color: var(--ink-muted);
+}
+
+.install-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .import {

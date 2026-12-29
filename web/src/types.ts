@@ -603,6 +603,11 @@ export interface InstallProgress {
   error: string | null;
 }
 
+export interface ModelCleanupReport {
+  removedCount: number;
+  reclaimedBytes: number;
+}
+
 export interface AgyModel {
   id: string;
   label: string;

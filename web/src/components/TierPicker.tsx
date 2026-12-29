@@ -55,14 +55,32 @@ export function TierPicker(props: {
 }
 
 /** `Downloading Balanced Tutor · 42%` over one bar. */
-export function TutorDownload(props: { label: string; progress?: InstallProgress | null }) {
+export function TutorDownload(props: {
+  label: string;
+  progress?: InstallProgress | null;
+  onCancel?: () => void;
+  cancelling?: boolean;
+}) {
   const percent = props.progress && !props.progress.error ? props.progress.percent : null;
   return (
     <div class="install-progress" data-testid="model-progress">
-      <span>
-        {props.label}
-        {percent !== null && ` · ${Math.round(percent)}%`}
-      </span>
+      <div class="install-progress-head">
+        <span>
+          {props.label}
+          {percent !== null && ` · ${Math.round(percent)}%`}
+        </span>
+        {props.onCancel && (
+          <button
+            type="button"
+            class="button small ghost"
+            data-action="cancel-download"
+            disabled={props.cancelling}
+            onClick={props.onCancel}
+          >
+            {props.cancelling ? t('omlx.cancelling') : t('common.cancel')}
+          </button>
+        )}
+      </div>
       <Progress value={percent} label={props.label} />
     </div>
   );
@@ -101,6 +119,8 @@ export interface FirstRun {
   busy: boolean;
   progress: InstallProgress | null;
   run: () => void;
+  onCancel?: () => void;
+  cancelling?: boolean;
 }
 
 /** No tutor on this Mac yet: one tap downloads one. The question already asked goes out by itself. */
@@ -114,7 +134,12 @@ export function FirstRunCard(props: FirstRun) {
     <section class="notice first-run" aria-label={t('chat.firstTitle')}>
       <strong>{t('chat.firstTitle')}</strong>
       {busy ? (
-        <TutorDownload label={progress?.done ? t('chat.tutorStarting') : downloading} progress={progress?.done ? null : progress} />
+        <TutorDownload
+          label={progress?.done ? t('chat.tutorStarting') : downloading}
+          progress={progress?.done ? null : progress}
+          onCancel={progress?.done ? undefined : props.onCancel}
+          cancelling={props.cancelling}
+        />
       ) : (
         <>
           <p>{t('chat.firstBody', { tutor: facts })}</p>

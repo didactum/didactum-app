@@ -830,7 +830,9 @@ describe('the Studio menu', () => {
 
     await click(tier('fast'));
     expect(call).toHaveBeenCalledWith('omlx_download_model', { repoId: 'mlx-community/Qwen3.5-4B-MLX-4bit' });
-    expect(menu()!.querySelector('[data-testid="model-progress"]')!.textContent).toBe('Downloading Fast Tutor · 42%');
+    const progressEl = menu()!.querySelector('[data-testid="model-progress"]')!;
+    expect(progressEl.textContent).toContain('Downloading Fast Tutor · 42%');
+    expect(progressEl.querySelector('[data-action="cancel-download"]')?.textContent).toBe('Cancel');
 
     await act(async () => finish());
     await flush(6);

@@ -19,6 +19,9 @@ import { aiStatus, tierPick, TIERS, tutorDisplayName, type AiState } from './for
 export type Provider = 'omlx' | 'agy' | 'claude' | 'custom';
 export type CliProvider = 'agy' | 'claude';
 
+export const isCancelledError = (error: unknown): boolean =>
+  Boolean(error && typeof error === 'object' && (error as { code?: unknown }).code === 'cancelled');
+
 /** Every effort a CLI may accept, weakest first. */
 export const EFFORTS: readonly AgyEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 

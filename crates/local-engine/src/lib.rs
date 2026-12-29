@@ -21,7 +21,10 @@ mod tiers;
 pub use catalog::{
     dual_model_tier, family_label, import_local_model_dir, model_catalog, model_catalog_with_pressure, model_family, model_short_name, DualModelTier, DUAL_MODEL_TIERS,
 };
-pub use cleanup::{reclaim_legacy_engines, LegacyCleanupReport};
+pub use cleanup::{
+    delete_all_local_models, delete_local_model, reclaim_legacy_engines, LegacyCleanupReport,
+    ModelCleanupReport,
+};
 pub use discover::{
     api_keys_in_home, discover_local_engines, discover_running_omlx, env_configured_server,
     is_loopback_url, local_api_keys, probe_candidates, probe_local_engines, probe_openai_models,

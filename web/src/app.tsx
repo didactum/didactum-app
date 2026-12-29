@@ -44,6 +44,7 @@ import {
   type Engines,
   fetchEngines,
   hardwareModel,
+  isCancelledError,
   loadBootstrap,
   normalizeEngines,
   provisionTutor,
@@ -773,18 +774,41 @@ function Studio(props: StudioProps) {
   const matched = (chosenTier && tierPick(localModels ?? [], chosenTier)) || hardwareModel(localModels);
   const lastUsed = findLocalModel(localModels ?? [], status?.activeModel);
   const toWake = lastUsed?.installed ? lastUsed : matched?.installed ? matched : null;
+  const [cancellingDownload, setCancellingDownload] = useState(false);
+  const cancelFirstRunRef = useRef(false);
   const setUpTutor = async (model: ModelCatalogItem) => {
     if (provisioning) return;
+    cancelFirstRunRef.current = false;
     setProvisioning(true);
     setProgress(null);
     try {
       await provisionTutor({ model, installed: status?.installed === true, engines, onOmlx: setStatus, onEngines: setEngines });
       setLocalModels(null);
     } catch (reason) {
-      notify(errorText(reason), 'bad');
-      openSetup();
+      if (cancelFirstRunRef.current || isCancelledError(reason)) {
+        setProgress(null);
+        if (!cancelFirstRunRef.current) notify(t('omlx.downloadCancelled'));
+      } else {
+        notify(errorText(reason), 'bad');
+        openSetup();
+      }
     } finally {
+      cancelFirstRunRef.current = false;
       setProvisioning(false);
+    }
+  };
+  const cancelFirstRunDownload = async () => {
+    if (cancellingDownload) return;
+    cancelFirstRunRef.current = true;
+    setCancellingDownload(true);
+    try {
+      await call('omlx_cancel_download', matched ? { repoId: matched.repoId } : {});
+      setProgress(null);
+      notify(t('omlx.downloadCancelled'));
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+    } finally {
+      setCancellingDownload(false);
     }
   };
   // A question asked while the engine is asleep wakes it, once: a failed start is the learner's to retry.
@@ -974,7 +998,7 @@ function Studio(props: StudioProps) {
             scheduleLibraryReload();
           }
         },
-        installProgress: setProgress,
+        installProgress: (next) => setProgress(next.stage === 'cancelled' ? null : next),
         libraryChanged: (payload?: LibraryChanged) => {
           scheduleLibraryReload();
           const idOrSlug = payload?.explainerId || payload?.slug;
@@ -1936,6 +1960,7 @@ function Studio(props: StudioProps) {
             collapsed={railCollapsed}
             onEngines={setEngines}
             onOmlx={setStatus}
+            onClearProgress={() => setProgress(null)}
             onTheme={changeTheme}
             onLanguage={changeLanguage}
             onSwitchLearner={() => setLearnersOpen(true)}
@@ -1996,6 +2021,8 @@ function Studio(props: StudioProps) {
                       busy: provisioning,
                       progress,
                       run: () => void setUpTutor(matched),
+                      onCancel: () => void cancelFirstRunDownload(),
+                      cancelling: cancellingDownload,
                     }
                   : undefined
               }

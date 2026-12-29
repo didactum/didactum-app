@@ -1,6 +1,6 @@
 //! Runs `dade-server` (or connects to a model server already running) and reports its state.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use tokio::sync::watch;
 use tokio::time::timeout_at;
 
 use ::http::Method;
@@ -17,7 +18,7 @@ use protocol::constants::omlx_defaults;
 use protocol::{HardwareProfile, OmlxStatus};
 use rand::RngCore;
 
-use crate::cleanup;
+use crate::cleanup::{self, ModelCleanupReport};
 use crate::catalog::{family_label, model_family, model_short_name, scan_models_dir, validate_model_dir};
 use crate::discover::{
     self, discover_running_omlx, probe_candidates, DiscoveredServer, DiscoveryCandidate,
@@ -33,7 +34,7 @@ use crate::http::{self, Server};
 pub use crate::http::RetryPolicy;
 use crate::panel::{self, PANEL_MODEL};
 use crate::process::ManagedProcess;
-use crate::progress::{emit, emit_error, ProgressSink};
+use crate::progress::{emit, emit_cancelled, emit_error, ProgressSink};
 
 mod on_device;
 
@@ -481,7 +482,7 @@ struct Inner {
     health_flight: tokio::sync::Mutex<Option<HealthFlight>>,
     /// Probes finished so far.
     health_epoch: AtomicU64,
-    downloads: Mutex<HashSet<String>>,
+    downloads: Mutex<HashMap<String, watch::Sender<bool>>>,
     fault_observer: Mutex<Option<FaultObserver>>,
     log_ring: Arc<LogRing>,
     heal: Mutex<HealTracker>,
@@ -552,7 +553,7 @@ impl LocalEngineSupervisor {
                 lifecycle: tokio::sync::Mutex::new(()),
                 health_flight: tokio::sync::Mutex::new(None),
                 health_epoch: AtomicU64::new(0),
-                downloads: Mutex::new(HashSet::new()),
+                downloads: Mutex::new(HashMap::new()),
                 fault_observer: Mutex::new(None),
                 log_ring: Arc::new(LogRing::new()),
                 heal: Mutex::new(HealTracker::default()),
@@ -1748,14 +1749,147 @@ impl LocalEngineSupervisor {
         let result = self.fetch_model(repo_id, &progress).await;
         match &result {
             Ok(()) => emit(&progress, "done", format!("{repo_id} is ready"), None),
+            Err(LocalEngineError::Cancelled(msg)) => emit_cancelled(&progress, msg.clone()),
             Err(error) => emit_error(&progress, error),
         }
         result
     }
 
+    /// Signal an active download to abort (case-insensitive match by `repo_id` or leaf name,
+    /// or all active downloads when `repo_id` is `None`). Returns `true` if at least one
+    /// active download was signalled.
+    pub fn cancel_download(&self, repo_id: Option<&str>) -> bool {
+        let held = self
+            .inner
+            .downloads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match repo_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(target) => {
+                let mut signalled = false;
+                for (key, tx) in held.iter() {
+                    if model_ids_match(key, target) {
+                        let _ = tx.send(true);
+                        signalled = true;
+                    }
+                }
+                signalled
+            }
+            None => {
+                if held.is_empty() {
+                    return false;
+                }
+                for tx in held.values() {
+                    let _ = tx.send(true);
+                }
+                true
+            }
+        }
+    }
+
+    /// Remove a single locally installed model from disk. Refuses while a matching download is
+    /// in flight, stops the managed engine first if it is currently serving that model, and
+    /// nudges a running engine serving a different model to reload its catalog.
+    pub async fn delete_model(&self, model_id: &str) -> Result<ModelCleanupReport> {
+        let trimmed = model_id.trim();
+        if trimmed.is_empty() {
+            return Err(LocalEngineError::InvalidInput("model_id is required".into()));
+        }
+        {
+            let held = self
+                .inner
+                .downloads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if held.keys().any(|repo| model_ids_match(repo, trimmed)) {
+                return Err(LocalEngineError::Conflict(format!(
+                    "{trimmed} is currently downloading"
+                )));
+            }
+        }
+
+        let external = self.is_external();
+        let (is_running_managed, matches_active) = {
+            let state = self.state();
+            let matches = state
+                .active_model
+                .as_deref()
+                .is_some_and(|m| model_ids_match(m, trimmed))
+                || state
+                    .loaded_models
+                    .iter()
+                    .any(|m| model_ids_match(m, trimmed));
+            let running = !external && (state.process.is_some() || state.ready || state.loading);
+            (running, matches)
+        };
+        if is_running_managed && matches_active {
+            self.stop().await?;
+            self.state().active_model = None;
+        }
+
+        let models_dir = self.inner.config.models_dir.clone();
+        let target = trimmed.to_string();
+        let report = tokio::task::spawn_blocking(move || {
+            cleanup::delete_local_model(&models_dir, &target)
+        })
+        .await
+        .map_err(|e| LocalEngineError::Internal(format!("delete model task failed: {e}")))??;
+
+        if !external {
+            let mut state = self.state();
+            if state
+                .active_model
+                .as_deref()
+                .is_some_and(|m| model_ids_match(m, trimmed))
+            {
+                state.active_model = None;
+            }
+        }
+        if let Some(server) = self.server().filter(|_| self.status().running) {
+            if let Err(error) = server.call(Method::POST, "/admin/api/reload", None).await {
+                tracing::warn!(%error, "the server did not rescan its models after deletion");
+            }
+        }
+        Ok(report)
+    }
+
+    /// Remove all locally installed models and partial download staging folders.
+    /// Refuses while any download is in progress, and stops the managed engine first if running.
+    pub async fn delete_all_models(&self) -> Result<ModelCleanupReport> {
+        {
+            let held = self
+                .inner
+                .downloads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !held.is_empty() {
+                return Err(LocalEngineError::Conflict(
+                    "a model download is currently in progress".into(),
+                ));
+            }
+        }
+
+        let external = self.is_external();
+        if !external {
+            let running = {
+                let state = self.state();
+                state.process.is_some() || state.ready || state.loading
+            };
+            if running {
+                self.stop().await?;
+            }
+            self.state().active_model = None;
+        }
+
+        let models_dir = self.inner.config.models_dir.clone();
+        tokio::task::spawn_blocking(move || cleanup::delete_all_local_models(&models_dir))
+            .await
+            .map_err(|e| LocalEngineError::Internal(format!("delete models task failed: {e}")))?
+    }
+
     async fn fetch_model(&self, repo_id: &str, progress: &ProgressSink) -> Result<()> {
         let (owner, name) = download::split_repo_id(repo_id)?;
-        let _claim = Claim::new(&self.inner.downloads, repo_id)?;
+        let claim = Claim::new(&self.inner.downloads, repo_id)?;
         let external = self.external_url().is_some();
         let local = self.inner.config.models_dir.join(owner).join(name);
         if !external && validate_model_dir(&local).is_ok() && !download_in_progress(&local) {
@@ -1770,7 +1904,16 @@ impl LocalEngineSupervisor {
                 })?;
             let poll = Duration::from_secs(1);
             let stall = self.download_stall;
-            match download::through_server(&server, repo_id, progress, poll, stall).await? {
+            match download::through_server(
+                &server,
+                repo_id,
+                progress,
+                poll,
+                stall,
+                claim.subscribe(),
+            )
+            .await?
+            {
                 AdminOutcome::Done => {
                     let _ = server.call(Method::POST, "/admin/api/reload", None).await;
                     return Ok(());
@@ -1789,6 +1932,7 @@ impl LocalEngineSupervisor {
             progress,
             &self.download_retry,
             &self.metadata_retry,
+            claim.subscribe(),
         )
         .await?;
         if let Some(server) = self.server().filter(|_| self.status().running) {
@@ -2403,30 +2547,59 @@ impl LocalEngineSupervisor {
     }
 }
 
+/// Case-insensitive comparison matching full `owner/name` or leaf `name`.
+fn model_ids_match(a: &str, b: &str) -> bool {
+    let a = a.trim().trim_end_matches('/');
+    let b = b.trim().trim_end_matches('/');
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    let a_leaf = a.rsplit('/').next().unwrap_or(a);
+    let b_leaf = b.rsplit('/').next().unwrap_or(b);
+    a_leaf.eq_ignore_ascii_case(b_leaf)
+}
+
 /// Server-side downloads write into the final folder and keep `.incomplete`
 /// files beside it until each one finishes.
 /// One download per repository at a time.
 struct Claim<'a> {
-    set: &'a Mutex<HashSet<String>>,
+    map: &'a Mutex<HashMap<String, watch::Sender<bool>>>,
     repo_id: String,
+    cancel_rx: watch::Receiver<bool>,
 }
 
 impl<'a> Claim<'a> {
-    fn new(set: &'a Mutex<HashSet<String>>, repo_id: &str) -> Result<Self> {
+    fn new(
+        map: &'a Mutex<HashMap<String, watch::Sender<bool>>>,
+        repo_id: &str,
+    ) -> Result<Self> {
         let repo_id = repo_id.to_ascii_lowercase();
-        let mut held = set.lock().unwrap_or_else(PoisonError::into_inner);
-        if !held.insert(repo_id.clone()) {
+        let mut held = map.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.contains_key(&repo_id) {
             return Err(LocalEngineError::Conflict(format!(
                 "{repo_id} is already downloading"
             )));
         }
-        Ok(Self { set, repo_id })
+        let (tx, cancel_rx) = watch::channel(false);
+        held.insert(repo_id.clone(), tx);
+        Ok(Self {
+            map,
+            repo_id,
+            cancel_rx,
+        })
+    }
+
+    fn subscribe(&self) -> watch::Receiver<bool> {
+        self.cancel_rx.clone()
     }
 }
 
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        self.set
+        self.map
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.repo_id);

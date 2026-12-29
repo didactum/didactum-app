@@ -119,3 +119,187 @@ fn a_linked_engine_folder_is_not_followed() {
         assert!(outside.join(path).is_file(), "{path}");
     }
 }
+
+fn create_model(models_dir: &Path, relative: &str, weight_bytes: usize) -> u64 {
+    let config = br#"{"model_type":"qwen3"}"#;
+    let model_dir = models_dir.join(relative);
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(model_dir.join("config.json"), config).unwrap();
+    fs::write(model_dir.join("model.safetensors"), vec![7u8; weight_bytes]).unwrap();
+    (config.len() + weight_bytes) as u64
+}
+
+#[test]
+fn delete_single_flat_and_nested_models_prunes_only_empty_owner_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().join("models");
+    let flat_bytes = create_model(&models, "FlatModel", 128);
+    let nested_a = create_model(&models, "mlx-community/ModelA", 256);
+    let nested_b = create_model(&models, "mlx-community/ModelB", 512);
+    let solo_nested = create_model(&models, "solo-org/SoloModel", 64);
+
+    // Delete flat model by case-insensitive id.
+    let report = delete_local_model(&models, "flatmodel").unwrap();
+    assert_eq!(
+        report,
+        ModelCleanupReport {
+            removed_count: 1,
+            reclaimed_bytes: flat_bytes,
+        }
+    );
+    assert!(!models.join("FlatModel").exists());
+
+    // Delete one of two sibling models under mlx-community: owner folder stays for ModelB.
+    let report = delete_local_model(&models, "mlx-community/ModelA").unwrap();
+    assert_eq!(
+        report,
+        ModelCleanupReport {
+            removed_count: 1,
+            reclaimed_bytes: nested_a,
+        }
+    );
+    assert!(!models.join("mlx-community/ModelA").exists());
+    assert!(models.join("mlx-community/ModelB").is_dir());
+
+    // Delete the second sibling by leaf id: now mlx-community is empty and gets pruned.
+    let report = delete_local_model(&models, "modelb").unwrap();
+    assert_eq!(
+        report,
+        ModelCleanupReport {
+            removed_count: 1,
+            reclaimed_bytes: nested_b,
+        }
+    );
+    assert!(!models.join("mlx-community").exists());
+
+    // Delete solo nested model: empty parent solo-org is pruned.
+    let report = delete_local_model(&models, "solo-org/SoloModel").unwrap();
+    assert_eq!(
+        report,
+        ModelCleanupReport {
+            removed_count: 1,
+            reclaimed_bytes: solo_nested,
+        }
+    );
+    assert!(!models.join("solo-org").exists());
+
+    // Missing model returns NotFound.
+    assert!(matches!(
+        delete_local_model(&models, "solo-org/SoloModel"),
+        Err(LocalEngineError::NotFound(_))
+    ));
+}
+
+#[test]
+fn delete_all_local_models_removes_models_empty_owners_and_downloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().join("models");
+    let b1 = create_model(&models, "FlatOne", 100);
+    let b2 = create_model(&models, "org-a/ModelOne", 200);
+    let b3 = create_model(&models, "org-b/ModelTwo", 300);
+    file(&models, ".downloads/org-c--partial/model.safetensors.part", 75);
+
+    let report = delete_all_local_models(&models).unwrap();
+    assert_eq!(
+        report,
+        ModelCleanupReport {
+            removed_count: 3,
+            reclaimed_bytes: b1 + b2 + b3 + 75,
+        }
+    );
+    assert!(!models.join("FlatOne").exists());
+    assert!(!models.join("org-a").exists());
+    assert!(!models.join("org-b").exists());
+    assert!(!models.join(".downloads").exists());
+
+    // Repeating on empty dir is a clean no-op.
+    assert_eq!(
+        delete_all_local_models(&models).unwrap(),
+        ModelCleanupReport::default()
+    );
+}
+
+#[test]
+fn delete_local_model_rejects_path_traversal_and_unsafe_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().join("models");
+    let outside = dir.path().join("outside-model");
+    create_model(&models, "SafeModel", 64);
+    create_model(dir.path(), "outside-model", 64);
+
+    for bad in [
+        "",
+        "   ",
+        "..",
+        "../outside-model",
+        "org/../../outside-model",
+        "/etc/passwd",
+        ".downloads",
+        "org/.hidden",
+        "a/b/c",
+        "org\\model",
+    ] {
+        let err = delete_local_model(&models, bad).unwrap_err();
+        assert!(
+            matches!(err, LocalEngineError::InvalidInput(_)),
+            "expected InvalidInput for '{bad}', got {err:?}"
+        );
+    }
+    assert!(outside.join("model.safetensors").is_file());
+    assert!(models.join("SafeModel/model.safetensors").is_file());
+}
+
+#[test]
+fn delete_local_model_unlinks_symlinks_without_touching_outside_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside_model = dir.path().join("outside-model");
+    let outside_org = dir.path().join("outside-org");
+    let models = dir.path().join("models");
+    fs::create_dir_all(&models).unwrap();
+
+    create_model(dir.path(), "outside-model", 100);
+    create_model(&outside_org, "RealInsideOutsideOrg", 100);
+
+    // 1. Direct symlinked model entry inside models_dir.
+    symlink(&outside_model, models.join("LinkedModel")).unwrap();
+    let report = delete_local_model(&models, "LinkedModel").unwrap();
+    assert_eq!(
+        report,
+        ModelCleanupReport {
+            removed_count: 1,
+            reclaimed_bytes: 0,
+        }
+    );
+    assert!(fs::symlink_metadata(models.join("LinkedModel")).is_err());
+    assert!(outside_model.join("model.safetensors").is_file());
+
+    // 2. Symlinked owner folder pointing outside models_dir must never be traversed.
+    symlink(&outside_org, models.join("linked-org")).unwrap();
+    let err = delete_local_model(&models, "linked-org/RealInsideOutsideOrg").unwrap_err();
+    assert!(matches!(err, LocalEngineError::NotFound(_)), "{err:?}");
+    assert!(outside_org
+        .join("RealInsideOutsideOrg/model.safetensors")
+        .is_file());
+
+    // 3. delete_all_local_models also skips models under symlinked owner folders.
+    let report = delete_all_local_models(&models).unwrap();
+    assert_eq!(report, ModelCleanupReport::default());
+    assert!(outside_org
+        .join("RealInsideOutsideOrg/model.safetensors")
+        .is_file());
+
+    // 4. Symlinked models_dir itself is never followed.
+    let linked_root = dir.path().join("linked-models-root");
+    symlink(&outside_org, &linked_root).unwrap();
+    assert!(matches!(
+        delete_local_model(&linked_root, "RealInsideOutsideOrg"),
+        Err(LocalEngineError::NotFound(_))
+    ));
+    assert_eq!(
+        delete_all_local_models(&linked_root).unwrap(),
+        ModelCleanupReport::default()
+    );
+    assert!(outside_org
+        .join("RealInsideOutsideOrg/model.safetensors")
+        .is_file());
+}

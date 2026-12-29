@@ -10,6 +10,8 @@ pub enum LocalEngineError {
     #[error("{0}")]
     Conflict(String),
     #[error("{0}")]
+    Cancelled(String),
+    #[error("{0}")]
     Unavailable(String),
     /// A downloaded artifact did not match its published size or digest.
     #[error("integrity check failed: {0}")]
@@ -38,6 +40,7 @@ impl From<LocalEngineError> for ApiError {
             LocalEngineError::InvalidInput(_) => ErrorCode::BadRequest,
             LocalEngineError::NotFound(_) => ErrorCode::NotFound,
             LocalEngineError::Conflict(_) => ErrorCode::Conflict,
+            LocalEngineError::Cancelled(_) => ErrorCode::Cancelled,
             LocalEngineError::Unavailable(_) => ErrorCode::Unavailable,
             LocalEngineError::Integrity(_) | LocalEngineError::Io { .. } | LocalEngineError::Internal(_) => {
                 ErrorCode::Internal
