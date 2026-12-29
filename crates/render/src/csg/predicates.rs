@@ -29,7 +29,7 @@ pub fn segment_crossing(p: DVec2, q: DVec2, a: DVec2, b: DVec2) -> Option<f64> {
     let (sp, sq) = (orient2d(a, b, p), orient2d(a, b, q));
     let (sa, sb) = (orient2d(p, q, a), orient2d(p, q, b));
     let opposite = |x: f64, y: f64| (x > 0.0 && y < 0.0) || (x < 0.0 && y > 0.0);
-    (opposite(sp, sq) && opposite(sa, sb)).then(|| sp / (sp - sq))
+    (opposite(sp, sq) && opposite(sa, sb)).then_some(sp / (sp - sq))
 }
 
 /// Whether `p` is in the closed triangle, whichever way it winds.
