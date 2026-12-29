@@ -1,6 +1,6 @@
 // Every model this Mac can choose from, by family. Picking one puts it to work.
 
-import { useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { t } from '../i18n';
 import { fitText, gigabytes, groupModelsByFamily, servedModel } from '../lib/format';
 import type { ModelCatalogItem, OmlxStatus } from '../types';
@@ -37,10 +37,17 @@ export function LocalModelPicker(props: {
   disabled: boolean;
   onPick: (model: ModelCatalogItem) => void;
   onDelete?: (model: ModelCatalogItem) => void;
+  /** A row asks to confirm its removal. */
+  onConfirmDelete?: () => void;
+  /** Changing it takes back an open confirm. */
+  confirmReset?: number;
   deletingId?: string | null;
 }) {
   const { status, activeId } = props;
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const deletable = Boolean(props.onDelete);
+  // A confirm answers for the list it was asked about.
+  useEffect(() => setConfirmDeleteId(null), [props.models, props.disabled, deletable, activeId, props.confirmReset]);
   const models = [...unlisted(props.models, status), ...props.models];
   const active = findLocalModel(models, activeId);
   const facts = (model: ModelCatalogItem) =>
@@ -66,7 +73,10 @@ export function LocalModelPicker(props: {
                 data-model={model.id}
                 aria-pressed={model === active}
                 disabled={props.disabled || (!model.installed && model.shortOfRam)}
-                onClick={() => model !== active && props.onPick(model)}
+                onClick={() => {
+                  setConfirmDeleteId(null);
+                  if (model !== active) props.onPick(model);
+                }}
               >
                 <strong>{label}</strong>
                 <small>{facts(model).join(' · ')}</small>
@@ -111,7 +121,10 @@ export function LocalModelPicker(props: {
                     aria-label={t('model.removeLabel', { name: label })}
                     title={t('model.removeLabel', { name: label })}
                     disabled={props.disabled || props.deletingId === model.id}
-                    onClick={() => setConfirmDeleteId(model.id)}
+                    onClick={() => {
+                      props.onConfirmDelete?.();
+                      setConfirmDeleteId(model.id);
+                    }}
                   >
                     <Icon name="trash" size={14} />
                   </button>

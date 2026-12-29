@@ -811,20 +811,6 @@ fn cmd_omlx_cancel_download(state: &Arc<AppState>, args: Value) -> Result<Value,
     Ok(json!({ "cancelled": cancelled }))
 }
 
-fn model_ids_match_setting(a: &str, b: &str) -> bool {
-    let a = a.trim().trim_end_matches('/');
-    let b = b.trim().trim_end_matches('/');
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    if a.eq_ignore_ascii_case(b) {
-        return true;
-    }
-    let a_leaf = a.rsplit('/').next().unwrap_or(a);
-    let b_leaf = b.rsplit('/').next().unwrap_or(b);
-    a_leaf.eq_ignore_ascii_case(b_leaf)
-}
-
 async fn cmd_omlx_delete_model(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     refuse_while_kiosk_locked(state)?;
     let model_id = req_str(&args, "modelId")?.to_string();
@@ -834,7 +820,7 @@ async fn cmd_omlx_delete_model(state: &Arc<AppState>, args: Value) -> Result<Val
         let matches = s
             .get_setting("active_model")?
             .and_then(|v| v.as_str().map(str::to_string))
-            .is_some_and(|saved| model_ids_match_setting(&saved, &deleted_id));
+            .is_some_and(|saved| local_engine::model_ids_match(&saved, &deleted_id));
         if matches {
             s.set_setting("active_model", &Value::Null)?;
         }
@@ -8162,6 +8148,19 @@ mod tests {
         };
         create_model("mlx-community/ModelOne", 200);
         create_model("mlx-community/ModelTwo", 300);
+
+        // Another owner's model of the same name is not the one deleted.
+        create_model("mlx-community/ModelThree", 100);
+        state
+            .set_setting("active_model", &Value::String("other-org/ModelThree".into()))
+            .expect("set active_model");
+        dispatch_command(&state, "omlx_delete_model", json!({ "modelId": "mlx-community/ModelThree" }))
+            .await
+            .expect("delete three");
+        assert_eq!(
+            state.get_setting("active_model").expect("read setting"),
+            Some(Value::String("other-org/ModelThree".into()))
+        );
 
         // Save ModelOne as active_model.
         state

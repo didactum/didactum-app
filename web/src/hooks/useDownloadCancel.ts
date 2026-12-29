@@ -1,0 +1,40 @@
+// Cancelling a model download, the same from every surface that shows one.
+
+import { useState } from 'preact/hooks';
+import { call } from '../api';
+import { notify } from '../components/ui';
+import { t } from '../i18n';
+
+let announced = false;
+
+/** Says the download was cancelled once, whether the click or the download itself hears of it first. */
+export function announceCancelled(): void {
+  if (!announced) notify(t('omlx.downloadCancelled'));
+  announced = true;
+}
+
+/** A new download: a cancellation from here on is news again. */
+export const expectCancel = (): void => {
+  announced = false;
+};
+
+export function useDownloadCancel(on: { cancelled: () => void; failed: (reason: unknown) => void }) {
+  const [cancelling, setCancelling] = useState(false);
+  const cancel = async (repoId?: string | null) => {
+    if (cancelling) return;
+    expectCancel();
+    setCancelling(true);
+    try {
+      const reply = await call<{ cancelled: boolean } | null>('omlx_cancel_download', repoId ? { repoId } : {});
+      // Nothing was left to cancel: the download's own outcome tells the learner what happened.
+      if (reply?.cancelled !== true) return;
+      on.cancelled();
+      announceCancelled();
+    } catch (reason) {
+      on.failed(reason);
+    } finally {
+      setCancelling(false);
+    }
+  };
+  return { cancelling, cancel };
+}

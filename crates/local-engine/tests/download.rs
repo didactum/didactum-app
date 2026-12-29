@@ -167,6 +167,7 @@ async fn cancel_download_aborts_in_flight_transfer_and_delete_refuses_conflict()
 
     // Cancelling a non-matching repo returns false; cancelling the active repo returns true.
     assert!(!supervisor.cancel_download(Some("other/repo")));
+    assert!(!supervisor.cancel_download(Some("other/slow-model")));
     let t0 = Instant::now();
     assert!(supervisor.cancel_download(Some("ORG/SLOW-MODEL")));
 
@@ -222,7 +223,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.headers.get("Authorization") != "Bearer " + key:
             self.reply(401, {})
         elif self.path == "/v1/models/status":
-            self.reply(200, {"models": [{"id": "ActiveModel", "loaded": True}]})
+            self.reply(200, {"models": [
+                {"id": "ActiveModel", "loaded": True}, {"id": "IdleModel", "loaded": False}]})
         else:
             self.reply(404, {})
 
@@ -235,10 +237,12 @@ Server((host, port), Handler).serve_forever()
     let root = tempfile::tempdir().unwrap();
     let base = root.path().join("base");
     let models = root.path().join("models");
-    let model_dir = models.join("org/ActiveModel");
-    std::fs::create_dir_all(&model_dir).unwrap();
-    std::fs::write(model_dir.join("config.json"), br#"{"model_type":"qwen3"}"#).unwrap();
-    std::fs::write(model_dir.join("model.safetensors"), vec![1u8; 200]).unwrap();
+    for name in ["org/ActiveModel", "org/IdleModel"] {
+        let model_dir = models.join(name);
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(model_dir.join("config.json"), br#"{"model_type":"qwen3"}"#).unwrap();
+        std::fs::write(model_dir.join("model.safetensors"), vec![1u8; 200]).unwrap();
+    }
 
     let binary = root.path().join("mock-dade");
     script(&binary, MOCK_DADE);
@@ -254,6 +258,25 @@ Server((host, port), Handler).serve_forever()
     let status = supervisor.refresh_health().await;
     assert!(status.running, "{status:?}");
     assert_eq!(status.loaded_models, ["ActiveModel"]);
+
+    // An id that names nothing here never costs the learner the running engine.
+    let pids = supervisor.process_ids();
+    for bad in ["../ActiveModel", "ActiveModel/", "other-org/ActiveModel", "Missing"] {
+        let refused = supervisor.delete_model(bad).await;
+        assert!(
+            matches!(refused, Err(LocalEngineError::InvalidInput(_) | LocalEngineError::NotFound(_))),
+            "{bad}: {refused:?}"
+        );
+        assert_eq!(supervisor.process_ids(), pids, "{bad} stopped the engine");
+    }
+    assert_eq!(supervisor.status().active_model.as_deref(), Some("ActiveModel"));
+
+    // Another model goes without a stop, and stays gone though this engine cannot rescan.
+    supervisor.delete_model("org/IdleModel").await.unwrap();
+    assert_eq!(supervisor.process_ids(), pids);
+    assert_eq!(supervisor.server_models(), ["ActiveModel"]);
+    supervisor.refresh_health().await;
+    assert_eq!(supervisor.server_models(), ["ActiveModel"]);
 
     // Delete the currently served model: server must stop cleanly and active_model must clear.
     let report = supervisor.delete_model("ActiveModel").await.unwrap();

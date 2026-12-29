@@ -29,6 +29,7 @@ import { IconButton, notify, Toasts } from './components/ui';
 import { loadCheckpoints, takeRestored, useCheckpoint } from './lib/checkpoint';
 import { adaptLiveStageOps, buildPinnedExplainerArtifact } from './lib/livingSheetAdapter';
 import { consumeHotReloadState, useAppUpdate, useHotUpdateReload } from './hooks/useAppUpdate';
+import { announceCancelled, expectCancel, useDownloadCancel } from './hooks/useDownloadCancel';
 import { buildOpen, useLessonBuilds } from './hooks/useLessonBuilds';
 import { useChat } from './hooks/useChat';
 import { useControl } from './hooks/useControl';
@@ -761,6 +762,8 @@ function Studio(props: StudioProps) {
 
   // What this Mac can run, read while no tutor is running: it either starts one or offers one.
   const [localModels, setLocalModels] = useState<ModelCatalogItem[] | null>(null);
+  /** Bumped so a list already being read is dropped too. */
+  const [modelsEpoch, setModelsEpoch] = useState(0);
   const [chosenTier, setChosenTier] = useState<ModelTier | null>(null);
   const [provisioning, setProvisioning] = useState(false);
   useEffect(() => {
@@ -770,49 +773,41 @@ function Studio(props: StudioProps) {
     return () => {
       off = true;
     };
-  }, [aiUp, cliActive, localModels]);
+  }, [aiUp, cliActive, localModels, modelsEpoch]);
   const matched = (chosenTier && tierPick(localModels ?? [], chosenTier)) || hardwareModel(localModels);
   const lastUsed = findLocalModel(localModels ?? [], status?.activeModel);
   const toWake = lastUsed?.installed ? lastUsed : matched?.installed ? matched : null;
-  const [cancellingDownload, setCancellingDownload] = useState(false);
-  const cancelFirstRunRef = useRef(false);
   const setUpTutor = async (model: ModelCatalogItem) => {
     if (provisioning) return;
-    cancelFirstRunRef.current = false;
+    expectCancel();
     setProvisioning(true);
     setProgress(null);
     try {
       await provisionTutor({ model, installed: status?.installed === true, engines, onOmlx: setStatus, onEngines: setEngines });
       setLocalModels(null);
     } catch (reason) {
-      if (cancelFirstRunRef.current || isCancelledError(reason)) {
+      if (isCancelledError(reason)) {
         setProgress(null);
-        if (!cancelFirstRunRef.current) notify(t('omlx.downloadCancelled'));
+        announceCancelled();
       } else {
         notify(errorText(reason), 'bad');
         openSetup();
       }
     } finally {
-      cancelFirstRunRef.current = false;
       setProvisioning(false);
     }
   };
-  const cancelFirstRunDownload = async () => {
-    if (cancellingDownload) return;
-    cancelFirstRunRef.current = true;
-    setCancellingDownload(true);
-    try {
-      await call('omlx_cancel_download', matched ? { repoId: matched.repoId } : {});
-      setProgress(null);
-      notify(t('omlx.downloadCancelled'));
-    } catch (reason) {
-      notify(errorText(reason), 'bad');
-    } finally {
-      setCancellingDownload(false);
-    }
-  };
+  const { cancelling: cancellingDownload, cancel: cancelDownload } = useDownloadCancel({
+    cancelled: () => setProgress(null),
+    failed: (reason) => notify(errorText(reason), 'bad'),
+  });
   // A question asked while the engine is asleep wakes it, once: a failed start is the learner's to retry.
   const wokenFor = useRef<unknown>(null);
+  const modelsChanged = () => {
+    setLocalModels(null);
+    setModelsEpoch((n) => n + 1);
+    wokenFor.current = null;
+  };
   useEffect(() => {
     if (!chat.queued || wokenFor.current === chat.queued || aiUp || cliActive || status?.loading || !toWake) return;
     wokenFor.current = chat.queued;
@@ -2021,7 +2016,7 @@ function Studio(props: StudioProps) {
                       busy: provisioning,
                       progress,
                       run: () => void setUpTutor(matched),
-                      onCancel: () => void cancelFirstRunDownload(),
+                      onCancel: () => void cancelDownload(matched.repoId),
                       cancelling: cancellingDownload,
                     }
                   : undefined
@@ -2350,6 +2345,7 @@ function Studio(props: StudioProps) {
           onStatus={setStatus}
           onEngines={setEngines}
           onClearProgress={() => setProgress(null)}
+          onModelsChanged={modelsChanged}
           onClose={() => setSetup(false)}
         />
       )}

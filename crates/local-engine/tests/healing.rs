@@ -511,6 +511,43 @@ async fn the_heal_loop_restarts_a_crash_but_never_a_server_the_user_stopped() {
 }
 
 #[tokio::test]
+async fn deleting_models_calls_off_the_restart_a_crash_has_pending() {
+    for everything in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let model = root.path().join("models/org/qwen3-tiny");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("config.json"), br#"{"model_type":"qwen3"}"#).unwrap();
+        std::fs::write(model.join("model.safetensors"), WEIGHTS).unwrap();
+        let supervisor = managed(root.path()).with_heal_policy(HealPolicy {
+            backoff: vec![Duration::from_secs(2)],
+            ..HealPolicy::default()
+        });
+        supervisor.start().await.unwrap();
+        supervisor.refresh_health().await;
+        crash(&supervisor).await;
+        let healer = supervisor.clone();
+        let healing = tokio::spawn(async move { healer.heal_if_crashed().await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!healing.is_finished(), "the restart is waiting out its backoff");
+
+        let report = match everything {
+            true => supervisor.delete_all_models().await,
+            false => supervisor.delete_model("org/qwen3-tiny").await,
+        };
+        assert_eq!(report.unwrap().removed_count, 1);
+
+        let outcome = tokio::time::timeout(Duration::from_secs(1), healing)
+            .await
+            .expect("the pending restart ends at once")
+            .unwrap();
+        assert_eq!(outcome, HealOutcome::UserStopped);
+        assert!(supervisor.process_ids().is_none());
+        assert_eq!(supervisor.status().active_model, None);
+        assert_eq!(supervisor.heal_if_crashed().await, HealOutcome::UserStopped);
+    }
+}
+
+#[tokio::test]
 async fn an_external_server_is_reattached_when_it_comes_back() {
     let root = tempfile::tempdir().unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0")

@@ -303,3 +303,60 @@ fn delete_local_model_unlinks_symlinks_without_touching_outside_targets() {
         .join("RealInsideOutsideOrg/model.safetensors")
         .is_file());
 }
+
+#[test]
+fn a_linked_owner_never_shadows_or_blurs_a_real_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().join("models");
+    let outside = dir.path().join("outside-org");
+    create_model(&outside, "Foo", 100);
+    let bytes = create_model(&models, "mlx-community/Foo", 200);
+    // Sorts first, and holds a model of the same name.
+    symlink(&outside, models.join("aaa-linked-org")).unwrap();
+
+    let report = delete_local_model(&models, "Foo").unwrap();
+
+    assert_eq!(report, ModelCleanupReport { removed_count: 1, reclaimed_bytes: bytes });
+    assert!(!models.join("mlx-community").exists());
+    assert!(outside.join("Foo/model.safetensors").is_file());
+}
+
+#[test]
+fn a_bare_name_two_owners_share_is_refused_and_the_full_id_picks_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().join("models");
+    create_model(&models, "org-a/Foo", 100);
+    create_model(&models, "org-b/Foo", 100);
+
+    let error = delete_local_model(&models, "foo").unwrap_err();
+    assert!(matches!(&error, LocalEngineError::Conflict(why) if why.contains("org-b/Foo")), "{error:?}");
+    assert!(models.join("org-a/Foo").is_dir() && models.join("org-b/Foo").is_dir());
+
+    delete_local_model(&models, "org-b/Foo").unwrap();
+    assert!(models.join("org-a/Foo").is_dir() && !models.join("org-b").exists());
+
+    // A folder of exactly that name is not ambiguous.
+    create_model(&models, "Foo", 100);
+    delete_local_model(&models, "Foo").unwrap();
+    assert!(models.join("org-a/Foo").is_dir() && !models.join("Foo").exists());
+}
+
+#[test]
+fn ids_match_across_a_missing_owner_but_never_across_two_owners() {
+    for (a, b) in [("Foo", "foo"), ("org/Foo", "ORG/foo"), ("org/Foo", "Foo"), ("foo", "org/Foo")] {
+        assert!(model_ids_match(a, b), "{a} ~ {b}");
+    }
+    for (a, b) in [
+        ("org-a/Foo", "org-b/Foo"),
+        ("../Foo", "Foo"),
+        ("../Foo", "../Foo"),
+        ("org/../Foo", "Foo"),
+        ("/Foo", "Foo"),
+        ("Foo/", "Foo"),
+        ("", ""),
+        ("a/b/Foo", "Foo"),
+    ] {
+        assert!(!model_ids_match(a, b), "{a} !~ {b}");
+        assert!(!model_ids_match(b, a), "{b} !~ {a}");
+    }
+}

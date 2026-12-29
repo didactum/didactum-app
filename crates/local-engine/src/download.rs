@@ -80,7 +80,7 @@ pub(crate) async fn direct(
         .join(".downloads")
         .join(format!("{owner}--{name}"));
     let abort = || {
-        let _ = std::fs::remove_dir_all(&staging);
+        discard_staging(&staging);
         Err(LocalEngineError::Cancelled("Download cancelled".into()))
     };
     if *cancel.borrow() {
@@ -176,7 +176,21 @@ pub(crate) async fn direct(
         std::fs::remove_dir_all(&destination).map_err(LocalEngineError::io("clear unfinished model"))?;
     }
     std::fs::remove_file(staging.join(".revision")).map_err(LocalEngineError::io("finish download"))?;
+    // Checking and clearing above take a while on a large model.
+    if *cancel.borrow() {
+        return abort();
+    }
     std::fs::rename(&staging, &destination).map_err(LocalEngineError::io("finish download"))
+}
+
+/// Remove a cancelled download. A link is never followed: what it leads to is not ours.
+fn discard_staging(staging: &Path) {
+    let real_dir = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    if staging.parent().is_some_and(real_dir) && real_dir(staging) {
+        if let Err(error) = std::fs::remove_dir_all(staging) {
+            tracing::warn!(%error, "could not remove the cancelled download");
+        }
+    }
 }
 
 /// A server using `huggingface_hub` marks files it has not finished writing.
@@ -340,6 +354,8 @@ pub(crate) async fn through_server(
     let started = tokio::select! {
         biased;
         () = wait_cancelled(&mut cancel_rx) => {
+            // The server may have taken the request already.
+            cancel(server, None, repo_id).await;
             return Err(LocalEngineError::Cancelled("Download cancelled".into()));
         }
         res = server.call(Method::POST, "/admin/api/hf/download", Some(body)) => res,
@@ -369,19 +385,19 @@ pub(crate) async fn through_server(
         tokio::select! {
             biased;
             () = wait_cancelled(&mut cancel_rx) => {
-                cancel(server, task_id.as_deref()).await;
+                cancel(server, task_id.as_deref(), repo_id).await;
                 return Err(LocalEngineError::Cancelled("Download cancelled".into()));
             }
             () = tokio::time::sleep(poll) => {}
         }
         if Instant::now() >= deadline {
-            cancel(server, task_id.as_deref()).await;
+            cancel(server, task_id.as_deref(), repo_id).await;
             return Ok(AdminOutcome::Unsupported("the download stalled".into()));
         }
         let listing = tokio::select! {
             biased;
             () = wait_cancelled(&mut cancel_rx) => {
-                cancel(server, task_id.as_deref()).await;
+                cancel(server, task_id.as_deref(), repo_id).await;
                 return Err(LocalEngineError::Cancelled("Download cancelled".into()));
             }
             res = server.call(Method::GET, "/admin/api/hf/tasks", None) => res,
@@ -398,7 +414,7 @@ pub(crate) async fn through_server(
         let Some(task) = task else {
             failures += 1;
             if failures >= 5 {
-                cancel(server, task_id.as_deref()).await;
+                cancel(server, task_id.as_deref(), repo_id).await;
                 return Ok(AdminOutcome::Unsupported("lost track of the download".into()));
             }
             continue;
@@ -410,9 +426,12 @@ pub(crate) async fn through_server(
         }
         match task["status"].as_str() {
             Some("completed") => return Ok(AdminOutcome::Done),
-            Some(state @ ("failed" | "cancelled")) => {
+            Some("cancelled") => {
+                return Err(LocalEngineError::Cancelled("Download cancelled".into()))
+            }
+            Some("failed") => {
                 return Err(LocalEngineError::Unavailable(format!(
-                    "download {state}: {}",
+                    "download failed: {}",
                     task["error"].as_str().unwrap_or("")
                 )))
             }
@@ -438,8 +457,13 @@ pub(crate) async fn through_server(
     }
 }
 
-/// Best effort: stop the server writing into a folder that is about to be resumed directly.
-async fn cancel(server: &Server, task_id: Option<&str>) {
+/// Best effort: stop the server writing into a folder that is about to be resumed directly or
+/// was given up on. A task whose id is not known yet is looked up by its repository.
+async fn cancel(server: &Server, task_id: Option<&str>, repo_id: &str) {
+    let task_id = match task_id {
+        Some(id) => Some(id.to_string()),
+        None => running_task(server, repo_id).await,
+    };
     let Some(id) = task_id.filter(|id| id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) else {
         return;
     };
@@ -447,6 +471,16 @@ async fn cancel(server: &Server, task_id: Option<&str>) {
     if let Err(error) = server.call(Method::POST, &path, None).await {
         tracing::warn!(%error, "the server did not cancel the download");
     }
+}
+
+/// The id of the server's unfinished download of `repo_id`.
+async fn running_task(server: &Server, repo_id: &str) -> Option<String> {
+    let (_, listing) = server.call(Method::GET, "/admin/api/hf/tasks", None).await.ok()?;
+    let task = listing["tasks"].as_array()?.iter().rev().find(|t| {
+        t["repo_id"] == repo_id
+            && !matches!(t["status"].as_str(), Some("completed" | "failed" | "cancelled"))
+    })?;
+    task["task_id"].as_str().map(str::to_string)
 }
 
 #[cfg(test)]
@@ -468,6 +502,18 @@ mod tests {
         .await
         .expect("the listing is bounded");
         assert!(matches!(outcome, Err(LocalEngineError::Unavailable(_))));
+    }
+
+    #[test]
+    fn a_cancelled_download_is_not_cleared_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(outside.join("org--model")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.path().join(".downloads")).unwrap();
+        discard_staging(&dir.path().join(".downloads/org--model"));
+        assert!(outside.join("org--model").is_dir());
+        discard_staging(&outside.join("org--model"));
+        assert!(!outside.join("org--model").exists());
     }
 
     #[tokio::test]

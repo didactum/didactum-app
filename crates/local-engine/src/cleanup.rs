@@ -7,7 +7,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path};
 
-use crate::catalog;
+use crate::catalog::{self, LocalModel};
 use crate::error::{LocalEngineError, Result};
 
 /// Entries of the engine folder.
@@ -100,33 +100,42 @@ fn size_of(path: &Path) -> u64 {
     }
 }
 
+/// The installed model `model_id` names inside `models_dir`: its `owner/name` folder, or a bare
+/// name that only one folder has. A model under a linked `owner/` lives elsewhere and is never it.
+pub(crate) fn resolve_local_model(models_dir: &Path, model_id: &str) -> Result<LocalModel> {
+    let wanted = model_id.trim();
+    validate_model_id(wanted)?;
+    let missing =
+        || LocalEngineError::NotFound(format!("model '{wanted}' is not installed locally"));
+    // Never follow a symlinked models directory.
+    if !fs::symlink_metadata(models_dir).is_ok_and(|m| m.is_dir()) {
+        return Err(missing());
+    }
+    let mut installed = catalog::scan_models_dir(models_dir);
+    installed.retain(|m| has_real_ancestors_within(models_dir, &m.path));
+    let exact = installed
+        .iter()
+        .position(|m| m.relative == wanted)
+        .or_else(|| installed.iter().position(|m| m.relative.eq_ignore_ascii_case(wanted)));
+    if let Some(index) = exact {
+        return Ok(installed.swap_remove(index));
+    }
+    installed.retain(|m| m.id.eq_ignore_ascii_case(wanted));
+    if installed.len() > 1 {
+        let folders: Vec<&str> = installed.iter().map(|m| m.relative.as_str()).collect();
+        return Err(LocalEngineError::Conflict(format!(
+            "'{wanted}' names more than one model: {}",
+            folders.join(", ")
+        )));
+    }
+    installed.pop().ok_or_else(missing)
+}
+
 /// Remove one locally installed model inside `models_dir`, pruning its empty `owner/` parent
 /// folder if applicable. Never traverses outside `models_dir` and never follows symlinks.
 pub fn delete_local_model(models_dir: &Path, model_id: &str) -> Result<ModelCleanupReport> {
-    let trimmed = model_id.trim();
-    validate_model_id_for_delete(trimmed)?;
-    // Never follow a symlinked models directory.
-    if !fs::symlink_metadata(models_dir).is_ok_and(|m| m.is_dir()) {
-        return Err(LocalEngineError::NotFound(format!(
-            "model '{trimmed}' is not installed locally"
-        )));
-    }
-    let installed = catalog::scan_models_dir(models_dir);
-    let matched = installed
-        .iter()
-        .find(|m| m.relative.eq_ignore_ascii_case(trimmed))
-        .or_else(|| installed.iter().find(|m| m.id.eq_ignore_ascii_case(trimmed)))
-        .ok_or_else(|| {
-            LocalEngineError::NotFound(format!("model '{trimmed}' is not installed locally"))
-        })?;
-
-    if !has_real_ancestors_within(models_dir, &matched.path) {
-        return Err(LocalEngineError::NotFound(format!(
-            "model '{trimmed}' is not installed locally"
-        )));
-    }
-
-    let reclaimed_bytes = remove_model_entry(models_dir, &matched.path)?;
+    let model = resolve_local_model(models_dir, model_id)?;
+    let reclaimed_bytes = remove_model_entry(models_dir, &model.path)?;
     Ok(ModelCleanupReport {
         removed_count: 1,
         reclaimed_bytes,
@@ -172,29 +181,35 @@ pub fn delete_all_local_models(models_dir: &Path) -> Result<ModelCleanupReport> 
     Ok(report)
 }
 
-fn validate_model_id_for_delete(model_id: &str) -> Result<()> {
-    if model_id.is_empty()
-        || model_id.contains('\\')
-        || model_id.contains('\0')
-        || model_id.starts_with('/')
-        || model_id.ends_with('/')
-    {
-        return Err(LocalEngineError::InvalidInput(format!(
-            "invalid model id '{model_id}'"
-        )));
+/// Whether `id` is a plain `name` or `owner/name` that cannot lead out of the models folder.
+fn is_model_id(id: &str) -> bool {
+    let parts: Vec<&str> = id.split('/').collect();
+    parts.len() <= 2
+        && !id.contains(['\\', '\0'])
+        && parts.iter().all(|p| !p.is_empty() && !p.starts_with('.'))
+}
+
+pub(crate) fn validate_model_id(model_id: &str) -> Result<()> {
+    if is_model_id(model_id) {
+        return Ok(());
     }
-    let parts: Vec<&str> = model_id.split('/').collect();
-    if parts.len() > 2
-        || parts.iter().any(|p| p.is_empty() || p.starts_with('.'))
-        || !Path::new(model_id)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
-    {
-        return Err(LocalEngineError::InvalidInput(format!(
-            "invalid model id '{model_id}'"
-        )));
+    Err(LocalEngineError::InvalidInput(format!(
+        "invalid model id '{model_id}'"
+    )))
+}
+
+/// Whether two ids can name the same model, ignoring case. A bare `name` matches that name under
+/// any owner; two owners' models never match, and neither does an id that is not one.
+pub fn model_ids_match(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    if !is_model_id(a) || !is_model_id(b) {
+        return false;
     }
-    Ok(())
+    match (a.split_once('/'), b.split_once('/')) {
+        (Some((_, name)), None) => name.eq_ignore_ascii_case(b),
+        (None, Some((_, name))) => name.eq_ignore_ascii_case(a),
+        _ => a.eq_ignore_ascii_case(b),
+    }
 }
 
 /// Ensures `target` sits 1 or 2 levels under `models_dir` with no symlinked intermediate folder.

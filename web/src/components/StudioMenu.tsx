@@ -7,6 +7,7 @@ import type { ComponentChildren } from 'preact';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { useAppUpdate } from '../hooks/useAppUpdate';
+import { announceCancelled, expectCancel, useDownloadCancel } from '../hooks/useDownloadCancel';
 import { LANGUAGES, type Locale, type MessageKey, t, useLocale } from '../i18n';
 import {
   activateLocalModel,
@@ -122,8 +123,6 @@ function TutorPanel(props: {
   /** What the running download is for, as the learner chose it. */
   const [downloading, setDownloading] = useState<string | null>(null);
   const [downloadingRepoId, setDownloadingRepoId] = useState<string | null>(null);
-  const [cancellingDownload, setCancellingDownload] = useState(false);
-  const downloadCancelRef = useRef(false);
   const mountedRef = useRef(true);
   const providers = installedProviders(engines);
   const cli = activeCli(engines);
@@ -177,26 +176,16 @@ function TutorPanel(props: {
     }
   };
 
-  const cancelDownload = async () => {
-    if (cancellingDownload) return;
-    downloadCancelRef.current = true;
-    setCancellingDownload(true);
-    try {
-      await call('omlx_cancel_download', downloadingRepoId ? { repoId: downloadingRepoId } : {});
-      props.onClearProgress?.();
-      notify(t('omlx.downloadCancelled'));
-    } catch (error) {
-      notify(errorText(error), 'bad');
-    } finally {
-      if (mountedRef.current) setCancellingDownload(false);
-    }
-  };
+  const { cancelling: cancellingDownload, cancel: cancelDownload } = useDownloadCancel({
+    cancelled: () => props.onClearProgress?.(),
+    failed: (reason) => notify(errorText(reason), 'bad'),
+  });
 
   const chooseLocalModel = async (picked: ModelCatalogItem, download: string) => {
     if (busy) return;
     setBusy(true);
-    downloadCancelRef.current = false;
     if (!picked.installed) {
+      expectCancel();
       setDownloading(download);
       setDownloadingRepoId(picked.repoId);
     }
@@ -219,9 +208,9 @@ function TutorPanel(props: {
       // Moving between a connected server and this Mac changes what each row offers.
       await loadModels();
     } catch (error) {
-      if (downloadCancelRef.current || isCancelledError(error)) {
+      if (isCancelledError(error)) {
         props.onClearProgress?.();
-        if (!downloadCancelRef.current) notify(t('omlx.downloadCancelled'));
+        announceCancelled();
       } else {
         notify(errorText(error), 'bad');
       }
@@ -229,7 +218,6 @@ function TutorPanel(props: {
       if (mountedRef.current) {
         setDownloading(null);
         setDownloadingRepoId(null);
-        downloadCancelRef.current = false;
         setBusy(false);
       }
     }
@@ -283,7 +271,7 @@ function TutorPanel(props: {
         <TutorDownload
           label={downloading}
           progress={props.progress}
-          onCancel={() => void cancelDownload()}
+          onCancel={() => void cancelDownload(downloadingRepoId)}
           cancelling={cancellingDownload}
         />
       )}
