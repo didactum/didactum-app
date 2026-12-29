@@ -398,7 +398,10 @@ fn find_root(f: &NumericExpr, x0: f64, previous: Option<f64>) -> Result<RootTrac
             break;
         }
         let slope = match last {
-            Some((p, fp)) => ((fx - fp) / (x - p) != 0.0).then(|| (fx - fp) / (x - p)).filter(|s| s.is_finite()),
+            Some((p, fp)) => {
+                let d = (fx - fp) / (x - p);
+                (d != 0.0 && d.is_finite()).then_some(d)
+            }
             None => derivative(|x| at(f, x), x),
         };
         let Some(slope) = slope.filter(|s| s.abs() > 1e-10 * fx.abs().min(1.0)) else {
