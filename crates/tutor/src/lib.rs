@@ -38,6 +38,7 @@ pub use client::{
     CompletionResponse, ContentPart, FunctionCall, ImageUrlPart, InklingClient,
     InklingClientConfig, MessageContent, PromptTokensDetails, StreamDelta, StreamTimeouts,
     StreamTiming, StreamUsage, ToolDefinition, ToolFunctionDef, AGENT_MIN_MAX_TOKENS,
+    PRIORITY_HEADER,
 };
 pub use engine::{
     clear_text_only_endpoints, extract_external_images, is_image_rejection_http_400,

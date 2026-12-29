@@ -4,7 +4,7 @@
 //! Didactum downloads ONLY the tiny `hot-bundle.tar.gz` (~180 KB), verifies its SHA-256 and
 //! archive contents safely, stages it under `<data_dir>/hot-bundles/staged/<version>-<sha>/`,
 //! and activates it in-place with zero further downloads, zero app restart, zero Kiosk unlock,
-//! and zero oMLX restart.
+//! and zero engine restart.
 
 use protocol::clock::now_secs;
 use std::collections::BTreeMap;

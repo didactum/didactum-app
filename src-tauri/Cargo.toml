@@ -3,7 +3,7 @@ name = "didactum-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Didactum — Standalone offline macOS AI study studio powered by oMLX & Inkling"
+description = "Didactum — Standalone offline macOS AI study studio powered by an on-device engine"
 
 [lints]
 workspace = true

@@ -300,7 +300,7 @@ struct EnrichedCard {
     back: String,
 }
 
-/// Only local oMLX is asked, so this is safe in Strict Offline Mode. It waits for the tutor to be
+/// Only the local engine is asked, so this is safe in Strict Offline Mode. It waits for the tutor to be
 /// idle and starts over after yielding to a turn.
 fn spawn_enrichment(
     state: &Arc<AppState>,

@@ -13,14 +13,14 @@ use std::time::{Duration, Instant};
 use tokio::time::timeout_at;
 
 use ::http::Method;
-use protocol::constants::omlx_defaults;
-use protocol::{HardwareProfile, OmlxStatus};
+use protocol::constants::local_engine_defaults;
+use protocol::{HardwareProfile, LocalEngineStatus};
 use rand::RngCore;
 
 use crate::cleanup::{self, model_ids_match, ModelCleanupReport};
 use crate::catalog::{family_label, model_family, model_short_name, scan_models_dir, validate_model_dir};
 use crate::discover::{
-    self, discover_running_omlx, probe_candidates, DiscoveredServer, DiscoveryCandidate,
+    self, discover_external_server, probe_candidates, DiscoveredServer, DiscoveryCandidate,
 };
 use crate::download::{self, download_in_progress, AdminOutcome};
 use crate::engine::{
@@ -383,8 +383,8 @@ impl LocalEngineConfig {
         Self {
             base_dir: base_dir.into(),
             models_dir: models_dir.into(),
-            host: omlx_defaults::DEFAULT_HOST.to_string(),
-            port: omlx_defaults::DEFAULT_PORT,
+            host: local_engine_defaults::DEFAULT_HOST.to_string(),
+            port: local_engine_defaults::DEFAULT_PORT,
             offline_mode: true,
             binary_override: None,
             external_base_url: None,
@@ -532,7 +532,7 @@ struct HealthKey {
 
 struct HealthFlight {
     key: HealthKey,
-    status: OmlxStatus,
+    status: LocalEngineStatus,
 }
 
 impl LocalEngineSupervisor {
@@ -840,7 +840,7 @@ impl LocalEngineSupervisor {
     }
 
     /// Current state without touching the network.
-    pub fn status(&self) -> OmlxStatus {
+    pub fn status(&self) -> LocalEngineStatus {
         self.reap();
         let configured_external = self.configured_external_url().is_some();
         let external = self.external_url().is_some();
@@ -853,7 +853,7 @@ impl LocalEngineSupervisor {
         let state = self.state();
         let running = state.process.is_some() || state.connected;
         // The shipped engine's version is the app's.
-        let omlx_version = external.then(|| state.external_version.clone()).flatten();
+        let local_engine_version = external.then(|| state.external_version.clone()).flatten();
         let install_source = if configured_external {
             Some(
                 self.inner
@@ -874,12 +874,12 @@ impl LocalEngineSupervisor {
             .filter(|m| !m.is_empty())
             .or_else(|| state.loaded_models.iter().find(|m| !m.is_empty()))
             .map(|m| model_short_name(m));
-        OmlxStatus {
+        LocalEngineStatus {
             served_model_name,
             installed: external || binary.is_some(),
             install_source,
             binary_path: binary.map(|b| b.path.display().to_string()),
-            omlx_version,
+            local_engine_version,
             running,
             loading: running && state.loading,
             offline_mode: state.offline_mode,
@@ -923,7 +923,7 @@ impl LocalEngineSupervisor {
 
     /// Start the server and return once its port answers. It may still be
     /// preloading (`loading: true`). Does nothing if already running.
-    pub async fn start(&self) -> Result<OmlxStatus> {
+    pub async fn start(&self) -> Result<LocalEngineStatus> {
         let generation = self.state().generation;
         self.signal_pending_heal_backoff(BackoffCancel::Abort);
         let _lifecycle = self.inner.lifecycle.lock().await;
@@ -1278,7 +1278,7 @@ impl LocalEngineSupervisor {
         // A key the user entered wins in `api_key`, whatever discovery settles on.
         let found = match &self.discovery_candidates {
             Some(candidates) => probe_candidates(candidates).await,
-            None => discover_running_omlx().await,
+            None => discover_external_server().await,
         };
         let Some(server) = found else {
             return false;
@@ -1307,7 +1307,7 @@ impl LocalEngineSupervisor {
     }
 
     /// Probe `/health` and update the state. Callers that overlap share one probe.
-    pub async fn refresh_health(&self) -> OmlxStatus {
+    pub async fn refresh_health(&self) -> LocalEngineStatus {
         // Read on its own line: the state lock must be free again for `server()`.
         let generation = self.state().generation;
         let key = HealthKey {
@@ -1331,7 +1331,7 @@ impl LocalEngineSupervisor {
     }
 
     /// An unshared probe, for callers that just changed what the server holds.
-    async fn probe_health(&self) -> OmlxStatus {
+    async fn probe_health(&self) -> LocalEngineStatus {
         // One budget for every step, so a wedged port never stalls a caller for their sum.
         let deadline = tokio::time::Instant::now() + self.probe_deadline;
         self.reap();
@@ -1421,7 +1421,7 @@ impl LocalEngineSupervisor {
     }
 
     /// Governs what Didactum itself may contact; the engine is unaffected.
-    pub async fn set_offline_mode(&self, offline: bool) -> Result<OmlxStatus> {
+    pub async fn set_offline_mode(&self, offline: bool) -> Result<LocalEngineStatus> {
         self.state().offline_mode = offline;
         Ok(self.status())
     }
@@ -1495,7 +1495,7 @@ impl LocalEngineSupervisor {
     /// Choose the model to serve. A model the connected server does not have moves to the
     /// built-in engine, and one only a set-aside server has moves back. A move that fails
     /// is undone, so the tutor that was answering still does.
-    pub async fn set_active_model(&self, model_id: &str) -> Result<OmlxStatus> {
+    pub async fn set_active_model(&self, model_id: &str) -> Result<LocalEngineStatus> {
         if model_id.is_empty() || model_id.chars().any(char::is_control) {
             return Err(LocalEngineError::InvalidInput("invalid model id".into()));
         }
@@ -1541,7 +1541,7 @@ impl LocalEngineSupervisor {
     /// Load `model_id`, auto-starting a stopped managed server when installed and unloading
     /// previously loaded models to avoid HTTP 507 OOM on constrained Macs. When no binary is
     /// installed, the choice is simply recorded. `left` is set on leaving a connected server.
-    async fn switch_model(&self, model_id: &str, left: &mut bool) -> Result<OmlxStatus> {
+    async fn switch_model(&self, model_id: &str, left: &mut bool) -> Result<LocalEngineStatus> {
         for attempt in 0..2 {
             // An external server is always asked: it may not have been probed yet.
             let external = self.external_url().is_some();
@@ -2777,7 +2777,7 @@ mod learner_tests {
     #[test]
     fn the_log_tail_drops_a_leading_fragment_and_keeps_the_last_lines() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("omlx.log");
+        let path = dir.path().join("local-engine.log");
         let body: String = (0..5000).map(|n| format!("log line {n}\n")).collect();
         std::fs::write(&path, body).unwrap();
         let tail = read_log_tail(&path, LOG_RING_LINES);
@@ -2787,8 +2787,8 @@ mod learner_tests {
     }
 
     #[test]
-    fn friendly_oom_message_strips_omlx_backend_jargon() {
-        let raw = "Model 'Qwen4-35B-A3B-oQ4e-mtp' (21.92GB) does not fit under the dynamic memory ceiling (15.06GB). Close other apps to free RAM (macOS and other apps leave oMLX 15.06GB of the 29.00GB static cap, and oMLX itself uses 211.38MB of that), raise memory_guard_tier (safe -> balanced -> aggressive), or use a smaller model.";
+    fn friendly_oom_message_strips_backend_jargon() {
+        let raw = "Model 'Qwen4-35B-A3B-oQ4e-mtp' (21.92GB) does not fit under the dynamic memory ceiling (15.06GB). Close other apps to free RAM (macOS and other apps leave the server 15.06GB of the 29.00GB static cap, and the server itself uses 211.38MB of that), raise memory_guard_tier (safe -> balanced -> aggressive), or use a smaller model.";
         let msg = friendly_oom_message("mlx-community/Qwen4-35B-A3B-oQ4e-mtp", raw);
         assert_eq!(
             msg,

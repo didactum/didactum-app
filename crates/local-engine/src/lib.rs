@@ -26,9 +26,10 @@ pub use cleanup::{
     LegacyCleanupReport, ModelCleanupReport,
 };
 pub use discover::{
-    api_keys_in_home, discover_local_engines, discover_running_omlx, env_configured_server,
+    api_keys_in_home, discover_local_engines, discover_external_server, env_configured_server,
     is_loopback_url, local_api_keys, probe_candidates, probe_local_engines, probe_openai_models,
-    DiscoveredServer, DiscoveryCandidate, LocalEngine, LocalEngineKind,
+    DiscoveredServer, DiscoveryCandidate, LocalEngine, LocalEngineKind, SERVER_KEY_VARS,
+    SERVER_URL_VARS,
 };
 pub use engine::{DadeEngine, DetectedBinary, EngineKind};
 pub use error::{LocalEngineError, Result};

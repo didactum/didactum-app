@@ -1169,7 +1169,7 @@ pub(crate) fn is_text_only_model_rejection(err: &TutorError) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-/// Returns `true` when oMLX rejected a request with HTTP 400/422 due to an undecodable image
+/// Returns `true` when the local engine rejected a request with HTTP 400/422 due to an undecodable image
 /// payload or a model/cluster endpoint that does not support vision/multimodal inputs.
 pub fn is_image_rejection_http_400(err: &TutorError) -> bool {
     if !matches!(http_status_of(err), Some(400 | 422)) {
@@ -1407,7 +1407,7 @@ fn history_turns(history: &[ChatMessage], budget: usize) -> Vec<(&'static str, S
         })
         .collect();
 
-    // Cut in steps of a quarter budget, so the prefix oMLX has cached survives several turns.
+    // Cut in steps of a quarter budget, so the prefix the local engine has cached survives several turns.
     let total: usize = turns.iter().map(|(_, text)| text.chars().count()).sum();
     let step = (budget / 4).max(1);
     let target = total.saturating_sub(budget).div_ceil(step) * step;

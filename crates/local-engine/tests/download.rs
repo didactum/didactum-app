@@ -39,7 +39,7 @@ async fn downloads_resume_are_verified_and_appear_only_when_complete() {
     let server = Server::start().await;
     repository(&server);
     let weights_path = "/org/model/resolve/abc123/model.safetensors";
-    let supervisor = LocalEngineSupervisor::new(LocalEngineConfig::new(root.path().join("omlx"), &models))
+    let supervisor = LocalEngineSupervisor::new(LocalEngineConfig::new(root.path().join("local-engine"), &models))
         .with_hf_endpoint(&server.url);
     let finished = models.join("org/model");
 
@@ -139,7 +139,7 @@ async fn cancel_download_aborts_in_flight_transfer_and_delete_refuses_conflict()
     let root = tempfile::tempdir().unwrap();
     let models = root.path().join("models");
     let supervisor =
-        LocalEngineSupervisor::new(LocalEngineConfig::new(root.path().join("omlx"), &models))
+        LocalEngineSupervisor::new(LocalEngineConfig::new(root.path().join("local-engine"), &models))
             .with_hf_endpoint(&endpoint);
 
     let (progress, events) = recorder();

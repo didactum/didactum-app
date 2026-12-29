@@ -3,7 +3,7 @@
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { OmlxStatus } from '../src/types';
+import type { LocalEngineStatus } from '../src/types';
 import { answerCalls, call, settle, setupApp, teardownApp } from './appHarness';
 import { tutorModels } from './tutorModels';
 
@@ -20,23 +20,23 @@ const status = () =>
   ({
     installed: true, binaryPath: '/opt/didactum/dade-server', running, loading: false, offlineMode: true, activeModel: 'Mistral-7B-Instruct-v0.3-4bit', loadedModels: [],
     hardware: { arch: 'arm64', isAppleSilicon: true, macosVersion: '26.1', totalRamGb: 24, recommendedRamBudgetGb: 16, freeDiskGb: 100, tier: 'mid' },
-  }) as unknown as OmlxStatus;
+  }) as unknown as LocalEngineStatus;
 const sent = (cmd: string) => call.mock.calls.filter(([c]) => c === cmd);
 
-async function ask(installed: boolean, start: () => OmlxStatus) {
+async function ask(installed: boolean, start: () => LocalEngineStatus) {
   answerCalls({
-    omlx_status: status,
-    omlx_models: () =>
+    local_engine_status: status,
+    local_engine_models: () =>
       tutorModels().map((m) => {
         const here = installed && !removed && m.tier === 'balanced';
         return { ...m, installed: here, localPath: here ? `/models/${m.repoId}` : null };
       }),
-    omlx_delete_all_models: () => {
+    local_engine_delete_all_models: () => {
       removed = true;
       return { removedCount: 2, reclaimedBytes: 10_000_000_000 };
     },
-    omlx_set_active_model: status,
-    omlx_start: start,
+    local_engine_set_active_model: status,
+    local_engine_start: start,
     list_explainers: () => [],
     list_conversations: () => [],
     list_conversation_trail: () => [],
@@ -70,7 +70,7 @@ it('starts the model last used and sends the question', async () => {
     return status();
   });
   // Not the recommended one: the learner chose this.
-  expect(sent('omlx_set_active_model').map(([, args]) => args)).toEqual([{ modelId: 'Mistral-7B-Instruct-v0.3-4bit' }]);
+  expect(sent('local_engine_set_active_model').map(([, args]) => args)).toEqual([{ modelId: 'Mistral-7B-Instruct-v0.3-4bit' }]);
   expect(sent('send_chat_message')).toHaveLength(1);
 });
 
@@ -78,7 +78,7 @@ it('tries once when the start fails, and keeps the question', async () => {
   await ask(true, () => {
     throw new Error('no memory');
   });
-  expect(sent('omlx_start')).toHaveLength(1);
+  expect(sent('local_engine_start')).toHaveLength(1);
   expect(sent('send_chat_message')).toHaveLength(0);
   expect(root.querySelector('.queued-chip')!.textContent).toContain('what is a limit?');
 });
@@ -86,8 +86,8 @@ it('tries once when the start fails, and keeps the question', async () => {
 it('downloads nothing until the learner says so', async () => {
   await ask(false, status);
   expect(root.querySelector('.first-run')).not.toBeNull();
-  expect(sent('omlx_download_model')).toHaveLength(0);
-  expect(sent('omlx_start')).toHaveLength(0);
+  expect(sent('local_engine_download_model')).toHaveLength(0);
+  expect(sent('local_engine_start')).toHaveLength(0);
 });
 
 it('offers a first tutor again once Settings removed every model, instead of waking a deleted one', async () => {
@@ -96,14 +96,14 @@ it('offers a first tutor again once Settings removed every model, instead of wak
     throw new Error('no memory');
   });
   expect(root.querySelector('.first-run')).toBeNull();
-  const starts = sent('omlx_start').length;
+  const starts = sent('local_engine_start').length;
 
   await act(() => void document.querySelector<HTMLButtonElement>('[data-action="delete-all-models"]')!.click());
   await act(() => void document.querySelector<HTMLButtonElement>('[data-action="confirm-delete-all-models"]')!.click());
   for (let i = 0; i < 6; i++) await settle();
 
   expect(root.querySelector('.first-run')).not.toBeNull();
-  expect(sent('omlx_start')).toHaveLength(starts);
+  expect(sent('local_engine_start')).toHaveLength(starts);
 });
 
 it('says why a first download failed even after Cancel came too late', async () => {
@@ -111,8 +111,8 @@ it('says why a first download failed even after Cancel came too late', async () 
   let fail!: (reason: Error) => void;
   const answer = call.getMockImplementation()!;
   call.mockImplementation(async (cmd: string, args: Record<string, unknown> = {}) => {
-    if (cmd === 'omlx_download_model') return new Promise((_, reject) => (fail = reject));
-    if (cmd === 'omlx_cancel_download') return { cancelled: false };
+    if (cmd === 'local_engine_download_model') return new Promise((_, reject) => (fail = reject));
+    if (cmd === 'local_engine_cancel_download') return { cancelled: false };
     return answer(cmd, args);
   });
   await act(() => void root.querySelector<HTMLButtonElement>('.first-run .button.primary')!.click());

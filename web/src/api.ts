@@ -31,7 +31,7 @@ import type {
   KioskStatus,
   LessonBuild,
   LibraryChanged,
-  OmlxStatus,
+  LocalEngineStatus,
   PhoneDropAttachedEvent,
   PhoneDropSession,
   ProfileSummary,
@@ -104,7 +104,7 @@ export const getEnginesStatus = (): Promise<EnginesStatus> =>
 
 export const setInferenceSelection = (selection: {
   provider: EngineProvider;
-  omlxModel?: string;
+  localEngineModel?: string;
   agyModel?: string;
   agyEffort?: AgyEffort;
   claudeModel?: string;
@@ -219,7 +219,7 @@ export const EVENTS = {
   install: `${BRAND.MSG_PREFIX}install-progress`,
   library: `${BRAND.MSG_PREFIX}library-changed`,
   lessonBuild: `${BRAND.MSG_PREFIX}lesson-build`,
-  omlx: `${BRAND.MSG_PREFIX}omlx-status`,
+  localEngine: `${BRAND.MSG_PREFIX}local-engine-status`,
   kioskStatus: `${BRAND.MSG_PREFIX}kiosk-status`,
   kioskUnlockRequested: `${BRAND.MSG_PREFIX}kiosk-unlock-requested`,
   menu: `${BRAND.MSG_PREFIX}menu`,
@@ -260,7 +260,7 @@ export interface EventHandlers {
   libraryChanged?: (change: LibraryChanged) => void;
   /** One background lesson build changed or moved on. */
   lessonBuild?: (build: LessonBuild) => void;
-  omlxStatus?: (status: OmlxStatus) => void;
+  localEngineStatus?: (status: LocalEngineStatus) => void;
   kioskStatus?: (status: KioskStatus) => void;
   /** ⌘Q, closing the window or the Unlock pill asked to leave Kiosk Mode. */
   kioskUnlockRequested?: () => void;
@@ -316,7 +316,7 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
     [EVENTS.install, handlers.installProgress],
     [EVENTS.library, handlers.libraryChanged],
     [EVENTS.lessonBuild, handlers.lessonBuild],
-    [EVENTS.omlx, handlers.omlxStatus],
+    [EVENTS.localEngine, handlers.localEngineStatus],
     [EVENTS.kioskStatus, handlers.kioskStatus],
     [EVENTS.kioskUnlockRequested, handlers.kioskUnlockRequested && (() => handlers.kioskUnlockRequested?.())],
     [EVENTS.menu, handlers.menu],

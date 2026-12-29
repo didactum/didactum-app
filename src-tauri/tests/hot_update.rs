@@ -169,7 +169,7 @@ fn hot_release(tmp: &Path, version: &str) -> (Value, Vec<u8>) {
     let (bytes, sha) = build_hot_bundle_tar_gz(
         tmp,
         version,
-        "0.2.0",
+        updater::current_version(),
         format!("/* RT {version} */").as_bytes(),
         b"kjs",
         b"kcss",
@@ -183,7 +183,7 @@ fn hot_release(tmp: &Path, version: &str) -> (Value, Vec<u8>) {
         "hotUrl": format!("hot-{version}.tar.gz"),
         "hotSha256": sha,
         "hotSize": bytes.len(),
-        "minNativeVersion": "0.2.0"
+        "minNativeVersion": updater::current_version()
     });
     (manifest, bytes)
 }
@@ -367,9 +367,9 @@ async fn init_test_state(data_dir: &Path) -> Arc<AppState> {
     let cfg = AppStateConfig {
         data_dir: data_dir.to_path_buf(),
         extra_app_origins: Vec::new(),
-        external_omlx_url: Some("http://127.0.0.1:1".into()),
-        external_omlx_api_key: None,
-        omlx_binary_override: None,
+        external_server_url: Some("http://127.0.0.1:1".into()),
+        external_server_api_key: None,
+        local_engine_binary_override: None,
     };
     let state = Arc::new(AppState::init(cfg).await.expect("init AppState"));
     state.updater.set_trust(test_trust());
@@ -391,7 +391,7 @@ async fn stages_over_loopback_and_activates_live_with_zero_network_calls() {
     let (bundle_bytes, bundle_sha) = build_hot_bundle_tar_gz(
         tmp.path(),
         "99.0.1",
-        "0.2.0",
+        updater::current_version(),
         hot_runtime,
         hot_kit_js,
         hot_kit_css,
@@ -407,7 +407,7 @@ async fn stages_over_loopback_and_activates_live_with_zero_network_calls() {
         "hotUrl": "hot-bundle.tar.gz",
         "hotSha256": bundle_sha,
         "hotSize": bundle_bytes.len(),
-        "minNativeVersion": "0.2.0",
+        "minNativeVersion": updater::current_version(),
         "notes": "Instant zero-restart UI & Study Kit refresh"
     }));
 
@@ -785,7 +785,7 @@ async fn automatic_rollback_triggers_when_hot_bundle_fails_to_confirm_boot_ok() 
     let (bundle_bytes, bundle_sha) = build_hot_bundle_tar_gz(
         tmp.path(),
         "99.3.0",
-        "0.2.0",
+        updater::current_version(),
         b"/* BAD-HOT-RUNTIME */",
         b"/* BAD-HOT-KIT-JS */",
         b"/* BAD-HOT-KIT-CSS */",
@@ -804,7 +804,7 @@ async fn automatic_rollback_triggers_when_hot_bundle_fails_to_confirm_boot_ok() 
             "hotUrl": "hot-bundle.tar.gz",
             "hotSha256": bundle_sha,
             "hotSize": bundle_bytes.len(),
-            "minNativeVersion": "0.2.0"
+            "minNativeVersion": updater::current_version()
         })),
     )
     .unwrap();
@@ -1041,9 +1041,9 @@ async fn headless_mirrors_hot_bundle_under_slash_hot_with_containment_and_rollba
     let cfg = AppStateConfig {
         data_dir: data_dir.clone(),
         extra_app_origins: Vec::new(),
-        external_omlx_url: Some("http://127.0.0.1:1".into()),
-        external_omlx_api_key: None,
-        omlx_binary_override: None,
+        external_server_url: Some("http://127.0.0.1:1".into()),
+        external_server_api_key: None,
+        local_engine_binary_override: None,
     };
     let server = HeadlessServer::spawn("127.0.0.1:0", web_dist, cfg)
         .await
@@ -1057,7 +1057,7 @@ async fn headless_mirrors_hot_bundle_under_slash_hot_with_containment_and_rollba
     let (bundle_bytes, bundle_sha) = build_hot_bundle_tar_gz(
         tmp.path(),
         "99.5.0",
-        "0.2.0",
+        updater::current_version(),
         b"/* HEADLESS-HOT-RT */",
         b"/* HEADLESS-HOT-KJS */",
         b"/* HEADLESS-HOT-KCSS */",
@@ -1076,7 +1076,7 @@ async fn headless_mirrors_hot_bundle_under_slash_hot_with_containment_and_rollba
             "hotUrl": "hot-bundle.tar.gz",
             "hotSha256": bundle_sha,
             "hotSize": bundle_bytes.len(),
-            "minNativeVersion": "0.2.0"
+            "minNativeVersion": updater::current_version()
         })),
     )
     .unwrap();
@@ -1176,7 +1176,7 @@ async fn hot_bundle_extracts_verifies_and_rolls_back_skills_and_cast_web_html() 
     let manifest_json = json!({
         "version": "99.6.0",
         "buildSha": "feedface1234",
-        "minNativeVersion": "0.2.0",
+        "minNativeVersion": updater::current_version(),
         "entryJs": "assets/index-hot.js",
         "entryCss": "assets/index-hot.css",
         "skills": ["skills/lab-coach.md"],
@@ -1214,7 +1214,7 @@ async fn hot_bundle_extracts_verifies_and_rolls_back_skills_and_cast_web_html() 
             "hotUrl": "hot-bundle.tar.gz",
             "hotSha256": bundle_sha,
             "hotSize": bundle_bytes.len(),
-            "minNativeVersion": "0.2.0"
+            "minNativeVersion": updater::current_version()
         })),
     )
     .unwrap();
@@ -1275,7 +1275,7 @@ async fn hot_bundle_extracts_verifies_and_rolls_back_skills_and_cast_web_html() 
         "hotUrl": "hot-bundle.tar.gz",
         "hotSha256": bad_sha,
         "hotSize": bad_bytes.len(),
-        "minNativeVersion": "0.2.0"
+        "minNativeVersion": updater::current_version()
     }))
     .unwrap();
     let bad_source = updater::resolve_source(None, Some(&bad_dist.display().to_string()), None)
@@ -1458,7 +1458,7 @@ async fn a_locked_kiosk_refuses_every_update_mutation() {
         ("update_settings", json!({ "offlineMode": false })),
         ("update_settings", json!({ "kioskAllowAirdrop": false })),
         ("update_settings", json!({ "updateUrl": "/tmp/evil" })),
-        ("omlx_set_offline_mode", json!({ "offline": false })),
+        ("local_engine_set_offline_mode", json!({ "offline": false })),
         ("app_update_set_source", json!({ "source": "/tmp/evil" })),
         ("app_update_set_channel", json!({ "channel": "nightly" })),
         ("app_update_apply", json!({})),

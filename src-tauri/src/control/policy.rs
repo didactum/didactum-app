@@ -221,15 +221,15 @@ pub fn is_held(cmd: &str, args: &Value) -> bool {
         | "app_update_set_source"
         | "app_update_set_channel"
         | "app_update_resume"
-        | "omlx_install"
-        | "omlx_update"
-        | "omlx_download_model"
-        | "omlx_cancel_download"
-        | "omlx_delete_model"
-        | "omlx_delete_all_models"
-        | "omlx_import_local_model"
-        | "omlx_set_api_key"
-        | "omlx_set_offline_mode"
+        | "local_engine_install"
+        | "local_engine_update"
+        | "local_engine_download_model"
+        | "local_engine_cancel_download"
+        | "local_engine_delete_model"
+        | "local_engine_delete_all_models"
+        | "local_engine_import_local_model"
+        | "local_engine_set_api_key"
+        | "local_engine_set_offline_mode"
         | "cast_start"
         | "cast_send_start"
         | "cast_share_lesson"
@@ -337,15 +337,15 @@ mod tests {
             "app_update_set_source",
             "app_update_set_channel",
             "app_update_resume",
-            "omlx_install",
-            "omlx_update",
-            "omlx_download_model",
-            "omlx_cancel_download",
-            "omlx_delete_model",
-            "omlx_delete_all_models",
-            "omlx_import_local_model",
-            "omlx_set_api_key",
-            "omlx_set_offline_mode",
+            "local_engine_install",
+            "local_engine_update",
+            "local_engine_download_model",
+            "local_engine_cancel_download",
+            "local_engine_delete_model",
+            "local_engine_delete_all_models",
+            "local_engine_import_local_model",
+            "local_engine_set_api_key",
+            "local_engine_set_offline_mode",
             "cast_start",
             "cast_send_start",
             "cast_share_lesson",

@@ -27,7 +27,7 @@ describe('learner copy', () => {
   it('names no engine, config file or internal term in any language', () => {
     for (const { code } of LANGUAGES) {
       const copy = Object.values(DICTIONARIES[code]).join('\n');
-      expect(copy, code).not.toMatch(/omlx|\bagy\b|\buv\b|explainer|settings\.json|auth\.api_key/i);
+      expect(copy, code).not.toMatch(/localEngine|\bagy\b|\buv\b|explainer|settings\.json|auth\.api_key/i);
       expect(copy, code).not.toMatch(/\b(bets?|betting|wager|gambl\w*|apuestas?|apostas?)\b/i);
     }
   });

@@ -8,7 +8,7 @@ import { fromEnginesStatus, selectionArgs } from '../src/lib/engines';
 const status = {
   provider: 'custom',
   offlineMode: true,
-  omlx: {},
+  localEngine: {},
   agy: { installed: false, models: [] },
   claude: { installed: false, models: [] },
   custom: {

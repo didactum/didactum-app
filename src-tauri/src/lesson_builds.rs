@@ -678,7 +678,7 @@ async fn attempt(
     };
     let supports_vision = crate::commands::backend_supports_vision(&backend);
     let (model, base_url) = match &backend {
-        EngineBackend::Omlx {
+        EngineBackend::LocalEngine {
             model, base_url, ..
         }
         | EngineBackend::Custom {
@@ -748,12 +748,12 @@ async fn attempt(
     };
 
     match backend {
-        EngineBackend::Omlx {
+        EngineBackend::LocalEngine {
             base_url,
             api_key,
             model,
         } => {
-            let recovery = crate::commands::omlx_recovery(state, model.clone());
+            let recovery = crate::commands::local_engine_recovery(state, model.clone());
             let config = InklingClientConfig::new(base_url, api_key, model)
                 .with_affinity_key("didactum-build")
                 .with_thinking(thinking);

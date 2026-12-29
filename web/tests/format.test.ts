@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { aiStatus, tutorDisplayName } from '../src/lib/format';
-import type { OmlxStatus } from '../src/types';
+import type { LocalEngineStatus } from '../src/types';
 
-const running = (servedModelName: string | null): OmlxStatus =>
+const running = (servedModelName: string | null): LocalEngineStatus =>
   ({
     installed: true,
     running: true,
@@ -11,7 +11,7 @@ const running = (servedModelName: string | null): OmlxStatus =>
     activeModel: 'mlx-community/some-folder',
     loadedModels: [],
     servedModelName,
-  }) as unknown as OmlxStatus;
+  }) as unknown as LocalEngineStatus;
 
 describe('tutor branding follows the model that is actually loaded', () => {
   // The names themselves are the backend's: `crates/local-engine/tests/hardware_catalog.rs`.

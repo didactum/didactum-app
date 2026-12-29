@@ -173,7 +173,7 @@ mod tests {
     #[test]
     fn managed_process_truncates_private_log_and_reaps_stubborn_process_group() {
         let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("logs/omlx.log");
+        let log = dir.path().join("logs/local-engine.log");
 
         // Child spawns a stubborn descendant in its group that ignores SIGTERM.
         let mut cmd = Command::new("/bin/sh");

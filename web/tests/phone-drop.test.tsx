@@ -5,7 +5,7 @@ import { act } from 'preact/test-utils';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { EventHandlers } from '../src/api';
-import type { AttachmentRecord, Conversation, KioskStatus, LearnerProfile, OmlxStatus, ProfilesState, Settings, StudyStats } from '../src/types';
+import type { AttachmentRecord, Conversation, KioskStatus, LearnerProfile, LocalEngineStatus, ProfilesState, Settings, StudyStats } from '../src/types';
 
 const { startPhoneDrop, stopPhoneDrop, call, getCastStatus, subscribers } = vi.hoisted(() => ({
   startPhoneDrop: vi.fn(),
@@ -177,11 +177,11 @@ describe('zero-click PhoneDrop auto-send in App', () => {
       activeModel: 'inkling-26b',
       onboardingCompleted: true,
     };
-    const omlx: OmlxStatus = {
+    const localEngine: LocalEngineStatus = {
       installed: true,
       installSource: 'external',
       binaryPath: null,
-      omlxVersion: '0.9.0',
+      localEngineVersion: '0.9.0',
       running: opts.running ?? true,
       loading: false,
       offlineMode: true,
@@ -268,8 +268,8 @@ describe('zero-click PhoneDrop auto-send in App', () => {
           return profiles;
         case 'get_settings':
           return settings;
-        case 'omlx_status':
-          return omlx;
+        case 'local_engine_status':
+          return localEngine;
         case 'kiosk_status':
           return kiosk;
         case 'get_learner_profile':

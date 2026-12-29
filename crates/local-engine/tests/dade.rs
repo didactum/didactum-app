@@ -148,7 +148,7 @@ async fn dade_runs_from_loading_through_load_and_unload_to_stopped() {
     let status = supervisor.start().await.unwrap();
     assert!(status.running && status.loading, "{status:?}");
     assert_eq!(status.install_source.as_deref(), Some("override"));
-    assert_eq!(status.omlx_version, None);
+    assert_eq!(status.local_engine_version, None);
     assert_eq!(supervisor.running_engine(), Some(EngineKind::Dade));
     assert!(args(root).contains(&"--no-load".to_string()));
 

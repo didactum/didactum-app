@@ -47,7 +47,7 @@ beforeEach(() => {
   call.mockImplementation(async (cmd: string) => {
     if (cmd === 'profiles_list') return { activeProfileId: 'p1', profiles: [{ id: 'p1', name: 'Learner', color: '#000000', createdAt: 1, lastUsedAt: 1 }] };
     if (cmd === 'get_settings') return { theme: 'light', skin: 'classic', onboardingCompleted: true };
-    if (cmd === 'omlx_status') return { installed: true, running: true, loadedModels: ['m'], activeModel: 'm', offlineMode: true };
+    if (cmd === 'local_engine_status') return { installed: true, running: true, loadedModels: ['m'], activeModel: 'm', offlineMode: true };
     if (cmd === 'kiosk_status') return { active: false, configured: false };
     if (cmd === 'get_learner_profile') return { language: 'English', who: '', location: '', risk: '' };
     if (cmd === 'cast_status') return { running: false };

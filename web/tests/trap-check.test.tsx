@@ -102,7 +102,7 @@ describe('Trap Check', () => {
       if (cmd === 'profiles_list') return { activeProfileId: 'p1', profiles: [] };
       if (cmd === 'app_update_resume') return { conversationId: null };
       if (cmd === 'get_settings') return { theme: 'dark', offlineMode: false, onboardingCompleted: true };
-      if (cmd === 'omlx_status') return { installed: true, running: true, loading: false, offlineMode: false, activeModel: 'm1', loadedModels: ['m1'], lastError: null };
+      if (cmd === 'local_engine_status') return { installed: true, running: true, loading: false, offlineMode: false, activeModel: 'm1', loadedModels: ['m1'], lastError: null };
       if (cmd === 'list_conversations') return [{ id: 'conv-1', title: 'Physics', messageCount: 0, createdAt: 1, updatedAt: 1 }];
       if (cmd === 'open_explainer_showing') return { explainer: lessonDetail, url: 'about:blank' };
       if (cmd === 'get_explainer') return lessonDetail;

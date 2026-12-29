@@ -1,7 +1,7 @@
 //! Learner profiles: several learners sharing one (possibly kiosked) Mac.
 //!
 //! Layout under the data directory:
-//! - `machine.db`                       machine-wide settings: Kiosk Mode, oMLX, updates
+//! - `machine.db`                       machine-wide settings: Kiosk Mode, the local engine, updates
 //! - `profiles.json`                    the registry (`ProfilesState`)
 //! - `profiles/<id>/didactum.db`        one learner's knowledge base
 //! - `profiles/<id>/blobs/`             that learner's explainers and attachments

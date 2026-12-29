@@ -104,9 +104,9 @@ async fn followers_get_a_sealed_lesson_and_only_the_slide_position() {
         AppState::init(AppStateConfig {
             data_dir: dir.clone(),
             extra_app_origins: Vec::new(),
-            external_omlx_url: Some("http://127.0.0.1:9".to_string()),
-            external_omlx_api_key: None,
-            omlx_binary_override: None,
+            external_server_url: Some("http://127.0.0.1:9".to_string()),
+            external_server_api_key: None,
+            local_engine_binary_override: None,
         })
         .await
         .expect("init state"),
@@ -209,9 +209,9 @@ async fn pulse_requires_auth_aggregates_per_slide_tracks_followers_and_refreshes
         AppState::init(AppStateConfig {
             data_dir: dir.clone(),
             extra_app_origins: Vec::new(),
-            external_omlx_url: Some("http://127.0.0.1:9".to_string()),
-            external_omlx_api_key: None,
-            omlx_binary_override: None,
+            external_server_url: Some("http://127.0.0.1:9".to_string()),
+            external_server_api_key: None,
+            local_engine_binary_override: None,
         })
         .await
         .expect("init state"),

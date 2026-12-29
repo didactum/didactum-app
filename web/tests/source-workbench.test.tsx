@@ -44,7 +44,7 @@ describe('source document workbench', () => {
     const record = { id: 'att1', conversationId: 'c1', messageId: null, filename: 'sheet.pdf', mimeType: 'application/pdf', byteSize: 4, pageCount: 2, createdAt: 0 };
     const answers: Record<string, unknown> = {
       get_settings: { onboardingCompleted: true },
-      omlx_status: { installed: false, running: false, loadedModels: [], activeModel: null, offlineMode: true },
+      local_engine_status: { installed: false, running: false, loadedModels: [], activeModel: null, offlineMode: true },
       list_subjects_tree: [],
       get_study_stats: { totalExplainers: 0, dueFlashcards: 0 },
       list_conversations: [],
@@ -102,7 +102,7 @@ describe('source document workbench', () => {
     await click('.composer button[type="submit"]');
     // Still no tutor: the question is staged, then goes out by itself once one is ready.
     expect(root.querySelector('.queued-chip')).not.toBeNull();
-    answers.omlx_status = { installed: true, running: true, loadedModels: ['m'], activeModel: 'm', offlineMode: true };
+    answers.local_engine_status = { installed: true, running: true, loadedModels: ['m'], activeModel: 'm', offlineMode: true };
     await act(() => void document.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', ctrlKey: true, bubbles: true })));
     await settle();
     expect(call).toHaveBeenCalledWith('send_chat_message', expect.objectContaining({ sourcePage: { attachmentId: 'att1', page: 2 }, attachmentIds: ['att1'] }));
@@ -162,7 +162,7 @@ describe('source document workbench', () => {
     };
     const answers: Record<string, unknown> = {
       get_settings: { onboardingCompleted: true },
-      omlx_status: { installed: true, running: true, loadedModels: ['m'], activeModel: 'm', offlineMode: true },
+      local_engine_status: { installed: true, running: true, loadedModels: ['m'], activeModel: 'm', offlineMode: true },
       list_subjects_tree: [],
       get_study_stats: { totalExplainers: 0, dueFlashcards: 0 },
       list_conversations: [],
@@ -289,7 +289,7 @@ describe('source document workbench', () => {
     call.mockReset();
     call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'get_settings') return { onboardingCompleted: true };
-      if (cmd === 'omlx_status') return { installed: false, running: false, loadedModels: [], activeModel: null, offlineMode: true };
+      if (cmd === 'local_engine_status') return { installed: false, running: false, loadedModels: [], activeModel: null, offlineMode: true };
       if (cmd === 'list_subjects_tree') return [];
       if (cmd === 'get_study_stats') return { totalExplainers: 0, dueFlashcards: 0 };
       if (cmd === 'list_conversations' || cmd === 'list_messages' || cmd === 'list_explainers') return [];
@@ -398,7 +398,7 @@ describe('source document workbench', () => {
       call.mockReset();
       call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
         if (cmd === 'get_settings') return { onboardingCompleted: true };
-        if (cmd === 'omlx_status') return { installed: true, running: true, loadedModels: ['m'], activeModel: 'm', offlineMode: false };
+        if (cmd === 'local_engine_status') return { installed: true, running: true, loadedModels: ['m'], activeModel: 'm', offlineMode: false };
         if (cmd === 'list_subjects_tree') return [];
         if (cmd === 'get_study_stats') return { totalExplainers: 1, dueFlashcards: 0 };
         if (cmd === 'list_conversations' || cmd === 'list_messages' || cmd === 'list_explainers' || cmd === 'list_open_misconceptions') return [];

@@ -13,7 +13,7 @@ import type {
   ExplainerDetail,
   KioskStatus,
   LearnerProfile,
-  OmlxStatus,
+  LocalEngineStatus,
   ProfilesState,
   Settings,
   Showing,
@@ -65,11 +65,11 @@ const defaultSettings: Settings = {
   onboardingCompleted: true,
 };
 
-const defaultOmlx: OmlxStatus = {
+const defaultLocalEngine: LocalEngineStatus = {
   installed: true,
   installSource: 'external',
   binaryPath: null,
-  omlxVersion: '0.9.0',
+  localEngineVersion: '0.9.0',
   running: true,
   loading: false,
   offlineMode: true,
@@ -274,8 +274,8 @@ beforeEach(() => {
         return defaultProfiles;
       case 'get_settings':
         return defaultSettings;
-      case 'omlx_status':
-        return defaultOmlx;
+      case 'local_engine_status':
+        return defaultLocalEngine;
       case 'kiosk_status':
         return kioskState;
       case 'get_learner_profile':
@@ -503,7 +503,7 @@ describe('UX live reactivity', () => {
     expect(ctrlCmds).toContain('get_study_stats');
     expect(ctrlCmds).toContain('list_conversations');
     expect(ctrlCmds).toContain('list_messages');
-    expect(ctrlCmds).toContain('omlx_status');
+    expect(ctrlCmds).toContain('local_engine_status');
     expect(ctrlCmds).toContain('open_explainer_showing');
     expect(ctrlCmds).not.toContain('kiosk_disable');
     expect(root.querySelector('.kiosk-pill')).not.toBeNull();
@@ -521,7 +521,7 @@ describe('UX live reactivity', () => {
     expect(cmdCmds).toContain('list_subjects_tree');
     expect(cmdCmds).toContain('get_study_stats');
     expect(cmdCmds).toContain('list_conversations');
-    expect(cmdCmds).toContain('omlx_status');
+    expect(cmdCmds).toContain('local_engine_status');
     expect(cmdCmds).toContain('open_explainer_showing');
     expect(cmdCmds).not.toContain('kiosk_disable');
 
@@ -532,7 +532,7 @@ describe('UX live reactivity', () => {
     expect(menuCmds).toContain('list_subjects_tree');
     expect(menuCmds).toContain('get_study_stats');
     expect(menuCmds).toContain('list_conversations');
-    expect(menuCmds).toContain('omlx_status');
+    expect(menuCmds).toContain('local_engine_status');
     expect(menuCmds).toContain('open_explainer_showing');
   });
 

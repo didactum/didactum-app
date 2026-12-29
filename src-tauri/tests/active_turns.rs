@@ -8,9 +8,9 @@ async fn finishing_older_turn_never_evicts_newer_turns_token() {
     let state = AppState::init(AppStateConfig {
         data_dir: dir.clone(),
         extra_app_origins: Vec::new(),
-        external_omlx_url: Some("http://127.0.0.1:9".to_string()),
-        external_omlx_api_key: None,
-        omlx_binary_override: None,
+        external_server_url: Some("http://127.0.0.1:9".to_string()),
+        external_server_api_key: None,
+        local_engine_binary_override: None,
     })
     .await
     .expect("init state");

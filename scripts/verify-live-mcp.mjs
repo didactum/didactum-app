@@ -237,7 +237,7 @@ async function spawnDesktopApp(appBin, dataDir, extraEnv = {}) {
     DIDACTUM_DATA_DIR: dataDir,
     DIDACTUM_AIRDROP_DIR: inboxDir,
     DIDACTUM_UPDATE_URL: 'http://127.0.0.1:9/none',
-    DIDACTUM_OMLX_URL: 'http://127.0.0.1:9',
+    DIDACTUM_LOCAL_ENGINE_URL: 'http://127.0.0.1:9',
     DIDACTUM_TELEMETRY_URL: 'off',
     DIDACTUM_ALLOW_UNSIGNED_LOCAL: '1',
     ...extraEnv,

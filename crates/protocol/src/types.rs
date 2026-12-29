@@ -638,12 +638,12 @@ pub struct ModelCatalogItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct OmlxStatus {
+pub struct LocalEngineStatus {
     pub installed: bool,
     pub install_source: Option<String>,
     pub binary_path: Option<String>,
     #[serde(default)]
-    pub omlx_version: Option<String>,
+    pub local_engine_version: Option<String>,
     pub running: bool,
     pub loading: bool,
     pub offline_mode: bool,
@@ -659,7 +659,7 @@ pub struct OmlxStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct OmlxUpdateInfo {
+pub struct LocalEngineUpdateInfo {
     pub installed_version: Option<String>,
     pub latest_version: Option<String>,
     pub update_available: bool,
@@ -679,7 +679,7 @@ pub struct KioskStatus {
     pub supported: bool,
 }
 
-/// One learner on a shared Mac. Machine-wide state (Kiosk Mode, oMLX, models, updates) is
+/// One learner on a shared Mac. Machine-wide state (Kiosk Mode, the local engine, models, updates) is
 /// never part of a profile; everything a learner studies is.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

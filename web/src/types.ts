@@ -17,7 +17,7 @@ export type SearchScope = 'all' | 'explainers' | 'flashcards' | 'messages' | 'at
 export type FlashcardRating = 'again' | 'hard' | 'good' | 'easy';
 export type Theme = 'dark' | 'light';
 export type Skin = 'classic' | 'modern' | 'minimalist';
-export type EngineProvider = 'omlx' | 'agy' | 'claude';
+export type EngineProvider = 'local_engine' | 'agy' | 'claude';
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type AgyEffort = ReasoningEffort;
 
@@ -539,12 +539,12 @@ export interface ModelCatalogItem {
   localPath: string | null;
 }
 
-export interface OmlxStatus {
+export interface LocalEngineStatus {
   installed: boolean;
   installSource: string | null;
   binaryPath: string | null;
-  /** The oMLX build that is serving (`0.8.5`), when it can be read. */
-  omlxVersion: string | null;
+  /** The local engine build that is serving (`0.8.5`), when it can be read. */
+  localEngineVersion: string | null;
   running: boolean;
   loading: boolean;
   offlineMode: boolean;
@@ -651,7 +651,7 @@ export interface ClaudeCliStatus {
 export interface EnginesStatus {
   provider: EngineProvider;
   offlineMode: boolean;
-  omlx: OmlxStatus;
+  localEngine: LocalEngineStatus;
   agy: Omit<AgyStatus, 'engineProvider' | 'agyModel' | 'agyEffort' | 'offlineMode'>;
   claude: Omit<ClaudeCliStatus, 'engineProvider' | 'claudeModel' | 'claudeEffort' | 'offlineMode'>;
   agyModel: string | null;
@@ -675,8 +675,8 @@ export interface Settings {
   agyEffort?: AgyEffort;
   claudeModel?: string | null;
   claudeEffort?: ReasoningEffort;
-  /** A key for an external oMLX was entered. The key itself is never sent to the UI. */
-  omlxApiKeySet?: boolean;
+  /** A key for an external model server was entered. The key itself is never sent to the UI. */
+  localEngineApiKeySet?: boolean;
 }
 
 /** A study file that just landed in Downloads (AirDrop) or was opened with Didactum. */
@@ -770,7 +770,7 @@ export interface AppInfo {
   theme: Theme | string;
   skin?: Skin | string;
   studyStats: StudyStats;
-  omlxStatus: OmlxStatus;
+  localEngineStatus: LocalEngineStatus;
   kioskStatus: KioskStatus;
   learnerProfile: LearnerProfile;
   profiles?: ProfilesState;

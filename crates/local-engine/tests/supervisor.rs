@@ -74,10 +74,10 @@ fn mock_report(root: &Path) -> Value {
 
 /// Watchdog, mock server and the mock's own child.
 fn tree(supervisor: &LocalEngineSupervisor, root: &Path) -> [u32; 3] {
-    let (watchdog, omlx) = supervisor.process_ids().unwrap();
+    let (watchdog, local_engine) = supervisor.process_ids().unwrap();
     let report = mock_report(root);
-    assert_eq!(report["pid"], omlx);
-    [watchdog, omlx, report["stubborn"].as_u64().unwrap() as u32]
+    assert_eq!(report["pid"], local_engine);
+    [watchdog, local_engine, report["stubborn"].as_u64().unwrap() as u32]
 }
 
 #[allow(unsafe_code)]
@@ -184,14 +184,14 @@ async fn stop_cancels_a_start_that_is_still_waiting() {
     while supervisor.process_ids().is_none() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let (watchdog, omlx) = supervisor.process_ids().unwrap();
+    let (watchdog, local_engine) = supervisor.process_ids().unwrap();
 
     let stopped = tokio::time::timeout(Duration::from_secs(15), supervisor.stop()).await;
 
     stopped
         .expect("stop waited for the start to time out")
         .unwrap();
-    assert!(!alive(watchdog) && !alive(omlx));
+    assert!(!alive(watchdog) && !alive(local_engine));
     assert!(starting.await.unwrap().is_err());
     let status = supervisor.status();
     assert!(!status.running && status.last_error.is_none(), "{status:?}");
@@ -201,7 +201,7 @@ async fn stop_cancels_a_start_that_is_still_waiting() {
 /// re-runs itself as that app.
 #[tokio::test]
 async fn sigkill_of_the_app_leaves_no_orphans() {
-    const APP_ROOT: &str = "OMLX_TEST_APP_ROOT";
+    const APP_ROOT: &str = "LOCAL_ENGINE_TEST_APP_ROOT";
     if let Some(root) = std::env::var_os(APP_ROOT).map(PathBuf::from) {
         let supervisor = supervisor(&root);
         supervisor.start().await.unwrap();
@@ -775,9 +775,9 @@ async fn set_active_model_restarts_the_engine_when_reload_returns_401() {
     sup.stop().await.unwrap();
 }
 
-/* ---- Issue #64: an oMLX.app someone else runs, with or without an API key ---- */
+/* ---- Issue #64: a model server someone else runs, with or without an API key ---- */
 
-/// A running oMLX.app on loopback, discovered the way Didactum finds one, with the keys
+/// A running model server on loopback, discovered the way Didactum finds one, with the keys
 /// `home` holds (`~/.omlx/settings.json`, ...) and `extra` tried first.
 async fn discovered_external(
     server: &Server,
@@ -793,13 +793,13 @@ async fn discovered_external(
     let mut api_keys: Vec<String> = extra.iter().map(|k| k.to_string()).collect();
     api_keys.extend(local_engine::api_keys_in_home(home));
     let root = tempfile::tempdir().unwrap();
-    let mut config = LocalEngineConfig::new(root.path().join("omlx"), root.path().join("models"));
+    let mut config = LocalEngineConfig::new(root.path().join("local-engine"), root.path().join("models"));
     config.auto_discover = true;
     let supervisor = LocalEngineSupervisor::new(config).with_discovery_candidates(vec![
         local_engine::DiscoveryCandidate {
             base_url: server.url.clone(),
             api_keys,
-            source: "running oMLX".into(),
+            source: "running server".into(),
         },
     ]);
     let faults = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -808,18 +808,18 @@ async fn discovered_external(
     (supervisor, faults, root)
 }
 
-fn omlx_settings(home: &Path, settings: Value) {
+fn server_settings(home: &Path, settings: Value) {
     std::fs::create_dir_all(home.join(".omlx")).unwrap();
     std::fs::write(home.join(".omlx/settings.json"), settings.to_string()).unwrap();
 }
 
 #[tokio::test]
-async fn external_omlx_keyed_in_its_settings_authenticates_by_itself() {
+async fn external_server_keyed_in_its_settings_authenticates_by_itself() {
     let home = tempfile::tempdir().unwrap();
-    omlx_settings(home.path(), json!({"version": 1, "auth": {"api_key": "sk-omlx-app"}}));
+    server_settings(home.path(), json!({"version": 1, "auth": {"api_key": "sk-local-engine-app"}}));
     std::fs::write(home.path().join(".omlx/lan.key"), "some-other-key\n").unwrap();
     let server = Server::start().await;
-    server.require_bearer("sk-omlx-app");
+    server.require_bearer("sk-local-engine-app");
     // A stale environment key is tried first and refused; the settings key is adopted.
     let (supervisor, faults, _root) =
         discovered_external(&server, home.path(), &["stale-env-key"]).await;
@@ -827,12 +827,12 @@ async fn external_omlx_keyed_in_its_settings_authenticates_by_itself() {
     let status = supervisor.refresh_health().await;
     assert!(status.running && status.last_error.is_none(), "{status:?}");
     assert_eq!(status.active_model.as_deref(), Some("Qwen4-35B-A3B-4bit"));
-    assert_eq!(supervisor.api_key().as_deref(), Some("sk-omlx-app"));
+    assert_eq!(supervisor.api_key().as_deref(), Some("sk-local-engine-app"));
     assert!(faults.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn keyless_external_omlx_is_sent_no_bearer() {
+async fn keyless_external_server_is_sent_no_bearer() {
     let home = tempfile::tempdir().unwrap();
     let server = Server::start().await;
     let (supervisor, faults, _root) = discovered_external(&server, home.path(), &[]).await;
@@ -847,9 +847,9 @@ async fn keyless_external_omlx_is_sent_no_bearer() {
 }
 
 #[tokio::test]
-async fn external_omlx_refusing_every_key_reports_auth401_with_a_way_out() {
+async fn external_server_refusing_every_key_reports_auth401_with_a_way_out() {
     let home = tempfile::tempdir().unwrap();
-    omlx_settings(home.path(), json!({"api_key": "sk-old"}));
+    server_settings(home.path(), json!({"api_key": "sk-old"}));
     let server = Server::start().await;
     server.require_bearer("sk-current");
     let (supervisor, faults, _root) = discovered_external(&server, home.path(), &[]).await;
@@ -869,7 +869,7 @@ async fn external_omlx_refusing_every_key_reports_auth401_with_a_way_out() {
 #[tokio::test]
 async fn a_key_the_user_enters_overrides_discovery() {
     let home = tempfile::tempdir().unwrap();
-    omlx_settings(home.path(), json!({"auth": {"api_key": "sk-old"}}));
+    server_settings(home.path(), json!({"auth": {"api_key": "sk-old"}}));
     let server = Server::start().await;
     server.require_bearer("sk-entered");
     let (supervisor, _faults, _root) = discovered_external(&server, home.path(), &[]).await;

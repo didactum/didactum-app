@@ -14,7 +14,7 @@ const MAX_PROMPT_BRIDGES: usize = 5;
 /// A lesson counts as mastered from this score.
 const BRIDGE_MASTERY: f64 = 0.8;
 
-/// Static core kept byte-identical across turns and sessions so oMLX's SSD KV prefix cache
+/// Static core kept byte-identical across turns and sessions so the local engine's SSD KV prefix cache
 /// achieves maximum reuse. Everything that varies (learner profile, library) comes after it,
 /// and bulky playbooks load on demand as `load_skill` tool results so history stays append-only.
 pub const DIDACTUM_STATIC_SYSTEM_PROMPT: &str = concat!(
@@ -298,7 +298,7 @@ pub fn build_system_prompt_for_turn_with_registry(
 /// `[ACTIVE MISCONCEPTIONS]`, `[MASTERED ANALOGY BRIDGES]`, and `[RECENT FORMS]`.
 ///
 /// Keeping all mutable per-turn state in Tier 2 ensures Tier 0 (`system`) and Tier 1 (prior
-/// conversation history) remain strictly append-only and byte-identical for oMLX KV cache reuse.
+/// conversation history) remain strictly append-only and byte-identical for local-engine KV cache reuse.
 pub fn build_tier2_context_tail(
     outline: &LibraryOutline,
     active_explainer: Option<&ExplainerSummary>,

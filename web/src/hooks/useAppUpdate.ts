@@ -1,5 +1,5 @@
 // The app's own update, downloaded and verified while the learner studied. Live hot bundles
-// swap in-place with zero restart (preserving Kiosk Mode, oMLX, and active study state);
+// swap in-place with zero restart (preserving Kiosk Mode, the local engine, and active study state);
 // native updates go in on quit, sleep, or after ten idle minutes.
 
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';

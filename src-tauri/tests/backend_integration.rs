@@ -216,11 +216,11 @@ fn sse_chunk(payload: &Value) -> String {
     format!("data: {}\n\n", serde_json::to_string(payload).unwrap())
 }
 
-async fn spawn_mock_omlx() -> (String, Arc<Mutex<Vec<Value>>>) {
-    spawn_mock_omlx_serving("inkling-mock").await
+async fn spawn_mock_local_engine() -> (String, Arc<Mutex<Vec<Value>>>) {
+    spawn_mock_local_engine_serving("inkling-mock").await
 }
 
-async fn spawn_mock_omlx_serving(model_id: &'static str) -> (String, Arc<Mutex<Vec<Value>>>) {
+async fn spawn_mock_local_engine_serving(model_id: &'static str) -> (String, Arc<Mutex<Vec<Value>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let recorded = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -374,15 +374,15 @@ async fn spawn_mock_omlx_serving(model_id: &'static str) -> (String, Arc<Mutex<V
 #[tokio::test]
 async fn full_command_dispatcher_and_tutor_round_trip() {
     let dir = TestDir::new("roundtrip");
-    let (mock_url, recorded_reqs) = spawn_mock_omlx().await;
+    let (mock_url, recorded_reqs) = spawn_mock_local_engine().await;
 
     let state = Arc::new(
         AppState::init(AppStateConfig {
             data_dir: dir.path().to_path_buf(),
             extra_app_origins: Vec::new(),
-            external_omlx_url: Some(mock_url),
-            external_omlx_api_key: Some("test-key".to_string()),
-            omlx_binary_override: None,
+            external_server_url: Some(mock_url),
+            external_server_api_key: Some("test-key".to_string()),
+            local_engine_binary_override: None,
         })
         .await
         .expect("init AppState"),
@@ -397,7 +397,7 @@ async fn full_command_dispatcher_and_tutor_round_trip() {
         .unwrap()
         .starts_with("http://127.0.0.1:"));
     assert_eq!(info["theme"], "light");
-    assert_eq!(info["omlxStatus"]["running"], true);
+    assert_eq!(info["localEngineStatus"]["running"], true);
     // The Studio mounts from this reply; a missing field sends it back to one call each.
     for field in ["settings", "subjects", "conversations", "castStatus", "foundSlugs"] {
         assert!(!info[field].is_null(), "get_app_info lost {field}");
@@ -563,7 +563,7 @@ async fn full_command_dispatcher_and_tutor_round_trip() {
     assert!(made_entries.iter().any(|e| e["slug"] == "fourier-harmonic-synthesis"));
     assert!(made_entries.iter().any(|e| e["slug"] == "fourier-recall-deck"));
 
-    // Verify multimodal PNG image_url + PDF extracted text reached mock oMLX
+    // Verify multimodal PNG image_url + PDF extracted text reached mock local engine
     {
         let reqs = recorded_reqs.lock().unwrap();
         assert_eq!(reqs.len(), 2);
@@ -868,9 +868,9 @@ async fn headless_server_commands_sse_and_static_spa() {
         AppStateConfig {
             data_dir: dir.path().join("data"),
             extra_app_origins: Vec::new(),
-            external_omlx_url: None,
-            external_omlx_api_key: None,
-            omlx_binary_override: None,
+            external_server_url: None,
+            external_server_api_key: None,
+            local_engine_binary_override: None,
         },
     )
     .await
@@ -987,9 +987,9 @@ async fn stop_chat_generation_cancels_inflight_turn() {
         AppState::init(AppStateConfig {
             data_dir: dir.path().to_path_buf(),
             extra_app_origins: Vec::new(),
-            external_omlx_url: Some(format!("http://127.0.0.1:{}", addr.port())),
-            external_omlx_api_key: None,
-            omlx_binary_override: None,
+            external_server_url: Some(format!("http://127.0.0.1:{}", addr.port())),
+            external_server_api_key: None,
+            local_engine_binary_override: None,
         })
         .await
         .unwrap(),
@@ -1162,14 +1162,14 @@ async fn out_of_memory_unloads_the_other_model_and_answers() {
     state.shutdown().await;
 }
 
-async fn init_state(dir: &TestDir, omlx_url: Option<String>) -> Arc<AppState> {
+async fn init_state(dir: &TestDir, local_engine_url: Option<String>) -> Arc<AppState> {
     Arc::new(
         AppState::init(AppStateConfig {
             data_dir: dir.path().to_path_buf(),
             extra_app_origins: Vec::new(),
-            external_omlx_url: omlx_url,
-            external_omlx_api_key: None,
-            omlx_binary_override: None,
+            external_server_url: local_engine_url,
+            external_server_api_key: None,
+            local_engine_binary_override: None,
         })
         .await
         .expect("init AppState"),
@@ -1301,16 +1301,16 @@ async fn learner_profile_ipc_merges_persists_and_is_shared_with_the_tutor_host()
 }
 
 #[tokio::test]
-async fn omlx_ipc_names_the_served_model_and_never_updates_the_engine_itself() {
-    let dir = TestDir::new("omlx-ipc");
-    let (mock_url, _recorded) = spawn_mock_omlx_serving("Qwen4-35B-A3B-oQ4e-mtp").await;
+async fn local_engine_ipc_names_the_served_model_and_never_updates_the_engine_itself() {
+    let dir = TestDir::new("local-engine-ipc");
+    let (mock_url, _recorded) = spawn_mock_local_engine_serving("Qwen4-35B-A3B-oQ4e-mtp").await;
     let state = init_state(&dir, Some(mock_url)).await;
 
-    let status = dispatch_command(&state, "omlx_status", json!({})).await.unwrap();
+    let status = dispatch_command(&state, "local_engine_status", json!({})).await.unwrap();
     assert_eq!(status["running"], true);
     assert_eq!(status["loadedModels"][0], "Qwen4-35B-A3B-oQ4e-mtp");
 
-    let models = dispatch_command(&state, "omlx_models", json!({})).await.unwrap();
+    let models = dispatch_command(&state, "local_engine_models", json!({})).await.unwrap();
     let served = models
         .as_array()
         .unwrap()
@@ -1328,9 +1328,9 @@ async fn omlx_ipc_names_the_served_model_and_never_updates_the_engine_itself() {
     assert_eq!(settings["activeModel"], "Qwen4-35B-A3B-oQ4e-mtp");
 
     // The engine is replaced only by an app update.
-    let update = dispatch_command(&state, "omlx_check_update", json!({})).await.unwrap();
+    let update = dispatch_command(&state, "local_engine_check_update", json!({})).await.unwrap();
     assert_eq!(update["updateAvailable"], false);
-    let err = dispatch_command(&state, "omlx_update", json!({})).await.unwrap_err();
+    let err = dispatch_command(&state, "local_engine_update", json!({})).await.unwrap_err();
     assert!(err.to_string().contains("updates with Didactum"), "{err}");
     state.shutdown().await;
 }
@@ -1347,7 +1347,7 @@ async fn airdrop_arrivals_are_announced_and_ingested_while_a_lesson_is_generatin
     std::fs::create_dir_all(&downloads).unwrap();
     std::fs::write(downloads.join("already-here.pdf"), make_minimal_pdf("old")).unwrap();
 
-    // An oMLX that streams one token and then never finishes: the turn stays in flight.
+    // A local engine that streams one token and then never finishes: the turn stays in flight.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let release = Arc::new(Notify::new());
@@ -1903,9 +1903,9 @@ mod silent_updates {
             AppState::init(AppStateConfig {
                 data_dir: data.clone(),
                 extra_app_origins: Vec::new(),
-                external_omlx_url: None,
-                external_omlx_api_key: None,
-                omlx_binary_override: None,
+                external_server_url: None,
+                external_server_api_key: None,
+                local_engine_binary_override: None,
             })
             .await
             .expect("init AppState"),
@@ -2059,9 +2059,9 @@ mod silent_updates {
             AppState::init(AppStateConfig {
                 data_dir: data.to_path_buf(),
                 extra_app_origins: Vec::new(),
-                external_omlx_url: None,
-                external_omlx_api_key: None,
-                omlx_binary_override: None,
+                external_server_url: None,
+                external_server_api_key: None,
+                local_engine_binary_override: None,
             })
             .await
             .expect("init AppState"),
@@ -2126,9 +2126,9 @@ async fn tutor_host_organize_library_full_lifecycle_emits_events_and_cleans_blob
         AppState::init(AppStateConfig {
             data_dir: dir.path().to_path_buf(),
             extra_app_origins: Vec::new(),
-            external_omlx_url: None,
-            external_omlx_api_key: None,
-            omlx_binary_override: None,
+            external_server_url: None,
+            external_server_api_key: None,
+            local_engine_binary_override: None,
         })
         .await
         .expect("init AppState"),
@@ -2501,11 +2501,11 @@ async fn tutor_host_organize_library_full_lifecycle_emits_events_and_cleans_blob
 }
 
 #[tokio::test]
-async fn set_inference_selection_to_omlx_preserves_nested_agy_status() {
+async fn set_inference_selection_to_local_engine_preserves_nested_agy_status() {
     use std::os::unix::fs::PermissionsExt;
     use didactum_desktop_lib::agy::{ENV_AGY_BIN, ENV_NO_SEATBELT};
 
-    let dir = TestDir::new("agy-omlx-roundtrip");
+    let dir = TestDir::new("agy-local-engine-roundtrip");
     let mock_agy = dir.path().join("mock-agy");
     std::fs::write(
         &mock_agy,
@@ -2549,9 +2549,9 @@ exit 0
         AppState::init(AppStateConfig {
             data_dir: dir.path().to_path_buf(),
             extra_app_origins: Vec::new(),
-            external_omlx_url: None,
-            external_omlx_api_key: None,
-            omlx_binary_override: Some(dir.path().join("no-omlx")),
+            external_server_url: None,
+            external_server_api_key: None,
+            local_engine_binary_override: Some(dir.path().join("no-local-engine")),
         })
         .await
         .expect("init AppState"),
@@ -2572,19 +2572,19 @@ exit 0
     assert_eq!(on_agy["agy"]["installed"], true);
     assert!(!on_agy["agy"]["models"].as_array().unwrap().is_empty());
 
-    // Switch to local oMLX (with optional omlxModel) — payload MUST keep nested `agy` intact.
-    let on_omlx = dispatch_command(
+    // Switch to the local engine (with optional localEngineModel) — payload MUST keep nested `agy` intact.
+    let on_local_engine = dispatch_command(
         &state,
         "set_inference_selection",
-        json!({ "provider": "omlx", "omlxModel": "gemma-4-12B-it-MLX-4bit" }),
+        json!({ "provider": "local_engine", "localEngineModel": "gemma-4-12B-it-MLX-4bit" }),
     )
     .await
-    .expect("switch to omlx");
-    assert_eq!(on_omlx["provider"], "omlx");
-    assert_eq!(on_omlx["engineProvider"], "omlx");
-    assert_eq!(on_omlx["installed"], true);
-    assert_eq!(on_omlx["agy"]["installed"], true);
-    let agy_models = on_omlx["agy"]["models"]
+    .expect("switch to local_engine");
+    assert_eq!(on_local_engine["provider"], "local_engine");
+    assert_eq!(on_local_engine["engineProvider"], "local_engine");
+    assert_eq!(on_local_engine["installed"], true);
+    assert_eq!(on_local_engine["agy"]["installed"], true);
+    let agy_models = on_local_engine["agy"]["models"]
         .as_array()
         .expect("nested agy.models must be an array");
     assert!(!agy_models.is_empty(), "nested agy.models must stay populated");
@@ -2607,9 +2607,9 @@ exit 0
     state.shutdown().await;
 }
 
-/* ---------------- 8-scenario fake-oMLX lifecycle matrix ---------------- */
+/* ---------------- 8-scenario fake-engine lifecycle matrix ---------------- */
 
-mod omlx_lifecycle_matrix {
+mod local_engine_lifecycle_matrix {
     use super::*;
     use std::collections::VecDeque;
     use std::os::unix::fs::PermissionsExt;
@@ -2623,7 +2623,7 @@ mod omlx_lifecycle_matrix {
         StreamAbortMidChunk,
     }
 
-    struct FakeOmlxState {
+    struct FakeLocalEngineState {
         required_bearer: Option<String>,
         health_status: u16,
         health_body: Value,
@@ -2638,7 +2638,7 @@ mod omlx_lifecycle_matrix {
         requests: Vec<(String, String, Option<String>, Value)>,
     }
 
-    impl FakeOmlxState {
+    impl FakeLocalEngineState {
         fn new(loaded: Vec<&str>, available: Vec<&str>) -> Self {
             Self {
                 required_bearer: None,
@@ -2657,13 +2657,13 @@ mod omlx_lifecycle_matrix {
         }
     }
 
-    struct FakeOmlxServer {
+    struct FakeLocalEngineServer {
         url: String,
-        state: Arc<Mutex<FakeOmlxState>>,
+        state: Arc<Mutex<FakeLocalEngineState>>,
     }
 
-    impl FakeOmlxServer {
-        async fn start(initial: FakeOmlxState) -> Self {
+    impl FakeLocalEngineServer {
+        async fn start(initial: FakeLocalEngineState) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let state = Arc::new(Mutex::new(initial));
@@ -2873,12 +2873,12 @@ mod omlx_lifecycle_matrix {
             AppState::init(AppStateConfig {
                 data_dir: dir.path().to_path_buf(),
                 extra_app_origins: Vec::new(),
-                external_omlx_url: Some(url.to_string()),
-                external_omlx_api_key: key.map(str::to_string),
-                omlx_binary_override: None,
+                external_server_url: Some(url.to_string()),
+                external_server_api_key: key.map(str::to_string),
+                local_engine_binary_override: None,
             })
             .await
-            .expect("init AppState with external fake oMLX"),
+            .expect("init AppState with external fake engine"),
         )
     }
 
@@ -2887,9 +2887,9 @@ mod omlx_lifecycle_matrix {
             AppState::init(AppStateConfig {
                 data_dir: dir.path().to_path_buf(),
                 extra_app_origins: Vec::new(),
-                external_omlx_url: None,
-                external_omlx_api_key: None,
-                omlx_binary_override: Some(binary),
+                external_server_url: None,
+                external_server_api_key: None,
+                local_engine_binary_override: Some(binary),
             })
             .await
             .expect("init AppState with managed fake engine"),
@@ -2973,7 +2973,7 @@ flags = {a: b for a, b in zip(argv, argv[1:]) if a.startswith("--")}
 if "--model-dir" not in flags or "--no-ssd-cache" not in argv:
     sys.exit("unexpected args: %r" % argv)
 host, port = flags["--host"], int(flags["--port"])
-base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "omlx")
+base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "local-engine")
 model_dir = flags["--model-dir"]
 key = os.environ["DADE_API_KEY"]
 
@@ -3062,24 +3062,24 @@ S((host, port), H).serve_forever()
         write_fake_model(&dir.path().join("models"), "mlx-community/gemma-3-12b-it-4bit", "gemma3");
 
         let state = init_managed(&dir, bin).await;
-        let initial = call(&state, "omlx_status", json!({})).await;
+        let initial = call(&state, "local_engine_status", json!({})).await;
         assert_eq!(initial["installed"], true);
         assert_eq!(initial["running"], false);
 
         // Cold boot: `/health` initially returns 503 {"status":"loading"}.
-        let booting = call(&state, "omlx_start", json!({})).await;
+        let booting = call(&state, "local_engine_start", json!({})).await;
         assert_eq!(booting["running"], true);
         assert_eq!(booting["loading"], true);
         assert!(booting["lastError"].is_null());
 
         // Model finishes loading into memory -> healthy + Gemma 3 active + chat succeeds.
-        std::fs::write(dir.path().join("omlx/ready"), "").unwrap();
-        let ready = call(&state, "omlx_status", json!({})).await;
+        std::fs::write(dir.path().join("local-engine/ready"), "").unwrap();
+        let ready = call(&state, "local_engine_status", json!({})).await;
         assert_eq!(ready["running"], true);
         assert_eq!(ready["loading"], false);
         assert_eq!(ready["activeModel"], "mlx-community/gemma-3-12b-it-4bit");
 
-        let models = call(&state, "omlx_models", json!({})).await;
+        let models = call(&state, "local_engine_models", json!({})).await;
         let gemma = models
             .as_array()
             .unwrap()
@@ -3100,7 +3100,7 @@ S((host, port), H).serve_forever()
     async fn scenario_2_model_mismatch_resolves_canonical_id_and_guards_stale_choice() {
         let dir = TestDir::new("matrix-mismatch");
         write_fake_model(&dir.path().join("models"), "local-only/missing-model", "mlx");
-        let srv = FakeOmlxServer::start(FakeOmlxState::new(
+        let srv = FakeLocalEngineServer::start(FakeLocalEngineState::new(
             vec!["Inkling-2-Mini-oQ4e-mtp"],
             vec!["lmstudio-community/gemma-4-12B-it-MLX-4bit"],
         ))
@@ -3110,7 +3110,7 @@ S((host, port), H).serve_forever()
         // Selecting leaf ID resolves owner-prefixed server ID (`lmstudio-community/gemma-4-12B-it-MLX-4bit`).
         let switched = call(
             &state,
-            "omlx_set_active_model",
+            "local_engine_set_active_model",
             json!({ "modelId": "gemma-4-12B-it-MLX-4bit" }),
         )
         .await;
@@ -3142,14 +3142,14 @@ S((host, port), H).serve_forever()
 
         // Invalid model-name guard rejects empty and control characters with InvalidInput / BadRequest.
         assert!(matches!(
-            state.omlx.set_active_model("").await,
+            state.local_engine.set_active_model("").await,
             Err(local_engine::LocalEngineError::InvalidInput(_))
         ));
         assert!(matches!(
-            state.omlx.set_active_model("bad\nmodel").await,
+            state.local_engine.set_active_model("bad\nmodel").await,
             Err(local_engine::LocalEngineError::InvalidInput(_))
         ));
-        let ctrl_err = dispatch_command(&state, "omlx_set_active_model", json!({ "modelId": "bad\nmodel" }))
+        let ctrl_err = dispatch_command(&state, "local_engine_set_active_model", json!({ "modelId": "bad\nmodel" }))
             .await
             .unwrap_err();
         assert_eq!(ctrl_err.code, protocol::ErrorCode::BadRequest, "{ctrl_err}");
@@ -3157,7 +3157,7 @@ S((host, port), H).serve_forever()
         // A local model neither the connected server nor the engine can run says so.
         let disjoint = dispatch_command(
             &state,
-            "omlx_set_active_model",
+            "local_engine_set_active_model",
             json!({ "modelId": "missing-model" }),
         )
         .await
@@ -3180,7 +3180,7 @@ S((host, port), H).serve_forever()
     #[tokio::test]
     async fn scenario_3_503_stall_stays_nonfatal_and_the_turn_waits_it_out() {
         let dir = TestDir::new("matrix-503");
-        let srv = FakeOmlxServer::start(FakeOmlxState::new(
+        let srv = FakeLocalEngineServer::start(FakeLocalEngineState::new(
             vec!["gemma-4-12B-it-MLX-4bit"],
             vec![],
         ))
@@ -3195,7 +3195,7 @@ S((host, port), H).serve_forever()
                 .push_back(ChatBehavior::Status(503, "model still loading".into()));
         }
 
-        let loading = call(&state, "omlx_status", json!({})).await;
+        let loading = call(&state, "local_engine_status", json!({})).await;
         assert_eq!(loading["running"], true);
         assert_eq!(loading["loading"], true);
         assert!(loading["lastError"].is_null(), "{loading}");
@@ -3221,27 +3221,27 @@ S((host, port), H).serve_forever()
     #[tokio::test]
     async fn scenario_4_507_oom_auto_unloads_and_surfaces_persistent_oom() {
         let dir = TestDir::new("matrix-oom");
-        let mut init = FakeOmlxState::new(vec!["model-a"], vec!["model-b", "model-c"]);
+        let mut init = FakeLocalEngineState::new(vec!["model-a"], vec!["model-b", "model-c"]);
         init.load_507_until_unloaded = vec![("model-b".into(), "model-a".into())];
         init.oom_models = vec!["model-c".into()];
-        let srv = FakeOmlxServer::start(init).await;
+        let srv = FakeLocalEngineServer::start(init).await;
         let state = init_external(&dir, &srv.url, None).await;
-        let initial = call(&state, "omlx_status", json!({})).await;
+        let initial = call(&state, "local_engine_status", json!({})).await;
         assert_eq!(initial["loadedModels"], json!(["model-a"]));
 
         // Switching to model-b hits 507, auto-unloads model-a, and succeeds on retry.
-        let switched = call(&state, "omlx_set_active_model", json!({ "modelId": "model-b" })).await;
+        let switched = call(&state, "local_engine_set_active_model", json!({ "modelId": "model-b" })).await;
         assert_eq!(switched["activeModel"], "model-b");
         assert_eq!(switched["loadedModels"], json!(["model-b"]));
 
         // Persistent 507 on model-c surfaces memory error, records Oom507, and leaves activeModel intact.
-        let err = dispatch_command(&state, "omlx_set_active_model", json!({ "modelId": "model-c" }))
+        let err = dispatch_command(&state, "local_engine_set_active_model", json!({ "modelId": "model-c" }))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("not enough memory"), "{err}");
         assert!(
             state
-                .omlx
+                .local_engine
                 .recent_logs()
                 .iter()
                 .any(|l| l.contains("HTTP 507")),
@@ -3269,13 +3269,13 @@ S((host, port), H).serve_forever()
     #[tokio::test]
     async fn scenario_5_remote_auth_and_offline_zero_phone_home() {
         let dir = TestDir::new("matrix-auth");
-        let mut init = FakeOmlxState::new(vec!["gemma-4-12B-it-MLX-4bit"], vec![]);
+        let mut init = FakeLocalEngineState::new(vec!["gemma-4-12B-it-MLX-4bit"], vec![]);
         init.required_bearer = Some("classroom-key-42".into());
-        let srv = FakeOmlxServer::start(init).await;
+        let srv = FakeLocalEngineServer::start(init).await;
 
         // Wrong API key surfaces Auth401 fault + rejects chat.
         let bad_state = init_external(&dir, &srv.url, Some("wrong-key")).await;
-        let bad_status = call(&bad_state, "omlx_status", json!({})).await;
+        let bad_status = call(&bad_state, "local_engine_status", json!({})).await;
         assert!(
             bad_status["lastError"]
                 .as_str()
@@ -3283,7 +3283,7 @@ S((host, port), H).serve_forever()
             "{bad_status}"
         );
         assert!(bad_state
-            .omlx
+            .local_engine
             .recent_logs()
             .iter()
             .any(|l| l.contains("HTTP 401")));
@@ -3298,7 +3298,7 @@ S((host, port), H).serve_forever()
         // Matching API key succeeds across status, model load, and SSE chat.
         let dir_ok = TestDir::new("matrix-auth-ok");
         let ok_state = init_external(&dir_ok, &srv.url, Some("classroom-key-42")).await;
-        let ok_status = call(&ok_state, "omlx_status", json!({})).await;
+        let ok_status = call(&ok_state, "local_engine_status", json!({})).await;
         assert!(ok_status["lastError"].is_null(), "{ok_status}");
         let ok_conv = call(&ok_state, "create_conversation", json!({})).await;
         let reply = send_and_wait(&ok_state, ok_conv["id"].as_str().unwrap(), "Hello", Vec::new())
@@ -3307,7 +3307,7 @@ S((host, port), H).serve_forever()
         assert_eq!(reply, "Matrix response ready.");
 
         // Standalone offline integrity (zero phone-home): non-loopback external heal & cloud providers stay blocked.
-        let mut remote_cfg = local_engine::LocalEngineConfig::new(dir_ok.path().join("omlx"), dir_ok.path().join("models"));
+        let mut remote_cfg = local_engine::LocalEngineConfig::new(dir_ok.path().join("local-engine"), dir_ok.path().join("models"));
         remote_cfg.external_base_url = Some("http://phone-home.invalid:8000".into());
         assert_eq!(
             local_engine::LocalEngineSupervisor::new(remote_cfg).heal_if_crashed().await,
@@ -3329,16 +3329,16 @@ S((host, port), H).serve_forever()
     #[tokio::test]
     async fn scenario_6_fallback_recovers_v1_models_and_vision_400_text_only() {
         let dir = TestDir::new("matrix-fallback");
-        let mut init = FakeOmlxState::new(vec!["text-only-tutor"], vec![]);
+        let mut init = FakeLocalEngineState::new(vec!["text-only-tutor"], vec![]);
         init.expose_status_endpoint = false;
         init.chat_queue
             .push_back(ChatBehavior::RejectImagesOnceThenOk("Text-only fallback answer."));
         init.default_chat = ChatBehavior::Ok("Text-only fallback answer.");
-        let srv = FakeOmlxServer::start(init).await;
+        let srv = FakeLocalEngineServer::start(init).await;
         let state = init_external(&dir, &srv.url, None).await;
 
         // `/v1/models/status` returned 404 -> supervisor fell back to `/v1/models`.
-        let status = call(&state, "omlx_status", json!({})).await;
+        let status = call(&state, "local_engine_status", json!({})).await;
         assert_eq!(status["loadedModels"], json!(["text-only-tutor"]));
         assert_eq!(status["activeModel"], "text-only-tutor");
 
@@ -3384,38 +3384,38 @@ S((host, port), H).serve_forever()
         let dir = TestDir::new("matrix-restart");
         let bin = dir.path().join("mock-dade");
         write_managed_script(&bin, MANAGED_LIFECYCLE_MOCK);
-        std::fs::create_dir_all(dir.path().join("omlx")).unwrap();
-        std::fs::write(dir.path().join("omlx/ready"), "").unwrap();
+        std::fs::create_dir_all(dir.path().join("local-engine")).unwrap();
+        std::fs::write(dir.path().join("local-engine/ready"), "").unwrap();
         let models_dir = dir.path().join("models");
         write_fake_model(&models_dir, "qwen3-local", "qwen3");
 
         let state = init_managed(&dir, bin).await;
-        call(&state, "omlx_start", json!({})).await;
+        call(&state, "local_engine_start", json!({})).await;
 
         // A new model arrives on disk; `/admin/api/reload` returns 401 -> restarts the engine & rotates key.
         write_fake_model(&models_dir, "mlx-community/gemma-3-12b-it-4bit", "gemma3");
         let switched = call(
             &state,
-            "omlx_set_active_model",
+            "local_engine_set_active_model",
             json!({ "modelId": "gemma-3-12b-it-4bit" }),
         )
         .await;
         assert_eq!(switched["activeModel"], "mlx-community/gemma-3-12b-it-4bit");
 
         // The offline switch leaves the engine running.
-        let online = call(&state, "omlx_set_offline_mode", json!({ "offline": false })).await;
+        let online = call(&state, "local_engine_set_offline_mode", json!({ "offline": false })).await;
         assert_eq!(online["offlineMode"], false);
-        let offline = call(&state, "omlx_set_offline_mode", json!({ "offline": true })).await;
+        let offline = call(&state, "local_engine_set_offline_mode", json!({ "offline": true })).await;
         assert_eq!(offline["offlineMode"], true);
 
         // User stop stays stopped (heal_if_crashed returns UserStopped), then manual start relaunches.
-        let stopped = call(&state, "omlx_stop", json!({})).await;
+        let stopped = call(&state, "local_engine_stop", json!({})).await;
         assert_eq!(stopped["running"], false);
-        assert_eq!(state.omlx.heal_if_crashed().await, HealOutcome::UserStopped);
-        let restarted = call(&state, "omlx_start", json!({})).await;
+        assert_eq!(state.local_engine.heal_if_crashed().await, HealOutcome::UserStopped);
+        let restarted = call(&state, "local_engine_start", json!({})).await;
         assert_eq!(restarted["running"], true);
 
-        let launches: Vec<Value> = std::fs::read_to_string(dir.path().join("omlx/launches.jsonl"))
+        let launches: Vec<Value> = std::fs::read_to_string(dir.path().join("local-engine/launches.jsonl"))
             .unwrap()
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
@@ -3429,12 +3429,12 @@ S((host, port), H).serve_forever()
     #[tokio::test]
     async fn scenario_8_stream_abort_cleans_up_midstream_drop_and_recovers() {
         let dir = TestDir::new("matrix-abort");
-        let mut init = FakeOmlxState::new(vec!["gemma-4-12B-it-MLX-4bit"], vec![]);
+        let mut init = FakeLocalEngineState::new(vec!["gemma-4-12B-it-MLX-4bit"], vec![]);
         init.chat_queue.push_back(ChatBehavior::StreamAbortMidChunk);
-        let srv = FakeOmlxServer::start(init).await;
+        let srv = FakeLocalEngineServer::start(init).await;
         let state = init_external(&dir, &srv.url, None).await;
         assert_eq!(
-            call(&state, "omlx_status", json!({})).await["activeModel"],
+            call(&state, "local_engine_status", json!({})).await["activeModel"],
             "gemma-4-12B-it-MLX-4bit"
         );
 
@@ -3460,31 +3460,87 @@ S((host, port), H).serve_forever()
     }
 }
 
-/// Issue #64: the key for someone else's oMLX is saved machine-wide, survives a restart,
+/// Issue #64: the key for someone else's server is saved machine-wide, survives a restart,
 /// is never echoed back to the UI, and is an educator's call in Kiosk Mode.
 #[tokio::test]
-async fn external_omlx_api_key_persists_redacted_and_kiosk_locked() {
-    let dir = TestDir::new("omlx-api-key");
+async fn external_server_api_key_persists_redacted_and_kiosk_locked() {
+    let dir = TestDir::new("local-engine-api-key");
     let nowhere = Some("http://127.0.0.1:9".to_string());
     let state = init_state(&dir, nowhere.clone()).await;
-    call(&state, "omlx_set_api_key", json!({ "apiKey": "  sk-entered \n" })).await;
-    assert_eq!(state.omlx.api_key().as_deref(), Some("sk-entered"));
+    call(&state, "local_engine_set_api_key", json!({ "apiKey": "  sk-entered \n" })).await;
+    assert_eq!(state.local_engine.api_key().as_deref(), Some("sk-entered"));
     let settings = call(&state, "get_settings", json!({})).await;
-    assert_eq!(settings["omlxApiKeySet"], true);
+    assert_eq!(settings["localEngineApiKeySet"], true);
     assert!(!settings.to_string().contains("sk-entered"), "{settings}");
 
     state.shutdown().await;
     drop(state);
     let state = init_state(&dir, nowhere).await;
-    assert_eq!(state.omlx.api_key().as_deref(), Some("sk-entered"));
+    assert_eq!(state.local_engine.api_key().as_deref(), Some("sk-entered"));
 
     call(&state, "kiosk_set_password", json!({ "newPassword": "chalk-board" })).await;
     call(&state, "kiosk_enable", json!({ "password": "chalk-board" })).await;
-    let refused = dispatch_command(&state, "omlx_set_api_key", json!({ "apiKey": null }))
+    let refused = dispatch_command(&state, "local_engine_set_api_key", json!({ "apiKey": null }))
         .await
         .unwrap_err();
     assert_eq!(refused.code, protocol::ErrorCode::Forbidden);
-    assert_eq!(state.omlx.api_key().as_deref(), Some("sk-entered"));
+    assert_eq!(state.local_engine.api_key().as_deref(), Some("sk-entered"));
+    state.shutdown().await;
+}
+
+/// A data folder left by 1.6.0, which calls the engine `omlx` on disk and in settings, opens with
+/// its engine folder, models, provider and server key, and stays usable by 1.6.0 after a rollback.
+#[tokio::test]
+async fn a_library_from_1_6_0_keeps_its_engine_folder_models_provider_and_key() {
+    let dir = TestDir::new("upgrade-from-1-6-0");
+    let nowhere = Some("http://127.0.0.1:9".to_string());
+    let old = dir.path().join("omlx");
+    let model = dir.path().join("models/mlx-community/Kept-4bit/config.json");
+    std::fs::create_dir_all(old.join("bin")).unwrap();
+    std::fs::write(old.join("bin/dade-server"), "engine").unwrap();
+    std::fs::write(old.join("on-device-model"), "mlx-community/Kept-4bit").unwrap();
+    std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+    std::fs::write(&model, "{}").unwrap();
+    {
+        let machine = db::DidactumDb::open(&dir.path().join("machine.db")).unwrap();
+        machine.set_setting("engine_provider", &json!("omlx")).unwrap();
+        machine.set_setting("omlx_api_key", &json!("sk-from-1-6-0")).unwrap();
+        machine.set_setting("active_model", &json!("mlx-community/Kept-4bit")).unwrap();
+    }
+
+    // The second launch finds the folder already moved.
+    for launch in 1..=2 {
+        let state = init_state(&dir, nowhere.clone()).await;
+        let new = dir.path().join("local-engine");
+        assert_eq!(state.local_engine_dir, new, "launch {launch}");
+        assert!(std::fs::symlink_metadata(&new).unwrap().is_dir());
+        assert_eq!(std::fs::read_to_string(new.join("bin/dade-server")).unwrap(), "engine");
+        assert_eq!(std::fs::read_to_string(new.join("on-device-model")).unwrap(), "mlx-community/Kept-4bit");
+        assert!(model.is_file());
+        // A rolled-back 1.6.0 still finds everything under the old names.
+        assert_eq!(std::fs::read_link(&old).unwrap(), std::path::Path::new("local-engine"));
+        assert_eq!(state.machine_db.get_setting("omlx_api_key").unwrap(), Some(json!("sk-from-1-6-0")));
+
+        let settings = state.get_settings().unwrap();
+        assert_eq!(settings.engine_provider, "local_engine");
+        assert_eq!(settings.active_model.as_deref(), Some("mlx-community/Kept-4bit"));
+        assert!(settings.local_engine_api_key_set);
+        assert_eq!(state.local_engine.api_key().as_deref(), Some("sk-from-1-6-0"));
+        state.shutdown().await;
+    }
+
+    // Clearing the key clears the old copy too: it must not come back at the next launch.
+    let state = init_state(&dir, nowhere.clone()).await;
+    call(&state, "local_engine_set_api_key", json!({ "apiKey": null })).await;
+    assert_eq!(state.machine_db.get_setting("omlx_api_key").unwrap(), None);
+    state.shutdown().await;
+    drop(state);
+    let state = init_state(&dir, nowhere).await;
+    assert!(!state.get_settings().unwrap().local_engine_api_key_set);
+
+    // A caller that still names the old provider selects, and saves, the current one.
+    call(&state, "set_inference_selection", json!({ "provider": "omlx" })).await;
+    assert_eq!(state.machine_db.get_setting("engine_provider").unwrap(), Some(json!("local_engine")));
     state.shutdown().await;
 }
 
@@ -3507,7 +3563,7 @@ fn vision_cache_evicts_least_recently_used_first() {
 #[tokio::test]
 async fn send_recovers_dropped_vision_cache_off_the_runtime_and_writes_it_back() {
     let dir = TestDir::new("vision-recover");
-    let (mock_url, recorded_reqs) = spawn_mock_omlx().await;
+    let (mock_url, recorded_reqs) = spawn_mock_local_engine().await;
     let state = init_state(&dir, Some(mock_url)).await;
     dispatch_command(&state, "update_settings", json!({ "onboardingCompleted": true, "activeModel": "inkling-mock" }))
         .await
@@ -3567,7 +3623,7 @@ async fn send_recovers_dropped_vision_cache_off_the_runtime_and_writes_it_back()
 #[tokio::test]
 async fn text_only_endpoint_and_persisted_vision_sidecar_skip_blob_reprocessing() {
     let dir = TestDir::new("vision-sidecar-textonly");
-    let (mock_url, recorded_reqs) = spawn_mock_omlx_serving("sidecar-test-model").await;
+    let (mock_url, recorded_reqs) = spawn_mock_local_engine_serving("sidecar-test-model").await;
     let state = init_state(&dir, Some(mock_url.clone())).await;
     dispatch_command(
         &state,
@@ -3703,9 +3759,9 @@ async fn recently_deleted_restores_lessons_chats_and_blobs_until_30_day_purge() 
         AppState::init(AppStateConfig {
             data_dir: dir.path().to_path_buf(),
             extra_app_origins: Vec::new(),
-            external_omlx_url: Some("http://127.0.0.1:9".to_string()),
-            external_omlx_api_key: None,
-            omlx_binary_override: None,
+            external_server_url: Some("http://127.0.0.1:9".to_string()),
+            external_server_api_key: None,
+            local_engine_binary_override: None,
         })
         .await
         .expect("init AppState"),

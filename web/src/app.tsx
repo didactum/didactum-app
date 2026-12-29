@@ -14,7 +14,7 @@ import { LibraryView } from './components/LibraryView';
 import { LivingSheet } from './components/LivingSheet';
 import { findLocalModel, runnable } from './components/LocalModelPicker';
 import { type LibraryFilter, NavRail } from './components/NavRail';
-import { OmlxSetupModal } from './components/OmlxSetupModal';
+import { LocalEngineSetupModal } from './components/LocalEngineSetupModal';
 import { type CraftingCanvasProps, CraftingLayer, craftStep } from './components/CraftingCanvas';
 import { deriveWork, itemsKeyOf, PaneLine } from './components/PaneLine';
 import { SyllabusModal } from './components/SyllabusModal';
@@ -71,7 +71,7 @@ import type {
   LibraryChanged,
   ModelCatalogItem,
   ModelTier,
-  OmlxStatus,
+  LocalEngineStatus,
   PhoneDropAttachedEvent,
   ProfilesState,
   SearchHit,
@@ -212,7 +212,7 @@ function Studio(props: StudioProps) {
   // Re-renders the whole tree in the new language; `t` reads the same locale.
   const locale = useLocale();
   const rtl = isRtl(locale);
-  const [status, setStatus] = useState<OmlxStatus | null>(null);
+  const [status, setStatus] = useState<LocalEngineStatus | null>(null);
   const [engines, setEngines] = useState<Engines | null>(null);
   const offlineMode = status?.offlineMode ?? engines?.offlineMode ?? true;
   // A cloud CLI (agy or Claude) answers instead of the local model.
@@ -403,7 +403,7 @@ function Studio(props: StudioProps) {
   }, []);
 
   const refreshStatus = useCallback(() => {
-    call<OmlxStatus>('omlx_status').then(setStatus, () => {});
+    call<LocalEngineStatus>('local_engine_status').then(setStatus, () => {});
   }, []);
 
   const libraryAsked = useRef(false);
@@ -769,7 +769,7 @@ function Studio(props: StudioProps) {
   useEffect(() => {
     if (aiUp || cliActive || localModels) return;
     let off = false;
-    call<ModelCatalogItem[]>('omlx_models').then((list) => !off && Array.isArray(list) && setLocalModels(runnable(list)), () => {});
+    call<ModelCatalogItem[]>('local_engine_models').then((list) => !off && Array.isArray(list) && setLocalModels(runnable(list)), () => {});
     return () => {
       off = true;
     };
@@ -783,7 +783,7 @@ function Studio(props: StudioProps) {
     setProvisioning(true);
     setProgress(null);
     try {
-      await provisionTutor({ model, installed: status?.installed === true, engines, onOmlx: setStatus, onEngines: setEngines });
+      await provisionTutor({ model, installed: status?.installed === true, engines, onLocalEngine: setStatus, onEngines: setEngines });
       setLocalModels(null);
     } catch (reason) {
       if (isCancelledError(reason)) {
@@ -816,7 +816,7 @@ function Studio(props: StudioProps) {
 
   const cliThink = cliThinking(engines);
   const thinkOnCli = (effort: AgyEffort) => {
-    if (!engines || engines.provider === 'omlx' || engines.provider === 'custom') return;
+    if (!engines || engines.provider === 'local_engine' || engines.provider === 'custom') return;
     applySelection(engines, { provider: engines.provider, effort }).then(setEngines, (reason) => notify(errorText(reason), 'bad'));
   };
 
@@ -833,11 +833,11 @@ function Studio(props: StudioProps) {
         setLibraryReady(true);
       }
       // A reloaded WebView must come back locked, so the lock is read with everything else.
-      const [settings, omlx, lock, profile, initialCast] = info
-        ? ([info.settings, info.omlxStatus, info.kioskStatus, info.learnerProfile, info.castStatus] as const)
+      const [settings, localEngine, lock, profile, initialCast] = info
+        ? ([info.settings, info.localEngineStatus, info.kioskStatus, info.learnerProfile, info.castStatus] as const)
         : await Promise.all([
             call<Settings>('get_settings'),
-            call<OmlxStatus>('omlx_status'),
+            call<LocalEngineStatus>('local_engine_status'),
             call<KioskStatus>('kiosk_status').catch(() => null),
             call<LearnerProfile>('get_learner_profile').catch(() => null),
             getCastStatus().catch(() => null),
@@ -852,8 +852,8 @@ function Studio(props: StudioProps) {
         if (!hasChosenLocale() && stored === 'en' && system !== 'en') changeLanguage(system);
         else setLocale(stored);
       }
-      setStatus(omlx);
-      if (info?.omlxPending) refreshStatus();
+      setStatus(localEngine);
+      if (info?.localEnginePending) refreshStatus();
       if (lock) setKiosk(lock);
       setAllowAirdrop(settings.kioskAllowAirdrop !== false);
       if (settings.theme === 'light' || settings.theme === 'dark') setTheme(settings.theme);
@@ -877,8 +877,8 @@ function Studio(props: StudioProps) {
       if (cancelled) return;
       if (found) setEngines(found);
       const bootCli = activeCli(found ?? null) !== null;
-      const bootOffline = omlx?.offlineMode ?? found?.offlineMode ?? true;
-      const bootReady = customReady(found ?? null) || (bootCli ? !bootOffline : aiStatus(omlx).state === 'ready');
+      const bootOffline = localEngine?.offlineMode ?? found?.offlineMode ?? true;
+      const bootReady = customReady(found ?? null) || (bootCli ? !bootOffline : aiStatus(localEngine).state === 'ready');
       const pending = Array.isArray(info?.pendingArrivals) ? info.pendingArrivals : [];
       const latePending = await call<AirDropArrival[]>('list_pending_arrivals').catch(() => []);
       if (cancelled) return;
@@ -1019,7 +1019,7 @@ function Studio(props: StudioProps) {
             }
           }
         },
-        omlxStatus: (next) => {
+        localEngineStatus: (next) => {
           setStatus(next);
           setEngines((prev) => (prev ? { ...prev, offlineMode: next.offlineMode } : prev));
         },
@@ -1947,14 +1947,14 @@ function Studio(props: StudioProps) {
           <StudioMenu
             profiles={props.profiles}
             engines={engines}
-            omlx={status}
+            localEngine={status}
             progress={progress}
             theme={theme}
             locked={locked}
             kioskAvailable={kiosk !== null}
             collapsed={railCollapsed}
             onEngines={setEngines}
-            onOmlx={setStatus}
+            onLocalEngine={setStatus}
             onClearProgress={() => setProgress(null)}
             onTheme={changeTheme}
             onLanguage={changeLanguage}
@@ -2334,7 +2334,7 @@ function Studio(props: StudioProps) {
         />
       )}
       {setup && !locked && (
-        <OmlxSetupModal
+        <LocalEngineSetupModal
           status={status}
           engines={engines}
           progress={progress}

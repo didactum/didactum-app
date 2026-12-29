@@ -167,7 +167,7 @@ const FAST_METADATA: RetryPolicy = RetryPolicy {
 };
 
 fn downloader(root: &Path, server: &Scripted) -> LocalEngineSupervisor {
-    LocalEngineSupervisor::new(LocalEngineConfig::new(root.join("omlx"), root.join("models")))
+    LocalEngineSupervisor::new(LocalEngineConfig::new(root.join("local-engine"), root.join("models")))
         .with_hf_endpoint(&server.url)
 }
 
@@ -571,7 +571,7 @@ async fn an_external_server_is_reattached_when_it_comes_back() {
 
     // Strict Offline Mode (the default) keeps the loop off anything but loopback.
     let mut remote = LocalEngineConfig::new(root.path().join("base"), root.path().join("models"));
-    remote.external_base_url = Some("http://omlx.example:8000".into());
+    remote.external_base_url = Some("http://engine.example:8000".into());
     assert_eq!(LocalEngineSupervisor::new(remote).heal_if_crashed().await, HealOutcome::Offline);
 }
 

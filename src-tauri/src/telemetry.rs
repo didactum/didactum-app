@@ -1,11 +1,12 @@
 //! Anonymous diagnostics: what the learner's Mac is, how fast the model runs on it, and what
 //! broke. Never prompts, learner text, file names or hardware serials.
 //!
-//! Events are sanitized against the same per-source allowlists the server enforces, then wait
-//! in the SQLite `telemetry_queue` ring. They are queued only with consent, and they leave the
-//! Mac only with consent AND Strict Offline Mode off. A row is deleted only after a 2xx.
+//! Events are sanitized against the same per-source allowlists the server enforces (under our own
+//! names, which [`to_wire`] translates), then wait in the SQLite `telemetry_queue` ring. They are
+//! queued only with consent, and they leave the Mac only with consent AND Strict Offline Mode off.
+//! A row is deleted only after a 2xx.
 //!
-//! Crash and error reports (a Rust panic, an oMLX crash, a frontend error) carry a short summary
+//! Crash and error reports (a Rust panic, an engine crash, a frontend error) carry a short summary
 //! and at most 30 log lines, each passed through [`scrub_diagnostic_line`] before it is stored.
 //! They wait in the `telemetry_diagnostics` ring under the same consent rules, so a panic written
 //! while the process dies ships on the next online launch.
@@ -56,11 +57,11 @@ pub const DIAGNOSTIC_LOG_LINES: usize = 30;
 pub const DIAGNOSTIC_LINE_MAX: usize = 240;
 /// Frontend errors accepted per rolling minute; the rest are dropped.
 pub const FRONTEND_ERRORS_PER_MINUTE: usize = 5;
-/// The report kinds the server accepts.
+/// The report kinds the server accepts, under our own names; see [`to_wire`].
 pub const DIAGNOSTIC_KINDS: &[&str] = &[
     "rust_panic",
     "frontend_error",
-    "omlx_crash",
+    "local_engine_crash",
     "updater_failure",
     "runtime_error",
 ];
@@ -118,13 +119,13 @@ pub const STUDY_SESSION_KINDS: &[&str] = &[
 ];
 
 pub const ERROR_CATEGORIES: &[&str] = &[
-    "omlx_crash_exit",
-    "omlx_startup_timeout",
-    "omlx_oom_507",
-    "omlx_auth_401",
-    "omlx_http_error",
-    "omlx_self_healed",
-    "omlx_heal_circuit_open",
+    "local_engine_crash_exit",
+    "local_engine_startup_timeout",
+    "local_engine_oom_507",
+    "local_engine_auth_401",
+    "local_engine_http_error",
+    "local_engine_self_healed",
+    "local_engine_heal_circuit_open",
     "tutor_stream_error",
     "tutor_tool_malformed_json",
     "tutor_max_turns",
@@ -163,8 +164,8 @@ fn fields(source: Source) -> &'static [(&'static str, Rule)] {
             ("free_disk_gb", Rule::Int(0, 1_000_000)),
             ("macos_major", Rule::Int(0, 99)),
             ("app_version", Rule::Version),
-            ("omlx_version", Rule::Version),
-            ("omlx_source", Rule::Token),
+            ("local_engine_version", Rule::Version),
+            ("local_engine_source", Rule::Token),
             ("has_native_kernels", Rule::Bool),
             ("model_family", Rule::Token),
             ("model_quant", Rule::Token),
@@ -205,7 +206,7 @@ fn fields(source: Source) -> &'static [(&'static str, Rule)] {
             ("attempt", Rule::Int(0, 10_000)),
             ("restarts", Rule::Int(0, 10_000)),
             ("app_version", Rule::Version),
-            ("omlx_version", Rule::Version),
+            ("local_engine_version", Rule::Version),
             ("install_id", Rule::InstallId),
         ],
         Source::Explainer => &[
@@ -425,7 +426,7 @@ pub fn scrub_diagnostic_line(line: &str) -> String {
 
 /* ---------------- consent ---------------- */
 
-/// What the learner allowed. Read straight from SQLite so recording never waits on oMLX.
+/// What the learner allowed. Read straight from SQLite so recording never waits on the local engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Consent {
     pub enabled: bool,
@@ -504,8 +505,8 @@ pub struct Telemetry {
     endpoint: Option<String>,
     diagnostics_endpoint: Option<String>,
     transport: Arc<dyn Transport>,
-    /// The oMLX version last seen, for error events raised where asking would recurse.
-    omlx_version: Arc<Mutex<Option<String>>>,
+    /// The local engine version last seen, for error events raised where asking would recurse.
+    local_engine_version: Arc<Mutex<Option<String>>>,
     host: Arc<Mutex<HostFacts>>,
     /// When each recent frontend error was accepted, for the per-minute cap.
     frontend_errors: Arc<Mutex<VecDeque<Instant>>>,
@@ -546,7 +547,7 @@ impl Telemetry {
             db,
             endpoint,
             transport,
-            omlx_version: Arc::new(Mutex::new(None)),
+            local_engine_version: Arc::new(Mutex::new(None)),
             host: Arc::new(Mutex::new(HostFacts::default())),
             frontend_errors: Arc::new(Mutex::new(VecDeque::new())),
             wakeup: Arc::new(Notify::new()),
@@ -574,12 +575,12 @@ impl Telemetry {
         *self.host.lock().unwrap_or_else(PoisonError::into_inner) = facts;
     }
 
-    pub fn set_omlx_version(&self, version: Option<String>) {
-        *self.omlx_version.lock().unwrap_or_else(PoisonError::into_inner) = version;
+    pub fn set_local_engine_version(&self, version: Option<String>) {
+        *self.local_engine_version.lock().unwrap_or_else(PoisonError::into_inner) = version;
     }
 
-    fn omlx_version(&self) -> Option<String> {
-        self.omlx_version.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    fn local_engine_version(&self) -> Option<String> {
+        self.local_engine_version.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Sanitize and queue one event, if the learner consented. Never fails the caller. Every
@@ -754,7 +755,7 @@ impl Telemetry {
             Some(Err(outcome)) => return outcome,
             None => return FlushOutcome::Failed,
         };
-        match self.transport.post(endpoint, json!({ "events": events })).await {
+        match self.transport.post(endpoint, json!({ "events": events.into_iter().map(to_wire).collect::<Vec<_>>() })).await {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 let sent = queue_ids.len() + counter_ids.len();
                 let _ = db_blocking(&self.db, move |db| {
@@ -808,7 +809,7 @@ impl Telemetry {
         };
         let mut sent = 0;
         for (id, report) in reports {
-            match self.transport.post(endpoint, report).await {
+            match self.transport.post(endpoint, to_wire(report)).await {
                 Ok(outcome) if (200..300).contains(&outcome.status) => {
                     let _ = db_blocking(&self.db, move |db| db.delete_diagnostic(id)).await;
                     sent += 1;
@@ -925,7 +926,7 @@ impl Telemetry {
         Some(id)
     }
 
-    /// Queue the hardware snapshot once a day, or sooner when the app, oMLX or model changes.
+    /// Queue the hardware snapshot once a day, or sooner when the app, engine or model changes.
     /// Returns whether it was queued.
     pub async fn record_hardware(&self, snapshot: Map<String, Value>, now: i64) -> bool {
         let this = self.clone();
@@ -939,7 +940,7 @@ impl Telemetry {
         if !Consent::read(&self.db).enabled {
             return false;
         }
-        let signature = ["app_version", "omlx_version", "model_family", "model_quant"]
+        let signature = ["app_version", "local_engine_version", "model_family", "model_quant"]
             .iter()
             .map(|k| snapshot.get(*k).and_then(Value::as_str).unwrap_or(""))
             .collect::<Vec<_>>()
@@ -1023,17 +1024,17 @@ impl Telemetry {
         let mut raw = extra;
         raw.insert("category".into(), category.into());
         raw.insert("app_version".into(), app_version().into());
-        if let Some(version) = self.omlx_version() {
-            raw.insert("omlx_version".into(), version.into());
+        if let Some(version) = self.local_engine_version() {
+            raw.insert("local_engine_version".into(), version.into());
         }
         self.record(Source::Error, raw);
     }
 
-    pub fn record_omlx_fault(&self, fault: LocalEngineFault) {
-        self.enqueue_off_worker(move |this| this.record_omlx_fault_sync(fault));
+    pub fn record_local_engine_fault(&self, fault: LocalEngineFault) {
+        self.enqueue_off_worker(move |this| this.record_local_engine_fault_sync(fault));
     }
 
-    fn record_omlx_fault_sync(&self, fault: LocalEngineFault) {
+    fn record_local_engine_fault_sync(&self, fault: LocalEngineFault) {
         let mut extra = Map::new();
         let category = match fault {
             LocalEngineFault::CrashExit { exit_code, signal, uptime_s } => {
@@ -1046,28 +1047,28 @@ impl Telemetry {
                         extra.insert(key.into(), value.into());
                     }
                 }
-                "omlx_crash_exit"
+                "local_engine_crash_exit"
             }
-            LocalEngineFault::StartupTimeout => "omlx_startup_timeout",
+            LocalEngineFault::StartupTimeout => "local_engine_startup_timeout",
             LocalEngineFault::Oom507 => {
                 extra.insert("http_status".into(), 507.into());
-                "omlx_oom_507"
+                "local_engine_oom_507"
             }
             LocalEngineFault::Auth401 => {
                 extra.insert("http_status".into(), 401.into());
-                "omlx_auth_401"
+                "local_engine_auth_401"
             }
             LocalEngineFault::Http(status) => {
                 extra.insert("http_status".into(), status.into());
-                "omlx_http_error"
+                "local_engine_http_error"
             }
             LocalEngineFault::SelfHealed { attempt } => {
                 extra.insert("attempt".into(), attempt.into());
-                "omlx_self_healed"
+                "local_engine_self_healed"
             }
             LocalEngineFault::HealCircuitOpen { restarts } => {
                 extra.insert("restarts".into(), restarts.into());
-                "omlx_heal_circuit_open"
+                "local_engine_heal_circuit_open"
             }
         };
         self.record_error(category, extra);
@@ -1084,9 +1085,9 @@ impl Telemetry {
             TurnFault::Stream { http_status: Some(status) } => {
                 extra.insert("http_status".into(), status.into());
                 match status {
-                    507 => "omlx_oom_507",
-                    401 | 403 => "omlx_auth_401",
-                    _ => "omlx_http_error",
+                    507 => "local_engine_oom_507",
+                    401 | 403 => "local_engine_auth_401",
+                    _ => "local_engine_http_error",
                 }
             }
             TurnFault::Stream { http_status: None } => "tutor_stream_error",
@@ -1326,7 +1327,7 @@ impl Telemetry {
         // over a malformed version or chip name.
         let optional = [
             ("app_version", Rule::Version, Some(Value::from(app_version()))),
-            ("omlx_version", Rule::Version, self.omlx_version().map(Value::from)),
+            ("local_engine_version", Rule::Version, self.local_engine_version().map(Value::from)),
             ("chip_model", Rule::Chip, host.chip_model.map(Value::from)),
             ("ram_tier", Rule::Token, host.ram_tier.map(Value::from)),
             ("macos_major", Rule::Int(0, 99), host.macos_major.map(Value::from)),
@@ -1340,9 +1341,9 @@ impl Telemetry {
         Some(report)
     }
 
-    /// An oMLX crash, startup timeout or out-of-memory, with the newest oMLX log lines.
+    /// A local engine crash, startup timeout or out-of-memory, with the newest engine log lines.
     /// Other faults are ordinary error events only.
-    pub fn record_omlx_crash_report(&self, fault: LocalEngineFault, log_lines: &[String]) -> bool {
+    pub fn record_local_engine_crash_report(&self, fault: LocalEngineFault, log_lines: &[String]) -> bool {
         let (category, summary, uptime_s) = match fault {
             LocalEngineFault::CrashExit { exit_code, signal, uptime_s } => {
                 let how = match (exit_code, signal) {
@@ -1350,18 +1351,18 @@ impl Telemetry {
                     (Some(code), None) => format!("exit code {code}"),
                     (None, None) => "an unknown status".into(),
                 };
-                ("omlx_crash_exit", format!("Didactum Engine exited with {how}"), uptime_s)
+                ("local_engine_crash_exit", format!("Didactum Engine exited with {how}"), uptime_s)
             }
             LocalEngineFault::StartupTimeout => {
-                ("omlx_startup_timeout", "Didactum Engine did not answer before the startup deadline".into(), None)
+                ("local_engine_startup_timeout", "Didactum Engine did not answer before the startup deadline".into(), None)
             }
-            LocalEngineFault::Oom507 => ("omlx_oom_507", "Didactum Engine ran out of memory loading a model (HTTP 507)".into(), None),
+            LocalEngineFault::Oom507 => ("local_engine_oom_507", "Didactum Engine ran out of memory loading a model (HTTP 507)".into(), None),
             LocalEngineFault::Auth401
             | LocalEngineFault::Http(_)
             | LocalEngineFault::SelfHealed { .. }
             | LocalEngineFault::HealCircuitOpen { .. } => return false,
         };
-        self.record_diagnostic("omlx_crash", category, &summary, log_lines, uptime_s)
+        self.record_diagnostic("local_engine_crash", category, &summary, log_lines, uptime_s)
     }
 
     /// A JavaScript error from the app window: at most [`FRONTEND_ERRORS_PER_MINUTE`] a minute,
@@ -1453,6 +1454,29 @@ impl Telemetry {
     }
 }
 
+/// An event or report as the telemetry server names it. Its allowlist and tables call the local
+/// engine `omlx`, and it drops names it does not know, so ours are translated as they leave. Rows
+/// queued by releases through 1.6.0 already carry the server's names and pass unchanged.
+fn to_wire(mut event: Value) -> Value {
+    const OURS: &str = "local_engine_";
+    const SERVERS: &str = "omlx_";
+    let Some(map) = event.as_object_mut() else {
+        return event;
+    };
+    for key in ["kind", "category"] {
+        if let Some(name) = map.get(key).and_then(Value::as_str).and_then(|v| v.strip_prefix(OURS)) {
+            let name = format!("{SERVERS}{name}");
+            map.insert(key.into(), name.into());
+        }
+    }
+    for field in ["version", "source"] {
+        if let Some(value) = map.remove(&format!("{OURS}{field}")) {
+            map.insert(format!("{SERVERS}{field}"), value);
+        }
+    }
+    event
+}
+
 async fn db_blocking<T: Send + 'static>(
     db: &DidactumDb,
     f: impl FnOnce(DidactumDb) -> T + Send + 'static,
@@ -1489,9 +1513,9 @@ fn panic_summary(info: &std::panic::PanicHookInfo<'_>) -> String {
 }
 
 /// Record every Rust panic as a `rust_panic` report (location, scrubbed message and the newest
-/// oMLX log lines) in SQLite before the process dies, so it ships on the next online launch;
+/// engine log lines) in SQLite before the process dies, so it ships on the next online launch;
 /// then hand over to the hook that was installed before.
-pub fn install_panic_hook(telemetry: Telemetry, omlx_log: Option<Arc<local_engine::LogRing>>) {
+pub fn install_panic_hook(telemetry: Telemetry, local_engine_log: Option<Arc<local_engine::LogRing>>) {
     let previous = std::panic::take_hook();
     let busy = AtomicBool::new(false);
     std::panic::set_hook(Box::new(move |info| {
@@ -1499,7 +1523,7 @@ pub fn install_panic_hook(telemetry: Telemetry, omlx_log: Option<Arc<local_engin
         if !busy.swap(true, Ordering::SeqCst) {
             let thread = std::thread::current();
             let mut lines = vec![format!("thread: {}", thread.name().unwrap_or("unnamed"))];
-            lines.extend(omlx_log.as_ref().map(|ring| ring.try_snapshot()).unwrap_or_default());
+            lines.extend(local_engine_log.as_ref().map(|ring| ring.try_snapshot()).unwrap_or_default());
             telemetry.persist_panic(panic_summary(info), lines);
             busy.store(false, Ordering::SeqCst);
         }
@@ -1555,8 +1579,8 @@ pub fn update_source_kind(setting: Option<&str>) -> &'static str {
     }
 }
 
-/// An oMLX install source reduced to a token; discovered servers describe themselves in prose.
-pub fn omlx_source_token(source: Option<&str>) -> Option<&'static str> {
+/// A local engine install source reduced to a token; discovered servers describe themselves in prose.
+pub fn local_engine_source_token(source: Option<&str>) -> Option<&'static str> {
     Some(match source? {
         "external" => "external",
         s if s.contains("router") => "router",
@@ -1574,8 +1598,8 @@ fn chip_and_cores() -> &'static (Option<String>, Option<u64>) {
 /// The hardware snapshot: chip, cores, memory, disk, versions and the active model's kind.
 pub fn hardware_snapshot(
     hardware: &HardwareProfile,
-    omlx_version: Option<&str>,
-    omlx_source: Option<&str>,
+    local_engine_version: Option<&str>,
+    local_engine_source: Option<&str>,
     active_model: Option<&str>,
 ) -> Map<String, Value> {
     let mut raw = Map::new();
@@ -1596,17 +1620,8 @@ pub fn hardware_snapshot(
     put("thermal_state", local_engine::hardware::thermal_state().map(Value::from));
     put("low_power_mode", local_engine::hardware::low_power_mode().map(Value::from));
     put("app_version", Some(app_version().into()));
-    put("omlx_version", omlx_version.map(Value::from));
-    put("omlx_source", omlx_source_token(omlx_source).map(Value::from));
-    // The oMLX app ships precompiled Metal kernels; a source build in a venv does not.
-    put(
-        "has_native_kernels",
-        match omlx_source {
-            Some("didactum-app") => Some(true.into()),
-            Some("didactum-venv") => Some(false.into()),
-            _ => None,
-        },
-    );
+    put("local_engine_version", local_engine_version.map(Value::from));
+    put("local_engine_source", local_engine_source_token(local_engine_source).map(Value::from));
     if let Some(model) = active_model {
         for (key, value) in model_fields(model) {
             raw.insert(key, value);
@@ -1766,12 +1781,12 @@ mod tests {
             "http_status": 9999,
             "turn_index": "3",
             "app_version": "1.0 beta with spaces",
-            "omlx_version": "0.8.1",
+            "local_engine_version": "0.8.1",
         });
         let out = sanitize(Source::Error, raw.as_object().unwrap()).unwrap();
         assert_eq!(
             Value::Object(out),
-            json!({ "category": "tutor_stream_error", "http_status": 599, "omlx_version": "0.8.1" })
+            json!({ "category": "tutor_stream_error", "http_status": 599, "local_engine_version": "0.8.1" })
         );
         // No known category: the event is dropped whole.
         let bogus = json!({ "category": "arbitrary text" });
@@ -1779,11 +1794,11 @@ mod tests {
 
         let hw = json!({
             "chip_model": "Apple M3 Pro", "ram_tier": "Compact Tier", "model_family": "inkling",
-            "omlx_source": "running local server (127.0.0.1:8000)", "hostname": "someones-mac",
+            "local_engine_source": "running local server (127.0.0.1:8000)", "hostname": "someones-mac",
         });
         let out = sanitize(Source::Hardware, hw.as_object().unwrap()).unwrap();
         assert_eq!(Value::Object(out), json!({ "chip_model": "Apple M3 Pro", "model_family": "inkling" }));
-        assert_eq!(omlx_source_token(Some("running local server (127.0.0.1:8000)")), Some("discovered"));
+        assert_eq!(local_engine_source_token(Some("running local server (127.0.0.1:8000)")), Some("discovered"));
     }
 
     #[tokio::test]
@@ -1791,7 +1806,7 @@ mod tests {
         let fake = Fake::answering(204, None);
         let telemetry = setup(true, false, &fake);
         let snap = |model: &str| -> Map<String, Value> {
-            json!({ "app_version": "0.1.0", "omlx_version": "0.8.1", "model_family": "inkling", "model_quant": model })
+            json!({ "app_version": "0.1.0", "local_engine_version": "0.8.1", "model_family": "inkling", "model_quant": model })
                 .as_object()
                 .unwrap()
                 .clone()
@@ -1931,7 +1946,7 @@ mod tests {
         let fake = Fake::answering(204, None);
         let offline = setup(true, true, &fake);
         let line = vec![format!("loading {}/models/x", home("dana"))];
-        assert!(offline.record_diagnostic("omlx_crash", "omlx_crash_exit", "boom", &line, Some(3)));
+        assert!(offline.record_diagnostic("local_engine_crash", "local_engine_crash_exit", "boom", &line, Some(3)));
         assert_eq!(offline.flush_once().await, FlushOutcome::NotAllowed);
         assert_eq!(fake.calls(), 0, "Strict Offline Mode makes no request");
 
@@ -1973,23 +1988,53 @@ mod tests {
     }
 
     #[test]
-    fn an_omlx_crash_report_carries_the_scrubbed_last_30_lines() {
+    fn a_local_engine_crash_report_carries_the_scrubbed_last_30_lines() {
         let fake = Fake::answering(204, None);
         let telemetry = setup(true, false, &fake);
-        telemetry.set_omlx_version(Some("0.8.1".into()));
+        telemetry.set_local_engine_version(Some("0.8.1".into()));
         let mut lines: Vec<String> = (0..40).map(|n| format!("step {n}")).collect();
         lines.push(format!("Traceback: {}/venv/lib/x.py contact ops@example.com", home("erin")));
         let fault = LocalEngineFault::CrashExit { exit_code: None, signal: Some(9), uptime_s: Some(42) };
-        assert!(telemetry.record_omlx_crash_report(fault, &lines));
-        assert!(!telemetry.record_omlx_crash_report(LocalEngineFault::Auth401, &lines), "only crashes carry logs");
+        assert!(telemetry.record_local_engine_crash_report(fault, &lines));
+        assert!(!telemetry.record_local_engine_crash_report(LocalEngineFault::Auth401, &lines), "only crashes carry logs");
         let report = &report_rows(&telemetry)[0];
-        assert_eq!((report["kind"].as_str(), report["category"].as_str()), (Some("omlx_crash"), Some("omlx_crash_exit")));
+        assert_eq!((report["kind"].as_str(), report["category"].as_str()), (Some("local_engine_crash"), Some("local_engine_crash_exit")));
         assert_eq!(report["summary"], "Didactum Engine exited with signal 9");
-        assert_eq!((&report["uptime_s"], &report["omlx_version"]), (&json!(42), &json!("0.8.1")));
+        assert_eq!((&report["uptime_s"], &report["local_engine_version"]), (&json!(42), &json!("0.8.1")));
         let logs = report["log_lines"].as_array().unwrap();
         assert_eq!(logs.len(), DIAGNOSTIC_LOG_LINES);
         assert_eq!(logs[0], "step 11");
         assert_eq!(logs[29], "Traceback: /Users/<redacted>/venv/lib/x.py contact <redacted-email>");
+    }
+
+    /// The server drops names outside its allowlist without a word, so a miss here loses every
+    /// engine crash. These are the names `didactum.org` accepts.
+    #[tokio::test]
+    async fn engine_faults_leave_under_the_names_the_server_accepts() {
+        let fake = Fake::answering(204, None);
+        let telemetry = setup(true, false, &fake);
+        telemetry.set_local_engine_version(Some("0.8.1".into()));
+        // Queued by 1.6.0, before the rename.
+        let queued = json!({ "type": "app.error", "category": "omlx_auth_401", "omlx_version": "0.8.0" });
+        telemetry.db.enqueue_telemetry("app.error", &queued.to_string(), now_secs()).unwrap();
+        telemetry.record_error("local_engine_oom_507", Map::new());
+        let snapshot = json!({ "local_engine_version": "0.8.1", "local_engine_source": "router" });
+        assert!(telemetry.record(Source::Hardware, snapshot.as_object().unwrap().clone()));
+
+        assert_eq!(telemetry.flush_events().await, FlushOutcome::Sent(3));
+        let body = fake.last_body.lock().unwrap().clone().unwrap();
+        assert!(!body.to_string().contains("local_engine"), "{body}");
+        let events = &body["events"];
+        assert_eq!(events[0], queued);
+        assert_eq!((&events[1]["category"], &events[1]["omlx_version"]), (&json!("omlx_oom_507"), &json!("0.8.1")));
+        assert_eq!((&events[2]["omlx_version"], &events[2]["omlx_source"]), (&json!("0.8.1"), &json!("router")));
+
+        assert!(telemetry.record_local_engine_crash_report(LocalEngineFault::StartupTimeout, &[]));
+        assert_eq!(telemetry.flush_diagnostics().await, FlushOutcome::Sent(1));
+        let report = fake.last_body.lock().unwrap().clone().unwrap();
+        assert_eq!((&report["kind"], &report["category"]), (&json!("omlx_crash"), &json!("omlx_startup_timeout")));
+        assert_eq!(report["omlx_version"], "0.8.1");
+        assert!(!report.to_string().contains("local_engine"), "{report}");
     }
 
     #[test]
@@ -2016,7 +2061,7 @@ mod tests {
         let fake = Fake::answering(204, None);
         let telemetry = setup(true, false, &fake);
         let ring = Arc::new(local_engine::LogRing::new());
-        ring.push("oMLX: model loaded");
+        ring.push("engine: model loaded");
         install_panic_hook(telemetry.clone(), Some(ring));
 
         let secret = home("gail");
@@ -2036,7 +2081,7 @@ mod tests {
         let summary = report["summary"].as_str().unwrap();
         assert!(summary.starts_with("panicked at ") && summary.contains("telemetry.rs:"), "{summary}");
         assert!(summary.ends_with("could not open /Users/<redacted>/notes.md"), "{summary}");
-        assert_eq!(report["log_lines"], json!(["thread: lesson-worker", "oMLX: model loaded"]));
+        assert_eq!(report["log_lines"], json!(["thread: lesson-worker", "engine: model loaded"]));
 
         // The next launch: a fresh recorder over the same database ships it.
         let next = Telemetry::with_transport(telemetry.db.clone(), telemetry.endpoint.clone(), fake.clone());
@@ -2057,12 +2102,12 @@ mod tests {
     }
 
     #[test]
-    fn every_omlx_fault_turn_fault_and_crate_error_category_passes_sanitization() {
+    fn every_local_engine_fault_turn_fault_and_crate_error_category_passes_sanitization() {
         let fake = Fake::answering(204, None);
         let telemetry = setup(true, false, &fake);
 
-        let sample_omlx = LocalEngineFault::StartupTimeout;
-        match sample_omlx {
+        let sample_local_engine = LocalEngineFault::StartupTimeout;
+        match sample_local_engine {
             LocalEngineFault::CrashExit { .. }
             | LocalEngineFault::StartupTimeout
             | LocalEngineFault::Oom507
@@ -2071,22 +2116,22 @@ mod tests {
             | LocalEngineFault::SelfHealed { .. }
             | LocalEngineFault::HealCircuitOpen { .. } => {}
         }
-        let omlx_faults = [
+        let local_engine_faults = [
             (
                 LocalEngineFault::CrashExit { exit_code: Some(1), signal: Some(9), uptime_s: Some(42) },
-                "omlx_crash_exit",
+                "local_engine_crash_exit",
                 None,
             ),
-            (LocalEngineFault::StartupTimeout, "omlx_startup_timeout", None),
-            (LocalEngineFault::Oom507, "omlx_oom_507", Some(("http_status", json!(507)))),
-            (LocalEngineFault::Auth401, "omlx_auth_401", Some(("http_status", json!(401)))),
-            (LocalEngineFault::Http(502), "omlx_http_error", Some(("http_status", json!(502)))),
-            (LocalEngineFault::SelfHealed { attempt: 2 }, "omlx_self_healed", Some(("attempt", json!(2)))),
-            (LocalEngineFault::HealCircuitOpen { restarts: 3 }, "omlx_heal_circuit_open", Some(("restarts", json!(3)))),
+            (LocalEngineFault::StartupTimeout, "local_engine_startup_timeout", None),
+            (LocalEngineFault::Oom507, "local_engine_oom_507", Some(("http_status", json!(507)))),
+            (LocalEngineFault::Auth401, "local_engine_auth_401", Some(("http_status", json!(401)))),
+            (LocalEngineFault::Http(502), "local_engine_http_error", Some(("http_status", json!(502)))),
+            (LocalEngineFault::SelfHealed { attempt: 2 }, "local_engine_self_healed", Some(("attempt", json!(2)))),
+            (LocalEngineFault::HealCircuitOpen { restarts: 3 }, "local_engine_heal_circuit_open", Some(("restarts", json!(3)))),
         ];
-        for (fault, expected_category, expected_field) in omlx_faults {
+        for (fault, expected_category, expected_field) in local_engine_faults {
             let before = telemetry.db.telemetry_queue_len().unwrap();
-            telemetry.record_omlx_fault(fault);
+            telemetry.record_local_engine_fault(fault);
             let rows = telemetry.db.peek_telemetry(50).unwrap();
             assert_eq!(rows.len() as i64, before + 1, "LocalEngineFault::{fault:?} must not be dropped");
             let payload: Value = serde_json::from_str(&rows.last().unwrap().payload_json).unwrap();
@@ -2103,10 +2148,10 @@ mod tests {
             TurnFault::Stream { .. } | TurnFault::MalformedToolJson | TurnFault::MaxTurns => {}
         }
         let turn_faults = [
-            (TurnFault::Stream { http_status: Some(507) }, "omlx_oom_507"),
-            (TurnFault::Stream { http_status: Some(401) }, "omlx_auth_401"),
-            (TurnFault::Stream { http_status: Some(403) }, "omlx_auth_401"),
-            (TurnFault::Stream { http_status: Some(503) }, "omlx_http_error"),
+            (TurnFault::Stream { http_status: Some(507) }, "local_engine_oom_507"),
+            (TurnFault::Stream { http_status: Some(401) }, "local_engine_auth_401"),
+            (TurnFault::Stream { http_status: Some(403) }, "local_engine_auth_401"),
+            (TurnFault::Stream { http_status: Some(503) }, "local_engine_http_error"),
             (TurnFault::Stream { http_status: None }, "tutor_stream_error"),
             (TurnFault::MalformedToolJson, "tutor_tool_malformed_json"),
             (TurnFault::MaxTurns, "tutor_max_turns"),
@@ -2122,13 +2167,13 @@ mod tests {
         }
 
         let crate_error_cases: &[(&str, Value)] = &[
-            ("omlx_crash_exit", json!({ "exit_code": 1, "uptime_s": 5 })),
-            ("omlx_startup_timeout", json!({})),
-            ("omlx_oom_507", json!({ "http_status": 507 })),
-            ("omlx_auth_401", json!({ "http_status": 401 })),
-            ("omlx_http_error", json!({ "http_status": 500 })),
-            ("omlx_self_healed", json!({ "attempt": 1 })),
-            ("omlx_heal_circuit_open", json!({ "restarts": 3 })),
+            ("local_engine_crash_exit", json!({ "exit_code": 1, "uptime_s": 5 })),
+            ("local_engine_startup_timeout", json!({})),
+            ("local_engine_oom_507", json!({ "http_status": 507 })),
+            ("local_engine_auth_401", json!({ "http_status": 401 })),
+            ("local_engine_http_error", json!({ "http_status": 500 })),
+            ("local_engine_self_healed", json!({ "attempt": 1 })),
+            ("local_engine_heal_circuit_open", json!({ "restarts": 3 })),
             ("tutor_stream_error", json!({ "turn_index": 0 })),
             ("tutor_tool_malformed_json", json!({ "turn_index": 1 })),
             ("tutor_max_turns", json!({ "turn_index": 8 })),
@@ -2176,7 +2221,7 @@ mod tests {
         assert_eq!(fake.calls(), 0);
 
         let notified = fake.posted.notified();
-        assert!(telemetry.record_diagnostic("omlx_crash", "omlx_crash_exit", "boom", &[], Some(1)));
+        assert!(telemetry.record_diagnostic("local_engine_crash", "local_engine_crash_exit", "boom", &[], Some(1)));
         tokio::time::timeout(Duration::from_secs(2), notified)
             .await
             .expect("Notify must wake flush_once within 2 s instead of waiting 600 s");
@@ -2191,7 +2236,7 @@ mod tests {
     async fn turning_offline_mode_off_wakes_flush_once_immediately() {
         let fake = Fake::answering(202, None);
         let telemetry = setup(true, true, &fake);
-        assert!(telemetry.record_diagnostic("omlx_crash", "omlx_crash_exit", "offline crash", &[], Some(2)));
+        assert!(telemetry.record_diagnostic("local_engine_crash", "local_engine_crash_exit", "offline crash", &[], Some(2)));
         let runner = telemetry.clone();
         let handle = tokio::spawn(async move {
             runner.run_with_initial_delay(Duration::ZERO, || None).await;

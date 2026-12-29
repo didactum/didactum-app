@@ -10,7 +10,8 @@ use std::path::{Component, Path};
 use crate::catalog::{self, LocalModel};
 use crate::error::{LocalEngineError, Result};
 
-/// Entries of the engine folder.
+/// Entries of the engine folder: what releases before the current engine installed there. These
+/// names, and the ones below, are how old installs are recognized; they must never be renamed.
 const LEGACY_ENTRIES: [&str; 4] = ["oMLX.app", "venv", "downloads", "cache"];
 /// Interrupted installs and updates of the app above.
 const LEGACY_PREFIXES: [&str; 2] = [".oMLX.app.new", ".oMLX.app.old"];

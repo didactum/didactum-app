@@ -22,7 +22,7 @@ import {
   type Selection,
 } from '../lib/engines';
 import { servedModel, tierLabel, tierOf } from '../lib/format';
-import type { AgyEffort, CastStatus, InstallProgress, ModelCatalogItem, OmlxStatus, ProfilesState, Theme } from '../types';
+import type { AgyEffort, CastStatus, InstallProgress, ModelCatalogItem, LocalEngineStatus, ProfilesState, Theme } from '../types';
 import { Icon, type IconName } from './Icons';
 import { findLocalModel, LocalModelPicker, runnable } from './LocalModelPicker';
 import { profileColor } from './ProfileSwitcher';
@@ -32,7 +32,7 @@ import { notify } from './ui';
 export interface StudioMenuProps {
   profiles: ProfilesState | null;
   engines: Engines | null;
-  omlx: OmlxStatus | null;
+  localEngine: LocalEngineStatus | null;
   progress?: InstallProgress | null;
   theme: Theme;
   /** Kiosk Mode is on: everything here still works; only Settings & Updates waits for the educator. */
@@ -42,7 +42,7 @@ export interface StudioMenuProps {
   /** The rail is collapsed to icons: the anchor shrinks to the learner's avatar. */
   collapsed: boolean;
   onEngines: (next: Engines) => void;
-  onOmlx?: (next: OmlxStatus) => void;
+  onLocalEngine?: (next: LocalEngineStatus) => void;
   onClearProgress?: () => void;
   onTheme: (theme: Theme) => void;
   onLanguage: (locale: Locale) => void;
@@ -109,15 +109,15 @@ function Row(props: {
 /** This Mac's four tiers, or a cloud tutor's model and effort. Kiosk Mode never hides them. */
 function TutorPanel(props: {
   engines: Engines | null;
-  omlx: OmlxStatus | null;
+  localEngine: LocalEngineStatus | null;
   progress?: InstallProgress | null;
   onEngines: (next: Engines) => void;
-  onOmlx?: (next: OmlxStatus) => void;
+  onLocalEngine?: (next: LocalEngineStatus) => void;
   onClearProgress?: () => void;
   onOpenSettings: () => void;
   locked?: boolean;
 }) {
-  const { engines, omlx } = props;
+  const { engines, localEngine } = props;
   const [busy, setBusy] = useState(false);
   const [localModels, setLocalModels] = useState<ModelCatalogItem[] | null>(null);
   /** What the running download is for, as the learner chose it. */
@@ -126,12 +126,12 @@ function TutorPanel(props: {
   const mountedRef = useRef(true);
   const providers = installedProviders(engines);
   const cli = activeCli(engines);
-  const offline = engines?.offlineMode ?? omlx?.offlineMode ?? false;
+  const offline = engines?.offlineMode ?? localEngine?.offlineMode ?? false;
   const localShown = !cli || offline;
 
   /** Re-reads the list; `false` when there was nothing to replace it with. */
   const loadModels = async (): Promise<boolean> => {
-    const items = await call<ModelCatalogItem[]>('omlx_models').catch(() => null);
+    const items = await call<ModelCatalogItem[]>('local_engine_models').catch(() => null);
     if (!mountedRef.current) return false;
     if (!Array.isArray(items) || items.length === 0) {
       setLocalModels((prev) => prev ?? []);
@@ -165,8 +165,8 @@ function TutorPanel(props: {
     if (busy || !engines) return;
     setBusy(true);
     try {
-      const status = await call<OmlxStatus>('omlx_set_offline_mode', { offline: false });
-      props.onOmlx?.(status);
+      const status = await call<LocalEngineStatus>('local_engine_set_offline_mode', { offline: false });
+      props.onLocalEngine?.(status);
       await call('update_settings', { offlineMode: false });
       props.onEngines({ ...engines, offlineMode: false });
     } catch (error) {
@@ -194,7 +194,7 @@ function TutorPanel(props: {
         modelId: picked.id,
         model: picked,
         engines,
-        installed: omlx?.installed,
+        installed: localEngine?.installed,
         onAfterDownload: async (targetId) => {
           if (!(await loadModels()) && mountedRef.current) {
             setLocalModels((prev) =>
@@ -202,7 +202,7 @@ function TutorPanel(props: {
             );
           }
         },
-        onOmlx: props.onOmlx,
+        onLocalEngine: props.onLocalEngine,
         onEngines: props.onEngines,
       });
       // Moving between a connected server and this Mac changes what each row offers.
@@ -229,9 +229,9 @@ function TutorPanel(props: {
     families.set(family, [...(families.get(family) ?? []), model]);
   }
   const supported = cli ? effortsFor(cli, cli.model) : [];
-  const provider = (engines?.provider ?? 'omlx') as CliProvider;
+  const provider = (engines?.provider ?? 'local_engine') as CliProvider;
 
-  const activeId = localShown && engines?.provider !== 'custom' ? servedModel(omlx) : null;
+  const activeId = localShown && engines?.provider !== 'custom' ? servedModel(localEngine) : null;
 
   return (
     <div class="studio-tutor" id="studio-tutor-panel">
@@ -261,10 +261,10 @@ function TutorPanel(props: {
         ) : (
           <LocalModelPicker
             models={localModels}
-            status={omlx}
+            status={localEngine}
             activeId={activeId}
             disabled={busy}
-            onPick={(model) => void chooseLocalModel(model, t('omlx.downloadingModel', { name: model.displayName }))}
+            onPick={(model) => void chooseLocalModel(model, t('localEngine.downloadingModel', { name: model.displayName }))}
           />
         ))}
       {downloading && (
@@ -357,7 +357,7 @@ export function StudioMenu(props: StudioMenuProps) {
   const active = props.profiles?.profiles.find((p) => p.id === props.profiles?.activeProfileId);
   const name = active?.name ?? t('nav.profile');
   const color = profileColor(active?.color ?? '');
-  const engine = engineSummary(props.engines, props.omlx);
+  const engine = engineSummary(props.engines, props.localEngine);
   const providers = installedProviders(props.engines);
   const staged = update && !props.locked ? update : null;
   const { collapsed } = props;
@@ -489,7 +489,7 @@ export function StudioMenu(props: StudioMenuProps) {
           </div>
 
           <div class="studio-group" role="group" aria-label={t('studio.aiTutor')}>
-            {providers.length > 0 || Boolean(props.omlx?.installed) ? (
+            {providers.length > 0 || Boolean(props.localEngine?.installed) ? (
               <>
                 <button
                   type="button"
@@ -510,13 +510,13 @@ export function StudioMenu(props: StudioMenuProps) {
                 {tutorOpen && (
                   <TutorPanel
                     engines={props.engines}
-                    omlx={props.omlx}
+                    localEngine={props.localEngine}
                     progress={props.progress}
                     onEngines={props.onEngines}
                     onClearProgress={props.onClearProgress}
                     onOpenSettings={then(props.onOpenSettings)}
                     locked={props.locked}
-                    onOmlx={props.onOmlx}
+                    onLocalEngine={props.onLocalEngine}
                   />
                 )}
               </>

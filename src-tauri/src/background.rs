@@ -1,5 +1,5 @@
 //! The one runner for background local-model work (Cast Sight, Cast recaps, Steward cards). Every
-//! call goes to oMLX at background priority without a thinking pass, and is dropped the moment the
+//! call goes to the local engine at background priority without a thinking pass, and is dropped the moment the
 //! machine is wanted elsewhere.
 
 use std::sync::{Arc, Weak};
@@ -21,11 +21,11 @@ pub(crate) struct Endpoint {
 }
 
 impl Endpoint {
-    /// The running oMLX and its active model, if there is one.
+    /// The running local engine and its active model, if there is one.
     pub fn local(state: &AppState) -> Option<Self> {
         Some(Self {
-            base_url: state.omlx.base_url()?,
-            api_key: state.omlx.api_key().unwrap_or_default(),
+            base_url: state.local_engine.base_url()?,
+            api_key: state.local_engine.api_key().unwrap_or_default(),
             model: state.resolve_active_model()?,
         })
     }

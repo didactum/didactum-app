@@ -30,7 +30,7 @@ describe('first boot without a model', () => {
     window.matchMedia ??= (() => ({ matches: false, addEventListener() {}, removeEventListener() {} })) as never;
     const answers: Record<string, unknown> = {
       get_settings: { onboardingCompleted: false },
-      omlx_status: { installed: false, running: false, loadedModels: [], activeModel: null, offlineMode: true },
+      local_engine_status: { installed: false, running: false, loadedModels: [], activeModel: null, offlineMode: true },
       list_subjects_tree: [],
       get_study_stats: { totalExplainers: 3, dueFlashcards: 12 },
       list_conversations: [],
@@ -104,9 +104,9 @@ describe('cold launch', () => {
           studyStats: { totalExplainers: 3, dueFlashcards: 0 },
           conversations: [],
           foundSlugs: [],
-          omlxStatus: { installed: true, running: true, loadedModels: ['m'], activeModel: 'm', offlineMode: true },
-          omlxPending: false,
-          engines: { provider: 'omlx', offlineMode: true, agy: null, claude: null },
+          localEngineStatus: { installed: true, running: true, loadedModels: ['m'], activeModel: 'm', offlineMode: true },
+          localEnginePending: false,
+          engines: { provider: 'local_engine', offlineMode: true, agy: null, claude: null },
           castStatus: { running: false },
           kioskStatus: { active: false },
           learnerProfile: { language: 'en', configured: true },
@@ -122,7 +122,7 @@ describe('cold launch', () => {
 
     const asked = call.mock.calls.map(([cmd]) => cmd);
     expect(asked.filter((cmd) => cmd === 'get_app_info')).toHaveLength(1);
-    for (const part of ['get_settings', 'omlx_status', 'kiosk_status', 'get_learner_profile', 'list_subjects_tree', 'get_study_stats', 'profiles_list', 'list_conversations', 'engines_status', 'agy_status', 'get_explainer']) {
+    for (const part of ['get_settings', 'local_engine_status', 'kiosk_status', 'get_learner_profile', 'list_subjects_tree', 'get_study_stats', 'profiles_list', 'list_conversations', 'engines_status', 'agy_status', 'get_explainer']) {
       expect(asked).not.toContain(part);
     }
   });

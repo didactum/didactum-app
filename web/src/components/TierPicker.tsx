@@ -11,7 +11,7 @@ import { Progress } from './ui';
 type SwitchTarget = Exclude<Provider, 'custom'>;
 
 const PROVIDER_LABEL: Record<SwitchTarget, MessageKey> = {
-  omlx: 'engine.localShort',
+  local_engine: 'engine.localShort',
   agy: 'engine.agy',
   claude: 'engine.claude',
 };
@@ -77,7 +77,7 @@ export function TutorDownload(props: {
             disabled={props.cancelling}
             onClick={props.onCancel}
           >
-            {props.cancelling ? t('omlx.cancelling') : t('common.cancel')}
+            {props.cancelling ? t('localEngine.cancelling') : t('common.cancel')}
           </button>
         )}
       </div>
@@ -91,16 +91,16 @@ export function ProviderSwitch(props: { engines: Engines | null; offline: boolea
   const cloud = installedProviders(props.engines);
   if (!props.engines || cloud.length === 0) return null;
   const { provider } = props.engines;
-  const current = props.offline && provider !== 'custom' ? 'omlx' : provider;
+  const current = props.offline && provider !== 'custom' ? 'local_engine' : provider;
   return (
     <div class="segmented studio-providers" role="group" aria-label={t('engine.title')}>
-      {(['omlx', ...cloud] as SwitchTarget[]).map((p) => (
+      {(['local_engine', ...cloud] as SwitchTarget[]).map((p) => (
         <button
           key={p}
           type="button"
           aria-pressed={current === p}
-          disabled={props.busy || (p !== 'omlx' && props.offline)}
-          title={p !== 'omlx' && props.offline ? t('engine.offlineBlocked') : undefined}
+          disabled={props.busy || (p !== 'local_engine' && props.offline)}
+          title={p !== 'local_engine' && props.offline ? t('engine.offlineBlocked') : undefined}
           onClick={() => props.onPick(p)}
         >
           {t(PROVIDER_LABEL[p])}
@@ -128,7 +128,7 @@ export function FirstRunCard(props: FirstRun) {
   const { model, tier, busy, progress } = props;
   const [choosing, setChoosing] = useState(false);
   const name = tier ? tierLabel(tier) : model.displayName;
-  const downloading = tier ? t('tier.downloading', { tier: name }) : t('omlx.downloadingModel', { name });
+  const downloading = tier ? t('tier.downloading', { tier: name }) : t('localEngine.downloadingModel', { name });
   const facts = model.installed ? name : `${name} (~${gigabytes(model.sizeGb)})`;
   return (
     <section class="notice first-run" aria-label={t('chat.firstTitle')}>

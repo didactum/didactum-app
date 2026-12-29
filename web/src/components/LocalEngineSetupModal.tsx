@@ -31,7 +31,7 @@ import type {
   KioskStatus,
   ModelCatalogItem,
   ModelCleanupReport,
-  OmlxStatus,
+  LocalEngineStatus,
   Settings,
   Skin,
   Theme,
@@ -44,14 +44,14 @@ import { hasTiers, ProviderSwitch, TierPicker, TutorDownload } from './TierPicke
 import { IconButton, Modal, notify } from './ui';
 
 const CHANNELS = [
-  ['stable', 'omlx.channelStable'],
-  ['beta', 'omlx.channelBeta'],
-  ['nightly', 'omlx.channelNightly'],
+  ['stable', 'localEngine.channelStable'],
+  ['beta', 'localEngine.channelBeta'],
+  ['nightly', 'localEngine.channelNightly'],
 ] as const;
 
 const THEMES = [
-  ['light', 'omlx.lightShort'],
-  ['dark', 'omlx.darkShort'],
+  ['light', 'localEngine.lightShort'],
+  ['dark', 'localEngine.darkShort'],
 ] as const;
 
 const SKINS = [
@@ -79,15 +79,15 @@ async function copyMcpConfig() {
 const deleteId = (model: ModelCatalogItem): string =>
   model.repoId.includes('/') && model.localPath?.endsWith(`/${model.repoId}`) ? model.repoId : model.id;
 
-export function OmlxSetupModal(props: {
-  status: OmlxStatus | null;
+export function LocalEngineSetupModal(props: {
+  status: LocalEngineStatus | null;
   engines?: Engines | null;
   progress: InstallProgress | null;
   theme: Theme;
   skin: Skin;
   onTheme: (theme: Theme) => void;
   onSkin: (skin: Skin) => void;
-  onStatus: (status: OmlxStatus) => void;
+  onStatus: (status: LocalEngineStatus) => void;
   onEngines?: (next: Engines) => void;
   onClearProgress: () => void;
   /** The models on this Mac may have changed. */
@@ -132,10 +132,10 @@ export function OmlxSetupModal(props: {
   const refresh = async () => {
     try {
       // The status probe identifies a connected server, which the model list depends on.
-      const next = await call<OmlxStatus>('omlx_status');
+      const next = await call<LocalEngineStatus>('local_engine_status');
       if (!mountedRef.current) return;
       props.onStatus(next);
-      const list = await call<ModelCatalogItem[]>('omlx_models');
+      const list = await call<ModelCatalogItem[]>('local_engine_models');
       if (!mountedRef.current) return;
       setModels(runnable(list));
     } catch (reason) {
@@ -149,7 +149,7 @@ export function OmlxSetupModal(props: {
     call<Settings>('get_settings').then((s) => {
       if (!mountedRef.current) return;
       setUpdateSource(s.updateUrl ?? '');
-      setApiKeySet(Boolean(s.omlxApiKeySet));
+      setApiKeySet(Boolean(s.localEngineApiKeySet));
       setDiagnostics(s.telemetryEnabled ?? true);
     }, () => {});
     call<AppUpdateStatus>('app_update_status').then((st) => {
@@ -194,11 +194,11 @@ export function OmlxSetupModal(props: {
   };
 
   const command = (key: string, cmd: string, args: Record<string, unknown> = {}) =>
-    run(key, async () => props.onStatus(await call<OmlxStatus>(cmd, args)));
+    run(key, async () => props.onStatus(await call<LocalEngineStatus>(cmd, args)));
 
   const cancelStart = () => {
     cancellingRef.current = true;
-    void command('stop', 'omlx_stop');
+    void command('stop', 'local_engine_stop');
   };
 
   const { cancelling: cancellingDownload, cancel: cancelDownload } = useDownloadCancel({
@@ -227,7 +227,7 @@ export function OmlxSetupModal(props: {
         model,
         engines: props.engines,
         installed: status?.installed,
-        onOmlx: props.onStatus,
+        onLocalEngine: props.onStatus,
         onEngines: props.onEngines,
       });
     void run('model', () => (model.installed ? activate() : changesModels(activate))).finally(() => {
@@ -242,7 +242,7 @@ export function OmlxSetupModal(props: {
     setDeletingModelId(model.id);
     void run('delete-model', async () => {
       const report = await changesModels(() =>
-        call<ModelCleanupReport>('omlx_delete_model', { modelId: deleteId(model) }),
+        call<ModelCleanupReport>('local_engine_delete_model', { modelId: deleteId(model) }),
       );
       const freed = gigabytes((report?.reclaimedBytes ?? 0) / 1e9);
       notify(t('model.removedToast', { name: model.displayName || model.shortName, size: freed }));
@@ -254,7 +254,7 @@ export function OmlxSetupModal(props: {
   const deleteAllModels = () => {
     setConfirmDeleteAll(false);
     void run('delete-all-models', async () => {
-      const report = await changesModels(() => call<ModelCleanupReport>('omlx_delete_all_models'));
+      const report = await changesModels(() => call<ModelCleanupReport>('local_engine_delete_all_models'));
       const count = report?.removedCount ?? 0;
       const freed = gigabytes((report?.reclaimedBytes ?? 0) / 1e9);
       notify(tn('model.removedAllToast', count, { size: freed }));
@@ -275,7 +275,7 @@ export function OmlxSetupModal(props: {
 
   const setOffline = (offline: boolean) =>
     run('offline', async () => {
-      props.onStatus(await call<OmlxStatus>('omlx_set_offline_mode', { offline }));
+      props.onStatus(await call<LocalEngineStatus>('local_engine_set_offline_mode', { offline }));
       await call('update_settings', { offlineMode: offline });
       if (props.engines && props.onEngines) {
         props.onEngines({ ...props.engines, offlineMode: offline });
@@ -310,30 +310,30 @@ export function OmlxSetupModal(props: {
     if (cli && effectiveEngines) {
       const provider = effectiveEngines.provider === 'claude' ? t('engine.claude') : t('engine.agy');
       const model = cliLabel(effectiveEngines) ?? provider;
-      return effectiveOffline ? `${model} · ${t('ai.offline')}` : t('omlx.tutorVia', { model, provider });
+      return effectiveOffline ? `${model} · ${t('ai.offline')}` : t('localEngine.tutorVia', { model, provider });
     }
     const loaded = servedModel(status);
     if (status?.running && loaded) {
       const model = findLocalModel(models ?? [], loaded)?.displayName || status.servedModelName || loaded;
-      return t('omlx.tutorLocal', { model });
+      return t('localEngine.tutorLocal', { model });
     }
     return aiStatus(status).label;
   })();
 
   const appUpdateLine = (u: AppUpdateStatus | null): string => {
-    if (!u) return t('omlx.notChecked');
-    if (u.state === 'ready') return t('omlx.appReadyShort', { version: u.latestVersion ?? u.currentVersion });
-    if (u.state === 'available') return t('omlx.appAvailableShort', { version: u.latestVersion ?? u.currentVersion });
-    if (u.state === 'up_to_date') return t('omlx.appUpToDateShort', { version: u.currentVersion });
+    if (!u) return t('localEngine.notChecked');
+    if (u.state === 'ready') return t('localEngine.appReadyShort', { version: u.latestVersion ?? u.currentVersion });
+    if (u.state === 'available') return t('localEngine.appAvailableShort', { version: u.latestVersion ?? u.currentVersion });
+    if (u.state === 'up_to_date') return t('localEngine.appUpToDateShort', { version: u.currentVersion });
     if (u.message) return u.message;
-    return u.currentVersion ? t('omlx.appUpdatesBody', { version: u.currentVersion }) : t('omlx.notChecked');
+    return u.currentVersion ? t('localEngine.appUpdatesBody', { version: u.currentVersion }) : t('localEngine.notChecked');
   };
 
   return (
-    <Modal label={t('omlx.settings')} class="drawer" onClose={props.onClose}>
+    <Modal label={t('localEngine.settings')} class="drawer" onClose={props.onClose}>
       <header class="drawer-head">
         <div>
-          <h2>{t('omlx.settings')}</h2>
+          <h2>{t('localEngine.settings')}</h2>
           <p>{headerSubtitle}</p>
         </div>
         <IconButton icon="close" label={t('common.close')} onClick={props.onClose} />
@@ -343,7 +343,7 @@ export function OmlxSetupModal(props: {
         {/* Closing the drawer does not stop a transfer: show it when the drawer comes back. */}
         {busy === null && progress && !progress.done && (
           <TutorDownload
-            label={t('omlx.transfer')}
+            label={t('localEngine.transfer')}
             progress={progress}
             onCancel={() => void cancelDownload()}
             cancelling={cancellingDownload}
@@ -357,7 +357,7 @@ export function OmlxSetupModal(props: {
         )}
 
         <section>
-          <h3>{t('omlx.tutor')}</h3>
+          <h3>{t('localEngine.tutor')}</h3>
           {!effectiveOffline && (
             <ProviderSwitch
               engines={props.engines ?? null}
@@ -366,10 +366,10 @@ export function OmlxSetupModal(props: {
               onPick={(provider) => void select({ provider })}
             />
           )}
-          {hardware && !hardware.isAppleSilicon && <p class="notice bad">{t('omlx.needsAppleSilicon')}</p>}
+          {hardware && !hardware.isAppleSilicon && <p class="notice bad">{t('localEngine.needsAppleSilicon')}</p>}
           {localShown &&
             (models === null ? (
-              <p class="rail-hint">{t('omlx.readingCatalog')}</p>
+              <p class="rail-hint">{t('localEngine.readingCatalog')}</p>
             ) : (
               <>
                 {hasTiers(models) && (
@@ -402,7 +402,7 @@ export function OmlxSetupModal(props: {
                     status={status}
                     activeId={activeId}
                     disabled={busy !== null}
-                    onPick={(model) => choose(model, t('omlx.downloadingModel', { name: model.displayName }))}
+                    onPick={(model) => choose(model, t('localEngine.downloadingModel', { name: model.displayName }))}
                     onDelete={canManageModels ? deleteModel : undefined}
                     onConfirmDelete={() => setConfirmDeleteAll(false)}
                     confirmReset={rowConfirmReset}
@@ -456,7 +456,7 @@ export function OmlxSetupModal(props: {
         </section>
 
         <section>
-          <h3>{t('omlx.look')}</h3>
+          <h3>{t('localEngine.look')}</h3>
           <div class="toggle">
             <strong>{t('studio.theme')}</strong>
             <div class="segmented" role="group" aria-label={t('studio.theme')}>
@@ -479,8 +479,8 @@ export function OmlxSetupModal(props: {
           </div>
           <label class="toggle">
             <span>
-              <strong>{t('omlx.strict')}</strong>
-              <small>{t('omlx.strictBody')}</small>
+              <strong>{t('localEngine.strict')}</strong>
+              <small>{t('localEngine.strictBody')}</small>
             </span>
             <input
               type="checkbox"
@@ -492,8 +492,8 @@ export function OmlxSetupModal(props: {
           </label>
           <label class="toggle">
             <span>
-              <strong>{t('omlx.diagnostics')}</strong>
-              <small>{t('omlx.diagnosticsHint')}</small>
+              <strong>{t('localEngine.diagnostics')}</strong>
+              <small>{t('localEngine.diagnosticsHint')}</small>
             </span>
             <input
               type="checkbox"
@@ -512,7 +512,7 @@ export function OmlxSetupModal(props: {
         </section>
 
         <section>
-          <h3>{t('omlx.appUpdates')}</h3>
+          <h3>{t('localEngine.appUpdates')}</h3>
           <div class="engine">
             <span>
               <strong>{appUpdateLine(appUpdate)}</strong>
@@ -552,7 +552,7 @@ export function OmlxSetupModal(props: {
                   })
                 }
               >
-                {busy === 'app-stage' ? t('omlx.downloading') : t('omlx.updateShort')}
+                {busy === 'app-stage' ? t('localEngine.downloading') : t('localEngine.updateShort')}
               </button>
             ) : (
               <button
@@ -576,48 +576,48 @@ export function OmlxSetupModal(props: {
                   })
                 }
               >
-                {busy === 'app-check' ? t('common.checking') : t('omlx.checkShort')}
+                {busy === 'app-check' ? t('common.checking') : t('localEngine.checkShort')}
               </button>
             )}
           </div>
         </section>
 
         <details class="disclosure">
-          <summary>{t('omlx.advanced')}</summary>
+          <summary>{t('localEngine.advanced')}</summary>
           <div class="disclosure-body">
             {props.engines?.custom && props.onEngines && (
               <CustomServerPicker custom={props.engines.custom} busy={busy !== null} onUse={(next) => void select(next)} />
             )}
             <div class="engine">
               <span>
-                <strong>{t('omlx.engine')}</strong>
+                <strong>{t('localEngine.engine')}</strong>
                 <small>
                   {status?.running
-                    ? t(status.loading ? 'omlx.engineLoading' : 'omlx.runningShort')
-                    : t('omlx.stoppedShort')}
-                  {status?.omlxVersion && ` · ${versionLabel(status.omlxVersion)}`}
+                    ? t(status.loading ? 'localEngine.engineLoading' : 'localEngine.runningShort')
+                    : t('localEngine.stoppedShort')}
+                  {status?.localEngineVersion && ` · ${versionLabel(status.localEngineVersion)}`}
                 </small>
               </span>
               <button type="button" class="button small" disabled={busy !== null} onClick={() => void reread()}>
-                {t('omlx.refresh')}
+                {t('localEngine.refresh')}
               </button>
               {!status?.installed || managedExternally ? null : status.running ? (
                 <button
                   type="button"
                   class="button small"
                   disabled={busy !== null}
-                  onClick={() => void command('stop', 'omlx_stop')}
+                  onClick={() => void command('stop', 'local_engine_stop')}
                 >
-                  {t('omlx.stopEngine')}
+                  {t('localEngine.stopEngine')}
                 </button>
               ) : (
                 <button
                   type="button"
                   class="button small primary"
                   disabled={busy !== null && busy !== 'start'}
-                  onClick={() => (busy === 'start' ? cancelStart() : void command('start', 'omlx_start'))}
+                  onClick={() => (busy === 'start' ? cancelStart() : void command('start', 'local_engine_start'))}
                 >
-                  {busy === 'start' ? t('omlx.cancelStart') : t('omlx.startEngine')}
+                  {busy === 'start' ? t('localEngine.cancelStart') : t('localEngine.startEngine')}
                 </button>
               )}
             </div>
@@ -628,32 +628,32 @@ export function OmlxSetupModal(props: {
                   e.preventDefault();
                   void run('api-key', async () => {
                     const key = apiKey.trim();
-                    props.onStatus(await call<OmlxStatus>('omlx_set_api_key', { apiKey: key || null }));
+                    props.onStatus(await call<LocalEngineStatus>('local_engine_set_api_key', { apiKey: key || null }));
                     setApiKey('');
                     setApiKeySet(Boolean(key));
                   });
                 }}
               >
                 <label>
-                  {t('omlx.apiKey')}
+                  {t('localEngine.apiKey')}
                   <input
                     type="password"
                     value={apiKey}
-                    placeholder={apiKeySet ? '••••••••' : t('omlx.apiKeyPlaceholder')}
+                    placeholder={apiKeySet ? '••••••••' : t('localEngine.apiKeyPlaceholder')}
                     autocomplete="off"
                     spellcheck={false}
                     onInput={(e) => setApiKey(e.currentTarget.value)}
                   />
                 </label>
                 <button type="submit" class="button" disabled={busy !== null || (!apiKey.trim() && !apiKeySet)}>
-                  {apiKey.trim() || !apiKeySet ? t('common.save') : t('omlx.apiKeyClear')}
+                  {apiKey.trim() || !apiKeySet ? t('common.save') : t('localEngine.apiKeyClear')}
                 </button>
               </form>
             )}
             {hardware && (
               <dl class="hardware">
                 <div>
-                  <dt>{t('omlx.ram')}</dt>
+                  <dt>{t('localEngine.ram')}</dt>
                   <dd>{gigabytes(hardware.totalRamGb)}</dd>
                 </div>
                 <div>
@@ -661,16 +661,16 @@ export function OmlxSetupModal(props: {
                   <dd>{hardware.macosVersion}</dd>
                 </div>
                 <div>
-                  <dt>{t('omlx.disk')}</dt>
+                  <dt>{t('localEngine.disk')}</dt>
                   <dd>{gigabytes(hardware.freeDiskGb)}</dd>
                 </div>
                 <div>
-                  <dt>{t('omlx.budget')}</dt>
+                  <dt>{t('localEngine.budget')}</dt>
                   <dd>{gigabytes(hardware.recommendedRamBudgetGb)}</dd>
                 </div>
               </dl>
             )}
-            {status?.baseUrl && <p class="rail-hint">{t('omlx.endpoint', { url: status.baseUrl })}</p>}
+            {status?.baseUrl && <p class="rail-hint">{t('localEngine.endpoint', { url: status.baseUrl })}</p>}
 
             {!managedExternally && (
               <form
@@ -680,33 +680,33 @@ export function OmlxSetupModal(props: {
                   if (!path.trim()) return;
                   void run('import', async () => {
                     const model = await changesModels(() =>
-                      call<ModelCatalogItem>('omlx_import_local_model', { path: path.trim() }),
+                      call<ModelCatalogItem>('local_engine_import_local_model', { path: path.trim() }),
                     );
                     setPath('');
-                    notify(t('omlx.imported', { name: model.displayName }));
+                    notify(t('localEngine.imported', { name: model.displayName }));
                   });
                 }}
               >
                 <label>
-                  {t('omlx.importLabel')}
+                  {t('localEngine.importLabel')}
                   <input value={path} placeholder="/Volumes/Drive/model-folder" spellcheck={false} onInput={(e) => setPath(e.currentTarget.value)} />
                 </label>
                 <button type="submit" class="button" disabled={busy !== null || !path.trim()}>
-                  {t('omlx.import')}
+                  {t('localEngine.import')}
                 </button>
               </form>
             )}
 
             <div class="toggle">
               <span>
-                <strong>{t('omlx.channel')}</strong>
+                <strong>{t('localEngine.channel')}</strong>
                 {kioskLocked && (
                   <small>
-                    <Icon name="lock" size={12} /> {t('omlx.kioskLocked')}
+                    <Icon name="lock" size={12} /> {t('localEngine.kioskLocked')}
                   </small>
                 )}
               </span>
-              <div class="segmented" role="group" aria-label={t('omlx.channel')}>
+              <div class="segmented" role="group" aria-label={t('localEngine.channel')}>
                 {CHANNELS.map(([id, label]) => (
                   <button
                     key={id}
@@ -722,7 +722,7 @@ export function OmlxSetupModal(props: {
             </div>
             {channel !== 'stable' && (
               <button type="button" class="link" disabled={busy !== null || kioskLocked} onClick={() => void follow('stable')}>
-                {t('omlx.returnStable')}
+                {t('localEngine.returnStable')}
               </button>
             )}
             <form
@@ -736,7 +736,7 @@ export function OmlxSetupModal(props: {
               }}
             >
               <label>
-                {t('omlx.updateSource')}
+                {t('localEngine.updateSource')}
                 <input
                   value={updateSource}
                   placeholder="/Volumes/Dist/didactum or http://host:8765/latest.json"
@@ -752,10 +752,10 @@ export function OmlxSetupModal(props: {
               type="button"
               class="button small ghost"
               data-action="copy-mcp"
-              title={t('omlx.copyMcpHint')}
+              title={t('localEngine.copyMcpHint')}
               onClick={() => void copyMcpConfig()}
             >
-              {t('omlx.copyMcp')}
+              {t('localEngine.copyMcp')}
             </button>
           </div>
         </details>

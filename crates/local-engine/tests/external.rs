@@ -1,4 +1,4 @@
-//! Connecting to an oMLX that is already running.
+//! Connecting to a model server that is already running.
 
 mod common;
 
@@ -21,7 +21,7 @@ async fn uses_a_running_server_to_load_and_download_models() {
         "/admin/api/hf/tasks",
         json!({"tasks": [{"task_id": "t1", "repo_id": "org/model", "status": "completed"}]}),
     );
-    let mut config = LocalEngineConfig::new(root.path().join("omlx"), root.path().join("models"));
+    let mut config = LocalEngineConfig::new(root.path().join("local-engine"), root.path().join("models"));
     // Users often paste the OpenAI-style URL.
     config.external_base_url = Some(format!("{}/v1/", server.url));
     config.external_api_key = Some("their-key".into());
@@ -65,7 +65,7 @@ async fn lazy_load_exposes_qwen4_and_updates_stale_active_model() {
             ]
         }),
     );
-    let mut config = LocalEngineConfig::new(root.path().join("omlx"), root.path().join("models"));
+    let mut config = LocalEngineConfig::new(root.path().join("local-engine"), root.path().join("models"));
     config.external_base_url = Some(server.url.clone());
     let supervisor = LocalEngineSupervisor::new(config);
 
@@ -95,7 +95,7 @@ async fn lazy_load_exposes_qwen4_and_updates_stale_active_model() {
 #[tokio::test]
 async fn late_rediscovery_picks_up_server_started_after_launch() {
     let root = tempfile::tempdir().unwrap();
-    let mut config = LocalEngineConfig::new(root.path().join("omlx"), root.path().join("models"));
+    let mut config = LocalEngineConfig::new(root.path().join("local-engine"), root.path().join("models"));
     config.auto_discover = true;
 
     let server = Server::start().await;
@@ -112,7 +112,7 @@ async fn late_rediscovery_picks_up_server_started_after_launch() {
         local_engine::DiscoveryCandidate {
             base_url: server.url.clone(),
             api_keys: Vec::new(),
-            source: "late oMLX".to_string(),
+            source: "late server".to_string(),
         },
     ]);
 
@@ -130,7 +130,7 @@ async fn overlapping_health_refreshes_share_one_probe() {
     let root = tempfile::tempdir().unwrap();
     let server = Server::start().await;
     server.json("/health", json!({"status": "healthy"}));
-    let mut config = LocalEngineConfig::new(root.path().join("omlx"), root.path().join("models"));
+    let mut config = LocalEngineConfig::new(root.path().join("local-engine"), root.path().join("models"));
     config.external_base_url = Some(server.url.clone());
     let supervisor = LocalEngineSupervisor::new(config);
 

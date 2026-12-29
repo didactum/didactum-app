@@ -67,7 +67,7 @@ pub struct Resources {
 /// Everything the gates look at, sampled once per pass.
 #[derive(Debug, Clone, Default)]
 pub struct Gates {
-    /// oMLX is running, not loading, and has a model active. Never a cold load or a swap.
+    /// The local engine is running, not loading, and has a model active. Never a cold load or a swap.
     pub model_ready: bool,
     /// A tutor turn is streaming.
     pub generating: bool,

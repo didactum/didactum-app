@@ -21,7 +21,7 @@ import {
   selectionArgs,
   tutorName,
 } from '../src/lib/engines';
-import type { AgyStatus, CastStatus, KioskStatus, OmlxStatus, ProfilesState } from '../src/types';
+import type { AgyStatus, CastStatus, KioskStatus, LocalEngineStatus, ProfilesState } from '../src/types';
 import { PLUMBING, tutorModels } from './tutorModels';
 
 const call = vi.hoisted(() => vi.fn());
@@ -53,11 +53,11 @@ const emitEvent = async (name: string, payload?: unknown) => {
 
 /* ---- fixtures ---- */
 
-const omlx = (overrides: Partial<OmlxStatus> = {}): OmlxStatus => ({
+const localEngine = (overrides: Partial<LocalEngineStatus> = {}): LocalEngineStatus => ({
   installed: true,
   installSource: 'environment',
   binaryPath: null,
-  omlxVersion: '0.8.5',
+  localEngineVersion: '0.8.5',
   running: true,
   loading: false,
   offlineMode: false,
@@ -105,13 +105,13 @@ const agyStatus = (overrides: Partial<AgyStatus> = {}): AgyStatus => ({
 });
 
 const notInstalled = (): AgyStatus =>
-  agyStatus({ installed: false, binaryPath: null, models: [], defaultModel: null, engineProvider: 'omlx', agyModel: null });
+  agyStatus({ installed: false, binaryPath: null, models: [], defaultModel: null, engineProvider: 'local_engine', agyModel: null });
 
 /** What `engines_status` returns once the Claude Code CLI is wired in. */
 const unifiedStatus = (overrides: Record<string, unknown> = {}) => ({
   provider: 'claude',
   offlineMode: false,
-  omlx: omlx(),
+  localEngine: localEngine(),
   agy: { installed: false, binaryPath: null, models: [], defaultModel: null, efforts: [], error: null },
   claude: {
     installed: true,
@@ -204,11 +204,11 @@ function backend(options: { agy?: AgyStatus; unified?: ReturnType<typeof unified
           offlineMode: false,
           activeModel: null,
           onboardingCompleted: true,
-          engineProvider: 'omlx',
+          engineProvider: 'local_engine',
           ...(options.unified ? { claudeModel: 'sonnet', claudeEffort: 'medium' } : {}),
         };
-      case 'omlx_status':
-        return omlx();
+      case 'local_engine_status':
+        return localEngine();
       case 'kiosk_status':
         return kiosk(options.locked ?? false);
       case 'get_learner_profile':
@@ -224,7 +224,7 @@ function backend(options: { agy?: AgyStatus; unified?: ReturnType<typeof unified
         return { state: 'up_to_date', currentVersion: '0.1.2' };
       case 'app_update_resume':
         return { conversationId: null };
-      case 'omlx_models':
+      case 'local_engine_models':
       case 'list_subjects_tree':
       case 'list_conversations':
       case 'list_explainers':
@@ -426,7 +426,7 @@ describe('the learning-first shell', () => {
 const props = (overrides: Partial<StudioMenuProps> = {}): StudioMenuProps => ({
   profiles,
   engines: fromAgyStatus(notInstalled()),
-  omlx: omlx(),
+  localEngine: localEngine(),
   theme: 'dark',
   locked: false,
   kioskAvailable: true,
@@ -524,9 +524,9 @@ describe('the Studio menu', () => {
     expect(menu()!.querySelector('.studio-providers, .studio-efforts, select[aria-labelledby]')).toBeNull();
     expect(menu()!.textContent).not.toMatch(/\bagy\b|Claude/);
 
-    // When oMLX is not installed either, the AI Tutor row stays a static indicator.
+    // When the local engine is not installed either, the AI Tutor row stays a static indicator.
     render(null, root);
-    await openMenu({ omlx: omlx({ installed: false, running: false, activeModel: null, loadedModels: [] }) });
+    await openMenu({ localEngine: localEngine({ installed: false, running: false, activeModel: null, loadedModels: [] }) });
     const staticRow = action('ai-tutor')!;
     expect(staticRow.tagName).toBe('DIV');
     expect(staticRow.textContent).toContain('Set up your tutor');
@@ -535,12 +535,12 @@ describe('the Studio menu', () => {
   it('never locks out agy after switching to Local and allows swapping local models then returning to agy', async () => {
     const installedCatalog = tutorModels().map((m) => ({ ...m, installed: true }));
     let currentEngines: Engines = fromAgyStatus(agyStatus());
-    let currentOmlx: OmlxStatus = omlx({
+    let currentLocalEngine: LocalEngineStatus = localEngine({
       activeModel: 'mlx-community/Qwen3.5-9B-MLX-4bit',
       loadedModels: ['mlx-community/Qwen3.5-9B-MLX-4bit'],
     });
-    const onOmlx = vi.fn((next: OmlxStatus) => {
-      currentOmlx = next;
+    const onLocalEngine = vi.fn((next: LocalEngineStatus) => {
+      currentLocalEngine = next;
     });
     const onEngines = vi.fn((next: Engines) => {
       currentEngines = next;
@@ -548,15 +548,15 @@ describe('the Studio menu', () => {
 
     call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'app_update_status') return { state: 'up_to_date', currentVersion: '0.4.1' };
-      if (cmd === 'omlx_models') return installedCatalog;
-      if (cmd === 'omlx_set_active_model') {
+      if (cmd === 'local_engine_models') return installedCatalog;
+      if (cmd === 'local_engine_set_active_model') {
         const modelId = String(args?.modelId ?? '');
-        return omlx({ activeModel: modelId, loadedModels: [modelId] });
+        return localEngine({ activeModel: modelId, loadedModels: [modelId] });
       }
       if (cmd === 'set_inference_selection') {
-        const nextProvider = String(args?.provider ?? 'omlx');
+        const nextProvider = String(args?.provider ?? 'local_engine');
         return {
-          ...agyStatus({ engineProvider: nextProvider as 'omlx' | 'agy' }),
+          ...agyStatus({ engineProvider: nextProvider as 'local_engine' | 'agy' }),
           provider: nextProvider,
           agy: {
             installed: true,
@@ -580,9 +580,9 @@ describe('the Studio menu', () => {
           <StudioMenu
             {...props({
               engines: currentEngines,
-              omlx: currentOmlx,
+              localEngine: currentLocalEngine,
               onEngines,
-              onOmlx,
+              onLocalEngine,
             })}
           />,
           root,
@@ -598,7 +598,7 @@ describe('the Studio menu', () => {
 
     // 1. Switch from agy -> Local.
     await click(button(/^Local$/, root.querySelector('.studio-providers')!));
-    expect(currentEngines.provider).toBe('omlx');
+    expect(currentEngines.provider).toBe('local_engine');
     expect(currentEngines.agy?.installed).toBe(true);
     await rerender();
 
@@ -613,8 +613,8 @@ describe('the Studio menu', () => {
     // 3. Move to another tier already on this Mac.
     await click(tier('smart'));
     await flush();
-    expect(call).toHaveBeenCalledWith('omlx_set_active_model', { modelId: 'gemma-3-12b-it-4bit' });
-    expect(call).not.toHaveBeenCalledWith('omlx_download_model', expect.anything());
+    expect(call).toHaveBeenCalledWith('local_engine_set_active_model', { modelId: 'gemma-3-12b-it-4bit' });
+    expect(call).not.toHaveBeenCalledWith('local_engine_download_model', expect.anything());
     await rerender();
     expect(tier('smart').getAttribute('aria-pressed')).toBe('true');
 
@@ -637,10 +637,10 @@ describe('the Studio menu', () => {
     call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'app_update_status') return { state: 'up_to_date', currentVersion: '0.4.1' };
       if (cmd === 'set_inference_selection') {
-        const nextProvider = String(args?.provider ?? 'omlx');
+        const nextProvider = String(args?.provider ?? 'local_engine');
         // Exact buggy legacy shape: top-level installed/models + provider + claude, NO nested `agy` key.
         return {
-          ...agyStatus({ engineProvider: nextProvider as 'omlx' | 'agy' }),
+          ...agyStatus({ engineProvider: nextProvider as 'local_engine' | 'agy' }),
           provider: nextProvider,
           claude: { installed: false, binaryPath: null, models: [], defaultModel: null, efforts: [], error: null },
           claudeModel: null,
@@ -659,7 +659,7 @@ describe('the Studio menu', () => {
     await click(trigger());
     await openTutor();
     await click(button(/^Local$/, root.querySelector('.studio-providers')!));
-    expect(currentEngines.provider).toBe('omlx');
+    expect(currentEngines.provider).toBe('local_engine');
     expect(currentEngines.agy?.installed).toBe(true);
     await rerender();
 
@@ -738,14 +738,14 @@ describe('the Studio menu', () => {
     const online = buttons(menu()!).find((b) => b.textContent === 'Go online')!;
     expect(online).toBeDefined();
     await act(async () => void online.click());
-    expect(call).toHaveBeenCalledWith('omlx_set_offline_mode', { offline: false });
+    expect(call).toHaveBeenCalledWith('local_engine_set_offline_mode', { offline: false });
     expect(menu()!.querySelector('.studio-efforts')).toBeNull();
   });
 
   it('switches to Claude through the unified engines API', async () => {
     call.mockResolvedValue({ state: 'up_to_date', currentVersion: '0.1.2' });
     detectUnified({ claudeModel: 'sonnet' });
-    const engines = normalizeEngines(unifiedStatus({ provider: 'omlx' }))!;
+    const engines = normalizeEngines(unifiedStatus({ provider: 'local_engine' }))!;
     const p = await openMenu({ engines });
     await openTutor();
     expect(providerButtons()).toEqual(['Local', 'Claude']);
@@ -804,23 +804,23 @@ describe('the Studio menu', () => {
     let downloaded = false;
     call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'app_update_status') return { state: 'up_to_date', currentVersion: '0.4.2' };
-      if (cmd === 'omlx_models') return tutorModels().map((m) => (downloaded && m.tier === 'fast' ? { ...m, installed: true } : m));
-      if (cmd === 'omlx_download_model') {
+      if (cmd === 'local_engine_models') return tutorModels().map((m) => (downloaded && m.tier === 'fast' ? { ...m, installed: true } : m));
+      if (cmd === 'local_engine_download_model') {
         await new Promise<void>((resolve) => (finish = resolve));
         downloaded = true;
         return { ...tutorModels()[0]!, installed: true };
       }
-      if (cmd === 'omlx_set_active_model') return omlx({ activeModel: String(args?.modelId), loadedModels: [String(args?.modelId)] });
+      if (cmd === 'local_engine_set_active_model') return localEngine({ activeModel: String(args?.modelId), loadedModels: [String(args?.modelId)] });
       return null;
     });
     const custom = { url: null, model: null, keySet: false, reachable: false, models: [], discovered: [] };
-    const onOmlx = vi.fn();
+    const onLocalEngine = vi.fn();
     // Asleep, with a server of the learner's own available: neither puts a control here.
     await openMenu({
       engines: { ...fromAgyStatus(notInstalled())!, custom },
-      omlx: omlx({ running: false, activeModel: 'Qwen3.5-9B-MLX-4bit', loadedModels: [], servedModelName: null }),
+      localEngine: localEngine({ running: false, activeModel: 'Qwen3.5-9B-MLX-4bit', loadedModels: [], servedModelName: null }),
       progress: { stage: 'download', message: 'org/repo', percent: 42, bytesDone: 42, bytesTotal: 100, done: false, error: null },
-      onOmlx,
+      onLocalEngine,
     });
     await openTutor();
     expect(tierTexts()).toEqual(['Fast~3.1 GB', 'Balanced', 'Smart~8.1 GB', 'GeniusNeeds 32 GB']);
@@ -829,7 +829,7 @@ describe('the Studio menu', () => {
     expect(menu()!.querySelector('input, .model-picker, .studio-efforts, .studio-providers')).toBeNull();
 
     await click(tier('fast'));
-    expect(call).toHaveBeenCalledWith('omlx_download_model', { repoId: 'mlx-community/Qwen3.5-4B-MLX-4bit' });
+    expect(call).toHaveBeenCalledWith('local_engine_download_model', { repoId: 'mlx-community/Qwen3.5-4B-MLX-4bit' });
     const progressEl = menu()!.querySelector('[data-testid="model-progress"]')!;
     expect(progressEl.textContent).toContain('Downloading Fast Tutor · 42%');
     expect(progressEl.querySelector('[data-action="cancel-download"]')?.textContent).toBe('Cancel');
@@ -837,14 +837,14 @@ describe('the Studio menu', () => {
     await act(async () => finish());
     await flush(6);
     // Activating a model also starts a sleeping engine.
-    expect(call).toHaveBeenCalledWith('omlx_set_active_model', { modelId: 'Qwen3.5-4B-MLX-4bit' });
-    expect(onOmlx).toHaveBeenCalledWith(expect.objectContaining({ activeModel: 'Qwen3.5-4B-MLX-4bit' }));
+    expect(call).toHaveBeenCalledWith('local_engine_set_active_model', { modelId: 'Qwen3.5-4B-MLX-4bit' });
+    expect(onLocalEngine).toHaveBeenCalledWith(expect.objectContaining({ activeModel: 'Qwen3.5-4B-MLX-4bit' }));
     expect(tierTexts()[0]).toBe('Fast');
   });
 
   it('lists models by name when an older app sends no tiers', async () => {
     call.mockImplementation(async (cmd: string) =>
-      cmd === 'omlx_models' ? tutorModels().map(({ tier: _, tierPicks: __, fit: ___, ...m }) => m) : null,
+      cmd === 'local_engine_models' ? tutorModels().map(({ tier: _, tierPicks: __, fit: ___, ...m }) => m) : null,
     );
     await openMenu();
     await openTutor();
@@ -957,23 +957,23 @@ describe('engines', () => {
     expect(normalizeEngines(null)).toBeNull();
     const agyOnly = normalizeEngines(agyStatus())!;
     expect(agyOnly.claude).toBeNull();
-    expect(tutorName(agyOnly, omlx())).toBe('Gemini 4 Neon');
-    expect(tutorName({ ...agyOnly, offlineMode: true }, omlx())).toBe('Inkling');
-    expect(tutorName(fromAgyStatus(notInstalled()), omlx())).toBe('Inkling');
-    expect(tutorName(normalizeEngines(unifiedStatus())!, omlx())).toBe('Claude Sonnet');
+    expect(tutorName(agyOnly, localEngine())).toBe('Gemini 4 Neon');
+    expect(tutorName({ ...agyOnly, offlineMode: true }, localEngine())).toBe('Inkling');
+    expect(tutorName(fromAgyStatus(notInstalled()), localEngine())).toBe('Inkling');
+    expect(tutorName(normalizeEngines(unifiedStatus())!, localEngine())).toBe('Claude Sonnet');
   });
 
   it('preserves agy when a unified reply omits the nested agy key (legacy flat shape)', () => {
     const buggyReply = {
-      ...agyStatus({ engineProvider: 'omlx', offlineMode: false }),
-      provider: 'omlx',
+      ...agyStatus({ engineProvider: 'local_engine', offlineMode: false }),
+      provider: 'local_engine',
       claude: { installed: false, binaryPath: null, models: [], defaultModel: null, efforts: [], error: null },
       claudeModel: null,
       claudeEffort: 'medium',
     };
     const parsed = normalizeEngines(buggyReply);
     expect(parsed).not.toBeNull();
-    expect(parsed!.provider).toBe('omlx');
+    expect(parsed!.provider).toBe('local_engine');
     expect(parsed!.agy?.installed).toBe(true);
     expect(parsed!.agy?.models.length).toBeGreaterThan(0);
     expect(parsed!.claude?.installed).toBe(false);

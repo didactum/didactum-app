@@ -1,4 +1,4 @@
-//! The one reading of a version: oMLX provisioning and Didactum's own updates share it.
+//! The one reading of a version: the engine and Didactum's own updates share it.
 
 use std::cmp::Ordering;
 
@@ -131,7 +131,7 @@ mod tests {
     fn extraction_keeps_the_prerelease_that_orders_a_preview_below_its_release() {
         for (raw, found) in [
             ("v0.9.0-rc.1", "0.9.0-rc.1"),
-            ("omlx, version 0.9.0rc2.", "0.9.0-rc.2"),
+            ("engine, version 0.9.0rc2.", "0.9.0-rc.2"),
             ("0.9.0.dev3+g1a2b", "0.9.0-dev.3"),
             ("0.9.0b1", "0.9.0-b.1"),
             ("0.9.0-beta", "0.9.0-beta"),

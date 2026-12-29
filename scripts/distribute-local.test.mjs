@@ -4,7 +4,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, writeFileS
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { vendorDadeServer } from './distribute-local.mjs';
+import { defaultMinNativeVersion, meetsIpcFloor, vendorDadeServer } from './distribute-local.mjs';
 
 const skip = process.platform !== 'darwin' && 'needs cc and otool';
 const host = (...parts) => ['', ...parts].join('/');
@@ -100,4 +100,12 @@ test('a build with no lib folder is taken as it is', { skip }, () => {
   const f = fixture();
   cc([join(f.root, 'alone.c'), '-o', f.bin]);
   execFileSync(vendorDadeServer(f.macos, { DADE_SERVER_BIN: f.bin }));
+});
+
+test('a live bundle is never offered to a binary without its engine commands', () => {
+  // Binaries through 1.6.0 lack the `local_engine_*` commands.
+  const defaults = ['1.6.0', '1.6.1', '1.6.4', '1.7.3', '2.0.1'].map(defaultMinNativeVersion);
+  assert.deepEqual(defaults, ['1.6.1', '1.6.1', '1.6.1', '1.7.0', '2.0.0']);
+  assert.deepEqual(['1.5.9', '1.6.0', '1.6.0-beta.2'].filter(meetsIpcFloor), []);
+  assert.ok(['1.6.1-nightly.5', 'v1.6.1', '1.10.0', '2.0.0'].every(meetsIpcFloor));
 });

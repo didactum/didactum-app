@@ -17,7 +17,7 @@ use crate::http::Server;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(600);
 
-/// An already-running oMLX endpoint discovered in the host environment.
+/// An already-running model server discovered in the host environment.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DiscoveredServer {
     pub base_url: String,
@@ -68,11 +68,11 @@ pub(crate) fn autodiscover_disabled() -> bool {
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
 }
 
-/// Discover an already-running oMLX endpoint from environment variables or
-/// well-known loopback ports (`8094` router, `8000` oMLX.app, `8092` replica, `18420` default).
+/// Discover an already-running model server from environment variables or
+/// well-known loopback ports (`8094` router, `8000` common server default, `8092` replica, `18420` Didactum Engine).
 ///
 /// Set `DIDACTUM_DISABLE_AUTODISCOVER=1` to skip loopback probing (useful in hermetic tests).
-pub async fn discover_running_omlx() -> Option<DiscoveredServer> {
+pub async fn discover_external_server() -> Option<DiscoveredServer> {
     if let Some(configured) = env_configured_server() {
         return Some(configured);
     }
@@ -117,7 +117,7 @@ impl LocalEngineKind {
     }
 }
 
-/// A non-oMLX OpenAI-compatible server found on this Mac, with the models it serves.
+/// Another OpenAI-compatible server found on this Mac, with the models it serves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalEngine {
     pub kind: LocalEngineKind,
@@ -125,7 +125,7 @@ pub struct LocalEngine {
     pub models: Vec<String>,
 }
 
-/// Loopback ports of the engines Didactum can use besides oMLX.
+/// Loopback ports of the engines Didactum can use besides its own.
 pub const LOCAL_ENGINE_PORTS: [(LocalEngineKind, u16); 3] = [
     (LocalEngineKind::Ollama, 11434),
     (LocalEngineKind::LmStudio, 1234),
@@ -201,7 +201,7 @@ pub fn is_loopback_url(url: &str) -> bool {
 }
 
 /// Probe every candidate at once under one [`PROBE_TIMEOUT`], returning the first in
-/// priority (list) order that proves itself to be an oMLX / OpenAI-compatible model server.
+/// priority (list) order that proves itself to be an OpenAI-compatible model server.
 pub async fn probe_candidates(candidates: &[DiscoveryCandidate]) -> Option<DiscoveredServer> {
     let deadline = Instant::now() + PROBE_TIMEOUT;
     let mut probes = JoinSet::new();
@@ -279,8 +279,8 @@ async fn accepted_api_key(base_url: &str, keys: &[String]) -> Option<String> {
     keys.first().cloned()
 }
 
-/// Keys an oMLX on this Mac may expect, most explicit first: the environment, then what
-/// oMLX.app saved in its settings, then a shared key file.
+/// Keys a model server on this Mac may expect, most explicit first: the environment, then what
+/// an installed server app saved in its settings, then its shared key file.
 pub fn local_api_keys() -> Vec<String> {
     let mut keys: Vec<String> = read_env_api_key().into_iter().collect();
     if let Some(home) = dirs::home_dir() {
@@ -289,8 +289,8 @@ pub fn local_api_keys() -> Vec<String> {
     dedup_keys(keys)
 }
 
-/// Keys found under `home`: `auth.api_key` (or a top-level `api_key`) in oMLX's
-/// `settings.json`, then `~/.omlx/lan.key`.
+/// Keys found under `home`: `auth.api_key` (or a top-level `api_key`) in the `settings.json` of
+/// oMLX, a third-party server Didactum can connect to, then its `~/.omlx/lan.key`.
 pub fn api_keys_in_home(home: &Path) -> Vec<String> {
     let mut keys = Vec::new();
     for settings in [
@@ -329,14 +329,23 @@ fn dedup_keys(keys: Vec<String>) -> Vec<String> {
     seen
 }
 
-/// Check explicit environment overrides (`DIDACTUM_OMLX_URL`, `OMLX_BASE_URL`, `OMLX_URL`).
+/// Variables that name a server, most explicit first, each with how its source is described.
+/// `DIDACTUM_OMLX_URL` is what Didactum called its own through 1.6.0; the last two are the
+/// third-party oMLX server's.
+pub const SERVER_URL_VARS: [(&str, &str); 4] = [
+    ("DIDACTUM_LOCAL_ENGINE_URL", "configured endpoint"),
+    ("DIDACTUM_OMLX_URL", "configured endpoint"),
+    ("OMLX_BASE_URL", "environment (OMLX_BASE_URL)"),
+    ("OMLX_URL", "environment (OMLX_URL)"),
+];
+/// Variables that hold that server's key, named as in [`SERVER_URL_VARS`].
+pub const SERVER_KEY_VARS: [&str; 3] =
+    ["DIDACTUM_LOCAL_ENGINE_API_KEY", "DIDACTUM_OMLX_API_KEY", "OMLX_API_KEY"];
+
+/// Check the explicit environment overrides in [`SERVER_URL_VARS`].
 pub fn env_configured_server() -> Option<DiscoveredServer> {
     let api_key = read_env_api_key();
-    for (var, source) in [
-        ("DIDACTUM_OMLX_URL", "configured endpoint"),
-        ("OMLX_BASE_URL", "environment (OMLX_BASE_URL)"),
-        ("OMLX_URL", "environment (OMLX_URL)"),
-    ] {
+    for (var, source) in SERVER_URL_VARS {
         if let Ok(raw) = std::env::var(var) {
             let base_url = normalize_base_url(&raw);
             if !base_url.is_empty() {
@@ -354,7 +363,7 @@ pub fn env_configured_server() -> Option<DiscoveredServer> {
 }
 
 fn read_env_api_key() -> Option<String> {
-    for var in ["DIDACTUM_OMLX_API_KEY", "OMLX_API_KEY"] {
+    for var in SERVER_KEY_VARS {
         if let Ok(val) = std::env::var(var) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
@@ -374,7 +383,7 @@ fn normalize_base_url(raw: &str) -> String {
         .to_string()
 }
 
-/// Verify that an HTTP server on a candidate port actually speaks the oMLX /
+/// Verify that an HTTP server on a candidate port actually speaks the
 /// OpenAI models protocol (prevents false positives on unrelated local dev servers).
 /// When recognized, returns the `/health` version string and engine, if it gives them.
 async fn probe_model_endpoint(server: &Server) -> Option<(Option<String>, Option<EngineKind>)> {
@@ -493,7 +502,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discovers_omlx_and_skips_unrelated_http_servers() {
+    async fn discovers_model_server_and_skips_unrelated_http_servers() {
         let random_port = spawn_one_shot_http(vec![
             ("/health", 200, r#"{"status":"ok","app":"unrelated"}"#),
             ("/v1/models", 404, r#"{"error":"nope"}"#),
@@ -501,7 +510,7 @@ mod tests {
         ])
         .await;
 
-        let omlx_port = spawn_one_shot_http(vec![(
+        let server_port = spawn_one_shot_http(vec![(
             "/health",
             200,
             r#"{"status":"healthy","default_model":"Inkling-2-Mini-oQ4e-mtp","engine_pool":{"loaded_count":1}}"#,
@@ -515,15 +524,15 @@ mod tests {
                 source: "unrelated".to_string(),
             },
             DiscoveryCandidate {
-                base_url: format!("http://127.0.0.1:{omlx_port}"),
+                base_url: format!("http://127.0.0.1:{server_port}"),
                 api_keys: Vec::new(),
                 source: "local model router".to_string(),
             },
         ])
         .await
-        .expect("must discover oMLX server");
+        .expect("must discover the model server");
 
-        assert_eq!(found.base_url, format!("http://127.0.0.1:{omlx_port}"));
+        assert_eq!(found.base_url, format!("http://127.0.0.1:{server_port}"));
         assert_eq!(found.source, "local model router");
     }
 
@@ -598,7 +607,7 @@ mod tests {
         assert_eq!(found.source, "good-auth");
         assert_eq!(found.api_key.as_deref(), Some("good-key"));
 
-        // 3. Cold-boot 503 {"status":"loading"} is recognized immediately as oMLX,
+        // 3. Cold-boot 503 {"status":"loading"} is recognized immediately as a model server,
         //    and generic /health {"status":"ok"} falls back to /v1/models OpenAI list.
         let loading_port =
             spawn_one_shot_http(vec![("/health", 503, r#"{"status":"loading"}"#)]).await;
@@ -608,7 +617,7 @@ mod tests {
             source: "cold-boot-loading".to_string(),
         }])
         .await
-        .expect("503 loading must count as oMLX");
+        .expect("503 loading must count as a model server");
         assert_eq!(loading.base_url, format!("http://127.0.0.1:{loading_port}"));
 
         let openai_port = spawn_one_shot_http(vec![
@@ -696,7 +705,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_omlx_app_keys_from_settings_then_key_file() {
+    fn reads_server_app_keys_from_settings_then_key_file() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
         let write = |rel: &str, body: &str| {

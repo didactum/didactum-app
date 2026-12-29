@@ -1,6 +1,6 @@
 //! Agent skills + slideshow: registry lookup, zero-roundtrip auto-activation, KV-cache prefix
 //! safety, the `load_skill` and `create_slideshow` tools, strict SVG sanitization, deck
-//! validation and surgical slide patching, end to end through a mock oMLX server.
+//! validation and surgical slide patching, end to end through a mock local engine server.
 
 use std::sync::{Arc, Mutex};
 
