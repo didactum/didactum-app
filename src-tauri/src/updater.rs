@@ -66,6 +66,14 @@ const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Vers
 /// binaries; this keeps older web UIs off newer ones, as when returning to Stable from Nightly.
 pub const IPC_FLOOR: &str = "1.6.1-0";
 
+/// Whether a web UI that needs `min_native_version` can call the binary at `current_native_version`:
+/// the binary is new enough, and both are on the same side of [`IPC_FLOOR`].
+pub fn is_ipc_compatible(min_native_version: &str, current_native_version: &str) -> bool {
+    let past_floor = |version| compare_versions(version, IPC_FLOOR) != Ordering::Less;
+    compare_versions(min_native_version, current_native_version) != Ordering::Greater
+        && past_floor(min_native_version) == past_floor(current_native_version)
+}
+
 pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
@@ -738,9 +746,8 @@ impl Manifest {
         Ok(())
     }
 
-    /// True when this release carries a valid `hotUrl` + `hotSha256` AND `minNativeVersion`
-    /// is semver `<= current_native_version`, on the same side of [`IPC_FLOOR`]: a web UI from
-    /// before the floor calls commands this binary no longer has.
+    /// True when this release carries a valid `hotUrl` + `hotSha256` AND its `minNativeVersion`
+    /// passes [`is_ipc_compatible`].
     pub fn supports_live_hot_update(&self, current_native_version: &str) -> bool {
         let has_url = self
             .hot_url
@@ -760,11 +767,7 @@ impl Manifest {
         else {
             return false;
         };
-        has_url
-            && has_sha
-            && compare_versions(min_native, current_native_version) != Ordering::Greater
-            && !(compare_versions(current_native_version, IPC_FLOOR) != Ordering::Less
-                && compare_versions(min_native, IPC_FLOOR) == Ordering::Less)
+        has_url && has_sha && is_ipc_compatible(min_native, current_native_version)
     }
 
     /// Where the archive is, resolved against the manifest's own location.

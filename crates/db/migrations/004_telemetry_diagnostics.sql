@@ -1,4 +1,4 @@
--- Outbox for anonymous crash and error reports (a Rust panic, an oMLX crash, a frontend error):
+-- Outbox for anonymous crash and error reports (a Rust panic, an engine crash, a frontend error):
 -- a scrubbed summary and at most 30 scrubbed log lines each. Like `telemetry_queue`, rows leave
 -- only after the server answers 2xx, and the trigger keeps the 100 newest so an install that is
 -- never online cannot grow it without bound.

@@ -935,6 +935,60 @@ async fn newer_native_binary_automatically_supersedes_and_prunes_older_hot_bundl
     assert_eq!(manager.serve_protocol_request("/manifest.json", &slot).status, 404);
 }
 
+/// A newer binary leaves another channel's bundle alone, unless its web UI would call commands
+/// from the other side of `updater::IPC_FLOOR`.
+#[tokio::test]
+async fn startup_keeps_another_channels_bundle_only_on_its_side_of_the_ipc_floor() {
+    let tmp = TempDir::new("ipc-floor");
+    let version = "1.6.0-nightly.5";
+    for (min_native, native, loads) in [
+        ("1.6.0", "1.6.0", true),
+        ("1.6.0", "1.6.1-nightly.1", false),
+        ("1.6.0", "1.6.1", false),
+        ("1.6.0", "100.0.0", false),
+        ("1.6.1-nightly.1", "1.6.1", true),
+        ("1.6.1", "100.0.0", true),
+        ("1.6.1", "1.6.0", false),
+    ] {
+        let case = format!("min {min_native} on {native}");
+        let dir = tmp.path().join(format!("{min_native}-on-{native}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bytes, sha) =
+            build_hot_bundle_tar_gz(&dir, version, min_native, b"rt", b"kjs", b"kcss", b"js", b"css");
+        std::fs::write(dir.join("hot-bundle.tar.gz"), &bytes).unwrap();
+        let manifest = updater::Manifest::parse(json!({
+            "version": version, "sha256": "a".repeat(64), "url": "Didactum.app.tar.gz",
+            "hotUrl": "hot-bundle.tar.gz", "hotSha256": sha, "hotSize": bytes.len(),
+            "minNativeVersion": min_native, "channel": "nightly", "seq": 5,
+        }))
+        .unwrap();
+        let source = updater::resolve_source(None, Some(&dir.display().to_string()), None)
+            .unwrap()
+            .unwrap();
+        let manager = HotBundleManager::new(&dir.join("data"));
+        let slot = content::new_runtime_override_slot();
+        let staged = manager.stage(&source, &manifest, true).await.unwrap();
+        manager.activate_staged(&staged, &slot).unwrap();
+        manager.confirm_boot_ok().unwrap();
+        assert!(manager.active_pointer().unwrap().is_from_another_channel(), "{case}");
+
+        let outcome = manager.startup_sync(native, &slot);
+
+        if loads {
+            assert!(matches!(outcome, HotStartupOutcome::Loaded { .. }), "{case}: {outcome:?}");
+        } else {
+            let rolled_back = HotStartupOutcome::RolledBack {
+                version: version.into(),
+                reason: "incompatible_min_native_version".into(),
+            };
+            assert_eq!(outcome, rolled_back, "{case}");
+            assert_eq!(manager.serve_request("/manifest.json", &slot).status, 404, "{case}");
+        }
+        assert_eq!(manager.active_pointer().is_some(), loads, "{case}");
+        assert_eq!(content::read_runtime_override(&slot).is_some(), loads, "{case}");
+    }
+}
+
 #[test]
 fn startup_keeps_the_active_and_one_previous_staged_bundle() {
     let tmp = TempDir::new("prune");
@@ -1408,12 +1462,6 @@ async fn channels_hot_swap_both_ways_and_return_to_the_native_build_without_netw
     assert_eq!(run("app_update_stage", json!({})).await["state"], "ready");
     let applied = run("app_update_apply", json!({})).await;
     assert_eq!((&applied["liveApplied"], &applied["relaunching"]), (&json!(true), &json!(false)));
-
-    // A newer binary of the compiled channel does not prune another channel's bundle.
-    assert!(matches!(
-        state.hot_updates.startup_sync("100.0.0", &content::new_runtime_override_slot()),
-        HotStartupOutcome::Loaded { .. }
-    ));
 
     let hits = total_hits();
     let status = follow("stable").await;

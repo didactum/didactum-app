@@ -289,10 +289,9 @@ impl HotBundleManager {
             };
         }
 
-        // Compatibility guard: if minNativeVersion > current native binary, deactivate safely.
-        if updater::compare_versions(&pointer.min_native_version, current_native_version)
-            == std::cmp::Ordering::Greater
-        {
+        // Compatibility guard, for every channel: a bundle this binary cannot serve is deactivated,
+        // as when a manual install crosses `updater::IPC_FLOOR` under a Nightly bundle.
+        if !updater::is_ipc_compatible(&pointer.min_native_version, current_native_version) {
             self.clear_active_locked();
             content::write_runtime_override(runtime_slot, None);
             return HotStartupOutcome::RolledBack {

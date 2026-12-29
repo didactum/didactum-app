@@ -593,7 +593,7 @@ async function main() {
     // Live egress lockdown probe inside OOPIF: fetch to app API & the local engine MUST be blocked by connect-src 'none'
     const egressProbe = await cdp.eval(`(async () => {
       const results = {};
-      for (const [k, u] of [['app', ${JSON.stringify(readyInfo.url + '/api/cmd/get_app_info')}], ['local_engine', ${JSON.stringify(mockLocalEngine.url + '/v1/models')}]]) {
+      for (const [k, u] of [['app', ${JSON.stringify(readyInfo.url + '/api/cmd/get_app_info')}], ['localEngine', ${JSON.stringify(mockLocalEngine.url + '/v1/models')}]]) {
         try {
           await fetch(u);
           results[k] = 'UNEXPECTED_SUCCESS';

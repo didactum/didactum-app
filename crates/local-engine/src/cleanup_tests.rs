@@ -34,7 +34,7 @@ fn legacy_installs_go_and_everything_else_stays_byte_for_byte() {
         "bin/dade-server",
         "bin/dade",
         "bin/oxil-notes.txt",
-        "logs/didactum-omlx.log",
+        "logs/didactum-omlx.log", // the log from before the rename is kept on purpose
         "settings.json",
         "venv-mine/notes",
         "notes.txt",

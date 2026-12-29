@@ -20,7 +20,7 @@ vi.mock('../src/api', async (importOriginal) => ({
 const baseStatus = (overrides: Partial<LocalEngineStatus> = {}): LocalEngineStatus => ({
   installed: true,
   installSource: 'didactum',
-  binaryPath: '/opt/didactum/localEngine',
+  binaryPath: '/opt/didactum/dade-server',
   localEngineVersion: '0.8.5',
   running: true,
   loading: false,
