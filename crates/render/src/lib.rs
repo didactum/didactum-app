@@ -4,6 +4,7 @@
 //! visual-QA (`eyes`) engine for Didactum Living Sheet v1.
 
 pub mod chem;
+pub mod csg;
 pub mod cutaway;
 pub mod diagram;
 pub mod eyes;
@@ -13,6 +14,8 @@ pub mod ink;
 pub mod math;
 pub mod motion;
 pub mod music;
+pub mod sculpt;
+pub mod sdf;
 pub mod shader;
 pub mod shader3d;
 

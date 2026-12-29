@@ -593,6 +593,7 @@ pub const BUILTIN_SKILLS: &[AgentSkill] = &[
             "motion explainer",
             "2.5d stack",
             "cross section",
+            "solid geometry",
             "volume of revolution",
             "3d cutaway",
             "phyllotaxis",

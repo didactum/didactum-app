@@ -83,3 +83,18 @@ FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
 COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+-------------------------------------------------------------------------------
+5. Crater and Claymation (methods followed by `csg/`, `sdf/` and `sculpt.rs`)
+-------------------------------------------------------------------------------
+Sources: https://github.com/UverseLabs/crater
+         https://github.com/fournarin/claymation
+License: MIT
+
+Copyright (c) 2026 Uverse (https://uverse.dev)
+Copyright (c) 2026 Narinthon Yangngam
+
+The mesh booleans, prepared plane cuts and measurement in `csg/` follow Crater's
+approach, and the blended distance fields and baked crease shading in `sdf/`
+follow Claymation's. Both are written anew in Rust; neither project's source is
+included.

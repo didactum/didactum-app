@@ -1683,3 +1683,79 @@ fn motion_form_passes_on_what_the_eyes_see_and_what_the_script_gets_wrong() {
     assert!(film.is_some() && s.findings().iter().all(|f| f.message.starts_with("Skipped")), "{:?}", s.findings());
     assert!(motion("").1.is_none());
 }
+
+/// One `@sculpt` block, as its scene and its findings.
+fn sculpted(body: &str) -> (Option<serde_json::Value>, Vec<Finding>) {
+    let mut s = Session::new("sculpt");
+    s.feed(&format!("@sculpt\n{body}\n@end\n"));
+    s.finish();
+    let scene = s.scene().iter().find_map(|(_, op)| match op {
+        Op::Embed { tag: KitTag::DidactumScene3d, json, .. } => Some(json.clone()),
+        _ => None,
+    });
+    (scene, s.findings())
+}
+
+#[test]
+fn sculpt_builds_cuts_and_measures_what_the_lines_say() {
+    let part_ids = |scene: &serde_json::Value| -> Vec<String> {
+        scene["parts"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap().to_string()).collect()
+    };
+    let near = |value: &serde_json::Value, want: f64| {
+        let got = value.as_f64().unwrap();
+        assert!((got - want).abs() < 2e-3 * want, "{got} for {want}");
+    };
+    let pi = std::f64::consts::PI;
+
+    // Round solids stand up along y; the bore goes right through, and the slice shows it in section.
+    let (scene, findings) =
+        sculpted("box block size:2,1,2\ncylinder bore r:0.5 h:2\nsubtract part block bore\nslice normal:(1, 0, 0) at:0\nunits cm");
+    let scene = scene.unwrap();
+    assert!(findings.is_empty(), "{findings:?}");
+    assert_eq!(part_ids(&scene), ["part", "part-cut", "part-off"]);
+    assert_eq!((&scene["shader"], &scene["metrics"]["units"]), (&"technical-cutaway".into(), &"cm".into()));
+    near(&scene["metrics"]["volume"], (4.0 - pi / 4.0) / 2.0);
+    near(&scene["metrics"]["cap_area"], 1.0);
+    // The viewer reads it as its own, and has the look to draw it with.
+    let read: render::geom3d::scene::MeshScene3D = serde_json::from_value(scene.clone()).unwrap();
+    assert!(read.vertex_glsl.starts_with("#version 300 es") && read.fragment_glsl.starts_with("#version 300 es"));
+    assert!(read.slice_plane.is_some() && read.metrics.is_some());
+
+    // Clay, with neither names nor a list of what to blend.
+    let (scene, findings) = sculpted("sdf_sphere r:1 at:-0.8,0,0\nsdf_capsule r:0.4 h:3 axis:x\nsmooth_union k:0.25\nshader tactile-clay");
+    let scene = scene.unwrap();
+    assert!(findings.is_empty(), "{findings:?}");
+    assert_eq!((part_ids(&scene).len(), scene["shader"].as_str()), (1, Some("tactile-clay")));
+    assert!(scene["parts"][0]["ao"].as_array().unwrap().iter().any(|a| a.as_f64().unwrap() < 0.8));
+
+    // Every shape, and every way of combining, comes out as something.
+    let shapes = ["box", "sphere", "cylinder", "cone", "prism", "capsule", "torus", "ellipsoid", "sdf_box", "sdf_cone"];
+    let ops = ["union", "subtract", "intersect", "smooth_union", "smooth_subtract", "smooth_intersect"];
+    for (i, shape) in shapes.iter().enumerate() {
+        let op = ops[i % ops.len()];
+        let (scene, findings) = sculpted(&format!("{shape} a\nbox b size:0.6 at:0.2,0.2,0.1 rot:0,30,0\n{op} c a b\nslice y at:0.01"));
+        assert!(scene.is_some() && findings.is_empty(), "{shape} {op}: {findings:?}");
+    }
+}
+
+#[test]
+fn sculpt_says_which_line_to_fix() {
+    for (body, line, says) in [
+        ("box a\nsphere r:-1", 3, "above 0"),
+        ("box a size:1e9", 2, "size"),
+        ("box a size:NaN", 2, "size"),
+        ("box a wdith:2", 2, "no option wdith"),
+        ("box a\nsubtract b a hole", 3, "no solid \"hole\""),
+        ("box a\nunion", 3, "two solids"),
+        ("box a\nslice at:1", 3, "direction"),
+        ("box a\nslice normal:(0,0,0) at:1", 3, "normal"),
+        ("box a\nslice x at:9", 3, "fix: at:0.00"),
+        ("box a\nshader glass", 3, "tactile-clay"),
+        ("box a\nbox b at:5,0,0\nintersect c a b", 0, "fix:"),
+    ] {
+        let (_, findings) = sculpted(body);
+        assert!(findings.iter().any(|f| f.line == line && f.message.contains(says)), "{body}: {findings:?}");
+    }
+    let (scene, findings) = sculpted(&(0..26).map(|i| format!("box s{i} at:{i},0,0")).collect::<Vec<_>>().join("\n"));
+    assert!(scene.is_some() && findings.len() == 2, "the first 24 are drawn: {}", findings.len());
+}
