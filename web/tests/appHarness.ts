@@ -10,7 +10,7 @@ import type {
   LearnerProfile,
   LessonBuild,
   LibraryChanged,
-  OmlxStatus,
+  LocalEngineStatus,
   ProfilesState,
   Settings,
   StudyStats,
@@ -53,11 +53,11 @@ export const telemetryMock = {
 
 const settings: Settings = { theme: 'dark', offlineMode: true, activeModel: 'inkling-26b', onboardingCompleted: true };
 
-const omlx: OmlxStatus = {
+const localEngine: LocalEngineStatus = {
   installed: true,
   installSource: 'external',
   binaryPath: null,
-  omlxVersion: '0.9.0',
+  localEngineVersion: '0.9.0',
   running: true,
   loading: false,
   offlineMode: true,
@@ -139,7 +139,7 @@ export function answerCalls(own: Answers): void {
   const answers: Answers = {
     profiles_list: () => profiles,
     get_settings: () => settings,
-    omlx_status: () => omlx,
+    local_engine_status: () => localEngine,
     kiosk_status: () => kiosk,
     get_learner_profile: () => profile,
     app_update_resume: () => ({ conversationId: null }),

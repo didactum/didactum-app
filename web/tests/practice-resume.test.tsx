@@ -285,7 +285,7 @@ describe('review continuity during tutor turns and Concept Graph round-trip', ()
       if (cmd === 'profiles_list') return { activeProfileId: 'p1', profiles: [] };
       if (cmd === 'app_update_resume') return { conversationId: null };
       if (cmd === 'get_settings') return { theme: 'dark', offlineMode: false, onboardingCompleted: true };
-      if (cmd === 'omlx_status') return { installed: true, running: true, loading: false, offlineMode: false, activeModel: 'm1', loadedModels: ['m1'], lastError: null };
+      if (cmd === 'local_engine_status') return { installed: true, running: true, loading: false, offlineMode: false, activeModel: 'm1', loadedModels: ['m1'], lastError: null };
       if (cmd === 'list_conversations') return [{ id: 'conv-1', title: 'Study', messageCount: 0, createdAt: 1, updatedAt: 1 }];
       if (cmd === 'list_due_flashcards') return [due('c1', 'Why is the sky blue?', 'Rayleigh scattering')];
       if (cmd === 'forge_subject_exam') return [{ id: 'q1', explainerId: 'e1', explainerTitle: 'Optics', concept: 'Scattering', prompt: 'Why?', options: ['A', 'B'] }];

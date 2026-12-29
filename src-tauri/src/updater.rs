@@ -61,6 +61,19 @@ pub const PENDING_IN_KIOSK: &str = "update_pending_in_kiosk";
 pub const PENDING_KEYS: &[&str] = &[PENDING_FROM, PENDING_TO, PENDING_TRIGGER, PENDING_IN_KIOSK];
 const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister";
 
+/// The first version, prereleases included, whose web UI and binary call the engine commands
+/// `local_engine_*`. `IPC_FLOOR` in `scripts/distribute-local.mjs` keeps newer web UIs off older
+/// binaries; this keeps older web UIs off newer ones, as when returning to Stable from Nightly.
+pub const IPC_FLOOR: &str = "1.6.1-0";
+
+/// Whether a web UI that needs `min_native_version` can call the binary at `current_native_version`:
+/// the binary is new enough, and both are on the same side of [`IPC_FLOOR`].
+pub fn is_ipc_compatible(min_native_version: &str, current_native_version: &str) -> bool {
+    let past_floor = |version| compare_versions(version, IPC_FLOOR) != Ordering::Less;
+    compare_versions(min_native_version, current_native_version) != Ordering::Greater
+        && past_floor(min_native_version) == past_floor(current_native_version)
+}
+
 pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
@@ -733,8 +746,8 @@ impl Manifest {
         Ok(())
     }
 
-    /// True when this release carries a valid `hotUrl` + `hotSha256` AND `minNativeVersion`
-    /// is semver `<= current_native_version`.
+    /// True when this release carries a valid `hotUrl` + `hotSha256` AND its `minNativeVersion`
+    /// passes [`is_ipc_compatible`].
     pub fn supports_live_hot_update(&self, current_native_version: &str) -> bool {
         let has_url = self
             .hot_url
@@ -754,9 +767,7 @@ impl Manifest {
         else {
             return false;
         };
-        has_url
-            && has_sha
-            && compare_versions(min_native, current_native_version) != Ordering::Greater
+        has_url && has_sha && is_ipc_compatible(min_native, current_native_version)
     }
 
     /// Where the archive is, resolved against the manifest's own location.
@@ -2427,5 +2438,24 @@ mod tests {
         // Verified hot bundle strictly newer than compile-time current_version() surfaces on status().
         activate_version("99.0.0");
         assert_eq!(updater.status().current_version, "99.0.0");
+    }
+
+    /// Across [`IPC_FLOOR`] the web UI and the binary call the engine commands by different names.
+    #[test]
+    fn a_live_bundle_never_crosses_the_ipc_floor() {
+        let live = |min_native: &str, native: &str| {
+            Manifest::parse(serde_json::json!({
+                "version": "1.6.0", "sha256": "f".repeat(64), "url": "Didactum.app.tar.gz",
+                "hotUrl": "hot-bundle.tar.gz", "hotSha256": "a".repeat(64), "minNativeVersion": min_native,
+            }))
+            .unwrap()
+            .supports_live_hot_update(native)
+        };
+        assert!(live("1.6.0", "1.6.0") && live("1.6.1", "1.6.1") && live("1.6.1", "1.7.0"));
+        assert!(live("1.6.1-nightly.5", "1.6.1-nightly.5"));
+        assert!(!live("1.6.1", "1.6.0"), "a new web UI on an old binary");
+        for native in ["1.6.1-nightly.5", "1.6.1", "1.7.0"] {
+            assert!(!live("1.6.0", native), "an old web UI on {native}");
+        }
     }
 }

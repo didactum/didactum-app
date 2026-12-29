@@ -1,4 +1,4 @@
-//! A wedged or stalled oMLX never holds a learner up.
+//! A wedged or stalled engine never holds a learner up.
 
 mod common;
 
@@ -47,9 +47,9 @@ async fn a_stalled_server_download_is_cancelled_and_resumed_directly() {
     std::fs::create_dir_all(models.join("org/model")).unwrap();
     std::fs::write(models.join("org/model/partial"), "x").unwrap();
 
-    let mut omlx = LocalEngineConfig::new(root.path().join("omlx"), &models);
-    omlx.external_base_url = Some(server.url.clone());
-    let supervisor = LocalEngineSupervisor::new(omlx)
+    let mut local_engine = LocalEngineConfig::new(root.path().join("local-engine"), &models);
+    local_engine.external_base_url = Some(server.url.clone());
+    let supervisor = LocalEngineSupervisor::new(local_engine)
         .with_hf_endpoint(&server.url)
         .with_deadlines(Duration::from_secs(8), Duration::from_millis(1500));
 
@@ -86,7 +86,7 @@ async fn cancelling_a_download_the_server_already_had_stops_its_task() {
     };
     server.json("/admin/api/hf/tasks", tasks("downloading"));
     server.json("/admin/api/hf/cancel/t9", json!({"success": true}));
-    let mut config = LocalEngineConfig::new(root.path().join("omlx"), root.path().join("models"));
+    let mut config = LocalEngineConfig::new(root.path().join("local-engine"), root.path().join("models"));
     config.external_base_url = Some(server.url.clone());
     let supervisor = LocalEngineSupervisor::new(config);
 
@@ -130,7 +130,7 @@ async fn a_wedged_model_listing_does_not_stall_a_health_refresh() {
         }
     });
     let root = tempfile::tempdir().unwrap();
-    let mut config = LocalEngineConfig::new(root.path().join("omlx"), root.path().join("models"));
+    let mut config = LocalEngineConfig::new(root.path().join("local-engine"), root.path().join("models"));
     config.external_base_url = Some(url);
     let supervisor = LocalEngineSupervisor::new(config)
         .with_deadlines(Duration::from_millis(600), Duration::from_secs(120));

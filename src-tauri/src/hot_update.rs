@@ -4,7 +4,7 @@
 //! Didactum downloads ONLY the tiny `hot-bundle.tar.gz` (~180 KB), verifies its SHA-256 and
 //! archive contents safely, stages it under `<data_dir>/hot-bundles/staged/<version>-<sha>/`,
 //! and activates it in-place with zero further downloads, zero app restart, zero Kiosk unlock,
-//! and zero oMLX restart.
+//! and zero engine restart.
 
 use protocol::clock::now_secs;
 use std::collections::BTreeMap;
@@ -289,10 +289,9 @@ impl HotBundleManager {
             };
         }
 
-        // Compatibility guard: if minNativeVersion > current native binary, deactivate safely.
-        if updater::compare_versions(&pointer.min_native_version, current_native_version)
-            == std::cmp::Ordering::Greater
-        {
+        // Compatibility guard, for every channel: a bundle this binary cannot serve is deactivated,
+        // as when a manual install crosses `updater::IPC_FLOOR` under a Nightly bundle.
+        if !updater::is_ipc_compatible(&pointer.min_native_version, current_native_version) {
             self.clear_active_locked();
             content::write_runtime_override(runtime_slot, None);
             return HotStartupOutcome::RolledBack {

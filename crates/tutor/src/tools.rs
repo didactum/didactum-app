@@ -473,7 +473,7 @@ pub struct InferenceSample {
 /// A turn that failed in a way worth counting. `turn_index` is the tool round it happened in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnFault {
-    /// The stream to the model failed; `http_status` when oMLX answered with an error status.
+    /// The stream to the model failed; `http_status` when the local engine answered with an error status.
     Stream { http_status: Option<u16> },
     MalformedToolJson,
     MaxTurns,
@@ -792,7 +792,7 @@ pub(crate) fn artifact_tool_def(name: &str, board_note: &str) -> ToolDefinition 
 }
 
 /// Return all Didactum tutor tool definitions in deterministic alphabetical order
-/// with canonical sorted JSON schema keys for maximum oMLX SSD KV prefix cache hits.
+/// with canonical sorted JSON schema keys for maximum local-engine SSD KV prefix cache hits.
 pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
     let builtin_playbooks: Vec<&str> = all_skills().iter().map(|s| s.id).collect();
     let load_skill_description = format!(

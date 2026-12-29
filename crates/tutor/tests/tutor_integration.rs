@@ -500,7 +500,7 @@ fn sse_data(val: &Value) -> String {
 }
 
 #[tokio::test]
-async fn mock_omlx_sse_end_to_end_multimodal_tool_burst_compact_results_and_self_repair() {
+async fn mock_local_engine_sse_end_to_end_multimodal_tool_burst_compact_results_and_self_repair() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -724,7 +724,7 @@ async fn mock_omlx_sse_end_to_end_multimodal_tool_burst_compact_results_and_self
         assert!(state.created_flashcards[0].deck_html.as_deref().unwrap_or("").contains("<didactum-flashcards"));
     }
 
-    // 3. Verify requests sent to mock oMLX (headers, multimodal image_url, deterministic tools, compact tool results).
+    // 3. Verify requests sent to mock local engine (headers, multimodal image_url, deterministic tools, compact tool results).
     {
         let reqs = captured_requests.lock().unwrap();
         assert_eq!(reqs.len(), 3);
@@ -738,7 +738,7 @@ async fn mock_omlx_sse_end_to_end_multimodal_tool_burst_compact_results_and_self
         assert_eq!(reqs[0].json_body["stream"], Value::Bool(true));
         assert_eq!(
             reqs[0].json_body["max_tokens"],
-            json!(protocol::constants::omlx_defaults::DEFAULT_MAX_TOKENS)
+            json!(protocol::constants::local_engine_defaults::DEFAULT_MAX_TOKENS)
         );
 
         // Multimodal image_url data URI in user message:
@@ -1389,7 +1389,7 @@ async fn a_long_lopsided_history_is_trimmed_to_budget_and_strictly_alternates() 
     assert!(kept.chars().count() == 64_000 && kept.ends_with("THE-END"));
 }
 
-/// Issue #64: a keyless client must not invent a bearer. An oMLX that has a key refuses a
+/// Issue #64: a keyless client must not invent a bearer. A local engine that has a key refuses a
 /// made-up one with 401; one without a key must see no Authorization header at all.
 #[tokio::test]
 async fn keyless_client_sends_no_authorization_header() {
@@ -1436,7 +1436,7 @@ async fn keyless_client_sends_no_authorization_header() {
             &tx,
         )
         .await
-        .expect("a keyless oMLX answers a keyless client");
+        .expect("a keyless local engine answers a keyless client");
 
     let headers = server_task.await.unwrap();
     assert!(!headers.contains("authorization:"), "{headers}");

@@ -1,4 +1,4 @@
-//! The three background callers against a scripted oMLX.
+//! The three background callers against a scripted local engine.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,7 +10,7 @@ use tutor::CancelToken;
 
 use super::YieldSignal;
 use crate::cast::CastSnapshot;
-use crate::cast_sight::{analyze_via_omlx, CastRecap, SightAnalysisRequest, SightAnalyzeError, SightFeedback, SightVerdict};
+use crate::cast_sight::{analyze_via_local_engine, CastRecap, SightAnalysisRequest, SightAnalyzeError, SightFeedback, SightVerdict};
 use crate::state::{AppState, AppStateConfig};
 
 #[derive(Debug, PartialEq)]
@@ -20,8 +20,8 @@ enum Seen {
     Dropped,
 }
 
-/// An oMLX that answers completions with `reply`, or holds them open while it is `None`.
-async fn omlx(reply: Option<&str>) -> (String, Arc<Mutex<Option<String>>>, mpsc::UnboundedReceiver<Seen>) {
+/// A local engine that answers completions with `reply`, or holds them open while it is `None`.
+async fn local_engine(reply: Option<&str>) -> (String, Arc<Mutex<Option<String>>>, mpsc::UnboundedReceiver<Seen>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let reply = Arc::new(Mutex::new(reply.map(str::to_string)));
@@ -60,9 +60,9 @@ async fn state_for(url: &str) -> (Arc<AppState>, std::path::PathBuf) {
     let state = AppState::init(AppStateConfig {
         data_dir: dir.clone(),
         extra_app_origins: Vec::new(),
-        external_omlx_url: Some(url.to_string()),
-        external_omlx_api_key: None,
-        omlx_binary_override: None,
+        external_server_url: Some(url.to_string()),
+        external_server_api_key: None,
+        local_engine_binary_override: None,
     })
     .await
     .expect("init state");
@@ -74,7 +74,7 @@ async fn state_for(url: &str) -> (Arc<AppState>, std::path::PathBuf) {
 }
 
 async fn next(seen: &mut mpsc::UnboundedReceiver<Seen>) -> Seen {
-    tokio::time::timeout(Duration::from_secs(5), seen.recv()).await.expect("mock oMLX saw nothing").unwrap()
+    tokio::time::timeout(Duration::from_secs(5), seen.recv()).await.expect("mock local engine saw nothing").unwrap()
 }
 
 fn sight(state: &Arc<AppState>, url: &str) -> impl std::future::Future<Output = Result<SightVerdict, SightAnalyzeError>> {
@@ -100,7 +100,7 @@ fn sight(state: &Arc<AppState>, url: &str) -> impl std::future::Future<Output = 
         recent_utterances: Vec::new(),
         language: "English".into(),
     };
-    let call = analyze_via_omlx(url.into(), String::new(), "mock".into(), request, CancelToken::new(), YieldSignal::tutor_turns(state));
+    let call = analyze_via_local_engine(url.into(), String::new(), "mock".into(), request, CancelToken::new(), YieldSignal::tutor_turns(state));
     async { call.await.map(|out| out.verdict) }
 }
 
@@ -140,7 +140,7 @@ async fn wait_for_card(state: &AppState, front: &str) {
 
 #[tokio::test]
 async fn a_tutor_turn_drops_every_background_call_and_the_recap_is_retried() {
-    let (url, script, mut seen) = omlx(None).await;
+    let (url, script, mut seen) = local_engine(None).await;
     let (state, dir) = state_for(&url).await;
     let turn = CancelToken::new();
     let prompt = Duration::from_secs(3);
@@ -178,7 +178,7 @@ async fn a_tutor_turn_drops_every_background_call_and_the_recap_is_retried() {
 #[tokio::test]
 async fn fenced_and_thinking_replies_become_study_artifacts_in_all_three_callers() {
     let reply = "<think>maybe {\"cards\":[]}</think>Here you go:\n```json\n{\"verdict\":\"on_track\",\"feedback\":\"Good.\",\"summary\":\"Parabolas.\",\"cards\":[{\"front\":\"Vertex?\",\"back\":\"Origin\"}]}\n```\nEnjoy {this}.";
-    let (url, _script, _seen) = omlx(Some(reply)).await;
+    let (url, _script, _seen) = local_engine(Some(reply)).await;
     let (state, dir) = state_for(&url).await;
 
     assert_eq!(sight(&state, &url).await.unwrap(), SightVerdict::OnTrack);

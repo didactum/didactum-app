@@ -169,7 +169,7 @@ fn hot_release(tmp: &Path, version: &str) -> (Value, Vec<u8>) {
     let (bytes, sha) = build_hot_bundle_tar_gz(
         tmp,
         version,
-        "0.2.0",
+        updater::current_version(),
         format!("/* RT {version} */").as_bytes(),
         b"kjs",
         b"kcss",
@@ -183,7 +183,7 @@ fn hot_release(tmp: &Path, version: &str) -> (Value, Vec<u8>) {
         "hotUrl": format!("hot-{version}.tar.gz"),
         "hotSha256": sha,
         "hotSize": bytes.len(),
-        "minNativeVersion": "0.2.0"
+        "minNativeVersion": updater::current_version()
     });
     (manifest, bytes)
 }
@@ -367,9 +367,9 @@ async fn init_test_state(data_dir: &Path) -> Arc<AppState> {
     let cfg = AppStateConfig {
         data_dir: data_dir.to_path_buf(),
         extra_app_origins: Vec::new(),
-        external_omlx_url: Some("http://127.0.0.1:1".into()),
-        external_omlx_api_key: None,
-        omlx_binary_override: None,
+        external_server_url: Some("http://127.0.0.1:1".into()),
+        external_server_api_key: None,
+        local_engine_binary_override: None,
     };
     let state = Arc::new(AppState::init(cfg).await.expect("init AppState"));
     state.updater.set_trust(test_trust());
@@ -391,7 +391,7 @@ async fn stages_over_loopback_and_activates_live_with_zero_network_calls() {
     let (bundle_bytes, bundle_sha) = build_hot_bundle_tar_gz(
         tmp.path(),
         "99.0.1",
-        "0.2.0",
+        updater::current_version(),
         hot_runtime,
         hot_kit_js,
         hot_kit_css,
@@ -407,7 +407,7 @@ async fn stages_over_loopback_and_activates_live_with_zero_network_calls() {
         "hotUrl": "hot-bundle.tar.gz",
         "hotSha256": bundle_sha,
         "hotSize": bundle_bytes.len(),
-        "minNativeVersion": "0.2.0",
+        "minNativeVersion": updater::current_version(),
         "notes": "Instant zero-restart UI & Study Kit refresh"
     }));
 
@@ -785,7 +785,7 @@ async fn automatic_rollback_triggers_when_hot_bundle_fails_to_confirm_boot_ok() 
     let (bundle_bytes, bundle_sha) = build_hot_bundle_tar_gz(
         tmp.path(),
         "99.3.0",
-        "0.2.0",
+        updater::current_version(),
         b"/* BAD-HOT-RUNTIME */",
         b"/* BAD-HOT-KIT-JS */",
         b"/* BAD-HOT-KIT-CSS */",
@@ -804,7 +804,7 @@ async fn automatic_rollback_triggers_when_hot_bundle_fails_to_confirm_boot_ok() 
             "hotUrl": "hot-bundle.tar.gz",
             "hotSha256": bundle_sha,
             "hotSize": bundle_bytes.len(),
-            "minNativeVersion": "0.2.0"
+            "minNativeVersion": updater::current_version()
         })),
     )
     .unwrap();
@@ -935,6 +935,60 @@ async fn newer_native_binary_automatically_supersedes_and_prunes_older_hot_bundl
     assert_eq!(manager.serve_protocol_request("/manifest.json", &slot).status, 404);
 }
 
+/// A newer binary leaves another channel's bundle alone, unless its web UI would call commands
+/// from the other side of `updater::IPC_FLOOR`.
+#[tokio::test]
+async fn startup_keeps_another_channels_bundle_only_on_its_side_of_the_ipc_floor() {
+    let tmp = TempDir::new("ipc-floor");
+    let version = "1.6.0-nightly.5";
+    for (min_native, native, loads) in [
+        ("1.6.0", "1.6.0", true),
+        ("1.6.0", "1.6.1-nightly.1", false),
+        ("1.6.0", "1.6.1", false),
+        ("1.6.0", "100.0.0", false),
+        ("1.6.1-nightly.1", "1.6.1", true),
+        ("1.6.1", "100.0.0", true),
+        ("1.6.1", "1.6.0", false),
+    ] {
+        let case = format!("min {min_native} on {native}");
+        let dir = tmp.path().join(format!("{min_native}-on-{native}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bytes, sha) =
+            build_hot_bundle_tar_gz(&dir, version, min_native, b"rt", b"kjs", b"kcss", b"js", b"css");
+        std::fs::write(dir.join("hot-bundle.tar.gz"), &bytes).unwrap();
+        let manifest = updater::Manifest::parse(json!({
+            "version": version, "sha256": "a".repeat(64), "url": "Didactum.app.tar.gz",
+            "hotUrl": "hot-bundle.tar.gz", "hotSha256": sha, "hotSize": bytes.len(),
+            "minNativeVersion": min_native, "channel": "nightly", "seq": 5,
+        }))
+        .unwrap();
+        let source = updater::resolve_source(None, Some(&dir.display().to_string()), None)
+            .unwrap()
+            .unwrap();
+        let manager = HotBundleManager::new(&dir.join("data"));
+        let slot = content::new_runtime_override_slot();
+        let staged = manager.stage(&source, &manifest, true).await.unwrap();
+        manager.activate_staged(&staged, &slot).unwrap();
+        manager.confirm_boot_ok().unwrap();
+        assert!(manager.active_pointer().unwrap().is_from_another_channel(), "{case}");
+
+        let outcome = manager.startup_sync(native, &slot);
+
+        if loads {
+            assert!(matches!(outcome, HotStartupOutcome::Loaded { .. }), "{case}: {outcome:?}");
+        } else {
+            let rolled_back = HotStartupOutcome::RolledBack {
+                version: version.into(),
+                reason: "incompatible_min_native_version".into(),
+            };
+            assert_eq!(outcome, rolled_back, "{case}");
+            assert_eq!(manager.serve_request("/manifest.json", &slot).status, 404, "{case}");
+        }
+        assert_eq!(manager.active_pointer().is_some(), loads, "{case}");
+        assert_eq!(content::read_runtime_override(&slot).is_some(), loads, "{case}");
+    }
+}
+
 #[test]
 fn startup_keeps_the_active_and_one_previous_staged_bundle() {
     let tmp = TempDir::new("prune");
@@ -1041,9 +1095,9 @@ async fn headless_mirrors_hot_bundle_under_slash_hot_with_containment_and_rollba
     let cfg = AppStateConfig {
         data_dir: data_dir.clone(),
         extra_app_origins: Vec::new(),
-        external_omlx_url: Some("http://127.0.0.1:1".into()),
-        external_omlx_api_key: None,
-        omlx_binary_override: None,
+        external_server_url: Some("http://127.0.0.1:1".into()),
+        external_server_api_key: None,
+        local_engine_binary_override: None,
     };
     let server = HeadlessServer::spawn("127.0.0.1:0", web_dist, cfg)
         .await
@@ -1057,7 +1111,7 @@ async fn headless_mirrors_hot_bundle_under_slash_hot_with_containment_and_rollba
     let (bundle_bytes, bundle_sha) = build_hot_bundle_tar_gz(
         tmp.path(),
         "99.5.0",
-        "0.2.0",
+        updater::current_version(),
         b"/* HEADLESS-HOT-RT */",
         b"/* HEADLESS-HOT-KJS */",
         b"/* HEADLESS-HOT-KCSS */",
@@ -1076,7 +1130,7 @@ async fn headless_mirrors_hot_bundle_under_slash_hot_with_containment_and_rollba
             "hotUrl": "hot-bundle.tar.gz",
             "hotSha256": bundle_sha,
             "hotSize": bundle_bytes.len(),
-            "minNativeVersion": "0.2.0"
+            "minNativeVersion": updater::current_version()
         })),
     )
     .unwrap();
@@ -1176,7 +1230,7 @@ async fn hot_bundle_extracts_verifies_and_rolls_back_skills_and_cast_web_html() 
     let manifest_json = json!({
         "version": "99.6.0",
         "buildSha": "feedface1234",
-        "minNativeVersion": "0.2.0",
+        "minNativeVersion": updater::current_version(),
         "entryJs": "assets/index-hot.js",
         "entryCss": "assets/index-hot.css",
         "skills": ["skills/lab-coach.md"],
@@ -1214,7 +1268,7 @@ async fn hot_bundle_extracts_verifies_and_rolls_back_skills_and_cast_web_html() 
             "hotUrl": "hot-bundle.tar.gz",
             "hotSha256": bundle_sha,
             "hotSize": bundle_bytes.len(),
-            "minNativeVersion": "0.2.0"
+            "minNativeVersion": updater::current_version()
         })),
     )
     .unwrap();
@@ -1275,7 +1329,7 @@ async fn hot_bundle_extracts_verifies_and_rolls_back_skills_and_cast_web_html() 
         "hotUrl": "hot-bundle.tar.gz",
         "hotSha256": bad_sha,
         "hotSize": bad_bytes.len(),
-        "minNativeVersion": "0.2.0"
+        "minNativeVersion": updater::current_version()
     }))
     .unwrap();
     let bad_source = updater::resolve_source(None, Some(&bad_dist.display().to_string()), None)
@@ -1409,12 +1463,6 @@ async fn channels_hot_swap_both_ways_and_return_to_the_native_build_without_netw
     let applied = run("app_update_apply", json!({})).await;
     assert_eq!((&applied["liveApplied"], &applied["relaunching"]), (&json!(true), &json!(false)));
 
-    // A newer binary of the compiled channel does not prune another channel's bundle.
-    assert!(matches!(
-        state.hot_updates.startup_sync("100.0.0", &content::new_runtime_override_slot()),
-        HotStartupOutcome::Loaded { .. }
-    ));
-
     let hits = total_hits();
     let status = follow("stable").await;
     assert_eq!(total_hits(), hits, "returning to the native build downloads nothing");
@@ -1458,7 +1506,7 @@ async fn a_locked_kiosk_refuses_every_update_mutation() {
         ("update_settings", json!({ "offlineMode": false })),
         ("update_settings", json!({ "kioskAllowAirdrop": false })),
         ("update_settings", json!({ "updateUrl": "/tmp/evil" })),
-        ("omlx_set_offline_mode", json!({ "offline": false })),
+        ("local_engine_set_offline_mode", json!({ "offline": false })),
         ("app_update_set_source", json!({ "source": "/tmp/evil" })),
         ("app_update_set_channel", json!({ "channel": "nightly" })),
         ("app_update_apply", json!({})),

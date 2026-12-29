@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering as AtomicOrdering;
 use std::time::Duration;
 
 use ::http::Method;
-use protocol::{ModelCatalogItem, ModelFit, OmlxStatus};
+use protocol::{ModelCatalogItem, ModelFit, LocalEngineStatus};
 
 use super::{
     extract_all_status_models, models_dir_has_model, unsupported_model, BackoffCancel,
@@ -241,7 +241,7 @@ impl LocalEngineSupervisor {
 
     /// The learner asked to use `model_id` on this Mac. Says why when the connected server does
     /// not have the model and this copy of the app has lost the engine that would run it.
-    pub async fn use_model(&self, model_id: &str) -> Result<OmlxStatus> {
+    pub async fn use_model(&self, model_id: &str) -> Result<LocalEngineStatus> {
         let no_engine = self.is_external()
             && self.dade_binary().is_none()
             && models_dir_has_model(&self.inner.config.models_dir, model_id)

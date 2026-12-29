@@ -3,7 +3,7 @@
 // (`didactum-mcp --stdio`) and nothing else.
 //
 // Usage:
-//   node scripts/lesson-through-mcp.mjs                  # fresh `scripts/dev.sh app` + mock oMLX
+//   node scripts/lesson-through-mcp.mjs                  # fresh `scripts/dev.sh app` + mock local engine
 //   node scripts/lesson-through-mcp.mjs --live           # fresh `scripts/dev.sh app` + configured engine
 //   node scripts/lesson-through-mcp.mjs --installed      # attach to installed app (waits for owner Allow)
 //   node scripts/lesson-through-mcp.mjs --socket <path>  # attach to explicit control.sock
@@ -44,7 +44,7 @@ function printHelp() {
       'Usage: node scripts/lesson-through-mcp.mjs [options]',
       '',
       'Options:',
-      '  --live             Launch a fresh dev app using the configured engine (no mock oMLX)',
+      '  --live             Launch a fresh dev app using the configured engine (no mock local engine)',
       '  --installed        Attach to the installed Didactum app (waits for owner Allow)',
       '  --socket <path>    Attach to an explicit control.sock path',
       '  --mcp-bin <path>   Explicit path to the didactum-mcp binary',
@@ -121,7 +121,7 @@ function findMcpBinary(explicitPath) {
   throw new Error('didactum-mcp binary not found; build it with `scripts/dev.sh app` or `cargo build -p didactum-mcp`');
 }
 
-function startMockOmlx(expectedKey) {
+function startMockLocalEngine(expectedKey) {
   let reqIndex = 0;
   const seenRequests = [];
   const continuePrompts = [];
@@ -170,7 +170,7 @@ function startMockOmlx(expectedKey) {
     }
     if (req.url === '/v1/chat/completions' && req.method === 'POST') {
       if (expectedKey) {
-        assert.equal(req.headers.authorization, `Bearer ${expectedKey}`, 'mock oMLX API key mismatch');
+        assert.equal(req.headers.authorization, `Bearer ${expectedKey}`, 'mock local engine API key mismatch');
       }
       let body = '';
       req.on('data', (chunk) => {
@@ -704,7 +704,7 @@ async function main() {
     return res;
   };
 
-  let mockOmlx = null;
+  let mockLocalEngine = null;
   let tempDir = null;
   let devApp = null;
   let fullClient = null;
@@ -725,9 +725,9 @@ async function main() {
       const extraEnv = {};
       if (!opts.live) {
         const apiKey = 'didactum-lesson-mcp-mock-key';
-        mockOmlx = await startMockOmlx(apiKey);
-        extraEnv.DIDACTUM_OMLX_URL = mockOmlx.url;
-        extraEnv.DIDACTUM_OMLX_API_KEY = apiKey;
+        mockLocalEngine = await startMockLocalEngine(apiKey);
+        extraEnv.DIDACTUM_LOCAL_ENGINE_URL = mockLocalEngine.url;
+        extraEnv.DIDACTUM_LOCAL_ENGINE_API_KEY = apiKey;
       }
       devApp = await spawnDevApp(tempDir, extraEnv);
       socketPath = devApp.socketPath;
@@ -853,9 +853,9 @@ async function main() {
     };
 
     const assertMakeOk = (callId, expectedTitle) => {
-      if (!mockOmlx) return;
-      const entry = mockOmlx.makeResults.get(callId);
-      assert.ok(entry, `missing tool result for ${callId} (saw: ${[...mockOmlx.makeResults.keys()].join(', ')})`);
+      if (!mockLocalEngine) return;
+      const entry = mockLocalEngine.makeResults.get(callId);
+      assert.ok(entry, `missing tool result for ${callId} (saw: ${[...mockLocalEngine.makeResults.keys()].join(', ')})`);
       assert.ok(
         entry.parsed && typeof entry.parsed === 'object' && !entry.parsed.error,
         `${callId} returned error or invalid JSON: ${entry.raw}`,
@@ -903,11 +903,11 @@ async function main() {
       turn2Events.some((e) => /turn finished/i.test(e)),
       `expected automatic [CONTINUE] turn to finish after step 1, got: ${JSON.stringify(turn2Events)}`,
     );
-    if (mockOmlx) {
-      assert.equal(mockOmlx.typedTurns, 1, `expected only 1 typed turn, got ${mockOmlx.typedTurns}`);
+    if (mockLocalEngine) {
+      assert.equal(mockLocalEngine.typedTurns, 1, `expected only 1 typed turn, got ${mockLocalEngine.typedTurns}`);
       assert.ok(
-        mockOmlx.continuePrompts.length >= 1 && mockOmlx.continuePrompts[0].includes('[CONTINUE]'),
-        `expected [CONTINUE] prompt after step 1, got: ${JSON.stringify(mockOmlx.continuePrompts)}`,
+        mockLocalEngine.continuePrompts.length >= 1 && mockLocalEngine.continuePrompts[0].includes('[CONTINUE]'),
+        `expected [CONTINUE] prompt after step 1, got: ${JSON.stringify(mockLocalEngine.continuePrompts)}`,
       );
       assertMakeOk('call_deck_1', DECK_TITLE);
       assertMakeOk('call_quiz_2', QUIZ_TITLE);
@@ -1013,7 +1013,7 @@ async function main() {
       learnerEvents.some((line) => typeof line === 'string' && /^answered\b/i.test(line)),
       `expected wait(learner) event starting "answered", got: ${JSON.stringify(learnerEvents)}`,
     );
-    if (mockOmlx) {
+    if (mockLocalEngine) {
       // Completing step 2 (quiz) triggers automatic [CONTINUE] #2 to build step 3 (flashcards).
       const turn3Wait = await fullClient.callTool(
         'wait',
@@ -1026,10 +1026,10 @@ async function main() {
         turn3Events.some((e) => /turn finished/i.test(e)),
         `expected automatic [CONTINUE] #2 turn to finish after quiz, got: ${JSON.stringify(turn3Events)}`,
       );
-      assert.equal(mockOmlx.typedTurns, 1, `expected only 1 typed turn, got ${mockOmlx.typedTurns}`);
+      assert.equal(mockLocalEngine.typedTurns, 1, `expected only 1 typed turn, got ${mockLocalEngine.typedTurns}`);
       assert.ok(
-        mockOmlx.continuePrompts.length >= 2 && mockOmlx.continuePrompts[1].includes('[CONTINUE]'),
-        `expected second [CONTINUE] prompt after quiz, got: ${JSON.stringify(mockOmlx.continuePrompts)}`,
+        mockLocalEngine.continuePrompts.length >= 2 && mockLocalEngine.continuePrompts[1].includes('[CONTINUE]'),
+        `expected second [CONTINUE] prompt after quiz, got: ${JSON.stringify(mockLocalEngine.continuePrompts)}`,
       );
       assertMakeOk('call_cards_3', CARDS_TITLE);
       const afterCardsSee = await fullClient.callTool('see', { of: 'window', image: false });
@@ -1239,7 +1239,7 @@ async function main() {
     if (tutorClient) await tutorClient.close();
     if (fullClient) await fullClient.close();
     if (devApp) await stopChild(devApp.proc, 'dev.sh app');
-    if (mockOmlx) await mockOmlx.close();
+    if (mockLocalEngine) await mockLocalEngine.close();
     if (tempDir) {
       try {
         rmSync(tempDir, { recursive: true, force: true });

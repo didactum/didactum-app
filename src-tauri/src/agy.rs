@@ -33,9 +33,16 @@ use crate::cli_sandbox::{
     probe_binary_with, SeatbeltSpec, ABSENT_CACHE_TTL,
 };
 
-pub const PROVIDER_OMLX: &str = "omlx";
+pub const PROVIDER_LOCAL_ENGINE: &str = "local_engine";
+/// What settings saved by releases through 1.6.0 call [`PROVIDER_LOCAL_ENGINE`].
+pub const LEGACY_ENGINE_PROVIDER_ID: &str = "omlx";
 pub const PROVIDER_AGY: &str = "agy";
 pub const PROVIDER_CUSTOM: &str = "custom";
+
+/// The current id of a stored or requested provider.
+pub fn canonical_provider(id: &str) -> &str {
+    if id == LEGACY_ENGINE_PROVIDER_ID { PROVIDER_LOCAL_ENGINE } else { id }
+}
 
 pub const ENV_AGY_BIN: &str = "DIDACTUM_AGY_BIN";
 pub const ENV_NO_SEATBELT: &str = "DIDACTUM_AGY_NO_SEATBELT";

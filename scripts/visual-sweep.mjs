@@ -224,7 +224,7 @@ function createMockServer() {
         if (body?.theme) theme = body.theme;
         if (body?.skin) skin = body.skin;
         return { theme, skin, onboardingCompleted: true, locale: 'en' };
-      case 'omlx_status':
+      case 'local_engine_status':
         return {
           installed: true,
           running: true,
@@ -235,7 +235,7 @@ function createMockServer() {
       case 'engines_status':
         return {
           provider: 'agy',
-          omlx: { installed: true, running: true, loadedModels: ['Qwen4-35B-A3B'], activeModel: 'Qwen4-35B-A3B' },
+          localEngine: { installed: true, running: true, loadedModels: ['Qwen4-35B-A3B'], activeModel: 'Qwen4-35B-A3B' },
           agy: { installed: true, authenticated: true, model: 'gemini-4-helium-xhigh', models: ['gemini-4-helium-xhigh', 'gemini-4-neon-high'] },
           claude: { installed: true, authenticated: true, model: 'claude-fable-5-2', models: ['claude-fable-5-2'] },
         };

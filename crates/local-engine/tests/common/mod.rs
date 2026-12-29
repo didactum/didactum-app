@@ -27,7 +27,7 @@ pub struct Server {
     /// Request line and headers, lowercased.
     pub heads: Arc<Mutex<Vec<String>>>,
     /// When set, `/v1/...` answers 401 unless sent `Authorization: Bearer <key>`, like an
-    /// oMLX with `auth.api_key` in its settings.
+    /// A server with `auth.api_key` in its settings.
     pub bearer: Arc<Mutex<Option<String>>>,
 }
 
@@ -129,7 +129,7 @@ impl Server {
         }
     }
 
-    /// Require `key` on `/v1/...`, as oMLX does once it has an API key.
+    /// Require `key` on `/v1/...`, as a keyed server does once it has an API key.
     pub fn require_bearer(&self, key: &str) {
         *self.bearer.lock().unwrap() = Some(key.to_string());
     }

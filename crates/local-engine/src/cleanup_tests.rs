@@ -12,7 +12,7 @@ fn file(root: &Path, path: &str, bytes: usize) {
 #[test]
 fn legacy_installs_go_and_everything_else_stays_byte_for_byte() {
     let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().join("omlx");
+    let base = dir.path().join("local-engine");
     let legacy = [
         "oMLX.app/Contents/MacOS/omlx-cli",
         ".oMLX.app.new-0a1b2c3d/x",
@@ -34,7 +34,7 @@ fn legacy_installs_go_and_everything_else_stays_byte_for_byte() {
         "bin/dade-server",
         "bin/dade",
         "bin/oxil-notes.txt",
-        "logs/didactum-omlx.log",
+        "logs/didactum-omlx.log", // the log from before the rename is kept on purpose
         "settings.json",
         "venv-mine/notes",
         "notes.txt",
@@ -70,7 +70,7 @@ fn legacy_installs_go_and_everything_else_stays_byte_for_byte() {
 fn a_link_is_removed_and_what_it_points_at_is_left_alone() {
     let dir = tempfile::tempdir().unwrap();
     let outside = dir.path().join("outside");
-    let base = dir.path().join("omlx");
+    let base = dir.path().join("local-engine");
     file(&outside, "keep", 10);
     file(&outside, "oxil", 10);
     fs::create_dir_all(base.join("downloads")).unwrap();
@@ -106,7 +106,7 @@ fn a_folder_that_is_not_there_is_nothing_to_do() {
 fn a_linked_engine_folder_is_not_followed() {
     let dir = tempfile::tempdir().unwrap();
     let outside = dir.path().join("outside");
-    let base = dir.path().join("omlx");
+    let base = dir.path().join("local-engine");
     for path in ["venv/bin/omlx", "cache/oxil/slab", "bin/oxil"] {
         file(&outside, path, 10);
     }

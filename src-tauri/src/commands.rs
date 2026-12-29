@@ -9,7 +9,7 @@ use local_engine::engine::LocalEngine;
 use local_engine::{DadeEngine, ProgressSink};
 use protocol::{
     ApiError, Difficulty, ErrorCode, ExplainerKind, FlashcardRating, ModelCatalogItem,
-    OmlxUpdateInfo, SearchQuery, SearchScope, ToolCallRecord, TrailOrigin, TutorStreamEvent,
+    LocalEngineUpdateInfo, SearchQuery, SearchScope, ToolCallRecord, TrailOrigin, TutorStreamEvent,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -81,21 +81,21 @@ pub async fn dispatch_command(
         "get_settings" => off_state(state, cmd_get_settings).await,
         "update_settings" => cmd_update_settings(state, args).await,
 
-        "omlx_status" => cmd_omlx_status(state).await,
-        "omlx_models" => cmd_omlx_models(state).await,
-        "omlx_install" => cmd_omlx_install(state, args).await,
-        "omlx_start" => cmd_omlx_start(state).await,
-        "omlx_stop" => cmd_omlx_stop(state).await,
-        "omlx_download_model" => cmd_omlx_download_model(state, args).await,
-        "omlx_cancel_download" => cmd_omlx_cancel_download(state, args),
-        "omlx_delete_model" => cmd_omlx_delete_model(state, args).await,
-        "omlx_delete_all_models" => cmd_omlx_delete_all_models(state).await,
-        "omlx_import_local_model" => cmd_omlx_import_local_model(state, args).await,
-        "omlx_set_offline_mode" => cmd_omlx_set_offline_mode(state, args).await,
-        "omlx_set_active_model" => cmd_omlx_set_active_model(state, args).await,
-        "omlx_set_api_key" => cmd_omlx_set_api_key(state, args).await,
-        "omlx_check_update" => cmd_omlx_check_update(state).await,
-        "omlx_update" => cmd_omlx_update().await,
+        "local_engine_status" => cmd_local_engine_status(state).await,
+        "local_engine_models" => cmd_local_engine_models(state).await,
+        "local_engine_install" => cmd_local_engine_install(state, args).await,
+        "local_engine_start" => cmd_local_engine_start(state).await,
+        "local_engine_stop" => cmd_local_engine_stop(state).await,
+        "local_engine_download_model" => cmd_local_engine_download_model(state, args).await,
+        "local_engine_cancel_download" => cmd_local_engine_cancel_download(state, args),
+        "local_engine_delete_model" => cmd_local_engine_delete_model(state, args).await,
+        "local_engine_delete_all_models" => cmd_local_engine_delete_all_models(state).await,
+        "local_engine_import_local_model" => cmd_local_engine_import_local_model(state, args).await,
+        "local_engine_set_offline_mode" => cmd_local_engine_set_offline_mode(state, args).await,
+        "local_engine_set_active_model" => cmd_local_engine_set_active_model(state, args).await,
+        "local_engine_set_api_key" => cmd_local_engine_set_api_key(state, args).await,
+        "local_engine_check_update" => cmd_local_engine_check_update(state).await,
+        "local_engine_update" => cmd_local_engine_update().await,
 
         "agy_status" => cmd_agy_status(state).await,
         "agy_refresh_models" => cmd_agy_refresh_models(state).await,
@@ -408,8 +408,8 @@ fn is_status_poll(cmd: &str) -> bool {
             | "get_settings"
             | "control_reply"
             | "control_view"
-            | "omlx_status"
-            | "omlx_models"
+            | "local_engine_status"
+            | "local_engine_models"
             | "agy_status"
             | "claude_status"
             | "engines_status"
@@ -434,9 +434,9 @@ fn is_status_poll(cmd: &str) -> bool {
 
 /* ---------------- app & settings ---------------- */
 
-/// How long the launch snapshot waits for an oMLX probe or CLI discovery. A slower one
+/// How long the launch snapshot waits for a local engine probe or CLI discovery. A slower one
 /// finishes in the background and the Studio asks for it after it has rendered.
-const BOOT_OMLX_WAIT: Duration = Duration::from_millis(500);
+const BOOT_LOCAL_ENGINE_WAIT: Duration = Duration::from_millis(500);
 const BOOT_CLI_WAIT: Duration = Duration::from_millis(150);
 
 /// Everything the Studio needs to render, in one reply.
@@ -449,8 +449,8 @@ async fn cmd_get_app_info(state: &Arc<AppState>, args: &Value) -> Result<Value, 
         .filter_map(Value::as_str)
         .map(str::to_string)
         .collect();
-    let (omlx, clis, db_snapshot) = tokio::join!(
-        boot_omlx_status(state),
+    let (local_engine, clis, db_snapshot) = tokio::join!(
+        boot_local_engine_status(state),
         boot_cli_status(state),
         off_state(state, move |s| {
             let settings = s.get_settings()?;
@@ -475,7 +475,7 @@ async fn cmd_get_app_info(state: &Arc<AppState>, args: &Value) -> Result<Value, 
             ))
         })
     );
-    let (omlx_status, omlx_pending) = omlx;
+    let (local_engine_status, local_engine_pending) = local_engine;
     let (
         settings,
         found_slugs,
@@ -487,7 +487,7 @@ async fn cmd_get_app_info(state: &Arc<AppState>, args: &Value) -> Result<Value, 
     ) = db_snapshot?;
     let engines = clis.map(|(agy, claude)| {
         let custom = custom_engine_stub(&settings);
-        engines_status_payload(&omlx_status, &agy, &claude, custom, &settings)
+        engines_status_payload(&local_engine_status, &agy, &claude, custom, &settings)
     });
     let runtime_override = state.runtime_override();
     Ok(json!({
@@ -503,8 +503,8 @@ async fn cmd_get_app_info(state: &Arc<AppState>, args: &Value) -> Result<Value, 
         "subjects": subjects,
         "conversations": conversations,
         "foundSlugs": found_slugs,
-        "omlxStatus": omlx_status,
-        "omlxPending": omlx_pending,
+        "localEngineStatus": local_engine_status,
+        "localEnginePending": local_engine_pending,
         "engines": engines,
         "castStatus": state.cast.status(),
         "kioskStatus": kiosk_status,
@@ -515,14 +515,14 @@ async fn cmd_get_app_info(state: &Arc<AppState>, args: &Value) -> Result<Value, 
 }
 
 /// The status already held when the server is healthy, else a probe waited on briefly.
-async fn boot_omlx_status(state: &Arc<AppState>) -> (protocol::OmlxStatus, bool) {
-    let cached = state.omlx.status();
-    let omlx = state.omlx.clone();
-    let probe = tokio::spawn(async move { omlx.refresh_health().await });
+async fn boot_local_engine_status(state: &Arc<AppState>) -> (protocol::LocalEngineStatus, bool) {
+    let cached = state.local_engine.status();
+    let local_engine = state.local_engine.clone();
+    let probe = tokio::spawn(async move { local_engine.refresh_health().await });
     if cached.running && cached.last_error.is_none() {
         return (cached, false);
     }
-    match tokio::time::timeout(BOOT_OMLX_WAIT, probe).await {
+    match tokio::time::timeout(BOOT_LOCAL_ENGINE_WAIT, probe).await {
         Ok(Ok(fresh)) => (fresh, false),
         _ => (cached, true),
     }
@@ -705,24 +705,24 @@ fn make_progress_sink(state: &Arc<AppState>) -> ProgressSink {
     })
 }
 
-async fn cmd_omlx_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    let status = state.omlx.refresh_health().await;
+async fn cmd_local_engine_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let status = state.local_engine.refresh_health().await;
     to_json(status)
 }
 
-async fn cmd_omlx_models(state: &Arc<AppState>) -> Result<Value, ApiError> {
+async fn cmd_local_engine_models(state: &Arc<AppState>) -> Result<Value, ApiError> {
     // `sysctl` blocks.
     let (swap, pressure) =
         tokio::task::spawn_blocking(|| (local_engine::swap_used_mb(), local_engine::memory_pressure()))
             .await
             .map_err(|e| ApiError::internal(format!("memory probe failed: {e}")))?;
     // What the picker offers depends on what a connected server is and holds.
-    if state.omlx.is_external() && state.omlx.server_models().is_empty() {
-        state.omlx.refresh_health().await;
+    if state.local_engine.is_external() && state.local_engine.server_models().is_empty() {
+        state.local_engine.refresh_health().await;
     }
-    let base_url = state.omlx.base_url();
+    let base_url = state.local_engine.base_url();
     let models = state
-        .omlx
+        .local_engine
         .picker_models(swap, pressure, |model| {
             base_url
                 .as_deref()
@@ -733,7 +733,7 @@ async fn cmd_omlx_models(state: &Arc<AppState>) -> Result<Value, ApiError> {
     to_json(models)
 }
 
-async fn cmd_omlx_install(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+async fn cmd_local_engine_install(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     // The engine ships inside the app, so there is nothing to fetch: only check it is there.
     let method = args
         .get("method")
@@ -745,37 +745,37 @@ async fn cmd_omlx_install(state: &Arc<AppState>, args: Value) -> Result<Value, A
             "invalid install method '{other}'; expected 'dade'"
         )));
     }
-    if DadeEngine.detect(&state.omlx_dir).is_none() {
+    if DadeEngine.detect(&state.local_engine_dir).is_none() {
         return Err(local_engine::LocalEngineError::NotFound(
             "This copy of Didactum is missing its engine. Reinstall Didactum.".into(),
         )
         .into());
     }
 
-    let status = state.omlx.refresh_health().await;
-    state.emit(AppEvent::OmlxStatus(status.clone()));
+    let status = state.local_engine.refresh_health().await;
+    state.emit(AppEvent::LocalEngineStatus(status.clone()));
     to_json(status)
 }
 
-async fn cmd_omlx_start(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    let status = state.omlx.start().await?;
-    state.emit(AppEvent::OmlxStatus(status.clone()));
+async fn cmd_local_engine_start(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let status = state.local_engine.start().await?;
+    state.emit(AppEvent::LocalEngineStatus(status.clone()));
     to_json(status)
 }
 
-async fn cmd_omlx_stop(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    state.omlx.stop().await?;
-    let status = state.omlx.status();
-    state.emit(AppEvent::OmlxStatus(status.clone()));
+async fn cmd_local_engine_stop(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    state.local_engine.stop().await?;
+    let status = state.local_engine.status();
+    state.emit(AppEvent::LocalEngineStatus(status.clone()));
     to_json(status)
 }
 
-async fn cmd_omlx_download_model(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+async fn cmd_local_engine_download_model(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let repo_id = req_str(&args, "repoId")?;
     let sink = make_progress_sink(state);
-    state.omlx.download_model(repo_id, sink).await?;
+    state.local_engine.download_model(repo_id, sink).await?;
 
-    let status = state.omlx.status();
+    let status = state.local_engine.status();
     let catalog = local_engine::model_catalog(&status.hardware, &state.models_dir);
     let leaf = repo_id.rsplit('/').next().unwrap_or(repo_id);
 
@@ -805,16 +805,16 @@ async fn cmd_omlx_download_model(state: &Arc<AppState>, args: Value) -> Result<V
     to_json(item)
 }
 
-fn cmd_omlx_cancel_download(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+fn cmd_local_engine_cancel_download(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let repo_id = opt_str(&args, "repoId");
-    let cancelled = state.omlx.cancel_download(repo_id);
+    let cancelled = state.local_engine.cancel_download(repo_id);
     Ok(json!({ "cancelled": cancelled }))
 }
 
-async fn cmd_omlx_delete_model(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+async fn cmd_local_engine_delete_model(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     refuse_while_kiosk_locked(state)?;
     let model_id = req_str(&args, "modelId")?.to_string();
-    let report = state.omlx.delete_model(&model_id).await?;
+    let report = state.local_engine.delete_model(&model_id).await?;
     let deleted_id = model_id.clone();
     off_state(state, move |s| {
         let matches = s
@@ -827,24 +827,24 @@ async fn cmd_omlx_delete_model(state: &Arc<AppState>, args: Value) -> Result<Val
         Ok(())
     })
     .await?;
-    let status = state.omlx.status();
-    state.emit(AppEvent::OmlxStatus(status));
+    let status = state.local_engine.status();
+    state.emit(AppEvent::LocalEngineStatus(status));
     to_json(report)
 }
 
-async fn cmd_omlx_delete_all_models(state: &Arc<AppState>) -> Result<Value, ApiError> {
+async fn cmd_local_engine_delete_all_models(state: &Arc<AppState>) -> Result<Value, ApiError> {
     refuse_while_kiosk_locked(state)?;
-    let external = state.omlx.is_external();
-    let report = state.omlx.delete_all_models().await?;
+    let external = state.local_engine.is_external();
+    let report = state.local_engine.delete_all_models().await?;
     if !external {
         off_state(state, |s| s.set_setting("active_model", &Value::Null)).await?;
     }
-    let status = state.omlx.status();
-    state.emit(AppEvent::OmlxStatus(status));
+    let status = state.local_engine.status();
+    state.emit(AppEvent::LocalEngineStatus(status));
     to_json(report)
 }
 
-async fn cmd_omlx_import_local_model(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+async fn cmd_local_engine_import_local_model(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let path_str = req_str(&args, "path")?.to_string();
     let models_dir = state.models_dir.clone();
     let item = tokio::task::spawn_blocking(move || {
@@ -856,7 +856,7 @@ async fn cmd_omlx_import_local_model(state: &Arc<AppState>, args: Value) -> Resu
     to_json(item)
 }
 
-async fn cmd_omlx_set_offline_mode(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+async fn cmd_local_engine_set_offline_mode(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let offline = args
         .get("offline")
         .and_then(Value::as_bool)
@@ -867,20 +867,20 @@ async fn cmd_omlx_set_offline_mode(state: &Arc<AppState>, args: Value) -> Result
     to_json(status)
 }
 
-async fn cmd_omlx_set_active_model(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+async fn cmd_local_engine_set_active_model(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let model_id = req_str(&args, "modelId")?.to_string();
-    let status = state.omlx.use_model(&model_id).await?;
+    let status = state.local_engine.use_model(&model_id).await?;
     off_state(state, move |s| {
         s.set_setting("active_model", &Value::String(model_id))
     })
     .await?;
-    state.emit(AppEvent::OmlxStatus(status.clone()));
+    state.emit(AppEvent::LocalEngineStatus(status.clone()));
     to_json(status)
 }
 
 /// The key for a model server someone else runs. Saved machine-wide, never echoed back,
 /// and an educator's call in Kiosk Mode: a wrong key cuts the tutor off.
-async fn cmd_omlx_set_api_key(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+async fn cmd_local_engine_set_api_key(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     if state.kiosk.is_active() {
         return Err(ApiError::new(
             ErrorCode::Forbidden,
@@ -894,19 +894,19 @@ async fn cmd_omlx_set_api_key(state: &Arc<AppState>, args: Value) -> Result<Valu
     };
     let stored = key.clone().map_or(Value::Null, Value::String);
     off_state(state, move |s| {
-        s.set_setting(crate::state::SETTING_OMLX_API_KEY, &stored)
+        crate::state::save_server_key(&s.machine_db, &stored)
     })
     .await?;
-    state.omlx.set_external_api_key(key);
-    let status = state.omlx.refresh_health().await;
-    state.emit(AppEvent::OmlxStatus(status.clone()));
+    state.local_engine.set_external_api_key(key);
+    let status = state.local_engine.refresh_health().await;
+    state.emit(AppEvent::LocalEngineStatus(status.clone()));
     to_json(status)
 }
 
 /// The engine is replaced only by an app update.
-async fn cmd_omlx_check_update(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    to_json(OmlxUpdateInfo {
-        installed_version: state.omlx.status().omlx_version,
+async fn cmd_local_engine_check_update(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    to_json(LocalEngineUpdateInfo {
+        installed_version: state.local_engine.status().local_engine_version,
         latest_version: None,
         update_available: false,
         release_url: None,
@@ -915,7 +915,7 @@ async fn cmd_omlx_check_update(state: &Arc<AppState>) -> Result<Value, ApiError>
     })
 }
 
-async fn cmd_omlx_update() -> Result<Value, ApiError> {
+async fn cmd_local_engine_update() -> Result<Value, ApiError> {
     Err(local_engine::LocalEngineError::Conflict("The engine updates with Didactum.".into()).into())
 }
 
@@ -996,7 +996,7 @@ fn claude_status_payload(
 }
 
 fn engines_status_payload(
-    omlx: &protocol::OmlxStatus,
+    local_engine: &protocol::LocalEngineStatus,
     agy: &crate::agy::AgyStatus,
     claude: &crate::claude_cli::ClaudeCliStatus,
     custom: Value,
@@ -1013,7 +1013,7 @@ fn engines_status_payload(
     json!({
         "provider": settings.engine_provider,
         "offlineMode": settings.offline_mode,
-        "omlx": omlx,
+        "localEngine": local_engine,
         "agy": agy,
         "claude": claude,
         "custom": custom,
@@ -1305,19 +1305,19 @@ pub(crate) async fn run_cli_provider_turn(
 }
 
 async fn cmd_engines_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    let cached_omlx = state.omlx.status();
+    let cached_local_engine = state.local_engine.status();
     let settings_fut = off_state(state, |s| s.get_settings());
-    let ((omlx, agy, claude), settings) = if cached_omlx.running && cached_omlx.last_error.is_none() {
+    let ((local_engine, agy, claude), settings) = if cached_local_engine.running && cached_local_engine.last_error.is_none() {
         // Already known running and healthy: return the instant cached snapshot and refresh
         // health asynchronously so opening StudioMenu never stalls on an HTTP roundtrip.
         let bg_state = Arc::clone(state);
         tokio::spawn(async move {
-            let _ = bg_state.omlx.refresh_health().await;
+            let _ = bg_state.local_engine.refresh_health().await;
         });
         let (engines, settings) = tokio::join!(
             async {
                 let (agy, claude) = tokio::join!(state.agy.status(), state.claude.status());
-                (cached_omlx, agy, claude)
+                (cached_local_engine, agy, claude)
             },
             settings_fut,
         );
@@ -1326,7 +1326,7 @@ async fn cmd_engines_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
         let (engines, settings) = tokio::join!(
             async {
                 tokio::join!(
-                    state.omlx.refresh_health(),
+                    state.local_engine.refresh_health(),
                     state.agy.status(),
                     state.claude.status()
                 )
@@ -1336,23 +1336,23 @@ async fn cmd_engines_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
         (engines, settings?)
     };
     let custom = custom_engine_payload(state, &settings).await;
-    Ok(engines_status_payload(&omlx, &agy, &claude, custom, &settings))
+    Ok(engines_status_payload(&local_engine, &agy, &claude, custom, &settings))
 }
 
-/// Switches between local `omlx`, Kiosk-safe `agy`, and Kiosk-safe `claude`, and selects model
+/// Switches between the local engine, Kiosk-safe `agy`, and Kiosk-safe `claude`, and selects model
 /// and reasoning effort. Intentionally allowed while Kiosk Mode is locked (never checks
 /// `state.kiosk.is_active()`).
 async fn cmd_set_inference_selection(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
-    let provider = req_str(&args, "provider")?;
+    let provider = crate::agy::canonical_provider(req_str(&args, "provider")?);
     if !matches!(
         provider,
-        crate::agy::PROVIDER_OMLX
+        crate::agy::PROVIDER_LOCAL_ENGINE
             | crate::agy::PROVIDER_AGY
             | crate::claude_cli::PROVIDER_CLAUDE
             | crate::agy::PROVIDER_CUSTOM
     ) {
         return Err(ApiError::bad_request(
-            "provider must be 'omlx', 'agy', 'claude', or 'custom'",
+            "provider must be 'local_engine', 'agy', 'claude', or 'custom'",
         ));
     }
 
@@ -1360,7 +1360,7 @@ async fn cmd_set_inference_selection(state: &Arc<AppState>, args: Value) -> Resu
     let agy_effort = opt_str(&args, "agyEffort").or_else(|| opt_str(&args, "agy_effort"));
     let claude_model = opt_str(&args, "claudeModel").or_else(|| opt_str(&args, "claude_model"));
     let claude_effort = opt_str(&args, "claudeEffort").or_else(|| opt_str(&args, "claude_effort"));
-    let omlx_model = opt_str(&args, "omlxModel").or_else(|| opt_str(&args, "omlx_model"));
+    let local_engine_model = opt_str(&args, "localEngineModel").or_else(|| opt_str(&args, "local_engine_model"));
 
     if let Some(model) = agy_model {
         if !crate::agy::is_valid_model_id(model) {
@@ -1464,12 +1464,12 @@ async fn cmd_set_inference_selection(state: &Arc<AppState>, args: Value) -> Resu
         }
     }
 
-    let mut active_omlx_model = None;
-    if provider == crate::agy::PROVIDER_OMLX {
-        if let Some(model_id) = omlx_model {
-            let status = state.omlx.set_active_model(model_id).await?;
-            active_omlx_model = Some(model_id.to_string());
-            state.emit(AppEvent::OmlxStatus(status));
+    let mut active_local_engine_model = None;
+    if provider == crate::agy::PROVIDER_LOCAL_ENGINE {
+        if let Some(model_id) = local_engine_model {
+            let status = state.local_engine.set_active_model(model_id).await?;
+            active_local_engine_model = Some(model_id.to_string());
+            state.emit(AppEvent::LocalEngineStatus(status));
         }
     }
 
@@ -1482,7 +1482,7 @@ async fn cmd_set_inference_selection(state: &Arc<AppState>, args: Value) -> Resu
     let claude_default_model = claude_status.default_model.clone();
 
     let updated = off_state(state, move |s| {
-        if let Some(model_id) = active_omlx_model {
+        if let Some(model_id) = active_local_engine_model {
             s.set_setting("active_model", &Value::String(model_id))?;
         }
         s.set_setting("engine_provider", &Value::String(provider_owned.clone()))?;
@@ -1619,7 +1619,7 @@ pub async fn apply_live_hot_update_off_worker(
 }
 
 /// Activates a staged live hot bundle in-place with zero downloads, zero app restart
-/// and zero oMLX restart. Under Kiosk Mode it stays staged until the educator unlocks.
+/// and zero engine restart. Under Kiosk Mode it stays staged until the educator unlocks.
 pub fn apply_live_hot_update(
     state: &Arc<AppState>,
     trigger: updater::Trigger,
@@ -1697,7 +1697,7 @@ async fn cmd_app_update_open_installer(state: &Arc<AppState>) -> Result<Value, A
 /// Applies the staged update.
 ///
 /// - When a **live** hot bundle is staged: activates in-place (<150ms, zero downloads, no app
-///   quit, oMLX stays warm) and emits `HotUpdateApplied`.
+///   quit, the local engine stays warm) and emits `HotUpdateApplied`.
 /// - Otherwise (native `.app` update): swaps the staged build in and hands over to the relaunch
 ///   helper.
 ///
@@ -1736,7 +1736,7 @@ pub struct Applied {
 ///
 /// Leaves `update_pending_*` behind for the next start to report, and, when the app is
 /// to relaunch, the learner, conversation and Kiosk Mode to come back to. Once the swap
-/// has succeeded, stops oMLX and checkpoints SQLite. A silent trigger (sleep, idle) is
+/// has succeeded, stops the local engine and checkpoints SQLite. A silent trigger (sleep, idle) is
 /// refused while a tutor turn is streaming. The caller spawns `relaunch` and exits.
 pub async fn apply_staged_update(
     state: &Arc<AppState>,
@@ -1809,7 +1809,7 @@ pub async fn apply_staged_update(
         }
     };
     let swap = started.elapsed();
-    // Stop turns and oMLX cleanly and fold the WAL in before the process goes.
+    // Stop turns and the local engine cleanly and fold the WAL in before the process goes.
     state.shutdown().await;
     tracing::info!(version = %staged.version, trigger = trigger.as_str(), swap_ms = swap.as_millis() as u64, "update swapped in");
     state.updater.clear();
@@ -4294,11 +4294,11 @@ async fn resolve_cheatsheet_enrichment_backend(
     strict: bool,
 ) -> Result<Option<EngineBackend>, ApiError> {
     let settings = state.get_settings()?;
-    if settings.engine_provider == crate::agy::PROVIDER_OMLX {
-        let status = state.omlx.status();
+    if settings.engine_provider == crate::agy::PROVIDER_LOCAL_ENGINE {
+        let status = state.local_engine.status();
         if status.running && !status.loading {
             if let Some(ep) = crate::background::Endpoint::local(state) {
-                return Ok(Some(EngineBackend::Omlx {
+                return Ok(Some(EngineBackend::LocalEngine {
                     base_url: ep.base_url,
                     api_key: ep.api_key,
                     model: ep.model,
@@ -4369,7 +4369,7 @@ async fn enrich_cheatsheet_with_backend(
 
     let is_custom_backend = matches!(backend, EngineBackend::Custom { .. });
     let (reply, version_note) = match backend {
-        EngineBackend::Omlx {
+        EngineBackend::LocalEngine {
             base_url,
             api_key,
             model,
@@ -4924,7 +4924,7 @@ fn cmd_phone_drop_stop(state: &Arc<AppState>) -> Result<Value, ApiError> {
 }
 
 /// The longest a turn waits for the local engine to come up or finish loading.
-const OMLX_READY_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const LOCAL_ENGINE_READY_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Which surface asks for an engine: Chat fails loudly when its chosen CLI is missing, Sight
 /// falls back to a ready local engine and is never blocked by a cloud choice in Strict Offline Mode.
@@ -4936,7 +4936,7 @@ pub(crate) enum EngineSurface {
 
 /// The engine one turn runs on, resolved once for Chat and Teacher Sight alike.
 pub(crate) enum EngineBackend {
-    Omlx {
+    LocalEngine {
         base_url: String,
         api_key: String,
         model: String,
@@ -4949,37 +4949,37 @@ pub(crate) enum EngineBackend {
     Cli(CliTurnConfig),
 }
 
-/// Waits for oMLX to take requests again, freeing other models first when it ran out of memory.
-pub(crate) fn omlx_recovery(state: &Arc<AppState>, model: String) -> tutor::EndpointRecovery {
-    let omlx = state.omlx.clone();
+/// Waits for the local engine to take requests again, freeing other models first when it ran out of memory.
+pub(crate) fn local_engine_recovery(state: &Arc<AppState>, model: String) -> tutor::EndpointRecovery {
+    let local_engine = state.local_engine.clone();
     Box::new(move |cause| {
-        let omlx = omlx.clone();
+        let local_engine = local_engine.clone();
         let model = model.clone();
         Box::pin(async move {
             if cause == tutor::RecoveryCause::OutOfMemory {
-                omlx.reclaim_memory(&model).await;
+                local_engine.reclaim_memory(&model).await;
             }
-            if !omlx.await_ready(OMLX_READY_WAIT).await {
+            if !local_engine.await_ready(LOCAL_ENGINE_READY_WAIT).await {
                 return None;
             }
-            Some((omlx.base_url()?, omlx.api_key().unwrap_or_default()))
+            Some((local_engine.base_url()?, local_engine.api_key().unwrap_or_default()))
         })
     })
 }
 
-async fn resolve_omlx_backend(state: &Arc<AppState>) -> Result<EngineBackend, ApiError> {
+async fn resolve_local_engine_backend(state: &Arc<AppState>) -> Result<EngineBackend, ApiError> {
     // Starting, reloading or just crashed: the turn waits instead of failing.
-    if !state.omlx.is_serving() {
-        state.omlx.await_ready(OMLX_READY_WAIT).await;
+    if !state.local_engine.is_serving() {
+        state.local_engine.await_ready(LOCAL_ENGINE_READY_WAIT).await;
     }
-    let base_url = state.omlx.base_url().ok_or_else(|| {
+    let base_url = state.local_engine.base_url().ok_or_else(|| {
         ApiError::unavailable(
-            "Didactum Engine is not running. Start it or configure DIDACTUM_OMLX_URL before chatting.",
+            "Didactum Engine is not running. Start it or configure DIDACTUM_LOCAL_ENGINE_URL before chatting.",
         )
     })?;
-    let api_key = state.omlx.api_key().unwrap_or_default();
+    let api_key = state.local_engine.api_key().unwrap_or_default();
     let model = resolve_active_model(state)?;
-    Ok(EngineBackend::Omlx {
+    Ok(EngineBackend::LocalEngine {
         base_url,
         api_key,
         model,
@@ -5017,11 +5017,11 @@ pub(crate) async fn resolve_engine_backend(
         None
     };
     let Some(provider) = provider else {
-        return resolve_omlx_backend(state).await;
+        return resolve_local_engine_backend(state).await;
     };
     if settings.offline_mode {
         if surface == EngineSurface::Sight {
-            return resolve_omlx_backend(state).await;
+            return resolve_local_engine_backend(state).await;
         }
         return Err(ApiError::new(
             ErrorCode::Forbidden,
@@ -5082,8 +5082,8 @@ pub(crate) async fn resolve_engine_backend(
     match cli {
         Ok(cfg) => Ok(EngineBackend::Cli(cfg)),
         Err(msg) => {
-            if surface == EngineSurface::Sight && state.omlx.base_url().is_some() {
-                if let Ok(local) = resolve_omlx_backend(state).await {
+            if surface == EngineSurface::Sight && state.local_engine.base_url().is_some() {
+                if let Ok(local) = resolve_local_engine_backend(state).await {
                     return Ok(local);
                 }
             }
@@ -5488,7 +5488,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         };
 
         let result = match backend {
-            EngineBackend::Omlx {
+            EngineBackend::LocalEngine {
                 base_url,
                 api_key,
                 model,
@@ -5506,7 +5506,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 let client = InklingClient::new(client_cfg);
                 let turn_model = client.config().model.clone();
                 let engine = TutorEngine::new(client)
-                    .with_endpoint_recovery(omlx_recovery(&bg_state, turn_model));
+                    .with_endpoint_recovery(local_engine_recovery(&bg_state, turn_model));
                 engine.run_turn(req, &host, &turn_tx).await
             }
             EngineBackend::Custom {
@@ -6485,7 +6485,7 @@ async fn build_cast_sight_attachments(
                     Ok(_) | Err(_) => return None,
                 };
                 // Always attach verbatim Tier-0 ANE OCR (reusing cached OCR when available) so
-                // oMLX VLMs, CLI models (`agy`/`claude`), and Deck generation all see crisp text.
+                // local VLMs, CLI models (`agy`/`claude`), and Deck generation all see crisp text.
                 let extracted_text = cached.or_else(|| {
                     tutor::ocr_image_text(&jpeg_bytes)
                         .ok()
@@ -6606,7 +6606,7 @@ const VISION_URIS_SIDECAR: &str = ".didactum-vision-uris.json";
 
 pub(crate) fn backend_supports_vision(backend: &EngineBackend) -> bool {
     match backend {
-        EngineBackend::Omlx { base_url, model, .. }
+        EngineBackend::LocalEngine { base_url, model, .. }
         | EngineBackend::Custom { base_url, model, .. } => {
             !tutor::is_known_text_only_endpoint(base_url, model)
         }
@@ -7521,9 +7521,9 @@ mod tests {
             AppState::init(crate::state::AppStateConfig {
                 data_dir: dir.clone(),
                 extra_app_origins: Vec::new(),
-                external_omlx_url: Some("http://127.0.0.1:9".to_string()),
-                external_omlx_api_key: None,
-                omlx_binary_override: None,
+                external_server_url: Some("http://127.0.0.1:9".to_string()),
+                external_server_api_key: None,
+                local_engine_binary_override: None,
             })
             .await
             .expect("init state"),
@@ -7621,9 +7621,9 @@ mod tests {
             AppState::init(crate::state::AppStateConfig {
                 data_dir: dir.clone(),
                 extra_app_origins: Vec::new(),
-                external_omlx_url: Some("http://127.0.0.1:9".to_string()),
-                external_omlx_api_key: None,
-                omlx_binary_override: None,
+                external_server_url: Some("http://127.0.0.1:9".to_string()),
+                external_server_api_key: None,
+                local_engine_binary_override: None,
             })
             .await
             .expect("init state"),
@@ -7808,7 +7808,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
 
-        // Local mock oMLX server returning JSON enrichment.
+        // Mock local engine returning JSON enrichment.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
@@ -7843,9 +7843,9 @@ mod tests {
             AppState::init(crate::state::AppStateConfig {
                 data_dir: dir.clone(),
                 extra_app_origins: Vec::new(),
-                external_omlx_url: Some(format!("http://{addr}")),
-                external_omlx_api_key: None,
-                omlx_binary_override: None,
+                external_server_url: Some(format!("http://{addr}")),
+                external_server_api_key: None,
+                local_engine_binary_override: None,
             })
             .await
             .expect("init state"),
@@ -7917,12 +7917,12 @@ mod tests {
             .expect_err("offline mode blocks CLI enrichment");
         assert_eq!(offline_err.code, ErrorCode::Forbidden);
 
-        // 3. Local oMLX enrichment creates v2 cleanly even when offline_mode is true.
-        state.set_setting("engine_provider", &json!("omlx")).unwrap();
-        let _ = state.omlx.refresh_health().await;
+        // 3. Local engine enrichment creates v2 cleanly even when offline_mode is true.
+        state.set_setting("engine_provider", &json!("local_engine")).unwrap();
+        let _ = state.local_engine.refresh_health().await;
         let enriched = dispatch_command(&state, "enrich_cheatsheet", json!({ "explainerId": sheet_id }))
             .await
-            .expect("enrich_cheatsheet with local omlx");
+            .expect("enrich_cheatsheet with the local engine");
         assert_eq!(enriched["version"].as_i64(), Some(2));
         assert_eq!(enriched["enriched"].as_bool(), Some(true));
 
@@ -7950,9 +7950,9 @@ mod tests {
             AppState::init(crate::state::AppStateConfig {
                 data_dir: dir.clone(),
                 extra_app_origins: Vec::new(),
-                external_omlx_url: None,
-                external_omlx_api_key: None,
-                omlx_binary_override: None,
+                external_server_url: None,
+                external_server_api_key: None,
+                local_engine_binary_override: None,
             })
             .await
             .expect("init state"),
@@ -8121,7 +8121,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn omlx_cancel_and_delete_commands_update_settings_and_respect_kiosk_lock() {
+    async fn local_engine_cancel_and_delete_commands_update_settings_and_respect_kiosk_lock() {
         let dir = std::env::temp_dir().join(format!(
             "didactum-cmd-model-mgmt-{}",
             uuid::Uuid::new_v4().simple()
@@ -8132,9 +8132,9 @@ mod tests {
             AppState::init(crate::state::AppStateConfig {
                 data_dir: dir.clone(),
                 extra_app_origins: Vec::new(),
-                external_omlx_url: None,
-                external_omlx_api_key: None,
-                omlx_binary_override: None,
+                external_server_url: None,
+                external_server_api_key: None,
+                local_engine_binary_override: None,
             })
             .await
             .expect("init state"),
@@ -8154,7 +8154,7 @@ mod tests {
         state
             .set_setting("active_model", &Value::String("other-org/ModelThree".into()))
             .expect("set active_model");
-        dispatch_command(&state, "omlx_delete_model", json!({ "modelId": "mlx-community/ModelThree" }))
+        dispatch_command(&state, "local_engine_delete_model", json!({ "modelId": "mlx-community/ModelThree" }))
             .await
             .expect("delete three");
         assert_eq!(
@@ -8168,16 +8168,16 @@ mod tests {
             .expect("set active_model");
 
         // Cancel when idle returns { cancelled: false }.
-        let cancelled = dispatch_command(&state, "omlx_cancel_download", json!({}))
+        let cancelled = dispatch_command(&state, "local_engine_cancel_download", json!({}))
             .await
             .expect("cancel idle");
         assert_eq!(cancelled, json!({ "cancelled": false }));
 
-        // Delete ModelOne clears saved active_model and emits OmlxStatus.
+        // Delete ModelOne clears saved active_model and emits LocalEngineStatus.
         let mut rx = state.event_tx.subscribe();
         let report = dispatch_command(
             &state,
-            "omlx_delete_model",
+            "local_engine_delete_model",
             json!({ "modelId": "ModelOne" }),
         )
         .await
@@ -8193,11 +8193,11 @@ mod tests {
         );
         let mut saw_status = false;
         while let Ok(ev) = rx.try_recv() {
-            if matches!(ev, AppEvent::OmlxStatus(_)) {
+            if matches!(ev, AppEvent::LocalEngineStatus(_)) {
                 saw_status = true;
             }
         }
-        assert!(saw_status, "omlx_delete_model must emit AppEvent::OmlxStatus");
+        assert!(saw_status, "local_engine_delete_model must emit AppEvent::LocalEngineStatus");
 
         // Enable kiosk lock: delete commands must be refused with Forbidden.
         state
@@ -8210,13 +8210,13 @@ mod tests {
             .expect("enable kiosk");
         let err = dispatch_command(
             &state,
-            "omlx_delete_model",
+            "local_engine_delete_model",
             json!({ "modelId": "ModelTwo" }),
         )
         .await
         .expect_err("kiosk blocks delete_model");
         assert_eq!(err.code, ErrorCode::Forbidden);
-        let err_all = dispatch_command(&state, "omlx_delete_all_models", json!({}))
+        let err_all = dispatch_command(&state, "local_engine_delete_all_models", json!({}))
             .await
             .expect_err("kiosk blocks delete_all_models");
         assert_eq!(err_all.code, ErrorCode::Forbidden);
@@ -8226,7 +8226,7 @@ mod tests {
             .kiosk
             .disable_detailed(&state.machine_db, "educator-secret-123")
             .expect("unlock kiosk");
-        let report_all = dispatch_command(&state, "omlx_delete_all_models", json!({}))
+        let report_all = dispatch_command(&state, "local_engine_delete_all_models", json!({}))
             .await
             .expect("delete all");
         assert_eq!(report_all["removedCount"], json!(1));

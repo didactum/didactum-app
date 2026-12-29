@@ -4,11 +4,11 @@
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { OmlxSetupModal } from '../src/components/OmlxSetupModal';
+import { LocalEngineSetupModal } from '../src/components/LocalEngineSetupModal';
 import { Toasts } from '../src/components/ui';
 import { setLocale } from '../src/i18n';
 import { detectUnified, type Engines } from '../src/lib/engines';
-import type { AppUpdateStatus, ModelCatalogItem, OmlxStatus, Settings } from '../src/types';
+import type { AppUpdateStatus, ModelCatalogItem, LocalEngineStatus, Settings } from '../src/types';
 import { PLUMBING, tutorModels } from './tutorModels';
 
 const call = vi.hoisted(() => vi.fn());
@@ -17,11 +17,11 @@ vi.mock('../src/api', async (importOriginal) => ({
   call,
 }));
 
-const baseStatus = (overrides: Partial<OmlxStatus> = {}): OmlxStatus => ({
+const baseStatus = (overrides: Partial<LocalEngineStatus> = {}): LocalEngineStatus => ({
   installed: true,
   installSource: 'didactum',
-  binaryPath: '/opt/didactum/omlx',
-  omlxVersion: '0.8.5',
+  binaryPath: '/opt/didactum/dade-server',
+  localEngineVersion: '0.8.5',
   running: true,
   loading: false,
   offlineMode: false,
@@ -41,7 +41,7 @@ const baseStatus = (overrides: Partial<OmlxStatus> = {}): OmlxStatus => ({
   ...overrides,
 });
 
-const externalStatus = (overrides: Partial<OmlxStatus> = {}): OmlxStatus =>
+const externalStatus = (overrides: Partial<LocalEngineStatus> = {}): LocalEngineStatus =>
   baseStatus({
     installSource: 'environment',
     binaryPath: null,
@@ -81,7 +81,7 @@ const claudeEngines = (overrides: Partial<Engines> = {}): Engines => ({
 });
 
 const localEngines = (): Engines => ({
-  provider: 'omlx',
+  provider: 'local_engine',
   offlineMode: false,
   agy: {
     installed: true,
@@ -137,23 +137,23 @@ const flush = async (times = 4) => {
   for (let i = 0; i < times; i++) await act(async () => {});
 };
 
-function mockBackend(opts: { status?: OmlxStatus; models?: ModelCatalogItem[] } = {}) {
+function mockBackend(opts: { status?: LocalEngineStatus; models?: ModelCatalogItem[] } = {}) {
   let currentStatus = opts.status ?? baseStatus();
   const models = opts.models ?? catalog;
   call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
-    if (cmd === 'omlx_status') return currentStatus;
-    if (cmd === 'omlx_models') return models;
+    if (cmd === 'local_engine_status') return currentStatus;
+    if (cmd === 'local_engine_models') return models;
     if (cmd === 'get_settings') return settingsReply;
     if (cmd === 'app_update_status') return appUpdate;
-    if (cmd === 'omlx_download_model') return { ...models.find((m) => m.repoId === args?.repoId), installed: true };
-    if (cmd === 'omlx_set_active_model') {
+    if (cmd === 'local_engine_download_model') return { ...models.find((m) => m.repoId === args?.repoId), installed: true };
+    if (cmd === 'local_engine_set_active_model') {
       const modelId = String(args?.modelId ?? '');
       currentStatus = { ...currentStatus, activeModel: modelId, loadedModels: [modelId] };
       return currentStatus;
     }
     if (cmd === 'set_inference_selection') {
       return {
-        provider: args?.provider ?? 'omlx',
+        provider: args?.provider ?? 'local_engine',
         offlineMode: false,
         agy: {
           installed: true,
@@ -188,10 +188,10 @@ function mainViewTextExcludingDetails(container: HTMLElement): string {
   return clone.textContent ?? '';
 }
 
-const mount = async (over: Partial<Parameters<typeof OmlxSetupModal>[0]> = {}) => {
+const mount = async (over: Partial<Parameters<typeof LocalEngineSetupModal>[0]> = {}) => {
   await act(() => {
     render(
-      <OmlxSetupModal
+      <LocalEngineSetupModal
         status={baseStatus()}
         engines={localEngines()}
         progress={null}
@@ -267,8 +267,8 @@ describe('Settings', () => {
 
     await act(() => void [...root.querySelectorAll('button')].find((b) => b.textContent === 'Local')!.click());
     await flush();
-    expect(call).toHaveBeenCalledWith('set_inference_selection', { provider: 'omlx' });
-    expect(onEngines).toHaveBeenCalledWith(expect.objectContaining({ provider: 'omlx' }));
+    expect(call).toHaveBeenCalledWith('set_inference_selection', { provider: 'local_engine' });
+    expect(onEngines).toHaveBeenCalledWith(expect.objectContaining({ provider: 'local_engine' }));
   });
 
   it('offline, hides the cloud switch and a tier takes over from the cloud tutor', async () => {
@@ -279,9 +279,9 @@ describe('Settings', () => {
     expect(root.querySelector('.studio-providers')).toBeNull();
     await act(() => void tier('smart').click());
     await flush(6);
-    expect(call).toHaveBeenCalledWith('omlx_download_model', { repoId: 'mlx-community/gemma-3-12b-it-4bit' });
-    expect(call).toHaveBeenCalledWith('set_inference_selection', { provider: 'omlx' });
-    expect(onEngines).toHaveBeenCalledWith(expect.objectContaining({ provider: 'omlx' }));
+    expect(call).toHaveBeenCalledWith('local_engine_download_model', { repoId: 'mlx-community/gemma-3-12b-it-4bit' });
+    expect(call).toHaveBeenCalledWith('set_inference_selection', { provider: 'local_engine' });
+    expect(onEngines).toHaveBeenCalledWith(expect.objectContaining({ provider: 'local_engine' }));
   });
 
   it('picking a model puts it to work, with no second button', async () => {
@@ -292,28 +292,28 @@ describe('Settings', () => {
     expect(tier('balanced').getAttribute('aria-pressed')).toBe('true');
     await act(() => void row('Mistral-7B-Instruct-v0.3-4bit').click());
     await flush(6);
-    expect(call).toHaveBeenCalledWith('omlx_download_model', { repoId: 'mlx-community/Mistral-7B-Instruct-v0.3-4bit' });
-    expect(call).toHaveBeenCalledWith('omlx_set_active_model', { modelId: 'Mistral-7B-Instruct-v0.3-4bit' });
+    expect(call).toHaveBeenCalledWith('local_engine_download_model', { repoId: 'mlx-community/Mistral-7B-Instruct-v0.3-4bit' });
+    expect(call).toHaveBeenCalledWith('local_engine_set_active_model', { modelId: 'Mistral-7B-Instruct-v0.3-4bit' });
     expect(onStatus).toHaveBeenLastCalledWith(expect.objectContaining({ activeModel: 'Mistral-7B-Instruct-v0.3-4bit' }));
   });
 
   it('cancelling an in-flight start does not flash a cancelled error or clear busy prematurely', async () => {
     const stoppedStatus = baseStatus({ running: false, activeModel: null, loadedModels: [] });
     let rejectStart!: (reason: Error) => void;
-    let resolveStop!: (status: OmlxStatus) => void;
+    let resolveStop!: (status: LocalEngineStatus) => void;
 
     call.mockImplementation(async (cmd: string) => {
-      if (cmd === 'omlx_status') return stoppedStatus;
-      if (cmd === 'omlx_models') return catalog;
+      if (cmd === 'local_engine_status') return stoppedStatus;
+      if (cmd === 'local_engine_models') return catalog;
       if (cmd === 'get_settings') return settingsReply;
       if (cmd === 'app_update_status') return appUpdate;
-      if (cmd === 'omlx_start') {
-        return new Promise<OmlxStatus>((_, reject) => {
+      if (cmd === 'local_engine_start') {
+        return new Promise<LocalEngineStatus>((_, reject) => {
           rejectStart = reject;
         });
       }
-      if (cmd === 'omlx_stop') {
-        return new Promise<OmlxStatus>((resolve) => {
+      if (cmd === 'local_engine_stop') {
+        return new Promise<LocalEngineStatus>((resolve) => {
           resolveStop = resolve;
         });
       }
@@ -330,19 +330,19 @@ describe('Settings', () => {
     await flush(2);
     expect(engineBtn().textContent?.trim()).toBe('Cancel start');
 
-    // Click Cancel start -> omlx_start rejects while omlx_stop is still pending.
+    // Click Cancel start -> local_engine_start rejects while local_engine_stop is still pending.
     await act(() => void engineBtn().click());
     await flush(2);
     await act(async () => {
-      rejectStart(new Error('oMLX start was cancelled'));
+      rejectStart(new Error('the local engine start was cancelled'));
     });
     await flush(4);
 
-    // No red error alert flashed, and busy has NOT cleared while omlx_stop is still pending.
+    // No red error alert flashed, and busy has NOT cleared while local_engine_stop is still pending.
     expect(root.querySelector('[role="alert"]')).toBeNull();
     expect(engineBtn().disabled).toBe(true);
 
-    // Once omlx_stop finishes, busy clears cleanly with no error alert.
+    // Once local_engine_stop finishes, busy clears cleanly with no error alert.
     await act(async () => {
       resolveStop(stoppedStatus);
     });
@@ -385,12 +385,12 @@ describe('Settings', () => {
     mockBackend();
     const baseImpl = call.getMockImplementation()!;
     call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
-      if (cmd === 'omlx_download_model') {
+      if (cmd === 'local_engine_download_model') {
         return new Promise((_, reject) => {
           rejectDownload = reject;
         });
       }
-      if (cmd === 'omlx_cancel_download') {
+      if (cmd === 'local_engine_cancel_download') {
         return { cancelled: true };
       }
       return baseImpl(cmd, args);
@@ -405,7 +405,7 @@ describe('Settings', () => {
     expect(cancelBtn).toBeTruthy();
     await act(() => void cancelBtn!.click());
     await flush(2);
-    expect(call).toHaveBeenCalledWith('omlx_cancel_download', { repoId: 'mlx-community/Mistral-7B-Instruct-v0.3-4bit' });
+    expect(call).toHaveBeenCalledWith('local_engine_cancel_download', { repoId: 'mlx-community/Mistral-7B-Instruct-v0.3-4bit' });
 
     await act(async () => {
       const err = new Error('Download cancelled');
@@ -426,8 +426,8 @@ describe('Settings', () => {
     mockBackend();
     const baseImpl = call.getMockImplementation()!;
     call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
-      if (cmd === 'omlx_download_model') return new Promise((_, reject) => (rejectDownload = reject));
-      if (cmd === 'omlx_cancel_download') return cancel();
+      if (cmd === 'local_engine_download_model') return new Promise((_, reject) => (rejectDownload = reject));
+      if (cmd === 'local_engine_cancel_download') return cancel();
       return baseImpl(cmd, args);
     });
     await act(() => render(<Toasts />, toasts));
@@ -473,7 +473,7 @@ describe('Settings', () => {
     mockBackend();
     const baseImpl = call.getMockImplementation()!;
     call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) =>
-      cmd === 'omlx_cancel_download' ? { cancelled: true } : baseImpl(cmd, args),
+      cmd === 'local_engine_cancel_download' ? { cancelled: true } : baseImpl(cmd, args),
     );
     const onClearProgress = vi.fn();
     await mount({
@@ -492,7 +492,7 @@ describe('Settings', () => {
     expect(cancelBtn).toBeTruthy();
     await act(() => void cancelBtn!.click());
     await flush(2);
-    expect(call).toHaveBeenCalledWith('omlx_cancel_download', {});
+    expect(call).toHaveBeenCalledWith('local_engine_cancel_download', {});
     expect(onClearProgress).toHaveBeenCalled();
   });
 
@@ -507,10 +507,10 @@ describe('Settings', () => {
     mockBackend({ models: localModels });
     const baseImpl = call.getMockImplementation()!;
     call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
-      if (cmd === 'omlx_delete_model') {
+      if (cmd === 'local_engine_delete_model') {
         return { removedCount: 1, reclaimedBytes: 5_980_000_000 };
       }
-      if (cmd === 'omlx_delete_all_models') {
+      if (cmd === 'local_engine_delete_all_models') {
         return { removedCount: 2, reclaimedBytes: 9_040_000_000 };
       }
       return baseImpl(cmd, args);
@@ -531,7 +531,7 @@ describe('Settings', () => {
     await act(() => void confirmBtn!.click());
     await flush(6);
     // By its folder, which no other owner's model shares.
-    expect(call).toHaveBeenCalledWith('omlx_delete_model', { modelId: 'mlx-community/Qwen3.5-9B-MLX-4bit' });
+    expect(call).toHaveBeenCalledWith('local_engine_delete_model', { modelId: 'mlx-community/Qwen3.5-9B-MLX-4bit' });
 
     // Clean up all models footer: shows total size + 2-step inline confirm.
     const footer = root.querySelector('[data-testid="model-storage-footer"]');
@@ -544,7 +544,7 @@ describe('Settings', () => {
     expect(confirmAllBtn?.textContent).toBe('Delete all?');
     await act(() => void confirmAllBtn!.click());
     await flush(6);
-    expect(call).toHaveBeenCalledWith('omlx_delete_all_models');
+    expect(call).toHaveBeenCalledWith('local_engine_delete_all_models');
   });
 
   it('hides model delete controls when managed externally or kiosk-locked', async () => {

@@ -15,7 +15,7 @@ import type {
   CastStatus,
   ExplainerDetail,
   LearnerProfile,
-  OmlxStatus,
+  LocalEngineStatus,
   ProfilesState,
   Settings,
   Showing,
@@ -79,11 +79,11 @@ const defaultSettings: Settings = {
   onboardingCompleted: true,
 };
 
-const defaultOmlx: OmlxStatus = {
+const defaultLocalEngine: LocalEngineStatus = {
   installed: true,
   installSource: 'external',
   binaryPath: null,
-  omlxVersion: '0.9.0',
+  localEngineVersion: '0.9.0',
   running: true,
   loading: false,
   offlineMode: true,
@@ -232,8 +232,8 @@ beforeEach(() => {
         return defaultProfiles;
       case 'get_settings':
         return defaultSettings;
-      case 'omlx_status':
-        return defaultOmlx;
+      case 'local_engine_status':
+        return defaultLocalEngine;
       case 'kiosk_status':
         return {
           active: false,

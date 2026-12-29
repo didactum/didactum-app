@@ -562,15 +562,15 @@ async fn pause_resume_foreground_yield_and_strict_offline_mode_safety() {
 
     engine.stop().await;
 
-    // 3. Full AppState dispatch commands + Strict Offline Mode (no oMLX running, offline_mode=true).
+    // 3. Full AppState dispatch commands + Strict Offline Mode (no local engine running, offline_mode=true).
     let app_dir = temp_dir("offline-app");
     let state = Arc::new(
         AppState::init(AppStateConfig {
             data_dir: app_dir.clone(),
             extra_app_origins: Vec::new(),
-            external_omlx_url: None,
-            external_omlx_api_key: None,
-            omlx_binary_override: Some(app_dir.join("no-omlx")),
+            external_server_url: None,
+            external_server_api_key: None,
+            local_engine_binary_override: Some(app_dir.join("no-local-engine")),
         })
         .await
         .expect("init AppState"),
@@ -589,7 +589,7 @@ async fn pause_resume_foreground_yield_and_strict_offline_mode_safety() {
         .expect("cast_start");
     assert_eq!(started["running"], true);
 
-    // Ingest a frame; with no oMLX running in Strict Offline Mode, engine must NOT touch cloud
+    // Ingest a frame; with no local engine running in Strict Offline Mode, engine must NOT touch cloud
     // CLIs and must transition cleanly to `offline_unavailable`.
     state
         .cast
@@ -600,10 +600,10 @@ async fn pause_resume_foreground_yield_and_strict_offline_mode_safety() {
     // binary, about 25 s, so the first run after a build waits for it.
     wait_for(Duration::from_secs(90), || {
         let st = state.cast_sight.status();
-        // Either offline_unavailable (when no oMLX is auto-discovered on host) or
-        // analyzing/caught_up/error if a local oMLX server happened to be running on the Mac.
+        // Either offline_unavailable (when no local engine is auto-discovered on host) or
+        // analyzing/caught_up/error if a model server happened to be running on the Mac.
         st.status == SightStatus::OfflineUnavailable
-            || (state.omlx.base_url().is_some()
+            || (state.local_engine.base_url().is_some()
                 && matches!(
                     st.status,
                     SightStatus::Analyzing | SightStatus::CaughtUp | SightStatus::Error
@@ -717,13 +717,13 @@ async fn semantic_ocr_gating_skips_vlm_on_unchanged_ocr_and_fires_on_change() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-async fn spawn_header_capturing_omlx_mock() -> (String, Arc<Mutex<Vec<(String, String)>>>, tokio::task::JoinHandle<()>) {
-    spawn_omlx_mock(r#"{"verdict":"on_track","headline":"Good step","feedback":"Your algebra looks clean.","observation":"Solved step 1."}"#).await
+async fn spawn_header_capturing_local_engine_mock() -> (String, Arc<Mutex<Vec<(String, String)>>>, tokio::task::JoinHandle<()>) {
+    spawn_local_engine_mock(r#"{"verdict":"on_track","headline":"Good step","feedback":"Your algebra looks clean.","observation":"Solved step 1."}"#).await
 }
 
-async fn spawn_omlx_mock(reply: &'static str) -> (String, Arc<Mutex<Vec<(String, String)>>>, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock omlx");
-    let addr = listener.local_addr().expect("mock omlx addr");
+async fn spawn_local_engine_mock(reply: &'static str) -> (String, Arc<Mutex<Vec<(String, String)>>>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock local_engine");
+    let addr = listener.local_addr().expect("mock local_engine addr");
     let captured: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let captured_task = Arc::clone(&captured);
 
@@ -774,7 +774,7 @@ async fn spawn_omlx_mock(reply: &'static str) -> (String, Arc<Mutex<Vec<(String,
                             if idx == 0 {
                                 path = line.split_whitespace().nth(1).unwrap_or("").to_string();
                             } else if let Some((k, v)) = line.split_once(':') {
-                                if k.trim().eq_ignore_ascii_case("x-omlx-priority") {
+                                if k.trim().eq_ignore_ascii_case(tutor::PRIORITY_HEADER) {
                                     priority = v.trim().to_string();
                                 }
                             }
@@ -815,9 +815,9 @@ async fn spawn_omlx_mock(reply: &'static str) -> (String, Arc<Mutex<Vec<(String,
 #[tokio::test]
 async fn cast_sight_sends_background_priority_while_interactive_chat_sends_interactive() {
     init_test_env();
-    let (mock_url, captured, server_handle) = spawn_header_capturing_omlx_mock().await;
+    let (mock_url, captured, server_handle) = spawn_header_capturing_local_engine_mock().await;
 
-    // 1. Interactive chat client MUST send `x-omlx-priority: interactive`.
+    // 1. Interactive chat client MUST send `interactive` in the priority header.
     let interactive_client = InklingClient::new(InklingClientConfig::new(
         mock_url.clone(),
         "test-key",
@@ -833,15 +833,15 @@ async fn cast_sight_sends_background_priority_while_interactive_chat_sends_inter
         .await
         .expect("interactive completion");
 
-    // 2. Proactive `cast_sight` (`AppSightAnalyzer`) MUST send `x-omlx-priority: background`.
+    // 2. Proactive `cast_sight` (`AppSightAnalyzer`) MUST send `background`.
     let app_dir = temp_dir("priority-app");
     let state = Arc::new(
         AppState::init(AppStateConfig {
             data_dir: app_dir.clone(),
             extra_app_origins: Vec::new(),
-            external_omlx_url: Some(mock_url.clone()),
-            external_omlx_api_key: Some("test-key".to_string()),
-            omlx_binary_override: None,
+            external_server_url: Some(mock_url.clone()),
+            external_server_api_key: Some("test-key".to_string()),
+            local_engine_binary_override: None,
         })
         .await
         .expect("init AppState"),
@@ -870,7 +870,7 @@ async fn cast_sight_sends_background_priority_while_interactive_chat_sends_inter
             CancelToken::new(),
         )
         .await
-        .expect("cast sight analyze via omlx");
+        .expect("cast sight analyze via local_engine");
     assert_eq!(out.verdict, SightVerdict::OnTrack);
 
     let completion_priorities: Vec<String> = captured
@@ -1155,9 +1155,9 @@ async fn misconception_reaches_the_casting_device_and_is_saved_once() {
         AppState::init(AppStateConfig {
             data_dir: app_dir.clone(),
             extra_app_origins: Vec::new(),
-            external_omlx_url: None,
-            external_omlx_api_key: None,
-            omlx_binary_override: None,
+            external_server_url: None,
+            external_server_api_key: None,
+            local_engine_binary_override: None,
         })
         .await
         .expect("app state"),
@@ -1220,16 +1220,16 @@ async fn misconception_reaches_the_casting_device_and_is_saved_once() {
 const RECAP_SIGHT_REPLY: &str = r#"{"verdict":"on_track","headline":"Nice start","feedback":"Both sides lose 3.","observation":"Solving x + 3 = 7","suggestedPrompt":"Why subtract 3?","topic":"Linear equations"}"#;
 
 /// Casts one slide at a running app and waits for Teacher Sight to read it.
-async fn cast_one_slide(external_omlx_url: Option<String>) -> (Arc<AppState>, PathBuf) {
+async fn cast_one_slide(external_server_url: Option<String>) -> (Arc<AppState>, PathBuf) {
     init_test_env();
     let app_dir = temp_dir("recap");
     let state = Arc::new(
         AppState::init(AppStateConfig {
             data_dir: app_dir.clone(),
             extra_app_origins: Vec::new(),
-            external_omlx_url,
-            external_omlx_api_key: None,
-            omlx_binary_override: None,
+            external_server_url,
+            external_server_api_key: None,
+            local_engine_binary_override: None,
         })
         .await
         .expect("app state"),
@@ -1297,8 +1297,8 @@ async fn cast_sight_stop_saves_one_recap_lesson_with_flashcards() {
 }
 
 #[tokio::test]
-async fn cast_sight_sender_disconnect_saves_a_recap_and_warm_omlx_enriches_it() {
-    let (mock_url, _, server) = spawn_omlx_mock(
+async fn cast_sight_sender_disconnect_saves_a_recap_and_warm_local_engine_enriches_it() {
+    let (mock_url, _, server) = spawn_local_engine_mock(
         r#"{"summary":"You isolated x.","cards":[{"front":"What is x?","back":"4"}]}"#,
     )
     .await;

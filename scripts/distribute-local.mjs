@@ -932,11 +932,29 @@ export function releaseNotes(subjects) {
   return [...notes].slice(0, 6).join('\n') || 'Fixes and improvements.';
 }
 
-/** Default compatible native floor for live hot bundles: `major.minor.0` (e.g. `0.2.3` -> `0.2.0`). */
+/**
+ * The first native version that has the `local_engine_*` commands this web UI calls. A live bundle
+ * on anything older could not reach the engine. See `IPC_FLOOR` in `src-tauri/src/updater.rs`.
+ */
+export const IPC_FLOOR = '1.6.1';
+
+/** Whether `version`, or the release a prerelease leads to, is at least `IPC_FLOOR`. */
+export function meetsIpcFloor(version) {
+  const parts = (v) => String(v).trim().replace(/^v/i, '').split(/[-+]/)[0].split('.').map(Number);
+  const [have, floor] = [parts(version), parts(IPC_FLOOR)];
+  const at = floor.findIndex((n, i) => (have[i] ?? 0) !== n);
+  return at < 0 || (have[at] ?? 0) > floor[at];
+}
+
+/**
+ * Default compatible native floor for live hot bundles: `major.minor.0` (e.g. `1.7.3` -> `1.7.0`),
+ * never below `IPC_FLOOR`.
+ */
 export function defaultMinNativeVersion(version) {
   const match = /^v?(\d+)\.(\d+)/i.exec(String(version).trim());
   if (!match) return String(version).trim();
-  return `${match[1]}.${match[2]}.0`;
+  const minor = `${match[1]}.${match[2]}.0`;
+  return meetsIpcFloor(minor) ? minor : IPC_FLOOR;
 }
 
 /** Extracts the compiled module entry JS and stylesheet paths from Vite's `web/dist/index.html`. */
@@ -1113,6 +1131,9 @@ function produceDist(appPath, opts) {
   // A prerelease sorts below its own major.minor.0, so those channels default to themselves.
   const minNativeVersion =
     opts.minNative || previousNative || (version.includes('-') ? version : defaultMinNativeVersion(version));
+  if (!meetsIpcFloor(minNativeVersion)) {
+    throw new Error(`minNativeVersion ${minNativeVersion} is below ${IPC_FLOOR}: older binaries lack the commands this web UI calls`);
+  }
 
   if (!previous) {
     console.log(`[distribute] Creating ${archivePath}...`);

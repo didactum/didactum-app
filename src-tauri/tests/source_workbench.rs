@@ -11,8 +11,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
-/// An oMLX that reports every completion request body and answers "ok".
-async fn omlx() -> (String, mpsc::UnboundedReceiver<String>) {
+/// A local engine that reports every completion request body and answers "ok".
+async fn local_engine() -> (String, mpsc::UnboundedReceiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (tx, rx) = mpsc::unbounded_channel();
@@ -54,15 +54,15 @@ async fn omlx() -> (String, mpsc::UnboundedReceiver<String>) {
 
 #[tokio::test]
 async fn a_stored_file_opens_in_pages_and_the_tutor_reads_the_page_in_view() {
-    let (url, mut asked) = omlx().await;
+    let (url, mut asked) = local_engine().await;
     let dir = std::env::temp_dir().join(format!("didactum-source-{}", uuid::Uuid::new_v4().simple()));
     let state = Arc::new(
         AppState::init(AppStateConfig {
             data_dir: dir.clone(),
             extra_app_origins: Vec::new(),
-            external_omlx_url: Some(url),
-            external_omlx_api_key: None,
-            omlx_binary_override: None,
+            external_server_url: Some(url),
+            external_server_api_key: None,
+            local_engine_binary_override: None,
         })
         .await
         .unwrap(),
@@ -155,15 +155,15 @@ async fn http_status(origin: &str, path: &str) -> String {
 #[tokio::test]
 async fn a_pdf_is_parsed_once_however_it_is_opened_flipped_and_asked_about() {
     use std::sync::atomic::Ordering::Relaxed;
-    let (url, mut asked) = omlx().await;
+    let (url, mut asked) = local_engine().await;
     let dir = std::env::temp_dir().join(format!("didactum-source-{}", uuid::Uuid::new_v4().simple()));
     let state = Arc::new(
         AppState::init(AppStateConfig {
             data_dir: dir.clone(),
             extra_app_origins: Vec::new(),
-            external_omlx_url: Some(url),
-            external_omlx_api_key: None,
-            omlx_binary_override: None,
+            external_server_url: Some(url),
+            external_server_api_key: None,
+            local_engine_binary_override: None,
         })
         .await
         .unwrap(),
@@ -234,9 +234,9 @@ async fn an_image_is_studied_and_cast_whatever_its_container() {
         AppState::init(AppStateConfig {
             data_dir: dir.clone(),
             extra_app_origins: Vec::new(),
-            external_omlx_url: Some("http://127.0.0.1:9".to_string()),
-            external_omlx_api_key: None,
-            omlx_binary_override: None,
+            external_server_url: Some("http://127.0.0.1:9".to_string()),
+            external_server_api_key: None,
+            local_engine_binary_override: None,
         })
         .await
         .unwrap(),
@@ -265,15 +265,15 @@ const TINY_PNG_DATA_URI: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAA
 
 #[tokio::test]
 async fn source_work_is_profile_scoped_attaches_ink_and_links_bidirectionally() {
-    let (url, mut asked) = omlx().await;
+    let (url, mut asked) = local_engine().await;
     let dir = std::env::temp_dir().join(format!("didactum-source-work-{}", uuid::Uuid::new_v4().simple()));
     let state = Arc::new(
         AppState::init(AppStateConfig {
             data_dir: dir.clone(),
             extra_app_origins: Vec::new(),
-            external_omlx_url: Some(url),
-            external_omlx_api_key: None,
-            omlx_binary_override: None,
+            external_server_url: Some(url),
+            external_server_api_key: None,
+            local_engine_binary_override: None,
         })
         .await
         .unwrap(),

@@ -576,7 +576,7 @@ impl InMemoryState {
                 "thinkingEnabled": false,
                 "onboardingCompleted": true
             }),
-            active_provider: "omlx".into(),
+            active_provider: "local_engine".into(),
             active_model: "Qwen4-35B-A3B-oQ4e-mtp".into(),
             kiosk_enabled: false,
             ..MemoryStore::default()

@@ -501,7 +501,7 @@ fn build_hot_http_response(resp: hot_update::HotProtocolResponse) -> http::Respo
         })
 }
 
-/// Initializes `AppState`, oMLX warm/heal tasks, kiosk hooks, and local control.sock
+/// Initializes `AppState`, engine warm/heal tasks, kiosk hooks, and local control.sock
 /// off Tauri's main-thread `setup` callback so the desktop window mounts immediately.
 async fn finish_desktop_setup(
     app_handle: tauri::AppHandle,
@@ -542,7 +542,7 @@ async fn finish_desktop_setup(
     #[cfg(target_os = "macos")]
     spawn_ocr_warmup(Arc::clone(&state), Arc::clone(&shut_down));
     // From here on a Rust panic is written to machine.db before the process dies.
-    telemetry::install_panic_hook(state.telemetry.clone(), Some(state.omlx.log_ring()));
+    telemetry::install_panic_hook(state.telemetry.clone(), Some(state.local_engine.log_ring()));
 
     // The Dock badge follows the due count: on every library, profile or language change, and
     // when the next card falls due.
@@ -638,17 +638,17 @@ async fn finish_desktop_setup(
     }
 
     // Warm the engine so the first message finds it up.
-    let warm_omlx = state.omlx.clone();
+    let warm_local_engine = state.local_engine.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(error) = warm_omlx.ensure_started().await {
+        if let Err(error) = warm_local_engine.ensure_started().await {
             tracing::warn!(%error, "could not warm the engine at launch");
         }
     });
 
     // Self-heal engine crashes (bounded circuit breaker) and re-attach a connected server.
-    let heal_omlx = state.omlx.clone();
+    let heal_local_engine = state.local_engine.clone();
     tauri::async_runtime::spawn(async move {
-        heal_omlx
+        heal_local_engine
             .run_self_heal_loop(std::time::Duration::from_secs(15), std::future::pending())
             .await;
     });
@@ -656,11 +656,11 @@ async fn finish_desktop_setup(
     // Anonymous diagnostics: queued with consent, sent only with Strict Offline Mode off.
     let hw_state = Arc::clone(&state);
     tauri::async_runtime::spawn(state.telemetry.clone().run(move || {
-        let status = hw_state.omlx.status();
-        hw_state.telemetry.set_omlx_version(status.omlx_version.clone());
+        let status = hw_state.local_engine.status();
+        hw_state.telemetry.set_local_engine_version(status.local_engine_version.clone());
         Some(telemetry::hardware_snapshot(
             &status.hardware,
-            status.omlx_version.as_deref(),
+            status.local_engine_version.as_deref(),
             status.install_source.as_deref(),
             status.active_model.as_deref(),
         ))

@@ -423,9 +423,9 @@ mod tests {
             AppState::init(AppStateConfig {
                 data_dir: tmp.clone(),
                 extra_app_origins: Vec::new(),
-                external_omlx_url: None,
-                external_omlx_api_key: None,
-                omlx_binary_override: None,
+                external_server_url: None,
+                external_server_api_key: None,
+                local_engine_binary_override: None,
             })
             .await
             .expect("init state"),
@@ -498,9 +498,9 @@ mod tests {
             AppState::init(AppStateConfig {
                 data_dir: tmp.clone(),
                 extra_app_origins: Vec::new(),
-                external_omlx_url: None,
-                external_omlx_api_key: None,
-                omlx_binary_override: None,
+                external_server_url: None,
+                external_server_api_key: None,
+                local_engine_binary_override: None,
             })
             .await
             .expect("init state"),

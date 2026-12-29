@@ -10,7 +10,7 @@
 //!   analysis is preempted immediately via [`tutor::CancelToken`].
 //! - Yields cleanly whenever an interactive foreground chat turn is streaming on local GPU.
 //! - Maintains a compact rolling timeline of the last 8 factual observations (~150 tokens).
-//! - Honors Strict Offline Mode (never spawns cloud CLIs when offline; uses local oMLX seamlessly).
+//! - Honors Strict Offline Mode (never spawns cloud CLIs when offline; uses the local engine).
 
 use protocol::clock::{now_millis, now_secs};
 use std::collections::{HashMap, HashSet};
@@ -2209,8 +2209,8 @@ fn cap_words(text: &str, max_words: usize) -> String {
 /* ---------------- Production AppSightAnalyzer ---------------- */
 
 /// Production multimodal sight analyzer backed by the active configured Didactum engine:
-/// - Prefers local oMLX direct vision (`max_tokens: 220`, `temperature: 0.2`, `enable_thinking: false`)
-///   when oMLX is selected or in Strict Offline Mode.
+/// - Prefers the local engine's direct vision (`max_tokens: 220`, `temperature: 0.2`, `enable_thinking: false`)
+///   when the local engine is selected or in Strict Offline Mode.
 /// - Runs active CLI (`claude` or `agy`) at `low` effort under full Kiosk Seatbelt when selected
 ///   and online.
 pub struct AppSightAnalyzer {
@@ -2284,12 +2284,12 @@ impl SightAnalyzer for AppSightAnalyzer {
             .await
             .map_err(|e| SightAnalyzeError::OfflineUnavailable(e.message))?;
             match backend {
-                crate::commands::EngineBackend::Omlx {
+                crate::commands::EngineBackend::LocalEngine {
                     base_url,
                     api_key,
                     model,
                 } => {
-                    analyze_via_omlx(base_url, api_key, model, req, cancel, YieldSignal::tutor_turns(&state))
+                    analyze_via_local_engine(base_url, api_key, model, req, cancel, YieldSignal::tutor_turns(&state))
                         .await
                 }
                 crate::commands::EngineBackend::Custom {
@@ -2328,7 +2328,7 @@ fn text_only_no_ocr_fallback_output() -> SightAnalysisOutput {
     }
 }
 
-pub(crate) async fn analyze_via_omlx(
+pub(crate) async fn analyze_via_local_engine(
     base_url: String,
     api_key: String,
     model: String,
@@ -2522,14 +2522,14 @@ async fn analyze_via_cli(
 }
 
 #[cfg(test)]
-mod omlx_fallback_tests {
+mod local_engine_fallback_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     #[tokio::test]
-    async fn analyze_via_omlx_recovers_from_cluster_text_only_http_400_and_caches_endpoint() {
+    async fn analyze_via_local_engine_recovers_from_cluster_text_only_http_400_and_caches_endpoint() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let total_hits = Arc::new(AtomicUsize::new(0));
@@ -2591,7 +2591,7 @@ mod omlx_fallback_tests {
         };
 
         // Call 1: multimodal -> 400 -> automatic text-only retry using ANE OCR -> succeeds!
-        let out1 = analyze_via_omlx(
+        let out1 = analyze_via_local_engine(
             base_url.clone(),
             String::new(),
             model.clone(),
@@ -2606,7 +2606,7 @@ mod omlx_fallback_tests {
         assert_eq!(total_hits.load(Ordering::SeqCst), 2);
 
         // Call 2: endpoint is now cached text-only -> skips multimodal (only 1 hit!).
-        let out2 = analyze_via_omlx(
+        let out2 = analyze_via_local_engine(
             base_url.clone(),
             String::new(),
             model.clone(),
@@ -2620,7 +2620,7 @@ mod omlx_fallback_tests {
         assert_eq!(total_hits.load(Ordering::SeqCst), 3);
 
         // Call 3: text-only endpoint with empty OCR returns a non-error Observing fallback (0 extra hits).
-        let out3 = analyze_via_omlx(base_url, String::new(), model, make_req(None), CancelToken::new(), YieldSignal::never())
+        let out3 = analyze_via_local_engine(base_url, String::new(), model, make_req(None), CancelToken::new(), YieldSignal::never())
             .await
             .expect("empty OCR on text-only model must not pause Sight on error");
         assert_eq!(out3.verdict, SightVerdict::Observing);

@@ -3,7 +3,7 @@
 //! Single source of truth: every built-in playbook lives in `skills/*.md` at the repo root and is
 //! compiled in via `include_str!`. The static core prompt carries only a five-line directory;
 //! full playbooks are delivered on demand as `load_skill` tool results so the system message and
-//! conversation history stay 100% append-only for oMLX KV prefix caching.
+//! conversation history stay 100% append-only for local-engine KV prefix caching.
 //!
 //! The `slideshow` playbook distills slideshow-skill by Eduardo De Bastiani
 //! (<https://github.com/eduardo-de-bastiani/slideshow-skill>), used under the MIT License:

@@ -30,7 +30,7 @@ pub mod limits {
     pub const MAX_TOOL_TURNS: usize = 8;
 }
 
-pub mod omlx_defaults {
+pub mod local_engine_defaults {
     pub const DEFAULT_HOST: &str = "127.0.0.1";
     pub const DEFAULT_PORT: u16 = 18420;
     pub const DEFAULT_MAX_TOKENS: u32 = 24_576;

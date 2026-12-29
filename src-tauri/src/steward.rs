@@ -149,11 +149,11 @@ async fn run_worker(state: Weak<AppState>, mut rx: mpsc::Receiver<Envelope>) {
 }
 
 fn sample_gates(state: &AppState) -> Gates {
-    let status = state.omlx.status();
+    let status = state.local_engine.status();
     let ledger = state.steward.ledger();
     let today = now_secs() / 86_400;
     Gates {
-        model_ready: status.running && !status.loading && status.active_model.is_some() && state.omlx.base_url().is_some(),
+        model_ready: status.running && !status.loading && status.active_model.is_some() && state.local_engine.base_url().is_some(),
         generating: state.is_busy(),
         sight_analyzing: sight_analyzing(state),
         now_secs: now_secs(),

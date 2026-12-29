@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { t } from '../i18n';
 import { fitText, gigabytes, groupModelsByFamily, servedModel } from '../lib/format';
-import type { ModelCatalogItem, OmlxStatus } from '../types';
+import type { ModelCatalogItem, LocalEngineStatus } from '../types';
 import { Icon } from './Icons';
 
 /** An older app still lists models its engine cannot run. */
@@ -17,7 +17,7 @@ export const findLocalModel = <T extends { id: string }>(models: T[], id: string
   id ? (models.find((m) => m.id === id) ?? models.find((m) => leaf(m.id) === leaf(id))) : undefined;
 
 /** What the engine serves but the catalog does not list. */
-function unlisted(models: ModelCatalogItem[], status: OmlxStatus | null): ModelCatalogItem[] {
+function unlisted(models: ModelCatalogItem[], status: LocalEngineStatus | null): ModelCatalogItem[] {
   const id = servedModel(status);
   if (!id || findLocalModel(models, id)) return [];
   const name = status?.servedModelName || leaf(id);
@@ -31,7 +31,7 @@ function unlisted(models: ModelCatalogItem[], status: OmlxStatus | null): ModelC
 
 export function LocalModelPicker(props: {
   models: ModelCatalogItem[];
-  status: OmlxStatus | null;
+  status: LocalEngineStatus | null;
   /** The model answering now, unless another engine is. */
   activeId: string | null;
   disabled: boolean;

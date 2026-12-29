@@ -268,10 +268,10 @@ describe('ReviewDeck Teach-Back and misconception wiring', () => {
       if (cmd === 'app_update_resume') return { conversationId: null };
       if (cmd === 'get_settings') return { onboardingCompleted: true, theme: 'light', skin: 'classic', thinkingEnabled: false };
       if (cmd === 'get_learner_profile') return { configured: true, language: 'en' };
-      if (cmd === 'omlx_status') {
+      if (cmd === 'local_engine_status') {
         return { installed: true, running: true, ready: true, loading: false, offlineMode: false, activeModel: 'Qwen4', loadedModels: ['Qwen4'] };
       }
-      if (cmd === 'omlx_models') return [];
+      if (cmd === 'local_engine_models') return [];
       if (cmd === 'list_conversations') return [];
       if (cmd === 'list_subjects_tree') return [];
       if (cmd === 'list_explainers') return [];

@@ -87,9 +87,9 @@ async fn make_state(data_dir: &Path) -> Arc<AppState> {
     let cfg = AppStateConfig {
         data_dir: data_dir.to_path_buf(),
         extra_app_origins: Vec::new(),
-        external_omlx_url: None,
-        external_omlx_api_key: None,
-        omlx_binary_override: Some(data_dir.join("no-omlx")),
+        external_server_url: None,
+        external_server_api_key: None,
+        local_engine_binary_override: Some(data_dir.join("no-local-engine")),
     };
     Arc::new(AppState::init(cfg).await.expect("init AppState"))
 }
@@ -110,7 +110,7 @@ async fn agy_status_degrades_cleanly_when_binary_is_absent() {
     assert!(res["binaryPath"].is_null());
     assert_eq!(res["models"].as_array().unwrap().len(), 0);
     assert!(res["error"].is_null());
-    assert_eq!(res["engineProvider"], "omlx");
+    assert_eq!(res["engineProvider"], "local_engine");
     assert_eq!(res["agyEffort"], "medium");
 
     // Selecting agy while absent fails cleanly (after turning off offline mode).
@@ -222,15 +222,15 @@ exit 0
     assert_eq!(settings["agyModel"], "claude-sonnet-5-5-medium");
     assert_eq!(settings["agyEffort"], "xhigh");
 
-    // Switching back to local omlx also works in kiosk mode.
+    // Switching back to the local engine also works in kiosk mode.
     let back = dispatch_command(
         &state,
         "set_inference_selection",
-        json!({ "provider": "omlx" }),
+        json!({ "provider": "local_engine" }),
     )
     .await
-    .expect("switch back to omlx in kiosk mode");
-    assert_eq!(back["engineProvider"], "omlx");
+    .expect("switch back to local_engine in kiosk mode");
+    assert_eq!(back["engineProvider"], "local_engine");
 
     state.shutdown().await;
 }

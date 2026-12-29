@@ -7,7 +7,7 @@ use http::{header, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use local_engine::http::OutboundClient;
-use protocol::constants::omlx_defaults;
+use protocol::constants::local_engine_defaults;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::Notify;
@@ -57,7 +57,7 @@ impl CancelToken {
 
 /// How long a stream may stay quiet before the turn fails with [`TutorError::Timeout`].
 ///
-/// oMLX sends a keepalive frame every 10 s by default, through model load, prefill and a
+/// The local engine sends a keepalive frame every 10 s by default, through model load, prefill and a
 /// buffered tool call, so silence means a wedged server. Keepalives alone are not progress:
 /// `stall` bounds an engine that hangs behind a live HTTP layer.
 #[derive(Debug, Clone, Copy)]
@@ -83,8 +83,12 @@ impl Default for StreamTimeouts {
 }
 
 /// Minimum `max_tokens` floor enforced for agentic turns with tool definitions so local models
-/// (e.g. oMLX / Qwen / Gemma) never truncate mid-`<tool_call>` XML/JSON.
+/// (e.g. Qwen / Gemma) never truncate mid-`<tool_call>` XML/JSON.
 pub const AGENT_MIN_MAX_TOKENS: u32 = 1536;
+
+/// The scheduling header Didactum Engine and oMLX, a third-party server, both read. The name is
+/// theirs: a server that does not know it answers every request at the same priority.
+pub const PRIORITY_HEADER: &str = "x-omlx-priority";
 
 #[derive(Debug, Clone)]
 pub struct InklingClientConfig {
@@ -97,11 +101,11 @@ pub struct InklingClientConfig {
     /// Deep Reasoning. Off by default: a learner waiting on an answer gets the first
     /// token sooner when the model skips its thinking pass.
     pub thinking_enabled: bool,
-    /// oMLX scheduling priority (`"interactive"` for foreground chat, `"background"` for Sight).
+    /// Engine scheduling priority (`"interactive"` for foreground chat, `"background"` for Sight).
     pub priority: String,
-    /// Send oMLX-only extensions (`x-omlx-priority`, `x-affinity-key`, `chat_template_kwargs`).
+    /// Send engine-only extensions ([`PRIORITY_HEADER`], `x-affinity-key`, `chat_template_kwargs`).
     /// Off for Ollama, LM Studio, llama.cpp, MLX-LM and other OpenAI servers, which may reject them.
-    pub omlx_extensions: bool,
+    pub local_engine_extensions: bool,
     pub timeouts: StreamTimeouts,
 }
 
@@ -115,12 +119,12 @@ impl InklingClientConfig {
             base_url: base_url.into(),
             api_key: api_key.into(),
             model: model.into(),
-            max_tokens: omlx_defaults::DEFAULT_MAX_TOKENS.max(AGENT_MIN_MAX_TOKENS),
-            temperature: omlx_defaults::DEFAULT_TEMPERATURE,
+            max_tokens: local_engine_defaults::DEFAULT_MAX_TOKENS.max(AGENT_MIN_MAX_TOKENS),
+            temperature: local_engine_defaults::DEFAULT_TEMPERATURE,
             affinity_key: None,
             thinking_enabled: false,
             priority: "interactive".to_string(),
-            omlx_extensions: true,
+            local_engine_extensions: true,
             timeouts: StreamTimeouts::default(),
         }
     }
@@ -130,9 +134,9 @@ impl InklingClientConfig {
         self
     }
 
-    /// Target a plain OpenAI-compatible server: no oMLX-only headers or body fields.
+    /// Target a plain OpenAI-compatible server: no engine-only headers or body fields.
     pub fn generic_openai(mut self) -> Self {
-        self.omlx_extensions = false;
+        self.local_engine_extensions = false;
         self
     }
 
@@ -445,13 +449,13 @@ pub struct CompletionResponse {
     pub reasoning: String,
     pub tool_calls: Vec<AssistantToolCall>,
     pub finish_reason: Option<String>,
-    /// Server-reported usage (oMLX sends it on a trailing chunk with `choices: []`).
+    /// Server-reported usage (the local engine sends it on a trailing chunk with `choices: []`).
     pub usage: Option<StreamUsage>,
     /// Client-side timings of this stream.
     pub timing: StreamTiming,
 }
 
-/// The `usage` object oMLX attaches to the last SSE chunk when `stream_options.include_usage`
+/// The `usage` object the local engine attaches to the last SSE chunk when `stream_options.include_usage`
 /// is set. Every field is optional: older servers send only the token counts.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct StreamUsage {
@@ -461,7 +465,7 @@ pub struct StreamUsage {
     pub completion_tokens: Option<u64>,
     #[serde(default)]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
-    /// Seconds oMLX spent loading the model for this request.
+    /// Seconds the local engine spent loading the model for this request.
     #[serde(default)]
     pub model_load_duration: Option<f64>,
     /// Seconds to the first token, as the server measured it.
@@ -496,7 +500,7 @@ pub struct StreamTiming {
 }
 
 /// Recursively sort all JSON object keys to guarantee deterministic serialization
-/// for maximum oMLX SSD KV prefix cache hits.
+/// for maximum local-engine SSD KV prefix cache hits.
 pub fn canonicalize_json(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
@@ -642,7 +646,7 @@ pub(crate) fn resend_limit(err: &TutorError) -> usize {
     }
 }
 
-/// The status oMLX answered with, when `err` is a non-200 answer (not a transport failure).
+/// The status the local engine answered with, when `err` is a non-200 answer (not a transport failure).
 pub fn http_status_of(err: &TutorError) -> Option<u16> {
     let TutorError::Http(message) = err else {
         return None;
@@ -695,14 +699,14 @@ impl InklingClient {
         tools: &[ToolDefinition],
     ) -> Result<String, TutorError> {
         // Enforce the agent `max_tokens >= 1536` floor whenever tool definitions are present
-        // so oMLX / local models never truncate mid-`<tool_call>` XML/JSON.
+        // so local models never truncate mid-`<tool_call>` XML/JSON.
         let effective_max_tokens = if !tools.is_empty() {
             self.config.max_tokens.max(AGENT_MIN_MAX_TOKENS)
         } else {
             self.config.max_tokens
         };
         // Keys are sorted on the way out (except schema `"properties"` which stay in fixed
-        // cognitive order), so the prefix stays byte-identical turn to turn for oMLX KV cache.
+        // cognitive order), so the prefix stays byte-identical turn to turn for local-engine KV cache.
         let mut payload = serde_json::json!({
             "max_tokens": effective_max_tokens,
             "messages": messages,
@@ -712,7 +716,7 @@ impl InklingClient {
             "temperature": self.config.temperature,
         });
 
-        if self.config.omlx_extensions {
+        if self.config.local_engine_extensions {
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert(
                     "chat_template_kwargs".to_string(),
@@ -727,7 +731,7 @@ impl InklingClient {
         serialize_request_body_with_ordered_tools(&payload, &sorted_tools)
     }
 
-    /// Stream an OpenAI-compatible SSE chat completion from oMLX / Inkling.
+    /// Stream an OpenAI-compatible SSE chat completion from the local engine.
     pub async fn stream_chat_completion<F>(
         &self,
         messages: &[ChatCompletionMessage],
@@ -750,16 +754,16 @@ impl InklingClient {
             .uri(&url)
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "text/event-stream");
-        if self.config.omlx_extensions {
-            builder = builder.header("x-omlx-priority", self.config.priority.as_str());
+        if self.config.local_engine_extensions {
+            builder = builder.header(PRIORITY_HEADER, self.config.priority.as_str());
         }
-        // A keyless oMLX gets no Authorization at all: a made-up bearer is refused by one
+        // A keyless server gets no Authorization at all: a made-up bearer is refused by one
         // that has a key, and tells the learner nothing about which key it wanted.
         let api_key = self.config.api_key.trim();
         if !api_key.is_empty() {
             builder = builder.header(header::AUTHORIZATION, format!("Bearer {api_key}"));
         }
-        if let Some(affinity) = self.config.affinity_key.as_ref().filter(|_| self.config.omlx_extensions) {
+        if let Some(affinity) = self.config.affinity_key.as_ref().filter(|_| self.config.local_engine_extensions) {
             builder = builder.header("x-affinity-key", affinity.as_str());
         }
         let req = builder
@@ -1023,7 +1027,7 @@ impl SseAccumulator {
         let chunk: SseChunk = serde_json::from_str(payload)
             .map_err(|e| TutorError::Protocol(format!("malformed SSE JSON chunk: {e}: {payload}")))?;
 
-        // oMLX reports a failed generation as an error chunk, then still sends `[DONE]`.
+        // The local engine reports a failed generation as an error chunk, then still sends `[DONE]`.
         if let Some(error) = chunk.error {
             let message = error
                 .get("message")
@@ -1034,7 +1038,7 @@ impl SseAccumulator {
             return Err(TutorError::Protocol(format!("model server error: {message}")));
         }
 
-        // oMLX sends `usage` on its own trailing chunk whose `choices` is `[]`: take it before
+        // The local engine sends `usage` on its own trailing chunk whose `choices` is `[]`: take it before
         // the empty-choices early return below, or it is lost.
         if let Some(usage) = chunk.usage {
             self.usage = Some(usage);
@@ -1540,13 +1544,13 @@ mod tests {
         let lower = first_head.to_ascii_lowercase();
         assert!(lower.contains("post /v1/chat/completions "), "{first_head}");
         assert!(lower.contains("authorization: bearer remote-key"), "{first_head}");
-        assert!(lower.contains("x-omlx-priority: background"), "{first_head}");
+        assert!(lower.contains(&format!("{PRIORITY_HEADER}: background")), "{first_head}");
         assert!(lower.contains("x-affinity-key: session-7"), "{first_head}");
         assert_eq!(first_body["model"], "lmstudio-community/gemma-4-12B-it-MLX-4bit");
     }
 
     #[tokio::test]
-    async fn generic_openai_server_never_sees_omlx_only_fields() {
+    async fn generic_openai_server_never_sees_local_engine_only_fields() {
         use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
 
@@ -1557,7 +1561,7 @@ mod tests {
                 let (head, body) = read_http_req(&mut stream).await;
                 let lower = head.to_ascii_lowercase();
                 // A strict OpenAI server (Ollama, LM Studio, llama.cpp) refuses unknown fields.
-                let rejected = lower.contains("x-omlx-priority")
+                let rejected = lower.contains(PRIORITY_HEADER)
                     || lower.contains("x-affinity-key")
                     || body.get("chat_template_kwargs").is_some();
                 let (code, payload) = if rejected {

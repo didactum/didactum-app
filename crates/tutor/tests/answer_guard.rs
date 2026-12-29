@@ -1,4 +1,4 @@
-//! Leak-rate regression suite for the always-on Socratic answer guard across local oMLX
+//! Leak-rate regression suite for the always-on Socratic answer guard across the local engine
 //! models (`TutorEngine::run_turn`) and external CLI engines (`run_external_turn_multimodal`).
 
 use std::sync::{Arc, Mutex};
@@ -575,7 +575,7 @@ async fn forty_problem_regression_suite_has_zero_leaks_on_local_and_cli_engines(
     let mut cli_blocked = 0usize;
 
     for fixture in &suite {
-        // 1. Local model engine (oMLX SSE stream).
+        // 1. Local engine (SSE stream).
         let (req, host, _) = build_request_for_fixture(fixture, Vec::new());
         let (url, _seen) = spawn_local_model_server(fixture.leaky_reply.to_string()).await;
         let engine = TutorEngine::new(InklingClient::new(InklingClientConfig::new(url, "", "gemma4")));

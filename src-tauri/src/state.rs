@@ -1,6 +1,6 @@
 use protocol::clock::now_millis;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -12,7 +12,7 @@ use content::{
 use db::{CreateExplainerInput, DidactumDb};
 use local_engine::{LocalEngineConfig, LocalEngineSupervisor};
 use protocol::{
-    ApiError, ErrorCode, ExplainerDetail, InstallProgress, KioskStatus, OmlxStatus, ProfileSummary,
+    ApiError, ErrorCode, ExplainerDetail, InstallProgress, KioskStatus, LocalEngineStatus, ProfileSummary,
     ProfilesState, TutorStreamEvent,
 };
 use serde::{Deserialize, Serialize};
@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tutor::CancelToken;
 
-use crate::agy::{AgyManager, DEFAULT_EFFORT, PROVIDER_AGY, PROVIDER_CUSTOM, PROVIDER_OMLX};
+use crate::agy::{canonical_provider, AgyManager, DEFAULT_EFFORT, PROVIDER_AGY, PROVIDER_CUSTOM, PROVIDER_LOCAL_ENGINE};
 use crate::airdrop::{AirDropConfig, AirDropInbox};
 use crate::cast::{CastFrameEvent, CastReceiver, CastStatus, DeckCommandEvent};
 pub use crate::cast::{EVENT_CAST_FRAME, EVENT_CAST_STATUS, EVENT_DECK_COMMAND};
@@ -46,7 +46,7 @@ pub const EVENT_TUTOR: &str = "didactum:tutor-event";
 pub const EVENT_INSTALL_PROGRESS: &str = "didactum:install-progress";
 pub const EVENT_LIBRARY_CHANGED: &str = "didactum:library-changed";
 pub const EVENT_LESSON_BUILD: &str = "didactum:lesson-build";
-pub const EVENT_OMLX_STATUS: &str = "didactum:omlx-status";
+pub const EVENT_LOCAL_ENGINE_STATUS: &str = "didactum:local-engine-status";
 pub const EVENT_AIRDROP_RECEIVED: &str = "didactum:airdrop-received";
 pub const EVENT_AIRDROP_WARNING: &str = "didactum:airdrop-warning";
 pub const EVENT_APP_UPDATE_READY: &str = "didactum:app-update-ready";
@@ -98,7 +98,7 @@ pub enum AppEvent {
     LibraryChanged(LibraryChangedPayload),
     /// One background lesson build changed or moved on.
     LessonBuild(protocol::types::LessonBuildView),
-    OmlxStatus(OmlxStatus),
+    LocalEngineStatus(LocalEngineStatus),
     KioskStatus(KioskStatus),
     KioskUnlockRequested,
     AirDropReceived {
@@ -168,7 +168,7 @@ impl AppEvent {
             Self::InstallProgress(_) => EVENT_INSTALL_PROGRESS,
             Self::LibraryChanged(_) => EVENT_LIBRARY_CHANGED,
             Self::LessonBuild(_) => EVENT_LESSON_BUILD,
-            Self::OmlxStatus(_) => EVENT_OMLX_STATUS,
+            Self::LocalEngineStatus(_) => EVENT_LOCAL_ENGINE_STATUS,
             Self::KioskStatus(_) => EVENT_KIOSK_STATUS,
             Self::KioskUnlockRequested => EVENT_KIOSK_UNLOCK_REQUESTED,
             Self::AirDropReceived { .. } => EVENT_AIRDROP_RECEIVED,
@@ -196,7 +196,7 @@ impl AppEvent {
             Self::InstallProgress(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
             Self::LibraryChanged(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
             Self::LessonBuild(v) => serde_json::to_value(v).unwrap_or_else(|_| json!({})),
-            Self::OmlxStatus(s) => serde_json::to_value(s).unwrap_or_else(|_| json!({})),
+            Self::LocalEngineStatus(s) => serde_json::to_value(s).unwrap_or_else(|_| json!({})),
             Self::KioskStatus(s) => serde_json::to_value(s).unwrap_or_else(|_| json!({})),
             Self::KioskUnlockRequested => json!({}),
             Self::AirDropReceived {
@@ -338,7 +338,7 @@ pub struct AppSettings {
     pub kiosk_allow_airdrop: bool,
     #[serde(default)]
     pub thinking_enabled: bool,
-    /// Selected tutor engine provider: `"omlx"` (local default), `"agy"`, or `"claude"`.
+    /// Selected tutor engine provider: `"local_engine"` (local default), `"agy"`, or `"claude"`.
     #[serde(default = "default_engine_provider")]
     pub engine_provider: String,
     /// Selected `agy` CLI model id (clean base model id or full id) when using `agy`.
@@ -353,9 +353,9 @@ pub struct AppSettings {
     /// Selected Claude Code CLI reasoning effort (`low | medium | high | xhigh | max`).
     #[serde(default = "default_agy_effort")]
     pub claude_effort: String,
-    /// The learner entered a key for an external oMLX. The key itself never leaves the backend.
+    /// The learner entered a key for an external model server. The key itself never leaves the backend.
     #[serde(default)]
-    pub omlx_api_key_set: bool,
+    pub local_engine_api_key_set: bool,
     /// Endpoint of an Ollama, LM Studio, llama.cpp, MLX-LM or other OpenAI-compatible server.
     #[serde(default)]
     pub custom_endpoint_url: Option<String>,
@@ -372,7 +372,7 @@ fn default_true() -> bool {
 }
 
 fn default_engine_provider() -> String {
-    PROVIDER_OMLX.to_string()
+    PROVIDER_LOCAL_ENGINE.to_string()
 }
 
 fn default_agy_effort() -> String {
@@ -400,7 +400,7 @@ impl Default for AppSettings {
             agy_effort: default_agy_effort(),
             claude_model: default_claude_model(),
             claude_effort: default_agy_effort(),
-            omlx_api_key_set: false,
+            local_engine_api_key_set: false,
             custom_endpoint_url: None,
             custom_model: None,
             custom_api_key_set: false,
@@ -415,12 +415,58 @@ impl AppSettings {
     }
 }
 
-/// Machine setting holding the key a learner entered for an external oMLX.
-pub const SETTING_OMLX_API_KEY: &str = "omlx_api_key";
+/// Machine setting holding the key a learner entered for an external model server.
+pub const SETTING_LOCAL_ENGINE_API_KEY: &str = "local_engine_api_key";
+/// Where releases through 1.6.0 keep that key. Read until the learner next saves or clears it, so
+/// an update that rolls back still finds it.
+pub const LEGACY_SETTING_ENGINE_API_KEY: &str = "omlx_api_key";
 /// Machine settings of the custom OpenAI-compatible engine.
 pub const SETTING_CUSTOM_URL: &str = "custom_endpoint_url";
 pub const SETTING_CUSTOM_MODEL: &str = "custom_model";
 pub const SETTING_CUSTOM_API_KEY: &str = "custom_api_key";
+
+const ENGINE_DIR: &str = "local-engine";
+/// The engine folder of releases through 1.6.0.
+const LEGACY_ENGINE_DIR: &str = "omlx";
+
+/// The engine folder in `data_dir`, moved from its old name on the first launch that finds one.
+/// A link stays under the old name for a build that is rolled back to, and an old folder that
+/// cannot be moved is used where it is.
+fn engine_dir(data_dir: &Path) -> PathBuf {
+    let (dir, legacy) = (data_dir.join(ENGINE_DIR), data_dir.join(LEGACY_ENGINE_DIR));
+    let exists = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    if exists(&dir) || !exists(&legacy) {
+        return dir;
+    }
+    if let Err(error) = std::fs::rename(&legacy, &dir) {
+        // Another process may have moved it first.
+        if exists(&dir) {
+            return dir;
+        }
+        tracing::warn!(%error, "could not rename the engine folder; using it where it is");
+        return legacy;
+    }
+    #[cfg(unix)]
+    if let Err(error) = std::os::unix::fs::symlink(ENGINE_DIR, &legacy) {
+        tracing::warn!(%error, "could not link the old engine folder name");
+    }
+    dir
+}
+
+/// The saved server key, under its current or its old name. A cleared key is `null`, which wins.
+fn stored_server_key(machine_db: &DidactumDb) -> Result<Option<Value>, ApiError> {
+    Ok(match machine_db.get_setting(SETTING_LOCAL_ENGINE_API_KEY)? {
+        None => machine_db.get_setting(LEGACY_SETTING_ENGINE_API_KEY)?,
+        stored => stored,
+    })
+}
+
+/// Saves the server key, or clears it with `null`, leaving no copy under the old name.
+pub fn save_server_key(machine_db: &DidactumDb, key: &Value) -> Result<(), ApiError> {
+    machine_db.set_setting(SETTING_LOCAL_ENGINE_API_KEY, key)?;
+    machine_db.delete_setting(LEGACY_SETTING_ENGINE_API_KEY)?;
+    Ok(())
+}
 
 pub const OFFLINE_CUSTOM_MSG: &str =
     "Strict Offline Mode only allows servers on this Mac. Turn it off to use a server on your network.";
@@ -498,9 +544,9 @@ impl VisionCache {
 pub struct AppStateConfig {
     pub data_dir: PathBuf,
     pub extra_app_origins: Vec<String>,
-    pub external_omlx_url: Option<String>,
-    pub external_omlx_api_key: Option<String>,
-    pub omlx_binary_override: Option<PathBuf>,
+    pub external_server_url: Option<String>,
+    pub external_server_api_key: Option<String>,
+    pub local_engine_binary_override: Option<PathBuf>,
 }
 
 /// Readiness gate for [`AppState`] so Tauri `setup` yields immediately to the AppKit
@@ -573,16 +619,16 @@ pub fn resolve_data_dir() -> PathBuf {
 impl AppStateConfig {
     pub fn from_env() -> Self {
         let data_dir = resolve_data_dir();
-        let external_omlx_url =
-            first_env_non_empty(&["DIDACTUM_OMLX_URL", "OMLX_BASE_URL", "OMLX_URL"]);
-        let external_omlx_api_key = first_env_non_empty(&["DIDACTUM_OMLX_API_KEY", "OMLX_API_KEY"]);
+        let external_server_url =
+            first_env_non_empty(&local_engine::SERVER_URL_VARS.map(|(var, _)| var));
+        let external_server_api_key = first_env_non_empty(&local_engine::SERVER_KEY_VARS);
 
         Self {
             data_dir,
             extra_app_origins: Vec::new(),
-            external_omlx_url,
-            external_omlx_api_key,
-            omlx_binary_override: None,
+            external_server_url,
+            external_server_api_key,
+            local_engine_binary_override: None,
         }
     }
 }
@@ -590,7 +636,7 @@ impl AppStateConfig {
 /// Core shared application state for Tauri desktop commands, `TutorHost`, and headless HTTP E2E server.
 pub struct AppState {
     pub data_dir: PathBuf,
-    pub omlx_dir: PathBuf,
+    pub local_engine_dir: PathBuf,
     pub models_dir: PathBuf,
     /// Machine-wide settings, Kiosk Mode included. Never swapped.
     pub machine_db: DidactumDb,
@@ -605,7 +651,7 @@ pub struct AppState {
     pub showings: Arc<ShowingRegistry>,
     runtime_override: RuntimeAssetsSlot,
     content_server: tokio::sync::Mutex<Option<ContentServerHandle>>,
-    pub omlx: LocalEngineSupervisor,
+    pub local_engine: LocalEngineSupervisor,
     pub agy: AgyManager,
     pub claude: ClaudeCliManager,
     pub kiosk: KioskManager,
@@ -732,17 +778,17 @@ impl AppState {
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
 
-        let omlx_dir = config.data_dir.join("omlx");
+        let local_engine_dir = engine_dir(&config.data_dir);
         let models_dir = config.data_dir.join("models");
-        let mut omlx_cfg = LocalEngineConfig::new(&omlx_dir, &models_dir);
-        omlx_cfg.offline_mode = offline_mode;
+        let mut local_engine_cfg = LocalEngineConfig::new(&local_engine_dir, &models_dir);
+        local_engine_cfg.offline_mode = offline_mode;
         // Without an explicit override, `refresh_health` may find a server that was started
         // after Didactum launched.
-        omlx_cfg.auto_discover =
-            config.external_omlx_url.is_none() && config.omlx_binary_override.is_none();
-        omlx_cfg.external_base_url = config.external_omlx_url;
-        omlx_cfg.external_api_key = config.external_omlx_api_key;
-        omlx_cfg.binary_override = config.omlx_binary_override;
+        local_engine_cfg.auto_discover =
+            config.external_server_url.is_none() && config.local_engine_binary_override.is_none();
+        local_engine_cfg.external_base_url = config.external_server_url;
+        local_engine_cfg.external_api_key = config.external_server_api_key;
+        local_engine_cfg.binary_override = config.local_engine_binary_override;
 
         // `sw_vers`, `uname` and `sysctl` block, so they run beside the port probe and hot-bundle sync.
         let hot_updates = Arc::new(HotBundleManager::new(&config.data_dir));
@@ -752,15 +798,15 @@ impl AppState {
                 hot_updates.startup_sync(crate::updater::current_version(), &slot)
             })
         };
-        let hardware_dir = omlx_cfg.models_dir.clone();
+        let hardware_dir = local_engine_cfg.models_dir.clone();
         let hardware = tokio::task::spawn_blocking(move || local_engine::probe_hardware(&hardware_dir));
         let discover =
-            omlx_cfg.external_base_url.is_none() && omlx_cfg.binary_override.is_none();
+            local_engine_cfg.external_base_url.is_none() && local_engine_cfg.binary_override.is_none();
         let (hardware, discovered_local, startup_outcome) = tokio::join!(
             hardware,
             async {
                 if discover {
-                    local_engine::discover_running_omlx().await
+                    local_engine::discover_external_server().await
                 } else {
                     None
                 }
@@ -770,35 +816,34 @@ impl AppState {
         let hardware =
             hardware.map_err(|e| ApiError::internal(format!("hardware probe failed: {e}")))?;
         let auto_discovered = discovered_local.is_some();
-        let mut omlx = LocalEngineSupervisor::with_hardware(omlx_cfg, hardware);
+        let mut local_engine = LocalEngineSupervisor::with_hardware(local_engine_cfg, hardware);
         if let Some(found) = discovered_local {
             tracing::info!(
                 base_url = %found.base_url,
                 source = %found.source,
                 "discovered a running local model server"
             );
-            omlx = omlx.with_discovered_server(found);
+            local_engine = local_engine.with_discovered_server(found);
         }
         if discover {
-            omlx.note_startup_probe();
+            local_engine.note_startup_probe();
         }
-        omlx.set_external_api_key(
-            machine_db
-                .get_setting(SETTING_OMLX_API_KEY)?
+        local_engine.set_external_api_key(
+            stored_server_key(&machine_db)?
                 .and_then(|v| v.as_str().map(str::to_string)),
         );
-        // Machine-wide like Kiosk and oMLX: the install id, the outbox and consent survive a
+        // Machine-wide like Kiosk and the local engine: the install id, the outbox and consent survive a
         // learner switch.
         let telemetry = Telemetry::new(machine_db.clone());
-        telemetry.set_host_facts(&omlx.status().hardware);
+        telemetry.set_host_facts(&local_engine.status().hardware);
         {
-            let (observer, omlx_log) = (telemetry.clone(), omlx.log_ring());
-            omlx.set_fault_observer(Arc::new(move |fault| {
-                observer.record_omlx_fault(fault);
-                observer.record_omlx_crash_report(fault, &omlx_log.snapshot());
+            let (observer, local_engine_log) = (telemetry.clone(), local_engine.log_ring());
+            local_engine.set_fault_observer(Arc::new(move |fault| {
+                observer.record_local_engine_fault(fault);
+                observer.record_local_engine_crash_report(fault, &local_engine_log.snapshot());
             }));
         }
-        omlx.restore_active_model(
+        local_engine.restore_active_model(
             machine_db
                 .get_setting("active_model")?
                 .and_then(|v| v.as_str().map(str::to_string)),
@@ -806,9 +851,9 @@ impl AppState {
         // Discovery has already proven the server is there: its model list loads behind the
         // window, and the first status request joins this probe.
         if auto_discovered {
-            let omlx = omlx.clone();
+            let local_engine = local_engine.clone();
             tokio::spawn(async move {
-                omlx.refresh_health().await;
+                local_engine.refresh_health().await;
             });
         }
         let (event_tx, _) = broadcast::channel(512);
@@ -889,7 +934,7 @@ impl AppState {
 
         Ok(Self {
             data_dir: config.data_dir,
-            omlx_dir,
+            local_engine_dir,
             models_dir,
             machine_db,
             profiles,
@@ -900,7 +945,7 @@ impl AppState {
             showings,
             runtime_override,
             content_server: tokio::sync::Mutex::new(Some(content_server)),
-            omlx,
+            local_engine,
             agy: AgyManager::new(),
             claude: ClaudeCliManager::new(),
             kiosk,
@@ -986,15 +1031,15 @@ impl AppState {
             .contains_key(conversation_id)
     }
 
-    /// The model a turn or Teacher Sight pass runs on: what oMLX serves right now, then the stored
-    /// choice. Never a made-up id: a model name oMLX does not serve fails every request with a
+    /// The model a turn or Teacher Sight pass runs on: what the local engine serves right now, then the stored
+    /// choice. Never a made-up id: a model name the local engine does not serve fails every request with a
     /// confusing 404.
     pub fn resolve_active_model(&self) -> Option<String> {
         let non_empty = |s: &String| !s.trim().is_empty();
-        let status = self.omlx.status();
+        let status = self.local_engine.status();
         let loaded_first = status.loaded_models.iter().find(|m| non_empty(m)).cloned();
         if let Some(model) = status.active_model.clone().filter(non_empty) {
-            // An external oMLX's `active_model` can be stale (not among `loaded_models`): prefer
+            // An external server's `active_model` can be stale (not among `loaded_models`): prefer
             // what it actually serves so turns never HTTP 404.
             let stale = status.running
                 && status.binary_path.is_none()
@@ -1283,11 +1328,11 @@ impl AppState {
         Ok(())
     }
 
-    /// Updates Strict Offline Mode across oMLX, persisted settings, events, and telemetry wakeup.
-    pub async fn set_offline_mode(&self, offline: bool) -> Result<OmlxStatus, ApiError> {
-        let status = self.omlx.set_offline_mode(offline).await?;
+    /// Updates Strict Offline Mode across the engine, persisted settings, events, and telemetry wakeup.
+    pub async fn set_offline_mode(&self, offline: bool) -> Result<LocalEngineStatus, ApiError> {
+        let status = self.local_engine.set_offline_mode(offline).await?;
         self.set_setting("offline_mode", &Value::Bool(offline))?;
-        self.emit(AppEvent::OmlxStatus(status.clone()));
+        self.emit(AppEvent::LocalEngineStatus(status.clone()));
         Ok(status)
     }
 
@@ -1295,7 +1340,7 @@ impl AppState {
         self.profiles.list()
     }
 
-    /// Makes another learner active. Kiosk Mode and oMLX are machine-wide and untouched:
+    /// Makes another learner active. Kiosk Mode and the local engine are machine-wide and untouched:
     /// only the learner's database and files change, and what was showing of the last one.
     pub fn switch_profile(&self, id: &str) -> Result<ProfileSummary, ApiError> {
         let (summary, cleanup) = self.switch_profile_locked(id)?;
@@ -1487,7 +1532,7 @@ impl AppState {
             .and_then(|v| v.as_str().map(str::to_string))
             .filter(|s| !s.trim().is_empty());
         // A stored choice that the running server no longer serves is stale: the live model wins.
-        let live = self.omlx.status();
+        let live = self.local_engine.status();
         let live_model = live.running.then_some(live.active_model.clone()).flatten();
         let active_model = match (stored_model, live_model) {
             (Some(stored), Some(live_id)) => {
@@ -1523,8 +1568,8 @@ impl AppState {
 
         let engine_provider = self
             .get_setting("engine_provider")?
-            .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
-            .filter(|p| matches!(p.as_str(), PROVIDER_OMLX | PROVIDER_AGY | PROVIDER_CLAUDE | PROVIDER_CUSTOM))
+            .and_then(|v| v.as_str().map(|p| canonical_provider(p.trim()).to_string()))
+            .filter(|p| matches!(p.as_str(), PROVIDER_LOCAL_ENGINE | PROVIDER_AGY | PROVIDER_CLAUDE | PROVIDER_CUSTOM))
             .unwrap_or(defaults.engine_provider);
 
         let agy_model = self
@@ -1565,7 +1610,7 @@ impl AppState {
             agy_effort,
             claude_model,
             claude_effort,
-            omlx_api_key_set: self.omlx.has_user_api_key(),
+            local_engine_api_key_set: self.local_engine.has_user_api_key(),
             custom_endpoint_url: self
                 .get_setting(SETTING_CUSTOM_URL)?
                 .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
@@ -1756,7 +1801,7 @@ impl AppState {
         map.remove(explainer_id);
     }
 
-    /// Cancels active tutor turns, stops oMLX, and shuts down the loopback content server.
+    /// Cancels active tutor turns, stops the local engine, and shuts down the loopback content server.
     pub async fn shutdown(&self) {
         if let Some(watcher) = self
             .airdrop_watcher
@@ -1788,7 +1833,7 @@ impl AppState {
         }
 
         self.builds.pause_all();
-        if let Err(err) = self.omlx.stop().await {
+        if let Err(err) = self.local_engine.stop().await {
             tracing::warn!(error = %err, "error stopping the engine during shutdown");
         }
         for db in [self.machine_db.clone(), self.db()] {
@@ -1902,7 +1947,7 @@ mod settings_tests {
         assert!(old.telemetry_enabled && old.kiosk_allow_airdrop && !old.thinking_enabled);
         assert_eq!(old.skin, "classic");
         assert_eq!(old.update_url, None);
-        assert_eq!(old.engine_provider, "omlx");
+        assert_eq!(old.engine_provider, "local_engine");
         assert_eq!(old.agy_model, None);
         assert_eq!(old.agy_effort, "medium");
 

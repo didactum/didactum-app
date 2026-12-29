@@ -103,9 +103,9 @@ async fn make_state(data_dir: &Path) -> Arc<AppState> {
     let cfg = AppStateConfig {
         data_dir: data_dir.to_path_buf(),
         extra_app_origins: Vec::new(),
-        external_omlx_url: None,
-        external_omlx_api_key: None,
-        omlx_binary_override: Some(data_dir.join("no-omlx")),
+        external_server_url: None,
+        external_server_api_key: None,
+        local_engine_binary_override: Some(data_dir.join("no-local-engine")),
     };
     Arc::new(AppState::init(cfg).await.expect("init AppState"))
 }
@@ -132,13 +132,13 @@ async fn claude_status_degrades_cleanly_when_binary_is_absent() {
     assert!(res["version"].is_null());
     assert_eq!(res["models"].as_array().unwrap().len(), 0);
     assert!(res["error"].is_null());
-    assert_eq!(res["engineProvider"], "omlx");
+    assert_eq!(res["engineProvider"], "local_engine");
     assert_eq!(res["claudeEffort"], "medium");
 
     let engines = dispatch_command(&state, "engines_status", json!({}))
         .await
         .expect("engines_status succeeds");
-    assert_eq!(engines["provider"], "omlx");
+    assert_eq!(engines["provider"], "local_engine");
     assert_eq!(engines["offlineMode"], true);
     assert_eq!(engines["claude"]["installed"], false);
     assert_eq!(engines["agy"]["installed"], false);

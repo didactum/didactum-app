@@ -35,7 +35,7 @@ function findHeadlessBinary() {
   throw new Error('didactum_headless binary not found; build it first with `cargo build -p didactum-desktop --bin didactum_headless`');
 }
 
-function startMockOmlx(expectedKey) {
+function startMockLocalEngine(expectedKey) {
   let turn = 0;
   let lessonId = null;
   let filedAt = 0;
@@ -336,7 +336,7 @@ async function main() {
   );
 
   const apiKey = 'didactum-e2e-secret-key';
-  const mockOmlx = await startMockOmlx(apiKey);
+  const mockLocalEngine = await startMockLocalEngine(apiKey);
   const headlessBin = findHeadlessBinary();
   const chromeBin = findChrome();
 
@@ -352,8 +352,8 @@ async function main() {
         DIDACTUM_DATA_DIR: dataDir,
         DIDACTUM_WEB_DIST: path.join(ROOT, 'web/dist'),
         DIDACTUM_BIND: '127.0.0.1:0',
-        DIDACTUM_OMLX_URL: mockOmlx.url,
-        DIDACTUM_OMLX_API_KEY: apiKey,
+        DIDACTUM_LOCAL_ENGINE_URL: mockLocalEngine.url,
+        DIDACTUM_LOCAL_ENGINE_API_KEY: apiKey,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -450,17 +450,17 @@ async function main() {
     `, sessionId));
     console.log('[e2e] Study Studio loaded cleanly');
 
-    // Wait for initial oMLX status: because oMLX + Inkling are already running,
+    // Wait for initial local engine status: because the local engine + Inkling are already running,
     // Didactum must NOT pop up the first-run install wizard!
     // The single Studio anchor reports the engine quietly: a ready light and the model's family.
     const studioAnchor = `document.querySelector('[data-testid="studio-menu-trigger"]')`;
-    await waitFor('initial oMLX status loaded', () => cdp.eval(`(() => {
+    await waitFor('initial local engine status loaded', () => cdp.eval(`(() => {
       const anchor = ${studioAnchor};
       return Boolean(anchor && anchor.querySelector('[data-ai="ready"]') && /Inkling/.test(anchor.textContent || ''));
     })()`, sessionId));
     await new Promise((r) => setTimeout(r, 250));
     const unwantedSetup = await cdp.eval(`Boolean(document.querySelector('dialog[open]'))`, sessionId);
-    assert.equal(unwantedSetup, false, 'Must NOT show first-run install wizard when oMLX + Inkling are already running');
+    assert.equal(unwantedSetup, false, 'Must NOT show first-run install wizard when the local engine + Inkling are already running');
 
     // "More with less": the canvas chrome is the sidebar toggle and the title; everything else
     // that is not learning sits behind ONE anchor at the foot of the rail.
@@ -548,7 +548,7 @@ async function main() {
     } catch (err) {
       const diag = await cdp.eval(`({
         text: document.body.innerText.slice(0, 1500),
-        mockTurns: ${mockOmlx.seenRequests.length},
+        mockTurns: ${mockLocalEngine.seenRequests.length},
         hasBusy: Boolean(document.querySelector('.msg-tutor[aria-busy="true"]')),
         consoleErrors: ${JSON.stringify(consoleErrors)},
         badRequests: ${JSON.stringify(badRequests)},
@@ -590,10 +590,10 @@ async function main() {
     assert.equal(runtimeCheck.origin, 'null', 'Sandboxed OOPIF document origin MUST be opaque "null"');
     console.log('[e2e] Inside OOPIF verified opaque origin & window.Didactum:', runtimeCheck);
 
-    // Live egress lockdown probe inside OOPIF: fetch to app API & oMLX MUST be blocked by connect-src 'none'
+    // Live egress lockdown probe inside OOPIF: fetch to app API & the local engine MUST be blocked by connect-src 'none'
     const egressProbe = await cdp.eval(`(async () => {
       const results = {};
-      for (const [k, u] of [['app', ${JSON.stringify(readyInfo.url + '/api/cmd/get_app_info')}], ['omlx', ${JSON.stringify(mockOmlx.url + '/v1/models')}]]) {
+      for (const [k, u] of [['app', ${JSON.stringify(readyInfo.url + '/api/cmd/get_app_info')}], ['localEngine', ${JSON.stringify(mockLocalEngine.url + '/v1/models')}]]) {
         try {
           await fetch(u);
           results[k] = 'UNEXPECTED_SUCCESS';
@@ -610,7 +610,7 @@ async function main() {
       return results;
     })()`, frameSession);
     assert.ok(egressProbe.app.startsWith('BLOCKED:'), `OOPIF fetch to app must be blocked, got ${egressProbe.app}`);
-    assert.ok(egressProbe.omlx.startsWith('BLOCKED:'), `OOPIF fetch to oMLX must be blocked, got ${egressProbe.omlx}`);
+    assert.ok(egressProbe.localEngine.startsWith('BLOCKED:'), `OOPIF fetch to the local engine must be blocked, got ${egressProbe.localEngine}`);
     assert.ok(egressProbe.parentDom.startsWith('BLOCKED:'), `OOPIF parent DOM access must be blocked, got ${egressProbe.parentDom}`);
     console.log('[e2e] Live OOPIF egress lockdown verified:', egressProbe);
 
@@ -836,8 +836,8 @@ async function main() {
       if (!railText.includes('Astronomy') || !railText.includes('Orbits')) return null;
       return performance.getEntriesByType('navigation').length;
     })()`, sessionId));
-    const filingElapsedMs = Date.now() - mockOmlx.filedAt;
-    assert.ok(mockOmlx.filedAt > 0 && filingElapsedMs < 1000, `Expected Astronomy & Orbits in rail <1000ms after filing, got ${filingElapsedMs}ms`);
+    const filingElapsedMs = Date.now() - mockLocalEngine.filedAt;
+    assert.ok(mockLocalEngine.filedAt > 0 && filingElapsedMs < 1000, `Expected Astronomy & Orbits in rail <1000ms after filing, got ${filingElapsedMs}ms`);
     assert.equal(navCount, 1, 'Expected zero page reloads when filing under a new category');
     await waitFor('filing turn completion', () => cdp.eval(`
       !document.querySelector('.msg-tutor[aria-busy="true"]') &&
@@ -861,7 +861,7 @@ async function main() {
       setTimeout(r, 1500);
     });
     await Promise.all([killAndWait(chromeProc), killAndWait(serverProc)]);
-    await mockOmlx.close();
+    await mockLocalEngine.close();
     try { fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
   }
 }

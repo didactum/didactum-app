@@ -60,10 +60,10 @@ describe('one-tap setup', () => {
     const order: string[] = [];
     call.mockImplementation(async (cmd: string) => {
       order.push(cmd);
-      return cmd === 'omlx_download_model' ? pick : { running: true };
+      return cmd === 'local_engine_download_model' ? pick : { running: true };
     });
     await provisionTutor({ model: pick, installed: false });
-    expect(order).toEqual(['omlx_install', 'omlx_download_model', 'omlx_set_active_model', 'omlx_start']);
+    expect(order).toEqual(['local_engine_install', 'local_engine_download_model', 'local_engine_set_active_model', 'local_engine_start']);
   });
 
   it('the first-run card downloads the chosen tier in one click and shows one bar', () => {

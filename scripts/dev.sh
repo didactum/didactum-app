@@ -136,15 +136,15 @@ app() {
   export DIDACTUM_CONTROL="full"
   export DIDACTUM_UPDATE_URL="http://127.0.0.1:9/none"
   export DIDACTUM_TELEMETRY_URL="${DIDACTUM_TELEMETRY_URL:-off}"
-  if [[ -n "${DIDACTUM_OMLX_URL:-}" ]]; then
-    export DIDACTUM_OMLX_URL
+  if [[ -n "${DIDACTUM_LOCAL_ENGINE_URL:-}" ]]; then
+    export DIDACTUM_LOCAL_ENGINE_URL
   else
-    unset DIDACTUM_OMLX_URL
+    unset DIDACTUM_LOCAL_ENGINE_URL
   fi
-  if [[ -n "${DIDACTUM_OMLX_API_KEY:-}" ]]; then
-    export DIDACTUM_OMLX_API_KEY
+  if [[ -n "${DIDACTUM_LOCAL_ENGINE_API_KEY:-}" ]]; then
+    export DIDACTUM_LOCAL_ENGINE_API_KEY
   else
-    unset DIDACTUM_OMLX_API_KEY
+    unset DIDACTUM_LOCAL_ENGINE_API_KEY
   fi
 
   local target_dir="${CARGO_TARGET_DIR:-$PWD/target}"

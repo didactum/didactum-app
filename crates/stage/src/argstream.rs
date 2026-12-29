@@ -2,7 +2,7 @@
 //!
 //! Unescapes `"source": "..."` line-by-line and extracts early metadata (`"id"`, `"edit"`,
 //! `"aim"`, `"form"`) directly from streamed JSON fragments **before** the closing `}` arrives.
-//! Works identically for streaming tool-call hosts (`omlx`, Claude `input_json_delta`) and
+//! Works identically for streaming tool-call hosts (the local engine, Claude `input_json_delta`) and
 //! buffered content-envelope hosts using the exact same JSON object schema.
 //!
 //! Guarantees:

@@ -10,13 +10,13 @@ import type {
   CastStatus,
   Conversation,
   ModelCatalogItem,
-  OmlxStatus,
+  LocalEngineStatus,
   Settings,
   Subject,
 } from '../types';
 import { aiStatus, tierPick, TIERS, tutorDisplayName, type AiState } from './format';
 
-export type Provider = 'omlx' | 'agy' | 'claude' | 'custom';
+export type Provider = 'local_engine' | 'agy' | 'claude' | 'custom';
 export type CliProvider = 'agy' | 'claude';
 
 export const isCancelledError = (error: unknown): boolean =>
@@ -152,7 +152,7 @@ function cliEngine(raw: unknown, selectedModel: unknown, selectedEffort: unknown
 }
 
 const provider = (value: unknown): Provider =>
-  value === 'agy' || value === 'claude' || value === 'custom' ? value : 'omlx';
+  value === 'agy' || value === 'claude' || value === 'custom' ? value : 'local_engine';
 
 const strings = (raw: unknown): string[] => (Array.isArray(raw) ? raw.filter((v): v is string => typeof v === 'string' && v !== '') : []);
 
@@ -185,7 +185,7 @@ export function fromAgyStatus(agy: AgyStatus): Engines {
   };
 }
 
-/** `engines_status`: `{ provider, offlineMode, omlx, agy, claude, agyModel, agyEffort, claudeModel, claudeEffort }`. */
+/** `engines_status`: `{ provider, offlineMode, localEngine, agy, claude, agyModel, agyEffort, claudeModel, claudeEffort }`. */
 export function fromEnginesStatus(raw: Record<string, unknown>): Engines {
   const rawAgy = raw.agy && typeof raw.agy === 'object' ? raw.agy : 'installed' in raw ? raw : null;
   return {
@@ -223,8 +223,8 @@ export interface Bootstrap extends AppInfo {
   conversations: Conversation[];
   /** Which of the asked-for lesson slugs are in the library. */
   foundSlugs: string[];
-  /** The oMLX probe was still running; ask `omlx_status` for the answer. */
-  omlxPending: boolean;
+  /** The local engine probe was still running; ask `local_engine_status` for the answer. */
+  localEnginePending: boolean;
   /** Null while CLI discovery is still running. */
   engines: Record<string, unknown> | null;
   castStatus: CastStatus;
@@ -277,7 +277,7 @@ export interface Selection {
 
 /** The `set_inference_selection` arguments for a choice, resolving per-effort CLI ids. */
 export function selectionArgs(engines: Engines, next: Selection): Record<string, unknown> {
-  if (next.provider === 'omlx') return { provider: 'omlx' };
+  if (next.provider === 'local_engine') return { provider: 'local_engine' };
   if (next.provider === 'custom') {
     const { customUrl, customModel, customApiKey } = next;
     return {
@@ -308,8 +308,8 @@ export async function applySelection(engines: Engines, next: Selection): Promise
 }
 
 /**
- * Downloads a local catalog model when not yet installed, activates it in oMLX, and switches the
- * active tutor provider to `omlx` when currently on a CLI provider.
+ * Downloads a local catalog model when not yet installed, activates it in the local engine, and switches the
+ * active tutor provider to `local_engine` when currently on a CLI provider.
  */
 export async function activateLocalModel(opts: {
   modelId: string;
@@ -318,23 +318,23 @@ export async function activateLocalModel(opts: {
   /** The engine is set up first on a Mac that has none. */
   installed?: boolean;
   onAfterDownload?: (targetId: string) => Promise<void> | void;
-  onOmlx?: (next: OmlxStatus) => void;
+  onLocalEngine?: (next: LocalEngineStatus) => void;
   onEngines?: (next: Engines) => void;
-}): Promise<{ targetId: string; status: OmlxStatus | null }> {
+}): Promise<{ targetId: string; status: LocalEngineStatus | null }> {
   let targetId = opts.modelId;
   if (opts.installed === false) {
-    const installed = await call<OmlxStatus>('omlx_install');
-    opts.onOmlx?.(installed);
+    const installed = await call<LocalEngineStatus>('local_engine_install');
+    opts.onLocalEngine?.(installed);
   }
   if (opts.model && !opts.model.installed) {
-    const downloaded = await call<ModelCatalogItem | null>('omlx_download_model', { repoId: opts.model.repoId });
+    const downloaded = await call<ModelCatalogItem | null>('local_engine_download_model', { repoId: opts.model.repoId });
     targetId = downloaded?.id || opts.model.id;
     await opts.onAfterDownload?.(targetId);
   }
-  const nextStatus = await call<OmlxStatus>('omlx_set_active_model', { modelId: targetId });
-  if (nextStatus) opts.onOmlx?.(nextStatus);
-  if (opts.engines && opts.engines.provider !== 'omlx') {
-    const nextEngines = await applySelection(opts.engines, { provider: 'omlx' });
+  const nextStatus = await call<LocalEngineStatus>('local_engine_set_active_model', { modelId: targetId });
+  if (nextStatus) opts.onLocalEngine?.(nextStatus);
+  if (opts.engines && opts.engines.provider !== 'local_engine') {
+    const nextEngines = await applySelection(opts.engines, { provider: 'local_engine' });
     opts.onEngines?.(nextEngines);
   }
   return { targetId, status: nextStatus ?? null };
@@ -357,12 +357,12 @@ export async function provisionTutor(opts: {
   model: ModelCatalogItem;
   installed: boolean;
   engines?: Engines | null;
-  onOmlx?: (next: OmlxStatus) => void;
+  onLocalEngine?: (next: LocalEngineStatus) => void;
   onEngines?: (next: Engines) => void;
-}): Promise<OmlxStatus> {
+}): Promise<LocalEngineStatus> {
   await activateLocalModel({ ...opts, modelId: opts.model.id });
-  const started = await call<OmlxStatus>('omlx_start');
-  opts.onOmlx?.(started);
+  const started = await call<LocalEngineStatus>('local_engine_start');
+  opts.onLocalEngine?.(started);
   return started;
 }
 
@@ -387,21 +387,21 @@ export function cliLabel(engines: Engines | null): string | null {
 }
 
 /** What the tutor is called in copy: the CLI model's clean name, or the local model's family. */
-export function tutorName(engines: Engines | null, omlx: OmlxStatus | null): string {
+export function tutorName(engines: Engines | null, localEngine: LocalEngineStatus | null): string {
   if (engines?.provider === 'custom' && engines.custom?.model) return engines.custom.model;
   const cli = cliLabel(engines);
-  return cli && !engines!.offlineMode ? cli : tutorDisplayName(omlx);
+  return cli && !engines!.offlineMode ? cli : tutorDisplayName(localEngine);
 }
 
 /** A one-word engine status for the Studio anchor's quiet sub-label, with its light. */
-export function engineSummary(engines: Engines | null, omlx: OmlxStatus | null): { state: AiState; label: string; title: string } {
+export function engineSummary(engines: Engines | null, localEngine: LocalEngineStatus | null): { state: AiState; label: string; title: string } {
   if (engines?.provider === 'custom' && engines.custom?.model) {
     const model = engines.custom.model;
     return { state: engines.custom.reachable ? 'ready' : 'offline', label: model, title: model };
   }
   const cli = cliLabel(engines);
   if (cli) return { state: engines!.offlineMode ? 'offline' : 'ready', label: cli, title: cli };
-  const ai = aiStatus(omlx);
-  const short = omlx?.servedModelName;
+  const ai = aiStatus(localEngine);
+  const short = localEngine?.servedModelName;
   return { state: ai.state, label: ai.state === 'ready' && short ? short : ai.label, title: ai.label };
 }

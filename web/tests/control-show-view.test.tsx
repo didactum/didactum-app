@@ -41,7 +41,7 @@ async function boot() {
 
   const answers: Record<string, unknown> = {
     get_settings: { onboardingCompleted: true, offlineMode: true },
-    omlx_status: { installed: false, running: false, loadedModels: [], activeModel: null, offlineMode: true },
+    local_engine_status: { installed: false, running: false, loadedModels: [], activeModel: null, offlineMode: true },
     list_subjects_tree: [],
     get_study_stats: { totalExplainers: 1, dueFlashcards: 1 },
     list_conversations: [],

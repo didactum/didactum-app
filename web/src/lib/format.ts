@@ -1,5 +1,5 @@
 import { getLocale, t, tn } from '../i18n';
-import type { Difficulty, ExplainerKind, ExplainerSummary, ModelCatalogItem, ModelTier, OmlxStatus, SearchQuery } from '../types';
+import type { Difficulty, ExplainerKind, ExplainerSummary, ModelCatalogItem, ModelTier, LocalEngineStatus, SearchQuery } from '../types';
 
 export const EXPLAINER_KINDS: readonly ExplainerKind[] = [
   'lesson',
@@ -118,21 +118,21 @@ export const versionLabel = (version: string | null | undefined): string =>
 export type AiState = 'setup' | 'loading' | 'ready' | 'offline' | 'stopped' | 'unknown';
 
 /** The model the tutor is actually running on, from the engine's own report. */
-export const servedModel = (status: OmlxStatus | null): string | null =>
+export const servedModel = (status: LocalEngineStatus | null): string | null =>
   status?.activeModel || status?.loadedModels.find(Boolean) || null;
 
 /** What to call the tutor in copy: the loaded model's family, or `Tutor` while none is loaded. */
-export function tutorDisplayName(status: OmlxStatus | null): string {
+export function tutorDisplayName(status: LocalEngineStatus | null): string {
   return (status?.running && status.servedModelName) || t('ai.tutor');
 }
 
 /** True when no model is loaded and copy should say "your tutor" instead of a model name. */
 export const isGenericTutor = (name: string): boolean => name === t('ai.tutor');
 
-/** oMLX that Didactum neither installed nor owns (a cluster or another app's server). */
-export const managedExternally = (status: OmlxStatus | null): boolean => Boolean(status?.installed && !status.binaryPath);
+/** A server that Didactum neither installed nor owns (a cluster or another app's server). */
+export const managedExternally = (status: LocalEngineStatus | null): boolean => Boolean(status?.installed && !status.binaryPath);
 
-export function aiStatus(status: OmlxStatus | null): { state: AiState; label: string } {
+export function aiStatus(status: LocalEngineStatus | null): { state: AiState; label: string } {
   if (!status) return { state: 'unknown', label: t('ai.checking') };
   if (!status.installed) return { state: 'setup', label: t('ai.setup') };
   if (status.loading) return { state: 'loading', label: t('ai.loading') };

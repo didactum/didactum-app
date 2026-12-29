@@ -9,7 +9,7 @@ let announced = false;
 
 /** Says the download was cancelled once, whether the click or the download itself hears of it first. */
 export function announceCancelled(): void {
-  if (!announced) notify(t('omlx.downloadCancelled'));
+  if (!announced) notify(t('localEngine.downloadCancelled'));
   announced = true;
 }
 
@@ -25,7 +25,7 @@ export function useDownloadCancel(on: { cancelled: () => void; failed: (reason: 
     expectCancel();
     setCancelling(true);
     try {
-      const reply = await call<{ cancelled: boolean } | null>('omlx_cancel_download', repoId ? { repoId } : {});
+      const reply = await call<{ cancelled: boolean } | null>('local_engine_cancel_download', repoId ? { repoId } : {});
       // Nothing was left to cancel: the download's own outcome tells the learner what happened.
       if (reply?.cancelled !== true) return;
       on.cancelled();

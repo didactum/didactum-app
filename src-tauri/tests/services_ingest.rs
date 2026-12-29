@@ -14,7 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
-async fn mock_omlx() -> (String, mpsc::UnboundedReceiver<String>) {
+async fn mock_local_engine() -> (String, mpsc::UnboundedReceiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (tx, rx) = mpsc::unbounded_channel();
@@ -77,9 +77,9 @@ async fn services_ingest_flashcards_flow_works_offline_and_lands_in_library_sour
         AppState::init(AppStateConfig {
             data_dir: dir.clone(),
             extra_app_origins: Vec::new(),
-            external_omlx_url: Some("http://127.0.0.1:9".to_string()),
-            external_omlx_api_key: None,
-            omlx_binary_override: None,
+            external_server_url: Some("http://127.0.0.1:9".to_string()),
+            external_server_api_key: None,
+            local_engine_binary_override: None,
         })
         .await
         .unwrap(),
@@ -157,7 +157,7 @@ async fn services_ingest_flashcards_flow_works_offline_and_lands_in_library_sour
 
 #[tokio::test]
 async fn services_ingest_ask_flow_truncates_oversized_text_and_guides_without_answer() {
-    let (url, mut asked) = mock_omlx().await;
+    let (url, mut asked) = mock_local_engine().await;
     let dir = std::env::temp_dir().join(format!(
         "didactum-services-ask-{}",
         uuid::Uuid::new_v4().simple()
@@ -166,9 +166,9 @@ async fn services_ingest_ask_flow_truncates_oversized_text_and_guides_without_an
         AppState::init(AppStateConfig {
             data_dir: dir.clone(),
             extra_app_origins: Vec::new(),
-            external_omlx_url: Some(url),
-            external_omlx_api_key: None,
-            omlx_binary_override: None,
+            external_server_url: Some(url),
+            external_server_api_key: None,
+            local_engine_binary_override: None,
         })
         .await
         .unwrap(),
