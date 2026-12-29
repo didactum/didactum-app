@@ -4,7 +4,8 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText, refreshAgyModels } from '../api';
 import { switchUpdateChannel } from '../hooks/useAppUpdate';
-import { t } from '../i18n';
+import { announceCancelled, expectCancel, useDownloadCancel } from '../hooks/useDownloadCancel';
+import { t, tn } from '../i18n';
 import {
   activateLocalModel,
   activeCli,
@@ -12,6 +13,7 @@ import {
   cliLabel,
   type Engines,
   fetchEngines,
+  isCancelledError,
   type Selection,
 } from '../lib/engines';
 import {
@@ -28,6 +30,7 @@ import type {
   InstallProgress,
   KioskStatus,
   ModelCatalogItem,
+  ModelCleanupReport,
   OmlxStatus,
   Settings,
   Skin,
@@ -72,6 +75,10 @@ async function copyMcpConfig() {
   }
 }
 
+/** The folder's own `owner/name`, since two owners can share a model name. */
+const deleteId = (model: ModelCatalogItem): string =>
+  model.repoId.includes('/') && model.localPath?.endsWith(`/${model.repoId}`) ? model.repoId : model.id;
+
 export function OmlxSetupModal(props: {
   status: OmlxStatus | null;
   engines?: Engines | null;
@@ -83,6 +90,8 @@ export function OmlxSetupModal(props: {
   onStatus: (status: OmlxStatus) => void;
   onEngines?: (next: Engines) => void;
   onClearProgress: () => void;
+  /** The models on this Mac may have changed. */
+  onModelsChanged?: () => void;
   onClose: () => void;
 }) {
   const { status, progress } = props;
@@ -90,6 +99,11 @@ export function OmlxSetupModal(props: {
   const [busy, setBusy] = useState<string | null>(null);
   /** What the running download is for, as the learner chose it. */
   const [downloading, setDownloading] = useState<string | null>(null);
+  const [downloadingRepoId, setDownloadingRepoId] = useState<string | null>(null);
+  const [deletingModelId, setDeletingModelId] = useState<string | null>(null);
+  const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
+  /** Bumped to take back a row's open remove confirm. */
+  const [rowConfirmReset, setRowConfirmReset] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [path, setPath] = useState('');
   const [appUpdate, setAppUpdate] = useState<AppUpdateStatus | null>(null);
@@ -158,8 +172,18 @@ export function OmlxSetupModal(props: {
     try {
       await work();
     } catch (reason) {
-      if (mountedRef.current && !(key === 'start' && cancellingRef.current)) {
-        setError(errorText(reason));
+      if (mountedRef.current) {
+        if (key === 'start' && cancellingRef.current) {
+          // User cancelled engine start.
+        } else if (key === 'model' && isCancelledError(reason)) {
+          props.onClearProgress();
+          announceCancelled();
+        } else {
+          setError(errorText(reason));
+        }
+      } else if (key === 'model' && !isCancelledError(reason)) {
+        // The drawer was closed on a running download.
+        notify(errorText(reason), 'bad');
       }
     } finally {
       if (mountedRef.current && activeOpRef.current === op) {
@@ -177,9 +201,27 @@ export function OmlxSetupModal(props: {
     void command('stop', 'omlx_stop');
   };
 
+  const { cancelling: cancellingDownload, cancel: cancelDownload } = useDownloadCancel({
+    cancelled: props.onClearProgress,
+    failed: (reason) => (mountedRef.current ? setError(errorText(reason)) : notify(errorText(reason), 'bad')),
+  });
+
+  /** Work that adds or removes models, wholly or only in part when it fails. */
+  const changesModels = async <T,>(work: () => Promise<T>): Promise<T> => {
+    try {
+      return await work();
+    } finally {
+      props.onModelsChanged?.();
+    }
+  };
+
   const choose = (model: ModelCatalogItem, download: string) => {
-    if (!model.installed) setDownloading(download);
-    void run('model', () =>
+    if (!model.installed) {
+      expectCancel();
+      setDownloading(download);
+      setDownloadingRepoId(model.repoId);
+    }
+    const activate = () =>
       activateLocalModel({
         modelId: model.id,
         model,
@@ -187,8 +229,36 @@ export function OmlxSetupModal(props: {
         installed: status?.installed,
         onOmlx: props.onStatus,
         onEngines: props.onEngines,
-      }),
-    ).finally(() => mountedRef.current && setDownloading(null));
+      });
+    void run('model', () => (model.installed ? activate() : changesModels(activate))).finally(() => {
+      if (mountedRef.current) {
+        setDownloading(null);
+        setDownloadingRepoId(null);
+      }
+    });
+  };
+
+  const deleteModel = (model: ModelCatalogItem) => {
+    setDeletingModelId(model.id);
+    void run('delete-model', async () => {
+      const report = await changesModels(() =>
+        call<ModelCleanupReport>('omlx_delete_model', { modelId: deleteId(model) }),
+      );
+      const freed = gigabytes((report?.reclaimedBytes ?? 0) / 1e9);
+      notify(t('model.removedToast', { name: model.displayName || model.shortName, size: freed }));
+    }).finally(() => {
+      if (mountedRef.current) setDeletingModelId(null);
+    });
+  };
+
+  const deleteAllModels = () => {
+    setConfirmDeleteAll(false);
+    void run('delete-all-models', async () => {
+      const report = await changesModels(() => call<ModelCleanupReport>('omlx_delete_all_models'));
+      const count = report?.removedCount ?? 0;
+      const freed = gigabytes((report?.reclaimedBytes ?? 0) / 1e9);
+      notify(tn('model.removedAllToast', count, { size: freed }));
+    });
   };
 
   const select = (next: Selection) =>
@@ -229,6 +299,12 @@ export function OmlxSetupModal(props: {
 
   const hardware = status?.hardware;
   const managedExternally = isManagedExternally(status);
+  const canManageModels = !managedExternally && !kioskLocked;
+  useEffect(() => {
+    if (busy !== null || !canManageModels) setConfirmDeleteAll(false);
+  }, [busy, canManageModels]);
+  const localInstalled = (models ?? []).filter((m) => m.installed && Boolean(m.localPath));
+  const totalLocalGb = localInstalled.reduce((sum, m) => sum + (m.sizeGb || 0), 0);
 
   const headerSubtitle = (() => {
     if (cli && effectiveEngines) {
@@ -265,7 +341,14 @@ export function OmlxSetupModal(props: {
 
       <div class="drawer-body">
         {/* Closing the drawer does not stop a transfer: show it when the drawer comes back. */}
-        {busy === null && progress && !progress.done && <TutorDownload label={t('omlx.transfer')} progress={progress} />}
+        {busy === null && progress && !progress.done && (
+          <TutorDownload
+            label={t('omlx.transfer')}
+            progress={progress}
+            onCancel={() => void cancelDownload()}
+            cancelling={cancellingDownload}
+          />
+        )}
         {(error ?? status?.lastError) && (
           <p ref={alertRef} class="notice bad" role="alert">
             <Icon name="alert" />
@@ -297,8 +380,22 @@ export function OmlxSetupModal(props: {
                     onPick={(tier, model) => choose(model, t('tier.downloading', { tier: tierLabel(tier) }))}
                   />
                 )}
-                {downloading && <TutorDownload label={downloading} progress={progress} />}
-                <details class="model-disclosure">
+                {downloading && (
+                  <TutorDownload
+                    label={downloading}
+                    progress={progress}
+                    onCancel={() => void cancelDownload(downloadingRepoId)}
+                    cancelling={cancellingDownload}
+                  />
+                )}
+                <details
+                  class="model-disclosure"
+                  onToggle={(e) => {
+                    if (e.currentTarget.open) return;
+                    setConfirmDeleteAll(false);
+                    setRowConfirmReset((n) => n + 1);
+                  }}
+                >
                   <summary>{t('model.choose')}</summary>
                   <LocalModelPicker
                     models={models}
@@ -306,7 +403,53 @@ export function OmlxSetupModal(props: {
                     activeId={activeId}
                     disabled={busy !== null}
                     onPick={(model) => choose(model, t('omlx.downloadingModel', { name: model.displayName }))}
+                    onDelete={canManageModels ? deleteModel : undefined}
+                    onConfirmDelete={() => setConfirmDeleteAll(false)}
+                    confirmReset={rowConfirmReset}
+                    deletingId={deletingModelId}
                   />
+                  {canManageModels && localInstalled.length > 0 && (
+                    <div class="model-storage-footer" data-testid="model-storage-footer">
+                      <span class="model-storage-size">
+                        {t('model.storageUsed', { size: gigabytes(totalLocalGb) })}
+                      </span>
+                      {confirmDeleteAll ? (
+                        <span class="model-delete-confirm">
+                          <button
+                            type="button"
+                            class="button small danger"
+                            data-action="confirm-delete-all-models"
+                            disabled={busy !== null}
+                            onClick={deleteAllModels}
+                          >
+                            {t('model.deleteAllConfirm')}
+                          </button>
+                          <button
+                            type="button"
+                            class="button small ghost"
+                            data-action="cancel-delete-all-models"
+                            disabled={busy !== null}
+                            onClick={() => setConfirmDeleteAll(false)}
+                          >
+                            {t('common.cancel')}
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          class="button small ghost"
+                          data-action="delete-all-models"
+                          disabled={busy !== null}
+                          onClick={() => {
+                            setConfirmDeleteAll(true);
+                            setRowConfirmReset((n) => n + 1);
+                          }}
+                        >
+                          {t('model.cleanUpAll')}
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </details>
               </>
             ))}
@@ -536,7 +679,9 @@ export function OmlxSetupModal(props: {
                   e.preventDefault();
                   if (!path.trim()) return;
                   void run('import', async () => {
-                    const model = await call<ModelCatalogItem>('omlx_import_local_model', { path: path.trim() });
+                    const model = await changesModels(() =>
+                      call<ModelCatalogItem>('omlx_import_local_model', { path: path.trim() }),
+                    );
                     setPath('');
                     notify(t('omlx.imported', { name: model.displayName }));
                   });

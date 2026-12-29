@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { decideHandover, type Arrival, type PaneFacts } from '../src/lib/handover';
 import type { ChatMessage, Conversation, ExplainerDetail, Showing } from '../src/types';
 import {
@@ -22,6 +22,9 @@ vi.mock('../src/hooks/useAppUpdate', async () => (await import('./appHarness')).
 vi.mock('../src/lib/telemetry', async () => (await import('./appHarness')).telemetryMock);
 
 import { App } from '../src/app';
+
+// The stage loads its runtime lazily; loaded here, it never arrives after jsdom is gone.
+beforeAll(async () => void (await import('../../runtime/src/stage.ts' as string)));
 
 const basePane: PaneFacts = {
   view: 'stage',

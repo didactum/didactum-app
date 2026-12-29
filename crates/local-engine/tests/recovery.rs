@@ -5,7 +5,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{recorder, Route, Server};
-use local_engine::{LocalEngineConfig, LocalEngineSupervisor};
+use local_engine::{LocalEngineConfig, LocalEngineError, LocalEngineSupervisor};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -67,6 +67,47 @@ async fn a_stalled_server_download_is_cancelled_and_resumed_directly() {
     let requests = server.requests.lock().unwrap();
     assert!(requests.iter().any(|r| r == "/admin/api/hf/cancel/t1"), "{requests:?}");
     assert!(requests.iter().any(|r| r.ends_with("model.safetensors bytes=8-")), "{requests:?}");
+}
+
+#[tokio::test]
+async fn cancelling_a_download_the_server_already_had_stops_its_task() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start().await;
+    // Joined by repository: the server never says which task it is.
+    server.put(
+        "/admin/api/hf/download",
+        Route::Status("400 Bad Request", br#"{"detail":"already in progress"}"#.to_vec()),
+    );
+    let tasks = |status: &str| {
+        json!({"tasks": [
+            {"task_id": "t9", "repo_id": "org/model", "status": status},
+            {"task_id": "t2", "repo_id": "org/other", "status": "downloading"},
+        ]})
+    };
+    server.json("/admin/api/hf/tasks", tasks("downloading"));
+    server.json("/admin/api/hf/cancel/t9", json!({"success": true}));
+    let mut config = LocalEngineConfig::new(root.path().join("omlx"), root.path().join("models"));
+    config.external_base_url = Some(server.url.clone());
+    let supervisor = LocalEngineSupervisor::new(config);
+
+    let (progress, _) = recorder();
+    let downloader = supervisor.clone();
+    let download = tokio::spawn(async move { downloader.download_model("org/model", progress).await });
+    // Before the first poll would have found the task.
+    while !server.requests.lock().unwrap().iter().any(|r| r == "/admin/api/hf/download") {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(supervisor.cancel_download(Some("org/model")));
+    let outcome = download.await.unwrap();
+    assert!(matches!(outcome, Err(LocalEngineError::Cancelled(_))), "{outcome:?}");
+    let requests = server.requests.lock().unwrap().clone();
+    assert!(requests.iter().any(|r| r == "/admin/api/hf/cancel/t9"), "{requests:?}");
+
+    // Cancelled on the server itself is a cancellation too, not a failure.
+    server.json("/admin/api/hf/tasks", tasks("cancelled"));
+    let (progress, _) = recorder();
+    let outcome = supervisor.download_model("org/model", progress).await;
+    assert!(matches!(outcome, Err(LocalEngineError::Cancelled(_))), "{outcome:?}");
 }
 
 #[tokio::test]

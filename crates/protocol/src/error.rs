@@ -7,6 +7,7 @@ pub enum ErrorCode {
     BadRequest,
     NotFound,
     Conflict,
+    Cancelled,
     Forbidden,
     PayloadTooLarge,
     Unavailable,
@@ -38,6 +39,10 @@ impl ApiError {
 
     pub fn conflict(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::Conflict, msg)
+    }
+
+    pub fn cancelled(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Cancelled, msg)
     }
 
     pub fn unavailable(msg: impl Into<String>) -> Self {

@@ -224,6 +224,9 @@ pub fn is_held(cmd: &str, args: &Value) -> bool {
         | "omlx_install"
         | "omlx_update"
         | "omlx_download_model"
+        | "omlx_cancel_download"
+        | "omlx_delete_model"
+        | "omlx_delete_all_models"
         | "omlx_import_local_model"
         | "omlx_set_api_key"
         | "omlx_set_offline_mode"
@@ -337,6 +340,9 @@ mod tests {
             "omlx_install",
             "omlx_update",
             "omlx_download_model",
+            "omlx_cancel_download",
+            "omlx_delete_model",
+            "omlx_delete_all_models",
             "omlx_import_local_model",
             "omlx_set_api_key",
             "omlx_set_offline_mode",

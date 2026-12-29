@@ -99,6 +99,38 @@ describe('one-tap setup', () => {
     act(() => render(pane(true), host));
     expect(card.textContent).toBe('Download your private tutorDownloading Balanced Tutor · 42%');
     expect(host.querySelector('[role="progressbar"]')!.getAttribute('aria-valuenow')).toBe('42');
+
+    // When onCancel is wired, FirstRunCard exposes a Cancel button during download.
+    const onCancel = vi.fn();
+    act(() =>
+      render(
+        <ChatPane
+          chat={{ messages: [], attachments: [], draft: '' } as never}
+          aiReady={false}
+          tutorName="Tutor"
+          activeExplainer={null}
+          onOpenExplainer={() => {}}
+          onSetupAi={() => {}}
+          firstRun={{
+            models,
+            model: models[1]!,
+            tier: 'balanced',
+            onTier,
+            busy: true,
+            run,
+            onCancel,
+            progress: { stage: 'downloading', message: 'org/repo', percent: 42, bytesDone: 42, bytesTotal: 100, done: false, error: null },
+          }}
+          thinking={false}
+          onThinking={() => {}}
+        />,
+        host,
+      ),
+    );
+    const cancelBtn = host.querySelector<HTMLButtonElement>('[data-action="cancel-download"]');
+    expect(cancelBtn?.textContent).toBe('Cancel');
+    act(() => cancelBtn!.click());
+    expect(onCancel).toHaveBeenCalledTimes(1);
   });
 
   it('the composer has one Think chip', () => {

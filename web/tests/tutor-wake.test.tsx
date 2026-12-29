@@ -15,9 +15,10 @@ import { App } from '../src/app';
 
 let root: HTMLElement;
 let running: boolean;
+let removed: boolean;
 const status = () =>
   ({
-    installed: true, running, loading: false, offlineMode: true, activeModel: 'Mistral-7B-Instruct-v0.3-4bit', loadedModels: [],
+    installed: true, binaryPath: '/opt/didactum/dade-server', running, loading: false, offlineMode: true, activeModel: 'Mistral-7B-Instruct-v0.3-4bit', loadedModels: [],
     hardware: { arch: 'arm64', isAppleSilicon: true, macosVersion: '26.1', totalRamGb: 24, recommendedRamBudgetGb: 16, freeDiskGb: 100, tier: 'mid' },
   }) as unknown as OmlxStatus;
 const sent = (cmd: string) => call.mock.calls.filter(([c]) => c === cmd);
@@ -25,7 +26,15 @@ const sent = (cmd: string) => call.mock.calls.filter(([c]) => c === cmd);
 async function ask(installed: boolean, start: () => OmlxStatus) {
   answerCalls({
     omlx_status: status,
-    omlx_models: () => tutorModels().map((m) => ({ ...m, installed: installed && m.tier === 'balanced' })),
+    omlx_models: () =>
+      tutorModels().map((m) => {
+        const here = installed && !removed && m.tier === 'balanced';
+        return { ...m, installed: here, localPath: here ? `/models/${m.repoId}` : null };
+      }),
+    omlx_delete_all_models: () => {
+      removed = true;
+      return { removedCount: 2, reclaimedBytes: 10_000_000_000 };
+    },
     omlx_set_active_model: status,
     omlx_start: start,
     list_explainers: () => [],
@@ -51,6 +60,7 @@ async function ask(installed: boolean, start: () => OmlxStatus) {
 beforeEach(() => {
   root = setupApp();
   running = false;
+  removed = false;
 });
 afterEach(() => teardownApp(root));
 
@@ -78,4 +88,39 @@ it('downloads nothing until the learner says so', async () => {
   expect(root.querySelector('.first-run')).not.toBeNull();
   expect(sent('omlx_download_model')).toHaveLength(0);
   expect(sent('omlx_start')).toHaveLength(0);
+});
+
+it('offers a first tutor again once Settings removed every model, instead of waking a deleted one', async () => {
+  // The failed start opens Settings, with the question still waiting.
+  await ask(true, () => {
+    throw new Error('no memory');
+  });
+  expect(root.querySelector('.first-run')).toBeNull();
+  const starts = sent('omlx_start').length;
+
+  await act(() => void document.querySelector<HTMLButtonElement>('[data-action="delete-all-models"]')!.click());
+  await act(() => void document.querySelector<HTMLButtonElement>('[data-action="confirm-delete-all-models"]')!.click());
+  for (let i = 0; i < 6; i++) await settle();
+
+  expect(root.querySelector('.first-run')).not.toBeNull();
+  expect(sent('omlx_start')).toHaveLength(starts);
+});
+
+it('says why a first download failed even after Cancel came too late', async () => {
+  await ask(false, status);
+  let fail!: (reason: Error) => void;
+  const answer = call.getMockImplementation()!;
+  call.mockImplementation(async (cmd: string, args: Record<string, unknown> = {}) => {
+    if (cmd === 'omlx_download_model') return new Promise((_, reject) => (fail = reject));
+    if (cmd === 'omlx_cancel_download') return { cancelled: false };
+    return answer(cmd, args);
+  });
+  await act(() => void root.querySelector<HTMLButtonElement>('.first-run .button.primary')!.click());
+  await settle();
+  await act(() => void root.querySelector<HTMLButtonElement>('[data-action="cancel-download"]')!.click());
+  await settle();
+  await act(async () => fail(new Error('integrity check failed')));
+  await settle();
+  expect(root.querySelector('.toasts')!.textContent).toContain('integrity check failed');
+  expect(root.querySelector('.toasts')!.textContent).not.toContain('Download cancelled');
 });

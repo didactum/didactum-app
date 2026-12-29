@@ -87,6 +87,9 @@ pub async fn dispatch_command(
         "omlx_start" => cmd_omlx_start(state).await,
         "omlx_stop" => cmd_omlx_stop(state).await,
         "omlx_download_model" => cmd_omlx_download_model(state, args).await,
+        "omlx_cancel_download" => cmd_omlx_cancel_download(state, args),
+        "omlx_delete_model" => cmd_omlx_delete_model(state, args).await,
+        "omlx_delete_all_models" => cmd_omlx_delete_all_models(state).await,
         "omlx_import_local_model" => cmd_omlx_import_local_model(state, args).await,
         "omlx_set_offline_mode" => cmd_omlx_set_offline_mode(state, args).await,
         "omlx_set_active_model" => cmd_omlx_set_active_model(state, args).await,
@@ -800,6 +803,45 @@ async fn cmd_omlx_download_model(state: &Arc<AppState>, args: Value) -> Result<V
         });
 
     to_json(item)
+}
+
+fn cmd_omlx_cancel_download(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let repo_id = opt_str(&args, "repoId");
+    let cancelled = state.omlx.cancel_download(repo_id);
+    Ok(json!({ "cancelled": cancelled }))
+}
+
+async fn cmd_omlx_delete_model(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    refuse_while_kiosk_locked(state)?;
+    let model_id = req_str(&args, "modelId")?.to_string();
+    let report = state.omlx.delete_model(&model_id).await?;
+    let deleted_id = model_id.clone();
+    off_state(state, move |s| {
+        let matches = s
+            .get_setting("active_model")?
+            .and_then(|v| v.as_str().map(str::to_string))
+            .is_some_and(|saved| local_engine::model_ids_match(&saved, &deleted_id));
+        if matches {
+            s.set_setting("active_model", &Value::Null)?;
+        }
+        Ok(())
+    })
+    .await?;
+    let status = state.omlx.status();
+    state.emit(AppEvent::OmlxStatus(status));
+    to_json(report)
+}
+
+async fn cmd_omlx_delete_all_models(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    refuse_while_kiosk_locked(state)?;
+    let external = state.omlx.is_external();
+    let report = state.omlx.delete_all_models().await?;
+    if !external {
+        off_state(state, |s| s.set_setting("active_model", &Value::Null)).await?;
+    }
+    let status = state.omlx.status();
+    state.emit(AppEvent::OmlxStatus(status));
+    to_json(report)
 }
 
 async fn cmd_omlx_import_local_model(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
@@ -8076,5 +8118,122 @@ mod tests {
         );
         assert!(external_mcp_tools_for_provider(CliProvider::Agy, true).is_empty());
         assert!(external_mcp_tools_for_provider(CliProvider::Agy, false).is_empty());
+    }
+
+    #[tokio::test]
+    async fn omlx_cancel_and_delete_commands_update_settings_and_respect_kiosk_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-cmd-model-mgmt-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let state = Arc::new(
+            AppState::init(crate::state::AppStateConfig {
+                data_dir: dir.clone(),
+                extra_app_origins: Vec::new(),
+                external_omlx_url: None,
+                external_omlx_api_key: None,
+                omlx_binary_override: None,
+            })
+            .await
+            .expect("init state"),
+        );
+
+        let create_model = |rel: &str, bytes: usize| {
+            let model_dir = state.models_dir.join(rel);
+            std::fs::create_dir_all(&model_dir).unwrap();
+            std::fs::write(model_dir.join("config.json"), br#"{"model_type":"qwen3"}"#).unwrap();
+            std::fs::write(model_dir.join("model.safetensors"), vec![5u8; bytes]).unwrap();
+        };
+        create_model("mlx-community/ModelOne", 200);
+        create_model("mlx-community/ModelTwo", 300);
+
+        // Another owner's model of the same name is not the one deleted.
+        create_model("mlx-community/ModelThree", 100);
+        state
+            .set_setting("active_model", &Value::String("other-org/ModelThree".into()))
+            .expect("set active_model");
+        dispatch_command(&state, "omlx_delete_model", json!({ "modelId": "mlx-community/ModelThree" }))
+            .await
+            .expect("delete three");
+        assert_eq!(
+            state.get_setting("active_model").expect("read setting"),
+            Some(Value::String("other-org/ModelThree".into()))
+        );
+
+        // Save ModelOne as active_model.
+        state
+            .set_setting("active_model", &Value::String("ModelOne".into()))
+            .expect("set active_model");
+
+        // Cancel when idle returns { cancelled: false }.
+        let cancelled = dispatch_command(&state, "omlx_cancel_download", json!({}))
+            .await
+            .expect("cancel idle");
+        assert_eq!(cancelled, json!({ "cancelled": false }));
+
+        // Delete ModelOne clears saved active_model and emits OmlxStatus.
+        let mut rx = state.event_tx.subscribe();
+        let report = dispatch_command(
+            &state,
+            "omlx_delete_model",
+            json!({ "modelId": "ModelOne" }),
+        )
+        .await
+        .expect("delete one");
+        assert_eq!(report["removedCount"], json!(1));
+        assert!(report["reclaimedBytes"].as_u64().unwrap_or(0) >= 200);
+        assert!(
+            state
+                .get_setting("active_model")
+                .expect("read setting")
+                .is_none_or(|v| v.is_null()),
+            "saved active_model should be cleared after deleting matching model"
+        );
+        let mut saw_status = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, AppEvent::OmlxStatus(_)) {
+                saw_status = true;
+            }
+        }
+        assert!(saw_status, "omlx_delete_model must emit AppEvent::OmlxStatus");
+
+        // Enable kiosk lock: delete commands must be refused with Forbidden.
+        state
+            .kiosk
+            .set_password(&state.machine_db, None, "educator-secret-123")
+            .expect("set kiosk password");
+        state
+            .kiosk
+            .enable(&state.machine_db, None, None)
+            .expect("enable kiosk");
+        let err = dispatch_command(
+            &state,
+            "omlx_delete_model",
+            json!({ "modelId": "ModelTwo" }),
+        )
+        .await
+        .expect_err("kiosk blocks delete_model");
+        assert_eq!(err.code, ErrorCode::Forbidden);
+        let err_all = dispatch_command(&state, "omlx_delete_all_models", json!({}))
+            .await
+            .expect_err("kiosk blocks delete_all_models");
+        assert_eq!(err_all.code, ErrorCode::Forbidden);
+
+        // Unlock kiosk: delete_all_models succeeds and removes ModelTwo.
+        state
+            .kiosk
+            .disable_detailed(&state.machine_db, "educator-secret-123")
+            .expect("unlock kiosk");
+        let report_all = dispatch_command(&state, "omlx_delete_all_models", json!({}))
+            .await
+            .expect("delete all");
+        assert_eq!(report_all["removedCount"], json!(1));
+        assert!(report_all["reclaimedBytes"].as_u64().unwrap_or(0) >= 300);
+        assert!(!state.models_dir.join("mlx-community").exists());
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

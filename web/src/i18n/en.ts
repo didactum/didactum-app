@@ -944,6 +944,16 @@ export const en = {
   'search.exportVideo': 'Export as video',
   'stage.exportMenu': 'Export',
   'organize.open': 'Organize & Details…',
+  'omlx.cancelling': 'Cancelling…',
+  'omlx.downloadCancelled': 'Download cancelled',
+  'model.removeLabel': 'Remove {name}',
+  'model.removeConfirm': 'Remove?',
+  'model.removedToast': 'Removed {name} ({size} freed)',
+  'model.storageUsed': 'Models on disk: {size}',
+  'model.cleanUpAll': 'Clean up all models',
+  'model.deleteAllConfirm': 'Delete all?',
+  'model.removedAllToast.one': 'Removed {n} model ({size} freed)',
+  'model.removedAllToast.other': 'Removed {n} models ({size} freed)',
 } as const;
 
 export type MessageKey = keyof typeof en;

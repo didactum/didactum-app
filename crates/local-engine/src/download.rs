@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ::http::Method;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::catalog::validate_model_dir;
@@ -47,6 +48,19 @@ struct RepoFile {
     sha256: Option<String>,
 }
 
+/// Resolves as soon as the cancellation channel carries `true`.
+async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
+    if *cancel.borrow() {
+        return;
+    }
+    while cancel.changed().await.is_ok() {
+        if *cancel.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
 /// Download a repository into `models_dir/owner/name`. Work happens in a hidden
 /// folder, resumes across attempts and is moved into place only when complete.
 /// Each file retries per `file_retry`; each metadata request per `metadata_retry`.
@@ -57,25 +71,45 @@ pub(crate) async fn direct(
     progress: &ProgressSink,
     file_retry: &RetryPolicy,
     metadata_retry: &RetryPolicy,
+    mut cancel: watch::Receiver<bool>,
 ) -> Result<()> {
     let (owner, name) = split_repo_id(repo_id)?;
     let endpoint = endpoint.trim_end_matches('/');
     let destination = models_dir.join(owner).join(name);
+    let staging = models_dir
+        .join(".downloads")
+        .join(format!("{owner}--{name}"));
+    let abort = || {
+        discard_staging(&staging);
+        Err(LocalEngineError::Cancelled("Download cancelled".into()))
+    };
+    if *cancel.borrow() {
+        return abort();
+    }
     emit(progress, "resolving", format!("Looking up {repo_id}"), None);
 
-    let revision = get_json(&format!("{endpoint}/api/models/{repo_id}/revision/main"), metadata_retry)
-        .await?
+    let rev_url = format!("{endpoint}/api/models/{repo_id}/revision/main");
+    let rev_json = tokio::select! {
+        biased;
+        () = wait_cancelled(&mut cancel) => return abort(),
+        res = get_json(&rev_url, metadata_retry) => res?,
+    };
+    let revision = rev_json
         .0["sha"]
         .as_str()
         .filter(|sha| !sha.is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit()))
         .ok_or_else(|| LocalEngineError::Unavailable("the repository has no revision".into()))?
         .to_string();
     let listing = list_files(endpoint, repo_id, &revision, metadata_retry);
-    let files = within(LISTING_TIMEOUT, listing).await?;
+    let files = tokio::select! {
+        biased;
+        () = wait_cancelled(&mut cancel) => return abort(),
+        res = within(LISTING_TIMEOUT, listing) => res?,
+    };
 
-    let staging = models_dir
-        .join(".downloads")
-        .join(format!("{owner}--{name}"));
+    if *cancel.borrow() {
+        return abort();
+    }
     prepare_staging(&staging, &destination, &revision)?;
 
     let total: u64 = files.iter().map(|f| f.size).sum();
@@ -97,6 +131,9 @@ pub(crate) async fn direct(
     ));
     let mut completed = 0u64;
     for file in &files {
+        if *cancel.borrow() {
+            return abort();
+        }
         if !present(file) {
             let target = staging.join(&file.path);
             if let Some(parent) = target.parent() {
@@ -108,21 +145,28 @@ pub(crate) async fn direct(
             );
             let report = report.clone();
             let before = completed;
-            http::download_with_retry_policy(
-                &url,
-                &target,
-                Some(file.size),
-                file.sha256.as_deref(),
-                false,
-                &move |done| report(before + done),
-                file_retry,
-            )
-            .await?;
+            let on_bytes = move |done| report(before + done);
+            tokio::select! {
+                biased;
+                () = wait_cancelled(&mut cancel) => return abort(),
+                res = http::download_with_retry_policy(
+                    &url,
+                    &target,
+                    Some(file.size),
+                    file.sha256.as_deref(),
+                    false,
+                    &on_bytes,
+                    file_retry,
+                ) => res?,
+            }
         }
         completed += file.size;
         report(completed);
     }
 
+    if *cancel.borrow() {
+        return abort();
+    }
     validate_model_dir(&staging)?;
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent).map_err(LocalEngineError::io("create model folder"))?;
@@ -132,7 +176,21 @@ pub(crate) async fn direct(
         std::fs::remove_dir_all(&destination).map_err(LocalEngineError::io("clear unfinished model"))?;
     }
     std::fs::remove_file(staging.join(".revision")).map_err(LocalEngineError::io("finish download"))?;
+    // Checking and clearing above take a while on a large model.
+    if *cancel.borrow() {
+        return abort();
+    }
     std::fs::rename(&staging, &destination).map_err(LocalEngineError::io("finish download"))
+}
+
+/// Remove a cancelled download. A link is never followed: what it leads to is not ours.
+fn discard_staging(staging: &Path) {
+    let real_dir = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    if staging.parent().is_some_and(real_dir) && real_dir(staging) {
+        if let Err(error) = std::fs::remove_dir_all(staging) {
+            tracing::warn!(%error, "could not remove the cancelled download");
+        }
+    }
 }
 
 /// A server using `huggingface_hub` marks files it has not finished writing.
@@ -286,12 +344,22 @@ pub(crate) async fn through_server(
     progress: &ProgressSink,
     poll: Duration,
     stall: Duration,
+    mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<AdminOutcome> {
     split_repo_id(repo_id)?;
+    if *cancel_rx.borrow() {
+        return Err(LocalEngineError::Cancelled("Download cancelled".into()));
+    }
     let body = serde_json::json!({ "repo_id": repo_id });
-    let started = server
-        .call(Method::POST, "/admin/api/hf/download", Some(body))
-        .await;
+    let started = tokio::select! {
+        biased;
+        () = wait_cancelled(&mut cancel_rx) => {
+            // The server may have taken the request already.
+            cancel(server, None, repo_id).await;
+            return Err(LocalEngineError::Cancelled("Download cancelled".into()));
+        }
+        res = server.call(Method::POST, "/admin/api/hf/download", Some(body)) => res,
+    };
     let task_id = match started {
         Err(error) => return Ok(AdminOutcome::Unsupported(error.to_string())),
         Ok((200, value)) => value["task"]["task_id"].as_str().map(str::to_string),
@@ -314,12 +382,26 @@ pub(crate) async fn through_server(
     let mut task_id = task_id;
     let mut deadline = Instant::now() + stall;
     loop {
-        tokio::time::sleep(poll).await;
+        tokio::select! {
+            biased;
+            () = wait_cancelled(&mut cancel_rx) => {
+                cancel(server, task_id.as_deref(), repo_id).await;
+                return Err(LocalEngineError::Cancelled("Download cancelled".into()));
+            }
+            () = tokio::time::sleep(poll) => {}
+        }
         if Instant::now() >= deadline {
-            cancel(server, task_id.as_deref()).await;
+            cancel(server, task_id.as_deref(), repo_id).await;
             return Ok(AdminOutcome::Unsupported("the download stalled".into()));
         }
-        let listing = server.call(Method::GET, "/admin/api/hf/tasks", None).await;
+        let listing = tokio::select! {
+            biased;
+            () = wait_cancelled(&mut cancel_rx) => {
+                cancel(server, task_id.as_deref(), repo_id).await;
+                return Err(LocalEngineError::Cancelled("Download cancelled".into()));
+            }
+            res = server.call(Method::GET, "/admin/api/hf/tasks", None) => res,
+        };
         let task = match &listing {
             Ok((200, value)) => value["tasks"].as_array().and_then(|tasks| {
                 tasks.iter().rev().find(|t| match &task_id {
@@ -332,7 +414,7 @@ pub(crate) async fn through_server(
         let Some(task) = task else {
             failures += 1;
             if failures >= 5 {
-                cancel(server, task_id.as_deref()).await;
+                cancel(server, task_id.as_deref(), repo_id).await;
                 return Ok(AdminOutcome::Unsupported("lost track of the download".into()));
             }
             continue;
@@ -344,9 +426,12 @@ pub(crate) async fn through_server(
         }
         match task["status"].as_str() {
             Some("completed") => return Ok(AdminOutcome::Done),
-            Some(state @ ("failed" | "cancelled")) => {
+            Some("cancelled") => {
+                return Err(LocalEngineError::Cancelled("Download cancelled".into()))
+            }
+            Some("failed") => {
                 return Err(LocalEngineError::Unavailable(format!(
-                    "download {state}: {}",
+                    "download failed: {}",
                     task["error"].as_str().unwrap_or("")
                 )))
             }
@@ -372,8 +457,13 @@ pub(crate) async fn through_server(
     }
 }
 
-/// Best effort: stop the server writing into a folder that is about to be resumed directly.
-async fn cancel(server: &Server, task_id: Option<&str>) {
+/// Best effort: stop the server writing into a folder that is about to be resumed directly or
+/// was given up on. A task whose id is not known yet is looked up by its repository.
+async fn cancel(server: &Server, task_id: Option<&str>, repo_id: &str) {
+    let task_id = match task_id {
+        Some(id) => Some(id.to_string()),
+        None => running_task(server, repo_id).await,
+    };
     let Some(id) = task_id.filter(|id| id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) else {
         return;
     };
@@ -383,9 +473,20 @@ async fn cancel(server: &Server, task_id: Option<&str>) {
     }
 }
 
+/// The id of the server's unfinished download of `repo_id`.
+async fn running_task(server: &Server, repo_id: &str) -> Option<String> {
+    let (_, listing) = server.call(Method::GET, "/admin/api/hf/tasks", None).await.ok()?;
+    let task = listing["tasks"].as_array()?.iter().rev().find(|t| {
+        t["repo_id"] == repo_id
+            && !matches!(t["status"].as_str(), Some("completed" | "failed" | "cancelled"))
+    })?;
+    task["task_id"].as_str().map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     #[tokio::test]
@@ -401,5 +502,116 @@ mod tests {
         .await
         .expect("the listing is bounded");
         assert!(matches!(outcome, Err(LocalEngineError::Unavailable(_))));
+    }
+
+    #[test]
+    fn a_cancelled_download_is_not_cleared_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(outside.join("org--model")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.path().join(".downloads")).unwrap();
+        discard_staging(&dir.path().join(".downloads/org--model"));
+        assert!(outside.join("org--model").is_dir());
+        discard_staging(&outside.join("org--model"));
+        assert!(!outside.join("org--model").exists());
+    }
+
+    #[tokio::test]
+    async fn direct_download_cancels_fast_against_stalled_server_and_removes_staging() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel::<()>();
+        let stalled_tx = Arc::new(std::sync::Mutex::new(Some(stalled_tx)));
+
+        // Serve revision & tree listing cleanly, then stall mid-body on the weights file.
+        let server_task = tokio::spawn(async move {
+            let mut held_streams = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let path = head.split_whitespace().nth(1).unwrap_or("");
+                if path == "/api/models/org/stalled-model/revision/main" {
+                    let body = r#"{"sha":"deadbeef"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                } else if path == "/api/models/org/stalled-model/tree/deadbeef?recursive=true" {
+                    let body = r#"[{"type":"file","path":"config.json","size":16},{"type":"file","path":"model.safetensors","size":1048576}]"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                } else if path.ends_with("/config.json") {
+                    let body = r#"{"model":"test"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                } else {
+                    // Send headers + partial chunk, then stall indefinitely.
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\npartial-bytes";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                    if let Some(tx) = stalled_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    held_streams.push(stream);
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let models_dir = dir.path().join("models");
+        let staging = models_dir.join(".downloads/org--stalled-model");
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let progress: ProgressSink = Arc::new(|_| {});
+
+        let download_fut = direct(
+            &endpoint,
+            "org/stalled-model",
+            &models_dir,
+            &progress,
+            &RetryPolicy::DOWNLOAD,
+            &RetryPolicy::METADATA,
+            cancel_rx,
+        );
+        tokio::pin!(download_fut);
+
+        // Wait until the weights request has stalled (staging dir now has config.json & .part).
+        let started = tokio::select! {
+            _ = stalled_rx => true,
+            res = &mut download_fut => panic!("download finished unexpectedly: {res:?}"),
+        };
+        assert!(started);
+        assert!(staging.exists(), "staging directory should exist before cancel");
+
+        let t0 = Instant::now();
+        cancel_tx.send(true).unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(1), download_fut)
+            .await
+            .expect("cancel must abort within 1s");
+
+        assert!(
+            matches!(outcome, Err(LocalEngineError::Cancelled(_))),
+            "expected Cancelled, got {outcome:?}"
+        );
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert!(
+            !staging.exists(),
+            "staging dir {} must be removed on cancel",
+            staging.display()
+        );
+        server_task.abort();
     }
 }

@@ -5,6 +5,7 @@ import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OmlxSetupModal } from '../src/components/OmlxSetupModal';
+import { Toasts } from '../src/components/ui';
 import { setLocale } from '../src/i18n';
 import { detectUnified, type Engines } from '../src/lib/engines';
 import type { AppUpdateStatus, ModelCatalogItem, OmlxStatus, Settings } from '../src/types';
@@ -108,6 +109,7 @@ const settingsReply: Settings = {
 };
 
 let root: HTMLDivElement;
+let toasts: HTMLDivElement;
 
 beforeEach(() => {
   setLocale('en');
@@ -119,13 +121,16 @@ beforeEach(() => {
     this.removeAttribute('open');
   };
   root = document.createElement('div');
-  document.body.append(root);
+  toasts = document.createElement('div');
+  document.body.append(root, toasts);
   call.mockReset();
 });
 
 afterEach(() => {
   render(null, root);
+  render(null, toasts);
   root.remove();
+  toasts.remove();
 });
 
 const flush = async (times = 4) => {
@@ -372,5 +377,197 @@ describe('Settings', () => {
     expect(call).toHaveBeenCalledWith('app_update_check');
     expect(call).toHaveBeenCalledWith('app_update_stage');
     expect(mainViewTextExcludingDetails(root)).toContain('Didactum 0.4.4 · Update ready');
+  });
+
+  it('cancels an active download without showing a red error alert', async () => {
+    let rejectDownload!: (reason: Error) => void;
+    const onClearProgress = vi.fn();
+    mockBackend();
+    const baseImpl = call.getMockImplementation()!;
+    call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'omlx_download_model') {
+        return new Promise((_, reject) => {
+          rejectDownload = reject;
+        });
+      }
+      if (cmd === 'omlx_cancel_download') {
+        return { cancelled: true };
+      }
+      return baseImpl(cmd, args);
+    });
+
+    await act(() => render(<Toasts />, toasts));
+    await mount({ onClearProgress });
+    await act(() => void row('Mistral-7B-Instruct-v0.3-4bit').click());
+    await flush(2);
+
+    const cancelBtn = root.querySelector<HTMLButtonElement>('[data-action="cancel-download"]');
+    expect(cancelBtn).toBeTruthy();
+    await act(() => void cancelBtn!.click());
+    await flush(2);
+    expect(call).toHaveBeenCalledWith('omlx_cancel_download', { repoId: 'mlx-community/Mistral-7B-Instruct-v0.3-4bit' });
+
+    await act(async () => {
+      const err = new Error('Download cancelled');
+      (err as Error & { code?: string }).code = 'cancelled';
+      rejectDownload(err);
+    });
+    await flush(4);
+    expect(root.querySelector('[role="alert"]')).toBeNull();
+    expect(onClearProgress).toHaveBeenCalled();
+    expect(toasts.textContent!.split('Download cancelled')).toHaveLength(2);
+  });
+
+  it.each([
+    ['nothing was left to cancel', async () => ({ cancelled: false }), 'not enough free disk space'],
+    ['the cancel was refused', async () => Promise.reject(new Error('the educator holds this')), 'the educator holds this'],
+  ])('shows what went wrong when %s', async (_, cancel, first) => {
+    let rejectDownload!: (reason: Error) => void;
+    mockBackend();
+    const baseImpl = call.getMockImplementation()!;
+    call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'omlx_download_model') return new Promise((_, reject) => (rejectDownload = reject));
+      if (cmd === 'omlx_cancel_download') return cancel();
+      return baseImpl(cmd, args);
+    });
+    await act(() => render(<Toasts />, toasts));
+    await mount();
+    await act(() => void row('Mistral-7B-Instruct-v0.3-4bit').click());
+    await flush(2);
+    await act(() => void root.querySelector<HTMLButtonElement>('[data-action="cancel-download"]')!.click());
+    await flush(2);
+    if (first === 'the educator holds this') expect(root.querySelector('[role="alert"]')?.textContent).toContain(first);
+
+    await act(async () => rejectDownload(new Error('not enough free disk space')));
+    await flush(4);
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain('not enough free disk space');
+    expect(toasts.textContent).not.toContain('Download cancelled');
+  });
+
+  it('takes back an open remove confirm when the other one opens or the list closes', async () => {
+    const local = catalog.map((m) => (m.installed ? { ...m, localPath: `/models/${m.repoId}` } : m));
+    mockBackend({ models: local });
+    await mount();
+    const press = async (action: string) => {
+      await act(() => void root.querySelector<HTMLButtonElement>(`[data-action="${action}"]`)!.click());
+      await flush(1);
+    };
+    const open = () => ['confirm-delete-model', 'confirm-delete-all-models'].filter((a) => root.querySelector(`[data-action="${a}"]`));
+
+    await press('delete-model');
+    expect(open()).toEqual(['confirm-delete-model']);
+    await press('delete-all-models');
+    expect(open()).toEqual(['confirm-delete-all-models']);
+    await press('delete-model');
+    expect(open()).toEqual(['confirm-delete-model']);
+
+    for (const action of ['delete-model', 'delete-all-models']) {
+      if (!open().length) await press(action);
+      await act(() => void root.querySelector('.model-disclosure')!.dispatchEvent(new Event('toggle')));
+      await flush(1);
+      expect(open()).toEqual([]);
+    }
+  });
+
+  it('cancels an in-progress transfer banner when the drawer is reopened', async () => {
+    mockBackend();
+    const baseImpl = call.getMockImplementation()!;
+    call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) =>
+      cmd === 'omlx_cancel_download' ? { cancelled: true } : baseImpl(cmd, args),
+    );
+    const onClearProgress = vi.fn();
+    await mount({
+      onClearProgress,
+      progress: {
+        stage: 'downloading',
+        message: 'Downloading org/model',
+        percent: 33,
+        bytesDone: 330,
+        bytesTotal: 1000,
+        done: false,
+        error: null,
+      },
+    });
+    const cancelBtn = root.querySelector<HTMLButtonElement>('[data-action="cancel-download"]');
+    expect(cancelBtn).toBeTruthy();
+    await act(() => void cancelBtn!.click());
+    await flush(2);
+    expect(call).toHaveBeenCalledWith('omlx_cancel_download', {});
+    expect(onClearProgress).toHaveBeenCalled();
+  });
+
+  it('deletes one local model and cleans up all models via 2-step inline confirms', async () => {
+    const localModels = catalog.map((m) =>
+      m.id === 'Qwen3.5-9B-MLX-4bit'
+        ? { ...m, installed: true, localPath: '/models/mlx-community/Qwen3.5-9B-MLX-4bit' }
+        : m.id === 'Qwen3.5-4B-MLX-4bit'
+          ? { ...m, installed: true, localPath: '/models/mlx-community/Qwen3.5-4B-MLX-4bit' }
+          : m,
+    );
+    mockBackend({ models: localModels });
+    const baseImpl = call.getMockImplementation()!;
+    call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'omlx_delete_model') {
+        return { removedCount: 1, reclaimedBytes: 5_980_000_000 };
+      }
+      if (cmd === 'omlx_delete_all_models') {
+        return { removedCount: 2, reclaimedBytes: 9_040_000_000 };
+      }
+      return baseImpl(cmd, args);
+    });
+
+    await mount();
+
+    // Ensure no nested button-inside-button DOM structure.
+    expect(root.querySelector('button button')).toBeNull();
+
+    // Delete single model: click trash -> shows Remove? / Cancel -> click Remove?.
+    const delBtn = root.querySelector<HTMLButtonElement>('[data-action="delete-model"][data-delete-model="Qwen3.5-9B-MLX-4bit"]');
+    expect(delBtn).toBeTruthy();
+    await act(() => void delBtn!.click());
+    await flush(2);
+    const confirmBtn = root.querySelector<HTMLButtonElement>('[data-action="confirm-delete-model"][data-delete-model="Qwen3.5-9B-MLX-4bit"]');
+    expect(confirmBtn?.textContent).toBe('Remove?');
+    await act(() => void confirmBtn!.click());
+    await flush(6);
+    // By its folder, which no other owner's model shares.
+    expect(call).toHaveBeenCalledWith('omlx_delete_model', { modelId: 'mlx-community/Qwen3.5-9B-MLX-4bit' });
+
+    // Clean up all models footer: shows total size + 2-step inline confirm.
+    const footer = root.querySelector('[data-testid="model-storage-footer"]');
+    expect(footer?.textContent).toContain('9 GB');
+    const cleanAllBtn = root.querySelector<HTMLButtonElement>('[data-action="delete-all-models"]');
+    expect(cleanAllBtn).toBeTruthy();
+    await act(() => void cleanAllBtn!.click());
+    await flush(2);
+    const confirmAllBtn = root.querySelector<HTMLButtonElement>('[data-action="confirm-delete-all-models"]');
+    expect(confirmAllBtn?.textContent).toBe('Delete all?');
+    await act(() => void confirmAllBtn!.click());
+    await flush(6);
+    expect(call).toHaveBeenCalledWith('omlx_delete_all_models');
+  });
+
+  it('hides model delete controls when managed externally or kiosk-locked', async () => {
+    const localModels = catalog.map((m) =>
+      m.id === 'Qwen3.5-9B-MLX-4bit'
+        ? { ...m, installed: true, localPath: '/models/mlx-community/Qwen3.5-9B-MLX-4bit' }
+        : m,
+    );
+    mockBackend({ status: externalStatus(), models: localModels });
+    await mount({ status: externalStatus() });
+    expect(root.querySelector('[data-action="delete-model"]')).toBeNull();
+    expect(root.querySelector('[data-testid="model-storage-footer"]')).toBeNull();
+
+    // Kiosk-locked on managed engine also hides delete controls.
+    await act(() => render(null, root));
+    mockBackend({ status: baseStatus(), models: localModels });
+    const baseImpl = call.getMockImplementation()!;
+    call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'kiosk_status') return { active: true };
+      return baseImpl(cmd, args);
+    });
+    await mount({ status: baseStatus() });
+    expect(root.querySelector('[data-action="delete-model"]')).toBeNull();
+    expect(root.querySelector('[data-testid="model-storage-footer"]')).toBeNull();
   });
 });
