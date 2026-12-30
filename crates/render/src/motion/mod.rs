@@ -7,15 +7,21 @@
 //! draws straight lines between baked numbers, so what [`crate::eyes_temporal`] checks is what the
 //! learner sees.
 
+pub mod auto;
 pub mod bake;
 pub mod easing;
 pub mod eval;
 pub mod ik;
 pub mod path;
+pub mod prim3d;
+mod prim3d_paint;
 pub mod scene;
 pub mod tracks;
 
 pub use bake::{bake, Film};
+pub use auto::{reading_secs, schedule, solve, Beat, Flow, Item, Rect, Slot, Solved, Timeline, Zone};
+pub use prim3d::{project_scene, Camera3D, Facet, FacetShape, Model, Prim3D, Role};
+pub use prim3d_paint::facet_element;
 pub use easing::Easing;
 pub use eval::{eval_frame, EvaluatedElement, EvaluatedFrame};
 pub use ik::solve_two_bone;
