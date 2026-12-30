@@ -1,0 +1,14 @@
+//! Plain-words animated explainers: `show`, `connect`, `highlight`, `morph`, `together`,
+//! `narrate`. [`parse()`] reads them, `lower` places and times them as a `render::motion` scene.
+mod animate;
+mod links;
+mod lower;
+mod parse;
+mod text;
+mod words;
+
+pub use lower::{lower, VIEW};
+pub use parse::{parse, Act, Diagnostic, Link, Node, NodeKind, Script, MAX_BEATS, MAX_LINKS, MAX_NODES};
+
+/// The one page a model reads to write this language.
+pub const EXPLAINER_SPEC: &str = include_str!("spec.md");

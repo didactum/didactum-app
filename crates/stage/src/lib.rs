@@ -3,6 +3,7 @@
 pub mod api;
 pub mod argstream;
 pub mod audit;
+pub mod explainer;
 pub mod eyes;
 pub mod form;
 pub mod interaction;
