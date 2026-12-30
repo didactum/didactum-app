@@ -124,6 +124,7 @@ pub fn usage() -> &'static str {
      DEFAULTS:\n\
        Transport : stdio\n\
        Tools     : express, find, look, read, record, plan, make, see, show, wait, act\n\
+       Standalone: also stage_explainer, stage_undo, stage_redo, stage_command_history\n\
        In-app    : find, look, read, see, show, wait (--in-app)\n\
        Socket    : ~/Library/Application Support/didactum/control.sock (auto-detect)\n"
 }

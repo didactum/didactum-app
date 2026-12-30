@@ -58,13 +58,15 @@ const RECORD_DESC: &str = "\
 Save evidence you observed about the learner: a mastery update, a misconception with its correction, a link between two artifacts, where an artifact is filed, the learner profile, or a find-and-replace `patch` to one passage of a lesson. Artifacts are made with `make`; memory is read with `read`.";
 
 /// Builds the full `Vec<rmcp::model::Tool>` exposed by `didactum-mcp`:
-/// the 5 sheet/memory tools plus the typed control tools from [`crate::control_surface`].
+/// the 5 sheet/memory tools, the typed control tools from [`crate::control_surface`] and the
+/// stage edit tools from [`crate::commands`].
 pub fn tools() -> Vec<Tool> {
     let mut out: Vec<Tool> = t5_tool_specs()
         .into_iter()
         .map(|val| serde_json::from_value::<Tool>(val).expect("static tool spec must be valid rmcp Tool"))
         .collect();
     out.extend(crate::control_surface::control_tools());
+    out.extend(crate::commands::command_tools());
     out
 }
 
