@@ -173,6 +173,30 @@ impl Stages {
         self.sessions.len()
     }
 
+    pub fn session_mut(&mut self, id: &str) -> Option<&mut Session> {
+        if self.sessions.contains_key(id) {
+            self.touch(id);
+        }
+        self.sessions.get_mut(id)
+    }
+
+    /// The stage called `id`, or a new one under it or under a fresh id.
+    pub fn open(&mut self, id: Option<String>) -> &mut Session {
+        // A generated id never lands on a sheet someone else named.
+        let id = id.unwrap_or_else(|| loop {
+            self.next += 1;
+            let id = format!("s{}", self.next);
+            if !self.sessions.contains_key(&id) {
+                break id;
+            }
+        });
+        if !self.sessions.contains_key(&id) {
+            self.evict_if_full();
+        }
+        self.touch(&id);
+        self.sessions.entry(id.clone()).or_insert_with(|| Session::new(id))
+    }
+
     fn touch(&mut self, id: &str) {
         if let Some(pos) = self.lru.iter().position(|k| k == id) {
             self.lru.remove(pos);
@@ -259,19 +283,10 @@ impl Stages {
                     };
                 }
 
-                let stage_id = id.unwrap_or_else(|| {
-                    self.next += 1;
-                    format!("s{}", self.next)
-                });
-                let is_existing = self.sessions.contains_key(&stage_id);
-                if !is_existing {
-                    self.evict_if_full();
-                }
-                self.touch(&stage_id);
-                let session = self
-                    .sessions
-                    .entry(stage_id.clone())
-                    .or_insert_with(|| Session::new(stage_id.clone()));
+                let is_existing = id.as_ref().is_some_and(|id| self.sessions.contains_key(id));
+                let session = self.open(id);
+                let stage_id = session.stage_id().to_string();
+                let before = session.document();
 
                 let mut drawn = 0;
                 if is_existing && matches!(requested_edit, EditMode::Replace) {
@@ -286,6 +301,7 @@ impl Stages {
                     drawn += delta.ops.len();
                     host.deliver(&delta);
                 }
+                session.record_since(&before);
                 let rev = session.bump_rev();
                 let fix: Vec<Finding> = session
                     .findings()

@@ -25,6 +25,7 @@ use stage::Senses;
 
 use crate::argstream::parse_argstream_preview;
 use crate::backend::{ExpressOutcome, InMemoryBackend, LookOutcome, SheetHostBackend};
+use crate::commands::{is_command_tool, mutates};
 use crate::control_surface::{ActArgs, SeeArgs, ShowArgs, WaitArgs};
 use crate::pedagogy::UNIFIED_INSTRUCTIONS;
 use crate::playbooks::find_unified;
@@ -83,7 +84,8 @@ impl DidactumMcpServer {
 
     /// Returns the exact tool list visible on this server.
     pub fn visible_tools(&self) -> Vec<Tool> {
-        let all = tools();
+        let mut all = tools();
+        all.retain(|t| !is_command_tool(&t.name) || self.backend.has_stage_commands());
         if self.in_app_tools {
             all.into_iter()
                 .filter(|t| IN_APP_TOOL_NAMES.contains(&t.name.as_ref()))
@@ -142,6 +144,7 @@ impl DidactumMcpServer {
             "show" => self.handle_show(arguments).await?,
             "wait" => self.handle_wait(arguments).await?,
             "act" => self.handle_act(arguments).await?,
+            command if is_command_tool(command) => self.handle_stage_command(command, arguments).await,
             other => {
                 return Err(McpError::invalid_params(
                     format!("unknown tool '{other}'"),
@@ -507,6 +510,19 @@ impl DidactumMcpServer {
         }
     }
 
+    async fn handle_stage_command(&self, name: &str, arguments: Value) -> CallToolResult {
+        let reply = match self.backend.stage_command(name, arguments).await {
+            Ok(reply) => reply,
+            Err(why) => return tool_error("STAGE_COMMAND_ERROR", why),
+        };
+        let mut text = reply.to_string();
+        self.append_tier2_tail(&mut text).await;
+        let blocks = vec![ContentBlock::text(text)];
+        let mut res = if reply["ok"] == json!(false) { CallToolResult::error(blocks) } else { CallToolResult::success(blocks) };
+        res.structured_content = Some(reply);
+        res
+    }
+
     async fn format_express_result(&self, outcome: ExpressOutcome) -> CallToolResult {
         let mut structured = json!({
             "ok": outcome.ok,
@@ -604,7 +620,7 @@ impl DidactumMcpServer {
         }
 
         let mut candidates = Vec::new();
-        if tool_name == "express" {
+        if tool_name == "express" || mutates(tool_name) {
             if let Some(sid) = result
                 .structured_content
                 .as_ref()

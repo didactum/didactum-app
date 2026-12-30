@@ -17,6 +17,7 @@ pub mod control_surface;
 pub mod eyes;
 #[cfg(feature = "http")]
 pub mod http;
+pub mod commands;
 pub mod ipc;
 pub mod pedagogy;
 pub mod peer_auth;
@@ -49,6 +50,7 @@ pub use primitives::{
     get_prompt, list_prompts, render_sheet_preview_html, resource_templates, static_resources,
     SHEET_PREVIEW_URI,
 };
+pub use commands::{command_tools, STAGE_COMMAND_TOOL_NAMES};
 pub use control_surface::{control_tools, SeeArgs, SEE_DESC};
 pub use server::DidactumMcpServer;
 pub use spoilers::{strip_spoilers, stripped, SPOILER_KEYS};

@@ -384,6 +384,13 @@ pub trait SheetHostBackend: Send + Sync {
     fn list_sheet_ids(&self) -> BoxFuture<'_, Vec<String>>;
     fn tier2_context(&self) -> BoxFuture<'_, Tier2Context>;
     fn subscribe_updates(&self) -> broadcast::Receiver<ResourceUpdateEvent>;
+    /// Whether this backend holds the sheets itself and so can edit them by typed command.
+    fn has_stage_commands(&self) -> bool {
+        false
+    }
+    fn stage_command(&self, _name: &str, _args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async { Err("Sheet history is not available while connected to the running app.".to_string()) })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -728,6 +735,26 @@ impl InMemoryBackend {
 }
 
 impl SheetHostBackend for InMemoryBackend {
+    fn has_stage_commands(&self) -> bool {
+        true
+    }
+
+    fn stage_command(&self, name: &str, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        let name = name.to_string();
+        Box::pin(async move {
+            let mut guard = self.state.lock().expect("backend state poisoned");
+            let mut host = DefaultEyesHost::default();
+            let reply = crate::commands::run(&mut guard.stages, &mut host, &name, args)?;
+            let changed = reply["sheet_id"].as_str().filter(|_| crate::commands::mutates(&name));
+            if let Some(sheet_id) = changed {
+                guard.latest_sheet_id = Some(sheet_id.to_string());
+                self.notify_uri(format!("didactum://sheet/{sheet_id}/log"));
+                self.notify_uri("ui://didactum/sheet/preview");
+            }
+            Ok(reply)
+        })
+    }
+
     fn express(&self, args: ExpressArgs) -> BoxFuture<'_, Result<ExpressOutcome, String>> {
         Box::pin(async move {
             args.validate()?;

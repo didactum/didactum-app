@@ -3,6 +3,9 @@
 pub mod api;
 pub mod argstream;
 pub mod audit;
+pub mod commands;
+pub mod doc;
+pub mod explainer;
 pub mod eyes;
 pub mod form;
 pub mod interaction;
@@ -14,6 +17,8 @@ pub mod script;
 pub mod session;
 pub mod tagstream;
 
+pub use commands::{CommandError, CommandHistory, HistoryEntry, StageCommand};
+pub use doc::{FormBlock, StageDoc};
 pub use api::{primer, EditMode, LookMode, StageHost, StageRequest, StageResponse, Stages, PRIMER, TOOLS_JSON};
 pub use argstream::{
     ArgMeta, ArgStream, ArgStreamError, ArgStreamErrorKind, ArgStreamEvent, ArgStreamPool,

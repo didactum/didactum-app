@@ -25,6 +25,8 @@ const ROOT = resolve(__dirname, '..');
 
 /** Exact tool surface exposed by unified `didactum-mcp`. */
 const EXPECTED_TOOLS = ['express', 'find', 'look', 'read', 'record', 'plan', 'make', 'see', 'show', 'wait', 'act'];
+/** Also listed by a server that holds the sheets itself (`--standalone`). */
+const STAGE_COMMAND_TOOLS = ['stage_explainer', 'stage_undo', 'stage_redo', 'stage_command_history'];
 
 const STATE_LINE_ANY_RE =
   /^Didactum .+ · profile ".+"(?: · .+)* · kiosk (on|off) · you: (tutor reach|full control)$/;
@@ -1449,7 +1451,8 @@ async function main() {
       const list = await client.request('tools/list');
       const names = (list.tools || []).map((tool) => tool.name).sort();
       console.log(`[verify-mcp] tools: ${names.join(', ')}`);
-      assert.deepEqual(names, [...EXPECTED_TOOLS].sort());
+      const held = baseMcpArgs.includes('--standalone') ? STAGE_COMMAND_TOOLS : [];
+      assert.deepEqual(names, [...EXPECTED_TOOLS, ...held].sort());
     });
 
     await step('removed app_* and didactum_command tools are rejected', async () => {
