@@ -182,9 +182,13 @@ impl Stages {
 
     /// The stage called `id`, or a new one under it or under a fresh id.
     pub fn open(&mut self, id: Option<String>) -> &mut Session {
-        let id = id.unwrap_or_else(|| {
+        // A generated id never lands on a sheet someone else named.
+        let id = id.unwrap_or_else(|| loop {
             self.next += 1;
-            format!("s{}", self.next)
+            let id = format!("s{}", self.next);
+            if !self.sessions.contains_key(&id) {
+                break id;
+            }
         });
         if !self.sessions.contains_key(&id) {
             self.evict_if_full();
