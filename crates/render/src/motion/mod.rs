@@ -14,6 +14,7 @@ pub mod eval;
 pub mod ik;
 pub mod path;
 pub mod prim3d;
+mod prim3d_clip;
 mod prim3d_paint;
 pub mod scene;
 pub mod tracks;

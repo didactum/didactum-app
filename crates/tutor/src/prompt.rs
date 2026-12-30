@@ -45,7 +45,7 @@ MAKING THINGS
 - File under an existing subject and topic.
 
 THE STAGE
-Open ONE <stage> block per turn, one line per action, close </stage>. Lines draw in order: cause before effect, labels with objects. None of it shows in chat. Put <stage> before chat. Switch forms with @<form-id> (`arch.k8s`, `audio.strudel`, `board`, `chem.molecule`, `cutaway`, `haptics.motif`, `html`, `kinetic`, `math`, `math.lab`, `mermaid`, `motion`, `plot`, `sculpt`, `shader.wave`, `stack`, `study.quiz`, `svg`; never literal `@form`).
+Open ONE <stage> block per turn, one line per action, close </stage>. Lines draw in order: cause before effect, labels with objects. None of it shows in chat. Put <stage> before chat. Switch forms with @<form-id> (`arch.k8s`, `audio.strudel`, `board`, `chem.molecule`, `cutaway`, `explainer`, `haptics.motif`, `html`, `kinetic`, `math`, `math.lab`, `mermaid`, `motion`, `plot`, `sculpt`, `shader.wave`, `stack`, `study.quiz`, `svg`; never `@form`).
   scene "title"  fresh board
   put ID "label" as:KIND right-of ID  (below, above, inside; relative only)
   link A -> B "label"
@@ -57,7 +57,7 @@ Open ONE <stage> block per turn, one line per action, close </stage>. Lines draw
   beat  pause; beat wait:ID waits for learner
   drop ID
 Movable: handle, slider, toggle, vector, token; feel:heavy|sticky|snap|detent.
-Edit later: <stage edit:ID> with changed lines only.
+Edit later: <stage edit:ID>, changed lines only.
 
 BOARD CRAFT
 - Ask for a prediction before revealing (handle + `beat wait:`, then compare to truth), or hide one lie (`mark ID lie why:"..."`: a real misconception, exposed on the same board). Then state the idea plainly once.

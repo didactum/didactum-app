@@ -43,6 +43,22 @@ async fn an_explanation_is_added_to_an_express_sheet_then_undone_and_redone() {
 }
 
 #[tokio::test]
+async fn a_refused_explainer_leaves_no_sheet_behind_and_evicts_none() {
+    let server = DidactumMcpServer::new(Arc::new(InMemoryBackend::new()));
+    for n in 0..stage::api::MAX_SESSIONS {
+        let (ok, sheet) = call(&server, "stage_explainer", json!({ "sheet_id": format!("s{n}"), "script": "show box a" })).await;
+        assert!(ok, "{sheet}");
+    }
+    // A script of headers alone has nothing to write.
+    let (ok, why) = call(&server, "stage_explainer", json!({ "sheet_id": "empty", "script": "@explainer" })).await;
+    assert!(!ok, "{why}");
+    let (ok, _) = call(&server, "stage_command_history", json!({ "sheet_id": "empty" })).await;
+    assert!(!ok, "no sheet was made");
+    let (ok, oldest) = call(&server, "stage_command_history", json!({ "sheet_id": "s0" })).await;
+    assert!(ok, "the oldest sheet is still held: {oldest}");
+}
+
+#[tokio::test]
 async fn a_server_that_does_not_hold_the_sheets_offers_no_edit_tools() {
     let socket = std::env::temp_dir().join("didactum-no-such.sock");
     let server = DidactumMcpServer::new(Arc::new(ControlSockBackend::new(ControlSockClient::new(socket))));

@@ -29,6 +29,8 @@ struct Reader {
     doc: StageDoc,
     /// The block or bare run that further lines join.
     open: Option<usize>,
+    /// The open form block has no line yet. A blank first line is a line too.
+    fresh: bool,
     /// The id `@end ID` gave the next bare run.
     named: Option<String>,
     /// How many unnamed blocks each form has opened.
@@ -120,6 +122,7 @@ impl Reader {
         self.claim(&name);
         let id = name;
         self.open = Some(self.doc.forms.len());
+        self.fresh = true;
         self.doc.forms.push(FormBlock { id, form: form.into(), args: args.into(), source: String::new(), bare: false });
     }
 
@@ -139,7 +142,7 @@ impl Reader {
                 return self.bare(raw);
             }
         }
-        if !block.source.is_empty() {
+        if !std::mem::take(&mut self.fresh) {
             block.source.push('\n');
         }
         block.source.push_str(raw);

@@ -129,11 +129,15 @@ fn explainer_lines<'a>(doc: &'a StageDoc, id: &str) -> Result<&'a FormBlock, Com
     }
 }
 
+/// Lines as a block body: no blank lines before the first or after the last.
+fn trimmed<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+    let kept: Vec<&str> = lines.skip_while(|l| l.trim().is_empty()).collect();
+    kept.join("\n").trim_end().to_string()
+}
+
 /// A script as a block body: no fences and no headers of its own.
 fn body(script: &str) -> String {
-    let kept: Vec<&str> =
-        script.lines().filter(|l| !l.trim_start().starts_with('@') && !l.trim_start().starts_with("```")).collect();
-    kept.join("\n").trim_end().to_string()
+    trimmed(script.lines().filter(|l| !l.trim_start().starts_with('@') && !l.trim_start().starts_with("```")))
 }
 
 /// Does `command` to `doc` and returns the command that takes it back. On an error `doc` may be
@@ -195,14 +199,14 @@ fn apply(doc: &mut StageDoc, command: &StageCommand, depth: usize) -> Result<Sta
         }
         StageCommand::SetCamera3D { id, camera } => {
             let is_camera = |l: &str| matches!(l.split_whitespace().next(), Some("camera" | "view"));
-            let mut lines: Vec<String> =
-                explainer_lines(doc, id)?.source.lines().filter(|l| !is_camera(l)).map(str::to_string).collect();
+            let mut source = trimmed(explainer_lines(doc, id)?.source.lines().filter(|l| !is_camera(l)));
             if let Some(camera) = camera {
                 let c = camera.sanitized();
                 let lens = if c.perspective { " perspective" } else { "" };
-                lines.insert(0, format!("camera yaw {} pitch {} zoom {}{lens}", c.yaw, c.pitch, c.zoom));
+                let turn = format!("camera yaw {} pitch {} zoom {}{lens}", c.yaw, c.pitch, c.zoom);
+                source = if source.is_empty() { turn } else { format!("{turn}\n{source}") };
             }
-            apply(doc, &StageCommand::UpdateForm { id: id.clone(), args: None, source: lines.join("\n") }, depth)
+            apply(doc, &StageCommand::UpdateForm { id: id.clone(), args: None, source }, depth)
         }
         StageCommand::Batch(commands) => {
             if depth >= BATCH_DEPTH || commands.len() > BATCH_LIMIT {

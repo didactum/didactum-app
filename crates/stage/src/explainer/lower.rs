@@ -12,7 +12,7 @@ use render::motion::{
 
 use super::animate::animate;
 use super::links::route;
-use super::parse::{Act, Diagnostic, NodeKind, Script};
+use super::script::{Act, Diagnostic, NodeKind, Script};
 use super::text::{plain_math, wrap};
 
 pub const VIEW: [f64; 2] = [640.0, 360.0];
@@ -82,12 +82,17 @@ impl Builder {
             .enumerate()
             .map(|(k, row)| {
                 let y = at[1] + (k as f64 - (text.len() as f64 - 1.0) * 0.5) * lead;
-                let set = vec![(prop::POS, Value::Vec2([at[0], y])), (prop::SIZE, Value::Scalar(size)), (prop::FILL, token(ink))];
+                let at = Value::Vec2([at[0], y]);
+                let set = vec![(prop::POS, at), (prop::SIZE, Value::Scalar(size)), (prop::FILL, token(ink)), CLEAR];
                 self.element(line, format!("{key}.{k}"), Shape::Text { text: row.clone(), anchor }, set)
             })
             .collect()
     }
 }
+
+/// Everything starts unseen and only its own beat brings it in, so what no beat reaches (the
+/// new words for something already hidden) never shows.
+const CLEAR: (usize, Value) = (prop::OPACITY, Value::Opacity(0.0));
 
 fn token(name: &str) -> Value {
     Value::Color(Paint::flat(Swatch::parse(name).unwrap_or(Swatch::FG)))
@@ -228,7 +233,8 @@ fn draw(builder: &mut Builder, script: &Script, index: usize, rect: Rect, s: f64
         }
         _ => None,
     };
-    if let Some((shape, set)) = body {
+    if let Some((shape, mut set)) = body {
+        set.push(CLEAR);
         parts.body.push((builder.element(line, format!("{key}.s"), shape, set), 1.0));
     }
     let text_at = if node.kind == NodeKind::Arrow { [at[0], rect.y + rect.h * 0.28] } else { at };
@@ -262,6 +268,11 @@ fn draw_solids(builder: &mut Builder, script: &Script, laid: &Laid, parts: &mut 
             .map(|m| match &m.prim {
                 Prim3D::Vector3D { from, to } => from.abs().max(to.abs()).max_element(),
                 Prim3D::Sphere3D { center, radius } => center.abs().max_element() + radius,
+                Prim3D::Cone3D { base: from, apex: to, radius } | Prim3D::Cylinder3D { from, to, radius } => {
+                    from.abs().max(to.abs()).max_element() + radius
+                }
+                Prim3D::Plane3D { center, half, .. } => center.abs().max_element() + half,
+                Prim3D::Grid3D { half, .. } => *half,
                 Prim3D::ParametricCurve3D { points } | Prim3D::ParametricSurface3D { points, .. } => {
                     points.iter().map(|p| p.abs().max_element()).fold(0.0, f64::max)
                 }
@@ -281,6 +292,7 @@ fn draw_solids(builder: &mut Builder, script: &Script, laid: &Laid, parts: &mut 
                 continue;
             };
             element.line = script.nodes[node].line;
+            element.set.push(CLEAR);
             let id = element.id.clone();
             builder.spec.elements.push(element);
             parts[node].body.push((id, rest));
@@ -317,7 +329,9 @@ pub fn lower(script: &Script) -> Option<(SceneSpec, Vec<Diagnostic>)> {
             let words = (!link.label.is_empty()).then(|| (link.label.as_str(), (LINK_SIZE * s).max(LEAST_SIZE)));
             let path = route(laid.rects[link.from], laid.rects[link.to], &others, &mut taken, words, VIEW);
             let mut parts = Vec::new();
-            for (k, (shape, set)) in path.shapes.iter().cloned().enumerate() {
+            for (k, (shape, mut set)) in path.shapes.iter().cloned().enumerate() {
+                // The stroke draws itself on, so it waits undrawn; its head fades in.
+                set.push(if k == 0 { (prop::DRAW, Value::Scalar(0.0)) } else { CLEAR });
                 parts.push(builder.element(link.line, format!("l{i}.{k}"), shape, set));
             }
             if let (Some((text, size)), Some(at)) = (words, path.label_at) {

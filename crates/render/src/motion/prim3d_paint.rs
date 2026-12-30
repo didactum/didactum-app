@@ -120,9 +120,12 @@ impl Painter {
             }
             Prim3D::Sphere3D { center, radius } => {
                 let c = self.flat(*center);
-                let r = (self.flat(*center + basis(DVec3::Z).0 * *radius) - c).length().max(
-                    (self.flat(*center + DVec3::Z * *radius) - c).length(),
-                );
+                let equator = ring(*center, DVec3::X, DVec3::Y, *radius);
+                // A radius along the camera's right is never foreshortened. A lens widens the
+                // outline past it, and off centre the equator can reach further still.
+                let rim = (self.flat(*center + self.camera.right() * *radius) - c).length()
+                    * self.camera.swell(*center, *radius, self.far);
+                let r = equator.iter().map(|p| (self.flat(*p) - c).length()).fold(rim, f64::max);
                 let disc = (0..ROUND)
                     .map(|i| {
                         let a = std::f64::consts::TAU * i as f64 / ROUND as f64;
@@ -132,7 +135,6 @@ impl Painter {
                 let depth = self.depth(&[*center]);
                 self.push(Role::Face, FacetShape::Polygon(disc), depth, 0.6);
                 // The equator, near half solid and far half faint.
-                let equator = ring(*center, DVec3::X, DVec3::Y, *radius);
                 let mid = self.camera.view(*center).z;
                 for near in [false, true] {
                     let mut runs: Vec<Vec<DVec2>> = Vec::new();

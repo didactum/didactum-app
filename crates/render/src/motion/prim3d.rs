@@ -5,6 +5,7 @@ use glam::{dvec2, DVec2, DVec3};
 use serde::{Deserialize, Serialize};
 
 use super::auto::Rect;
+use super::prim3d_clip::{clip, place_labels};
 use super::prim3d_paint::Painter;
 
 /// The most points one curve keeps, and the most cells along one side of a surface.
@@ -45,11 +46,17 @@ impl Camera3D {
         Self { yaw: self.yaw + yaw, pitch: self.pitch + pitch, ..self }.sanitized()
     }
 
+    /// The world direction that runs right across the screen; square to the eye at every turn.
+    pub(super) fn right(self) -> DVec3 {
+        let (sy, cy) = self.yaw.to_radians().sin_cos();
+        DVec3::new(cy, sy, 0.0)
+    }
+
     /// `(right, up, towards the eye)` of a world point.
     pub fn view(self, p: DVec3) -> DVec3 {
         let (sy, cy) = self.yaw.to_radians().sin_cos();
         let (sp, cp) = self.pitch.to_radians().sin_cos();
-        let right = DVec3::new(cy, sy, 0.0);
+        let right = self.right();
         let eye = DVec3::new(sy * cp, -cy * cp, sp);
         DVec3::new(p.dot(right), p.dot(eye.cross(right)), p.dot(eye))
     }
@@ -57,14 +64,28 @@ impl Camera3D {
     /// Screen position (y down) and depth (larger is nearer). `far` is the scene's radius.
     pub fn project(self, p: DVec3, far: f64) -> (DVec2, f64) {
         let v = self.view(p);
-        let lens = if self.perspective {
-            let eye = 4.0 * far.max(1e-6);
-            eye / (eye - v.z).max(eye * 0.25)
-        } else {
-            1.0
-        };
+        let lens = if self.perspective { stand(far) / gap(v.z, far) } else { 1.0 };
         (dvec2(v.x, -v.y) * lens, v.z)
     }
+
+    /// How much wider a ball's outline is than its radius: 1 without a lens.
+    pub(super) fn swell(self, center: DVec3, radius: f64, far: f64) -> f64 {
+        if !self.perspective {
+            return 1.0;
+        }
+        let d = gap(self.view(center).z, far);
+        d / (d * d - radius * radius).max(d * d * 0.25).sqrt()
+    }
+}
+
+/// How far off the lens stands, for a scene of radius `far`.
+fn stand(far: f64) -> f64 {
+    4.0 * far.max(1e-6)
+}
+
+/// From the lens to something `depth` towards it, never closer than a quarter of the way.
+fn gap(depth: f64, far: f64) -> f64 {
+    (stand(far) - depth).max(stand(far) * 0.25)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -168,7 +189,8 @@ fn points_of(shape: &mut FacetShape) -> Vec<&mut DVec2> {
     }
 }
 
-/// Every model seen by `camera`, fitted into `into`, far to near with labels last.
+/// Every model seen by `camera`, fitted into `into`, far to near with labels last. A zoom past
+/// 1 fills more than the box and is cut at its edges.
 pub fn project_scene(models: &[Model], camera: Camera3D, into: Rect) -> Vec<Facet> {
     let camera = camera.sanitized();
     let mut painter = Painter { camera, far: reach(models), owner: 0, out: Vec::new() };
@@ -191,7 +213,7 @@ pub fn project_scene(models: &[Model], camera: Camera3D, into: Rect) -> Vec<Face
     // Room for labels at the rim.
     let pad = LABEL_SIZE;
     let size = (hi - lo).max(DVec2::splat(1e-6));
-    let fit = ((into.w - 2.0 * pad) / size.x).min((into.h - 2.0 * pad) / size.y).max(1e-6) * camera.zoom.min(1.0);
+    let fit = ((into.w - 2.0 * pad) / size.x).min((into.h - 2.0 * pad) / size.y).max(1e-6) * camera.zoom;
     let [cx, cy] = into.center();
     let mid = (lo + hi) * 0.5;
     for facet in &mut facets {
@@ -199,24 +221,8 @@ pub fn project_scene(models: &[Model], camera: Camera3D, into: Rect) -> Vec<Face
             *p = dvec2(cx, cy) + (*p - mid) * fit;
         }
     }
+    clip(&mut facets, into);
     facets.sort_by(|a, b| a.depth.total_cmp(&b.depth));
-
-    // A label that would sit on another moves down until it is clear.
-    let mut taken: Vec<(DVec2, f64)> = Vec::new();
-    for facet in &mut facets {
-        if let FacetShape::Label(text, p) = &mut facet.shape {
-            let half = super::eval::text_width(text) * LABEL_SIZE * 0.5;
-            let clash = |p: DVec2, taken: &[(DVec2, f64)]| {
-                taken.iter().any(|(q, w)| (p.x - q.x).abs() < half + w && (p.y - q.y).abs() < LABEL_SIZE * 1.1)
-            };
-            for _ in 0..6 {
-                if !clash(*p, &taken) {
-                    break;
-                }
-                p.y += LABEL_SIZE * 1.15;
-            }
-            taken.push((*p, half));
-        }
-    }
+    place_labels(&mut facets, into);
     facets
 }

@@ -19,6 +19,7 @@ Write one action per line. Layout and timing are automatic: never give pixel pos
 
 | Line | What it does |
 | --- | --- |
+| `title "words"` | heading over the picture |
 | `show KIND id "words" [at ZONE]` | KIND: box, badge, circle, text, equation, arrow |
 | `connect a -> b "why"` | arrow between two things; chains work: `a -> b -> c` |
 | `highlight a b` | draws the eye to them |
@@ -30,6 +31,7 @@ Write one action per line. Layout and timing are automatic: never give pixel pos
 | `layout row` / `column` / `grid` | how the middle is arranged |
 
 ZONE: top, left, center, right, bottom, title. Say nothing and it goes in the center.
+`#` and a space after a line starts a comment.
 
 ## 3D (z is up; things in one zone share one view)
 

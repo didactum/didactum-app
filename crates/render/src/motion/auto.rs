@@ -250,6 +250,7 @@ const TAIL_SECS: f64 = 1.2;
 
 /// Runs the beats one after another. The result is in order and never longer than `budget`.
 pub fn schedule(beats: &[Beat], budget: f64) -> Timeline {
+    let budget = budget.max(0.1);
     let mut slots: Vec<Slot> = Vec::with_capacity(beats.len());
     let mut now = 0.0f64;
     for beat in beats {

@@ -162,8 +162,13 @@ fn explainer(stages: &mut Stages, host: &mut dyn StageHost, call: ExplainerArgs)
     if let Some(camera) = call.camera {
         commands.push(StageCommand::SetCamera3D { id, camera: Some(camera) });
     }
+    let batch = StageCommand::Batch(commands);
+    // A refused call must not leave an empty sheet behind, or push a live one out to make room.
+    if call.sheet_id.as_deref().and_then(|s| stages.session(s)).is_none() {
+        Session::new("trial").execute(batch.clone()).map_err(|e| e.to_string())?;
+    }
     let session = stages.open(call.sheet_id);
-    let deltas = session.execute(StageCommand::Batch(commands)).map_err(|e| e.to_string())?;
+    let deltas = session.execute(batch).map_err(|e| e.to_string())?;
     deliver(host, &deltas);
     Ok(state(session))
 }

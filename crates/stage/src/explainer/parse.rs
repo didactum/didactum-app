@@ -3,74 +3,12 @@
 use std::collections::BTreeMap;
 
 use render::glam::DVec3;
-use render::motion::{Camera3D, Flow, Prim3D, Zone};
+use render::motion::Zone;
 
+use super::script::{Act, Diagnostic, Link, Node, NodeKind, Script, MAX_BEATS, MAX_LINKS, MAX_NODES};
 use super::words::{flow_word, number, option, point, slug, solid, solid_word, statements, zone_word, Tok};
 
-
-pub const MAX_NODES: usize = 24;
-pub const MAX_LINKS: usize = 24;
-pub const MAX_BEATS: usize = 40;
 const MAX_LABEL_CHARS: usize = 120;
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum NodeKind {
-    Box,
-    Badge,
-    Circle,
-    Text,
-    Equation,
-    Arrow,
-    Solid(Prim3D),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Node {
-    pub line: u32,
-    pub id: String,
-    pub kind: NodeKind,
-    pub label: String,
-    pub zone: Zone,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Link {
-    pub line: u32,
-    pub from: usize,
-    pub to: usize,
-    pub label: String,
-}
-
-/// One thing that happens. Indices are into [`Script::nodes`] and [`Script::links`].
-#[derive(Debug, Clone, PartialEq)]
-pub enum Act {
-    Show(usize),
-    Connect(usize),
-    Highlight(usize),
-    Relabel(usize, String),
-    Become(usize, usize),
-    Hide(usize),
-    Narrate(String),
-    Pause(f64),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Diagnostic {
-    pub line: u32,
-    pub message: String,
-}
-
-/// A parsed explainer. Each entry of `beats` happens at once.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Script {
-    pub title: Option<String>,
-    pub flow: Flow,
-    pub camera: Camera3D,
-    pub nodes: Vec<Node>,
-    pub links: Vec<Link>,
-    pub beats: Vec<Vec<(u32, Act)>>,
-    pub diagnostics: Vec<Diagnostic>,
-}
 
 #[derive(Default)]
 struct Parser {
@@ -79,11 +17,22 @@ struct Parser {
     group: Option<(Vec<(u32, Act)>, u32)>,
     /// `together` was read and its `{` is due.
     waiting: bool,
+    /// Blocks opened inside the open one, whose `}` must not close it.
+    nested: u32,
 }
 
 impl Parser {
     fn note(&mut self, line: u32, message: impl Into<String>) {
         self.script.diagnostics.push(Diagnostic { line, message: message.into() });
+    }
+
+    /// Whether no more beats fit, saying so. Nothing may be added that no beat would show.
+    fn full(&mut self, line: u32) -> bool {
+        let full = self.script.beats.len() >= MAX_BEATS;
+        if full {
+            self.note(line, format!("Over {MAX_BEATS} beats; split this into two scenes."));
+        }
+        full
     }
 
     fn act(&mut self, line: u32, act: Act) {
@@ -102,8 +51,11 @@ impl Parser {
                 }
                 beat.push((line, act));
             }
-            None if self.script.beats.len() < MAX_BEATS => self.script.beats.push(vec![(line, act)]),
-            None => self.note(line, format!("Over {MAX_BEATS} beats; split this into two scenes.")),
+            None => {
+                if !self.full(line) {
+                    self.script.beats.push(vec![(line, act)]);
+                }
+            }
         }
     }
 
@@ -120,6 +72,9 @@ impl Parser {
     }
 
     fn add(&mut self, node: Node) -> Option<usize> {
+        if self.full(node.line) {
+            return None;
+        }
         if self.script.nodes.len() >= MAX_NODES {
             self.note(node.line, format!("Over {MAX_NODES} things; \"{}\" was left out.", node.id));
             return None;
@@ -257,7 +212,7 @@ impl Parser {
                 self.note(line, format!("\"{}\" was not connected to itself.", ends[n]));
             } else if self.script.links.len() >= MAX_LINKS {
                 self.note(line, format!("Over {MAX_LINKS} connections; the rest are left out."));
-            } else {
+            } else if !self.full(line) {
                 let label = if n == last { label.clone() } else { String::new() };
                 self.script.links.push(Link { line, from, to, label });
                 self.act(line, Act::Connect(self.script.links.len() - 1));
@@ -274,16 +229,19 @@ impl Parser {
         match verb {
             "{" if self.waiting => {
                 self.waiting = false;
-                self.group = Some((Vec::new(), line));
+                match self.group {
+                    Some(_) => self.nested += 1,
+                    None => self.group = Some((Vec::new(), line)),
+                }
             }
             "{" => {}
+            "}" if self.nested > 0 => self.nested -= 1,
             "}" => self.close_group(),
             "together" | "parallel" => {
                 if self.group.is_some() {
                     self.note(line, "together cannot hold another together; the inner one was joined to it.");
-                } else {
-                    self.waiting = true;
                 }
+                self.waiting = true;
             }
             "scene" | "title" => self.script.title = Some(said().chars().take(MAX_LABEL_CHARS).collect()).filter(|s: &String| !s.is_empty()),
             "layout" => match rest.first().and_then(|t| flow_word(&t.text)) {
@@ -292,7 +250,7 @@ impl Parser {
             },
             "camera" | "view" => self.camera(line, rest),
             "show" | "add" | "draw" | "display" | "create" => self.show(line, rest),
-            "connect" | "arrow" => self.connect(line, rest),
+            "connect" | "arrow" | "link" => self.connect(line, rest),
             "highlight" | "emphasize" | "emphasise" | "pulse" | "focus" => {
                 for tok in rest.iter().filter(|t| t.text != "and") {
                     match self.find(&tok.text) {
@@ -366,8 +324,8 @@ impl Parser {
     }
 
     fn close_group(&mut self) {
-        let Some((beat, _)) = self.group.take() else { return };
-        if !beat.is_empty() && self.script.beats.len() < MAX_BEATS {
+        let Some((beat, opened)) = self.group.take() else { return };
+        if !beat.is_empty() && !self.full(opened) {
             self.script.beats.push(beat);
         }
     }

@@ -3,10 +3,10 @@ use std::collections::BTreeMap;
 
 use render::motion::auto::presets;
 use render::motion::tracks::prop;
-use render::motion::{reading_secs, schedule, Beat, Shape, Value};
+use render::motion::{reading_secs, schedule, Beat, Shape, Value, PROPERTIES};
 
 use super::lower::{Builder, Parts, Wire};
-use super::parse::{Act, Diagnostic, NodeKind, Script};
+use super::script::{Act, Diagnostic, NodeKind, Script};
 
 const BUDGET_SECS: f64 = 29.5;
 
@@ -162,7 +162,17 @@ pub(super) fn animate(
                     }
                     if let Act::Become(_, to) = act {
                         for (id, _) in parts[*to].visible() {
-                            builder.pulse(line, &id, prop::SCALE, t + 0.3 * q, 0.6 * q, Value::Scalar(1.0), Value::Scalar(1.1));
+                            // A stroke has no size to grow, so it thickens, as when highlighted.
+                            let element = builder.spec.elements.iter().find(|e| e.id == id);
+                            let (row, rest, peak) = match element {
+                                Some(e) if matches!(e.shape, Shape::Line { .. } | Shape::Path(_)) => {
+                                    let set = e.set.iter().find(|(row, _)| *row == prop::WEIGHT);
+                                    let own = set.map_or(PROPERTIES[prop::WEIGHT].resting(), |(_, v)| *v);
+                                    (prop::WEIGHT, own, Value::Scalar(5.0))
+                                }
+                                _ => (prop::SCALE, Value::Scalar(1.0), Value::Scalar(1.1)),
+                            };
+                            builder.pulse(line, &id, row, t + 0.3 * q, 0.6 * q, rest, peak);
                         }
                     }
                 }

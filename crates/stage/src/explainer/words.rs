@@ -12,7 +12,7 @@ pub(super) struct Tok {
 }
 
 /// Cuts a line into statements at `;`, `{` and `}`, each a list of words. Quotes and brackets
-/// hold what is inside them together.
+/// hold what is inside them together. A `#` standing alone outside them starts a comment.
 pub(super) fn statements(line: &str) -> Vec<Vec<Tok>> {
     let line = line.replace(['“', '”'], "\"").replace(['‘', '’'], "'").replace('→', "->").replace("-->", "->").replace("=>", "->");
     let mut out: Vec<Vec<Tok>> = vec![Vec::new()];
@@ -43,6 +43,7 @@ pub(super) fn statements(line: &str) -> Vec<Vec<Tok>> {
                 }
             }
             _ if in_quotes => word.push(c),
+            '#' if word.is_empty() && depth == 0 && chars.peek().is_none_or(|n| n.is_whitespace()) => break,
             '(' | '[' => {
                 depth += 1;
                 word.push('(');
