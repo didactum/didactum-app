@@ -19,6 +19,8 @@
 //!   across state transitions with SI dimensional checking and tolerances.
 //! - **Math Labs ([`linalg`], [`calc_lab`]):** step-traced small-matrix factorisations, Riemann
 //!   sums, root finding and gradient descent, each with its residual.
+//! - **Exact algebra ([`sym`]):** simplification, equivalence, differentiation, integration and
+//!   equation solving over exact rationals, cross-checked by outward-rounded interval arithmetic.
 
 #![forbid(unsafe_code)]
 
@@ -29,12 +31,14 @@ pub mod classify;
 pub mod linalg;
 pub mod numeric;
 pub mod physics;
+pub mod sym;
 pub mod types;
 pub mod units;
 
 pub use calc_lab::{
-    fundamental_theorem, gradient_descent, newton, riemann, secant, CalcError, Descent,
-    DescentPoint, DescentStatus, Riemann, RootIteration, RootStatus, RootTrace, Rule, Strip,
+    check_antiderivative, check_step, exact_derivative, exact_integral, fundamental_theorem,
+    gradient_descent, newton, riemann, secant, CalcError, Descent, DescentPoint, DescentStatus,
+    ExactForm, ExactIntegral, Riemann, RootIteration, RootStatus, RootTrace, Rule, Strip,
 };
 pub use cas::{
     diff, eval_simplify, expand, factor, taylor, to_latex, verify_derivation_step,

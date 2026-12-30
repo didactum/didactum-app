@@ -1,9 +1,13 @@
 //! Step-traced calculus and optimisation: Riemann sums, Newton and secant root finding, and
 //! gradient descent with momentum. Every number comes from evaluating the learner's expression
 //! through [`crate::numeric`]; iterations are bounded and stop before anything becomes infinite.
+//!
+//! Slopes, antiderivatives and algebra steps are exact, through [`crate::sym`], wherever its reading
+//! of an expression agrees with the numeric one.
 
 use crate::linalg::{format_number as num, record, StepTrace};
 use crate::numeric::{NumericError, NumericExpr};
+use crate::sym::{self, AntiderivativeCheck, Ball, BallError, Equivalence, Expr, SymError};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -36,8 +40,12 @@ pub enum CalcError {
     Unbounded,
     #[error("that antiderivative does not differentiate back to f at x = {0}")]
     NotAntiderivative(String),
+    #[error("the antiderivative breaks near x = {0}, so F(b) - F(a) is not the area")]
+    Broken(String),
     #[error("{0} is out of range")]
     Parameter(&'static str),
+    #[error(transparent)]
+    Symbolic(#[from] SymError),
 }
 
 fn compile(expr: &str, allowed: &[&str], shown: &'static str) -> Result<NumericExpr, CalcError> {
@@ -67,6 +75,168 @@ fn derivative(f: impl Fn(f64) -> Option<f64>, x: f64) -> Option<f64> {
         Some((f(x + h)? - f(x - h)?) / (2.0 * h))
     })
     .filter(|d| d.is_finite())
+}
+
+/* ---- Exact readings ---- */
+
+/// The value of `e` at a point, where its enclosure is tight.
+fn exact_at(e: &Expr, env: &[(&str, f64)]) -> Option<f64> {
+    let env: Option<Vec<(&str, Ball)>> = env.iter().map(|(n, x)| Some((*n, Ball::point(*x)?))).collect();
+    let y = sym::eval_ball(e, &env?).ok()?;
+    (y.width() <= 1e-9 * y.magnitude().max(1.0)).then(|| y.midpoint())
+}
+
+/// The symbolic reading of an expression, when it means what the numeric engine computes. The two
+/// differ on `-x^2` and `2^3^2`, and only the numeric engine knows functions such as `floor`.
+fn exact_reading(expr: &str, f: &NumericExpr) -> Option<Expr> {
+    let e = sym::parse_expr(expr).ok()?;
+    let mut agreed = 0;
+    for k in 0..24 {
+        let x = 0.37 + 0.61 * f64::from(k / 2);
+        let env: Vec<(&str, f64)> = ["x", "y"].into_iter().zip(if k % 2 == 0 { [x, 0.5 - x] } else { [-x, x] }).collect();
+        if let (Ok(want), Some(got)) = (f.eval_named(&env), exact_at(&e, &env)) {
+            if (want - got).abs() > 1e-9 * want.abs().max(1.0) {
+                return None;
+            }
+            agreed += 1;
+        }
+    }
+    (agreed > 0).then_some(e)
+}
+
+/// The exact derivative of an expression whose two readings agree.
+fn exact_slope(expr: &str, f: &NumericExpr, var: &str) -> Option<Expr> {
+    sym::diff(&exact_reading(expr, f)?, var).ok()
+}
+
+/// An expression ready to show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExactForm {
+    pub plain: String,
+    pub latex: String,
+}
+
+impl From<&Expr> for ExactForm {
+    fn from(e: &Expr) -> Self {
+        Self { plain: e.to_string(), latex: e.to_latex() }
+    }
+}
+
+/// `f'`, in closed form.
+pub fn exact_derivative(expr: &str) -> Result<ExactForm, CalcError> {
+    Ok(ExactForm::from(&sym::diff(&sym::parse_expr(expr)?, "x")?))
+}
+
+/// Whether `candidate` is an antiderivative of `expr`, by algebra and by intervals.
+pub fn check_antiderivative(expr: &str, candidate: &str) -> Result<AntiderivativeCheck, CalcError> {
+    Ok(sym::verify_antiderivative(&sym::parse_expr(expr)?, &sym::parse_expr(candidate)?, "x")?)
+}
+
+/// Whether one line of algebra may be rewritten as the next.
+pub fn check_step(before: &str, after: &str) -> Result<Equivalence, CalcError> {
+    Ok(sym::equivalent(&sym::parse_expr(before)?, &sym::parse_expr(after)?))
+}
+
+/// A definite integral found by the fundamental theorem.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ExactIntegral {
+    pub antiderivative: ExactForm,
+    /// The area certainly lies between these two numbers.
+    pub lo: f64,
+    pub hi: f64,
+}
+
+/// `∫ f` from `a` to `b` through a proved antiderivative, with a guaranteed enclosure.
+pub fn exact_integral(expr: &str, a: f64, b: f64) -> Result<ExactIntegral, CalcError> {
+    let f = sym::parse_expr(expr)?;
+    interval(a, b)?;
+    real_on(&f, a, b)?;
+    let big = sym::integrate(&f, "x")?;
+    if let Some(x) = first_break(&big, |x| exact_at(&f, &[("x", x)]), a, b) {
+        return Err(CalcError::Broken(num(x)));
+    }
+    let end = |x: f64| -> Result<Ball, CalcError> {
+        let x = Ball::point(x).ok_or(CalcError::Interval)?;
+        Ok(sym::eval_ball(&big, &[("x", x)])?)
+    };
+    let area = end(b)?.sub(end(a)?).map_err(SymError::from)?;
+    Ok(ExactIntegral { antiderivative: ExactForm::from(&big), lo: area.lo(), hi: area.hi() })
+}
+
+/// Irregular points of the interval, which miss the poles and zeros that sit at round numbers.
+fn scattered(a: f64, b: f64, n: u32) -> impl Iterator<Item = f64> {
+    let shift = |i: u32| (f64::from(i) * std::f64::consts::SQRT_2).fract();
+    (0..n).map(move |i| a + (b - a) * (f64::from(i) + 0.1 + 0.8 * shift(i + 1)) / f64::from(n))
+}
+
+/// An error unless `f` is a real function of `x` alone, defined throughout the interval but for
+/// single points such as a pole.
+fn real_on(f: &Expr, a: f64, b: f64) -> Result<(), SymError> {
+    if let Some(other) = f.variables().iter().find(|v| ***v != *"x") {
+        return Err(SymError::Unbound(other.to_string()));
+    }
+    if sym::simplify(f).has_i() {
+        return Err(SymError::NotReal);
+    }
+    for x in scattered(a, b, 64) {
+        let x = Ball::point(x).ok_or(SymError::NotReal)?;
+        if let Err(e @ SymError::Ball(BallError::Domain(_))) = sym::eval_ball(f, &[("x", x)]) {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// A point of the interval where the slope of an antiderivative certainly is not `f`.
+fn slope_mismatch(slope: &Expr, f: &Expr, a: f64, b: f64) -> Option<f64> {
+    let Equivalence::Refuted { at } = sym::equivalent(slope, f) else { return None };
+    let enclosed = |e: &Expr, x: f64| sym::eval_ball(e, &[("x", Ball::point(x)?)]).ok();
+    let apart = |x: &f64| enclosed(slope, *x).zip(enclosed(f, *x)).is_some_and(|(s, y)| !s.overlaps(y));
+    // Algebra alone refutes everywhere. A point may lie outside the interval: x is |x| on [0, 1].
+    let anywhere = at.is_empty().then(|| a.midpoint(b));
+    scattered(a, b, 256).find(apart).or(anywhere)
+}
+
+/// The first place found inside the interval where the antiderivative `big` of `f` jumps or runs
+/// off. A part of the interval on which `big` has an enclosure has no such place.
+fn first_break(big: &Expr, f: impl Fn(f64) -> Option<f64>, a: f64, b: f64) -> Option<f64> {
+    const CELLS: usize = 4000;
+    const ZOOM: f64 = 1000.0;
+    let (a, b) = (a.min(b), a.max(b));
+    let narrow = 1e-12 * a.abs().max(b.abs()).max(1.0);
+    let value = |x: f64| exact_at(big, &[("x", x)]);
+    let size = |x: f64| (a..=b).contains(&x).then(|| f(x).map(f64::abs)).flatten();
+    // Report the round number the cell surrounds, not the cell's own last digits.
+    let place = |x: f64| (x / (ZOOM * narrow)).round() * (ZOOM * narrow);
+    let mut cells = vec![(a, b)];
+    for _ in 0..CELLS {
+        let (l, r) = cells.pop()?;
+        if sym::eval_ball(big, &[("x", Ball::new(l, r)?)]).is_ok() {
+            continue;
+        }
+        let width = r - l;
+        if width > narrow {
+            let m = l.midpoint(r);
+            cells.extend([(m, r), (l, m)]);
+            continue;
+        }
+        if l == a || r == b {
+            // The ends themselves are evaluated on their own.
+            continue;
+        }
+        let jumps = match (value(l), value(r)) {
+            (Some(l), Some(r)) => (r - l).abs() > 1e-3 * l.abs().max(r.abs()).max(1.0),
+            _ => true,
+        };
+        // Around 1/x the area |f|·width stays the same at every zoom; around 1/√x it shrinks away.
+        let mass = |l: f64, r: f64| Some(size(l)?.min(size(r)?) * (r - l));
+        let near = mass(l, r);
+        let far = mass(l - ZOOM * width, r + ZOOM * width);
+        if jumps || near.zip(far).is_some_and(|(near, far)| near >= 0.4 * far && far > 0.0) {
+            return Some(place(l.midpoint(r)));
+        }
+    }
+    None
 }
 
 /* ---- Riemann sums and the fundamental theorem ---- */
@@ -317,20 +487,35 @@ pub fn riemann(expr: &str, a: f64, b: f64, n: usize, rule: Rule) -> Result<Riema
     Ok(Riemann { rule, a, b, n, strips, sum, reference, error, error_estimate, steps })
 }
 
-/// `F(b) - F(a)`, after checking that `F' = f` across the interval.
+/// `F(b) - F(a)`, after checking that `F' = f` across the interval and that `F` does not break in it.
 pub fn fundamental_theorem(expr: &str, antiderivative: &str, a: f64, b: f64) -> Result<f64, CalcError> {
     let f = compile(expr, &["x"], "x")?;
     let big = compile(antiderivative, &["x"], "x")?;
     interval(a, b)?;
+    let reading = exact_reading(antiderivative, &big);
+    let slope = reading.as_ref().and_then(|e| sym::diff(e, "x").ok());
+    if let (Some(slope), Some(f)) = (&slope, exact_reading(expr, &f)) {
+        if let Some(x) = slope_mismatch(slope, &f, a, b) {
+            return Err(CalcError::NotAntiderivative(num(x)));
+        }
+    }
     for i in 0..17 {
         let x = a + (b - a) * (f64::from(i) + 0.5) / 17.0;
         let want = need(&f, x)?;
-        let got = derivative(|x| at(&big, x), x).ok_or_else(|| CalcError::Undefined(format!("x = {}", num(x))))?;
+        let got = slope
+            .as_ref()
+            .and_then(|e| exact_at(e, &[("x", x)]))
+            .or_else(|| derivative(|x| at(&big, x), x))
+            .ok_or_else(|| CalcError::Undefined(format!("x = {}", num(x))))?;
         if (got - want).abs() > 1e-6 * want.abs().max(1.0) {
             return Err(CalcError::NotAntiderivative(num(x)));
         }
     }
-    Ok(need(&big, b)? - need(&big, a)?)
+    let area = need(&big, b)? - need(&big, a)?;
+    match reading.and_then(|e| first_break(&e, |x| at(&f, x), a, b)) {
+        Some(x) => Err(CalcError::Broken(num(x))),
+        None => Ok(area),
+    }
 }
 
 /* ---- Root finding ---- */
@@ -376,8 +561,8 @@ fn settled(x: f64, fx: f64, delta: f64) -> bool {
     fx == 0.0 || (fx.abs() <= 1e-10 && delta.abs() <= 1e-9 * x.abs().max(1.0))
 }
 
-/// Damped Newton (`previous = None`) or secant from two starts.
-fn find_root(f: &NumericExpr, x0: f64, previous: Option<f64>) -> Result<RootTrace, CalcError> {
+/// Damped Newton (`previous = None`) or secant from two starts. `slope_of` is `f'` where it is known.
+fn find_root(f: &NumericExpr, slope_of: Option<&Expr>, x0: f64, previous: Option<f64>) -> Result<RootTrace, CalcError> {
     if !x0.is_finite() || x0.abs() > RUNAWAY || previous.is_some_and(|p| !p.is_finite() || p.abs() > RUNAWAY || p == x0) {
         return Err(CalcError::Parameter("the starting point"));
     }
@@ -402,7 +587,7 @@ fn find_root(f: &NumericExpr, x0: f64, previous: Option<f64>) -> Result<RootTrac
                 let d = (fx - fp) / (x - p);
                 (d != 0.0 && d.is_finite()).then_some(d)
             }
-            None => derivative(|x| at(f, x), x),
+            None => slope_of.and_then(|e| exact_at(e, &[("x", x)])).or_else(|| derivative(|x| at(f, x), x)),
         };
         let Some(slope) = slope.filter(|s| s.abs() > 1e-10 * fx.abs().min(1.0)) else {
             status = RootStatus::ZeroSlope;
@@ -469,11 +654,12 @@ fn find_root(f: &NumericExpr, x0: f64, previous: Option<f64>) -> Result<RootTrac
 }
 
 pub fn newton(expr: &str, x0: f64) -> Result<RootTrace, CalcError> {
-    find_root(&compile(expr, &["x"], "x")?, x0, None)
+    let f = compile(expr, &["x"], "x")?;
+    find_root(&f, exact_slope(expr, &f, "x").as_ref(), x0, None)
 }
 
 pub fn secant(expr: &str, x0: f64, x1: f64) -> Result<RootTrace, CalcError> {
-    find_root(&compile(expr, &["x"], "x")?, x1, Some(x0))
+    find_root(&compile(expr, &["x"], "x")?, None, x1, Some(x0))
 }
 
 /* ---- Gradient descent ---- */
@@ -527,11 +713,16 @@ pub fn gradient_descent(
     if start.iter().any(|v| !v.is_finite() || v.abs() > RUNAWAY) {
         return Err(CalcError::Parameter("the starting point"));
     }
+    let slopes = ["x", "y"].map(|v| exact_slope(expr, &f, v));
+    let exact = |k: usize, x: f64, y: f64| slopes[k].as_ref().and_then(|e| exact_at(e, &[("x", x), ("y", y)]));
     let value = |x: f64, y: f64| f.eval_named(&[("x", x), ("y", y)]).ok();
     // A point with its value and gradient, or nothing when any of them is not finite.
     let probe = |k: usize, x: f64, y: f64| -> Option<(DescentPoint, [f64; 2])> {
         let here = value(x, y)?;
-        let gradient = [derivative(|t| value(t, y), x)?, derivative(|t| value(x, t), y)?];
+        let gradient = [
+            exact(0, x, y).or_else(|| derivative(|t| value(t, y), x))?,
+            exact(1, x, y).or_else(|| derivative(|t| value(x, t), y))?,
+        ];
         let grad_norm = gradient[0].hypot(gradient[1]);
         grad_norm.is_finite().then_some((DescentPoint { k, x, y, f: here, grad_norm }, gradient))
     };

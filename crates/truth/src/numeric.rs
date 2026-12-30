@@ -305,7 +305,13 @@ pub(crate) fn normalize_math_expr(raw: &str, for_exmex: bool) -> String {
         }
 
         match cur {
-            Tok::Num(n) => out.push_str(n),
+            Tok::Num(n) => match n.parse::<f64>() {
+                // exmex reads no exponents, so 1e-8 goes in as 0.00000001.
+                Ok(v) if for_exmex && v.is_finite() && n.contains(['e', 'E']) => {
+                    out.push_str(&v.to_string());
+                }
+                _ => out.push_str(n),
+            },
             Tok::LParen => out.push('('),
             Tok::RParen => out.push(')'),
             Tok::Op(c) => out.push(*c),
