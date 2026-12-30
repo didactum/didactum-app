@@ -120,8 +120,9 @@ fn lines_written_with_express_are_undone_as_drawn() {
     };
     show(&mut stages, "@math\nx^2", EditMode::Replace);
     let first = state(stages.session("sheet").unwrap());
-    // Appended bare lines go on the board, not into the block the last call left open.
-    show(&mut stages, "put a \"A\"", EditMode::Append);
+    // An appended bare line goes on the board, not into the block the last call left open, even
+    // when it would read as more of that block.
+    show(&mut stages, "y^3", EditMode::Append);
     let second = state(stages.session("sheet").unwrap());
     assert_eq!(second.0.forms.len(), 2, "{:?}", second.0);
     show(&mut stages, "@math\ny^2", EditMode::Replace);
