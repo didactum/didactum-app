@@ -7,7 +7,7 @@
 
 use crate::linalg::{format_number as num, record, StepTrace};
 use crate::numeric::{NumericError, NumericExpr};
-use crate::sym::{self, AntiderivativeCheck, Ball, Equivalence, Expr, SymError};
+use crate::sym::{self, AntiderivativeCheck, Ball, BallError, Equivalence, Expr, SymError};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -150,6 +150,7 @@ pub struct ExactIntegral {
 pub fn exact_integral(expr: &str, a: f64, b: f64) -> Result<ExactIntegral, CalcError> {
     let f = sym::parse_expr(expr)?;
     interval(a, b)?;
+    real_on(&f, a, b)?;
     let big = sym::integrate(&f, "x")?;
     if let Some(x) = first_break(&big, |x| exact_at(&f, &[("x", x)]), a, b) {
         return Err(CalcError::Broken(num(x)));
@@ -160,6 +161,40 @@ pub fn exact_integral(expr: &str, a: f64, b: f64) -> Result<ExactIntegral, CalcE
     };
     let area = end(b)?.sub(end(a)?).map_err(SymError::from)?;
     Ok(ExactIntegral { antiderivative: ExactForm::from(&big), lo: area.lo(), hi: area.hi() })
+}
+
+/// Irregular points of the interval, which miss the poles and zeros that sit at round numbers.
+fn scattered(a: f64, b: f64, n: u32) -> impl Iterator<Item = f64> {
+    let shift = |i: u32| (f64::from(i) * std::f64::consts::SQRT_2).fract();
+    (0..n).map(move |i| a + (b - a) * (f64::from(i) + 0.1 + 0.8 * shift(i + 1)) / f64::from(n))
+}
+
+/// An error unless `f` is a real function of `x` alone, defined throughout the interval but for
+/// single points such as a pole.
+fn real_on(f: &Expr, a: f64, b: f64) -> Result<(), SymError> {
+    if let Some(other) = f.variables().iter().find(|v| ***v != *"x") {
+        return Err(SymError::Unbound(other.to_string()));
+    }
+    if sym::simplify(f).has_i() {
+        return Err(SymError::NotReal);
+    }
+    for x in scattered(a, b, 64) {
+        let x = Ball::point(x).ok_or(SymError::NotReal)?;
+        if let Err(e @ SymError::Ball(BallError::Domain(_))) = sym::eval_ball(f, &[("x", x)]) {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// A point of the interval where the slope of an antiderivative certainly is not `f`.
+fn slope_mismatch(slope: &Expr, f: &Expr, a: f64, b: f64) -> Option<f64> {
+    let Equivalence::Refuted { at } = sym::equivalent(slope, f) else { return None };
+    let enclosed = |e: &Expr, x: f64| sym::eval_ball(e, &[("x", Ball::point(x)?)]).ok();
+    let apart = |x: &f64| enclosed(slope, *x).zip(enclosed(f, *x)).is_some_and(|(s, y)| !s.overlaps(y));
+    // Algebra alone refutes everywhere. A point may lie outside the interval: x is |x| on [0, 1].
+    let anywhere = at.is_empty().then(|| a.midpoint(b));
+    scattered(a, b, 256).find(apart).or(anywhere)
 }
 
 /// The first place found inside the interval where the antiderivative `big` of `f` jumps or runs
@@ -459,6 +494,11 @@ pub fn fundamental_theorem(expr: &str, antiderivative: &str, a: f64, b: f64) -> 
     interval(a, b)?;
     let reading = exact_reading(antiderivative, &big);
     let slope = reading.as_ref().and_then(|e| sym::diff(e, "x").ok());
+    if let (Some(slope), Some(f)) = (&slope, exact_reading(expr, &f)) {
+        if let Some(x) = slope_mismatch(slope, &f, a, b) {
+            return Err(CalcError::NotAntiderivative(num(x)));
+        }
+    }
     for i in 0..17 {
         let x = a + (b - a) * (f64::from(i) + 0.5) / 17.0;
         let want = need(&f, x)?;

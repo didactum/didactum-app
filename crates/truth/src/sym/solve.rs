@@ -4,22 +4,25 @@
 //! by factoring and radicals, and the function is inverted. Each candidate is then put back into
 //! the equation as it was written, which removes the extra ones that squaring or inverting adds.
 
+use super::ball::BallError;
 use super::canon::{add, div, func, mul, neg, pow, powi, scale, sub};
 use super::equiv::equivalent;
 use super::eval::eval_complex;
 use super::expr::{check_var, rat, Expr, Func, SymError};
-use super::normal::numerator;
+use super::normal::{numerator, reduced};
 use super::poly::Poly;
 use super::roots::polynomial_roots;
 use super::sign::constant_sign;
 use super::simplify::{canonical, linear_in, simplify};
+use super::special::lcm;
+use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive};
 use std::cmp::Ordering;
 
 /// Reductions nested inside one another.
 const MAX_DEPTH: usize = 6;
-/// Members of a periodic family that are put back into the equation.
-const FAMILY_MEMBERS: i64 = 12;
+/// Members of a periodic family looked at before the whole equation repeats.
+const MAX_MEMBERS: i64 = 12;
 
 /// One solution, or one family of them.
 #[derive(Debug, Clone, PartialEq)]
@@ -66,21 +69,20 @@ pub fn solve(e: &Expr, var: &str) -> Result<Solutions, SymError> {
             _ => Err(unsolved()),
         };
     }
-    let mut kept: Vec<Root> = Vec::new();
-    for root in zeros(&f, var, 0).ok_or_else(unsolved)? {
+    let Some(candidates) = zeros(&f, var, 0) else {
+        return if equivalent(e, &Expr::int(0)).is_proved() { Ok(Solutions::All) } else { Err(unsolved()) };
+    };
+    let mut roots = Vec::new();
+    for root in candidates {
         let root = Root { value: simplify(&root.value), ..root };
-        let holds = satisfies(e, var, &root.value).ok_or_else(unsolved)?;
-        if let Some(period) = &root.period {
-            // A family stands or falls as one; where the equation keeps some members and not others
-            // (sin x·ln x = 0) there is no finite list to give.
-            let same = |k: i64| satisfies(e, var, &add([root.value.clone(), scale(&rat(k, 1), period)])) == Some(holds);
-            if !only_in_waves(e, var) || !(1..=FAMILY_MEMBERS).all(same) {
-                return Err(unsolved());
-            }
-        }
-        if !holds {
-            continue;
-        }
+        roots.extend(match &root.period {
+            Some(period) => family(e, var, &root, period).ok_or_else(unsolved)?,
+            None if satisfies(e, var, &root.value).ok_or_else(unsolved)? => vec![root],
+            None => Vec::new(),
+        });
+    }
+    let mut kept: Vec<Root> = Vec::new();
+    for root in roots {
         match kept.iter_mut().find(|r| r.value == root.value && r.period == root.period) {
             Some(same) => same.multiplicity = same.multiplicity.max(root.multiplicity),
             None => kept.push(root),
@@ -94,27 +96,69 @@ pub fn solve(e: &Expr, var: &str) -> Result<Solutions, SymError> {
     Ok(Solutions::Roots(kept))
 }
 
-/// Whether `var` appears only inside sines, cosines and tangents.
-fn only_in_waves(e: &Expr, var: &str) -> bool {
+/// The members of `root.value + k·period` that solve the equation, for every integer `k` at once.
+///
+/// When the equation repeats after `n` periods, members `0..n` speak for all the others. Without that
+/// (`sin x·ln x = 0`) no number of members would, and the answer is `None`.
+fn family(e: &Expr, var: &str, root: &Root, period: &Expr) -> Option<Vec<Root>> {
+    let n = periods_to_repeat(e, var, period)?.to_i64().filter(|n| *n <= MAX_MEMBERS)?;
+    let mut members = Vec::new();
+    for k in 0..n {
+        let value = simplify(&add([root.value.clone(), scale(&rat(k, 1), period)]));
+        if satisfies(e, var, &value)? {
+            members.push(Root { value, period: Some(scale(&rat(n, 1), period)), ..root.clone() });
+        }
+    }
+    Some(if members.len() as i64 == n { vec![root.clone()] } else { members })
+}
+
+/// The least `n` for which moving `var` by `n·period` turns every wave in `e` a whole number of times.
+/// `None` when `var` also appears elsewhere, or no such `n` is found.
+fn periods_to_repeat(e: &Expr, var: &str, period: &Expr) -> Option<BigInt> {
+    /// Built from `var` by adding and scaling alone, so defined for every value of it.
+    fn everywhere(u: &Expr, var: &str) -> bool {
+        matches!(u, Expr::Var(_))
+            || !u.contains_var(var)
+            || matches!(u, Expr::Add(_) | Expr::Mul(_) | Expr::Neg(_)) && u.children().iter().all(|c| everywhere(c, var))
+    }
     match e {
-        Expr::Var(v) => **v != *var,
-        Expr::Func(Func::Sin | Func::Cos | Func::Tan, _) => true,
-        _ => e.children().iter().all(|c| only_in_waves(c, var)),
+        Expr::Var(v) if **v == *var => None,
+        Expr::Func(f @ (Func::Sin | Func::Cos | Func::Tan), u) if everywhere(u, var) && u.contains_var(var) => {
+            let (speed, _) = linear_in(&reduced(u).ok()?, var)?;
+            let turn = scale(&rat(if *f == Func::Tan { 1 } else { 2 }, 1), &Expr::PI);
+            let turns = simplify(&func(Func::Abs, &div(&mul([speed, period.clone()]), &turn)));
+            turns.as_num().map(|r| r.denom().clone())
+        }
+        _ => e.children().iter().try_fold(BigInt::from(1), |n, c| Some(lcm(&n, &periods_to_repeat(c, var, period)?))),
+    }
+}
+
+/// `e` with `value` in place of `var`, and whether every argument that held `var` still has a value.
+///
+/// Arguments are put in canonical form one by one, so √(√2 - √2) is √0 and not a rounding error, while
+/// ln(-1) - ln(-1) stays undefined. An argument is judged before that: canonical form makes 1 of tan x/tan x.
+fn put_back(e: &Expr, var: &str, value: &Expr, defined: &mut bool) -> Expr {
+    let mut argument = |x: &Expr| {
+        let settled = put_back(x, var, value, defined);
+        let broken = matches!(eval_complex(&settled, &[]), Err(SymError::Ball(b)) if b != BallError::Overflow);
+        *defined &= !(broken && x.contains_var(var));
+        canonical(&settled)
+    };
+    match e {
+        Expr::Var(v) if **v == *var => value.clone(),
+        Expr::Func(f, x) => Expr::apply(*f, argument(x)),
+        Expr::Pow(p) => Expr::power(argument(&p[0]), argument(&p[1])),
+        _ => e.map(&mut |c| put_back(c, var, value, defined)),
     }
 }
 
 /// Whether `value` solves the equation as written; `None` when that cannot be decided.
 fn satisfies(e: &Expr, var: &str, value: &Expr) -> Option<bool> {
-    // Arguments are put in canonical form one by one, so √(√2 - √2) is √0 and not a rounding error,
-    // while ln(-1) - ln(-1) stays undefined.
-    fn settle(e: &Expr) -> Expr {
-        match e.map(&mut settle) {
-            Expr::Func(f, x) => Expr::apply(f, canonical(&x)),
-            Expr::Pow(p) => Expr::power(canonical(&p[0]), canonical(&p[1])),
-            other => other,
-        }
+    let mut defined = true;
+    let put_back = put_back(e, var, value, &mut defined);
+    if !defined {
+        return Some(false);
     }
-    let put_back = settle(&e.substitute(var, value));
     let verdict = equivalent(&put_back, &Expr::int(0));
     if verdict.holds() {
         return Some(true);
@@ -181,6 +225,8 @@ fn zeros(f: &Expr, var: &str, depth: usize) -> Option<Vec<Root>> {
     let exponential = |g: &usize| matches!(gen(*g), Expr::Pow(p) if !p[0].contains_var(var));
     let logs = |g: &usize| matches!(gen(*g), Expr::Func(Func::Ln, _));
     match bound.as_slice() {
+        // Every point is a zero, which is no list of roots.
+        [] if num.is_zero() => None,
         [] => Some(Vec::new()),
         [g] if matches!(gen(*g), Expr::Var(_)) => polynomial_roots(&parts(&num, *g)),
         [g] => {

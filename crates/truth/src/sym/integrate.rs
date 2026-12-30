@@ -30,7 +30,12 @@ pub fn integrate(e: &Expr, var: &str) -> Result<Expr, SymError> {
     let found = Search { steps: 0 }.antiderivative(&f, var, 0).ok_or_else(missing)?;
     let plain = without_constant(&canonical(&found), var);
     let short = without_constant(&simplify(&plain), var);
-    [short, plain].into_iter().find(|g| confirms(&f, g, var)).ok_or_else(missing)
+    first_proved(&f, [short, plain], var).ok_or_else(missing)
+}
+
+/// The first candidate whose derivative is proved to be `f`.
+fn first_proved(f: &Expr, candidates: impl IntoIterator<Item = Expr>, var: &str) -> Option<Expr> {
+    candidates.into_iter().find(|g| confirms(f, g, var))
 }
 
 fn without_constant(e: &Expr, var: &str) -> Expr {
@@ -318,4 +323,30 @@ fn replace(e: &Expr, u: &Expr, t: &Expr) -> Expr {
         _ => {}
     }
     canonical(&e.map(&mut |c| replace(c, u, t)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::parse::parse_expr;
+    use super::*;
+
+    /// No integrand is known to make the search propose a wrong candidate, so the proof is given some.
+    #[test]
+    fn only_a_proved_candidate_is_returned() {
+        let read = |s: &str| simplify(&parse_expr(s).unwrap());
+        let f = read("2x cos(x^2)");
+        for wrong in ["cos(x^2)", "sin(x^2) + x/1000000000000", "2 sin(x^2)", "ln(-1 - x^2)"] {
+            assert_eq!(first_proved(&f, [read(wrong)], "x"), None, "{wrong}");
+        }
+        assert_eq!(first_proved(&f, [read("cos(x^2)"), read("sin(x^2)")], "x"), Some(read("sin(x^2)")));
+    }
+
+    #[test]
+    fn a_root_that_is_nowhere_real_gets_no_candidate() {
+        let read = |s: &str| simplify(&parse_expr(s).unwrap());
+        for f in ["1/sqrt(-x^2 - 1)", "(-x^2 - 1)^(-3/2)", "1/sqrt(-x^2 - a^2)"] {
+            assert_eq!(radical(&read(f), "x"), None, "{f}");
+        }
+        assert!(radical(&read("1/sqrt(1 - x^2)"), "x").is_some());
+    }
 }

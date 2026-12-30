@@ -133,7 +133,7 @@ fn absolute(x: &Expr) -> Expr {
         _ if is_nonneg(x) => x.clone(),
         Expr::Num(r) => Expr::Num(r.abs()),
         Expr::Mul(v) => mul(v.iter().map(|f| func(Func::Abs, f))),
-        Expr::Pow(p) if p[1].as_num().is_some() => pow(func(Func::Abs, &p[0]), p[1].clone()),
+        Expr::Pow(p) if p[1].as_integer().is_some() => pow(func(Func::Abs, &p[0]), p[1].clone()),
         _ if constant_sign(x) == Some(Ordering::Less) => neg(x),
         Expr::Add(_) => {
             let (c, base) = primitive(x);

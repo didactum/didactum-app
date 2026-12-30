@@ -77,7 +77,7 @@ pub(crate) fn sqrt(e: Expr) -> Expr {
 
 /// `1/0`, which no sum or product brings back.
 fn is_undefined(e: &Expr) -> bool {
-    matches!(e, Expr::Pow(p) if p[0].is_zero())
+    matches!(e, Expr::Pow(p) if p[0].is_zero() && p[1].is_negative_num())
 }
 
 pub(crate) fn add(terms: impl IntoIterator<Item = Expr>) -> Expr {

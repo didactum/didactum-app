@@ -53,7 +53,8 @@ pub(crate) fn derivative(e: &Expr, var: &str) -> Expr {
             } else {
                 Expr::int(0)
             };
-            let by_exponent = if n.contains_var(var) {
+            // 0^n is 0 wherever n is positive, so it does not move with n.
+            let by_exponent = if n.contains_var(var) && !b.is_zero() {
                 mul([e.clone(), func(Func::Ln, b), derivative(n, var)])
             } else {
                 Expr::int(0)

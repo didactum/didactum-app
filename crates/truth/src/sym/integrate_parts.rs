@@ -6,7 +6,7 @@ use super::canon::{add, div, func, mul, neg, powi, scale, sqrt, sub};
 use super::expr::{rat, Expr, Func, Rational};
 use super::integrate::Search;
 use super::normal::reduced;
-use super::sign::{constant_sign, is_positive};
+use super::sign::{constant_sign, is_nonneg, is_positive};
 use super::simplify::{linear_in, simplify, split_constant};
 use super::upoly::UPoly;
 use num_traits::{One, ToPrimitive, Zero};
@@ -199,9 +199,14 @@ pub(crate) fn radical(g: &Expr, var: &str) -> Option<Expr> {
     let [c, b, a] = q_coefficients.as_slice() else { return None };
     let extra = (k + rat(1, 2)).to_integer().to_i64()?;
     // ∫ Q^(-3/2) has no 1/√Q part at all.
-    let bend = sub(c, &div(&powi(b, 2), &scale(&rat(4, 1), a)));
+    let bend = simplify(&sub(c, &div(&powi(b, 2), &scale(&rat(4, 1), a))));
+    let opens_down = constant_sign(a) == Some(Ordering::Less);
+    if opens_down && is_nonneg(&neg(&bend)) {
+        // Q = a·centre² + bend is never positive, so its root is nowhere real.
+        return None;
+    }
     let centre = add([Expr::var(var), div(b, &scale(&rat(2, 1), a))]);
-    if extra == -1 && polynomial.is_empty() {
+    if extra == -1 && polynomial.is_empty() && !bend.is_zero() {
         return Some(div(&centre, &mul([bend, sqrt(q)])));
     }
     if !(0..=6).contains(&extra) {
@@ -228,11 +233,13 @@ pub(crate) fn radical(g: &Expr, var: &str) -> Option<Expr> {
     if lambda.is_zero() {
         return Some(head);
     }
-    let tail = if is_positive(a) {
+    let tail = if bend.is_zero() {
+        return None;
+    } else if is_positive(a) {
         let root = sqrt(a.clone());
         let inside = add([mul([root.clone(), centre]), sqrt(q)]);
         div(&func(Func::Ln, &func(Func::Abs, &inside)), &root)
-    } else if constant_sign(a) == Some(Ordering::Less) {
+    } else if opens_down {
         let down = neg(a);
         div(&func(Func::Asin, &mul([centre, sqrt(div(&down, &bend))])), &sqrt(down))
     } else {

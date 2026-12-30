@@ -2,7 +2,7 @@
 
 use super::canon::{add, div, func, mul, neg, pow, powi, scale, sqrt, sub};
 use super::expr::{rat, Expr, Func, Rational};
-use super::sign::constant_sign;
+use super::sign::{constant_sign, is_positive};
 use super::simplify::{canonical, simplify};
 use super::solve::{simple, Root};
 use super::upoly::UPoly;
@@ -49,9 +49,9 @@ fn factor_roots(p: &UPoly) -> Option<Vec<Expr>> {
     Some(out)
 }
 
-/// `√d`, writing `i·√-d` for a negative constant.
+/// `√d`, writing `i·√-d` for a `d` that is always negative.
 fn root_of(d: &Expr) -> Expr {
-    if constant_sign(d) == Some(Ordering::Less) {
+    if constant_sign(d) == Some(Ordering::Less) || is_positive(&neg(d)) {
         mul([Expr::I, sqrt(neg(d))])
     } else {
         sqrt(d.clone())

@@ -3,7 +3,8 @@
 use super::canon::{add, div, func, mul, neg, powi, scale, sqrt, sub};
 use super::expr::{rat, Expr, Func, Rational};
 use super::integrate_parts::polynomial_in;
-use super::sign::is_positive;
+use super::sign::is_nonneg;
+use super::simplify::simplify;
 use super::upoly::UPoly;
 use num_traits::{One, ToPrimitive, Zero};
 
@@ -147,9 +148,18 @@ fn over_quadratic(s: &Expr, t: &Expr, [c, b, a]: &[Expr; 3], k: i64, x: &Expr) -
     };
     let inner = add([mul([twice.clone(), x.clone()]), b.clone()]);
     // 4ac - b²: positive when the quadratic has no real root.
-    let gap = sub(&mul([Expr::int(4), a.clone(), c.clone()]), &powi(b, 2));
-    let mut tail = if is_positive(&neg(&gap)) {
-        let root = sqrt(neg(&gap));
+    let gap = simplify(&sub(&mul([Expr::int(4), a.clone(), c.clone()]), &powi(b, 2)));
+    if gap.is_zero() {
+        // The quadratic is inner²/4a, and inner' = 2a.
+        let power = mul([powi(&scale(&rat(4, 1), a), k), powi(&inner, 1 - 2 * k)]);
+        return add([mul([slope, head]), mul([offset, div(&power, &scale(&rat(1 - 2 * k, 1), &twice))])]);
+    }
+    let mut tail = if is_nonneg(&neg(&gap)) {
+        // Either root serves, so √a² may be a.
+        let root = match sqrt(neg(&gap)) {
+            Expr::Mul(v) => mul(v.iter().map(unsigned)),
+            other => unsigned(&other),
+        };
         let ratio = div(&sub(&inner, &root), &add([inner.clone(), root.clone()]));
         div(&func(Func::Ln, &func(Func::Abs, &ratio)), &root)
     } else {
@@ -162,6 +172,14 @@ fn over_quadratic(s: &Expr, t: &Expr, [c, b, a]: &[Expr; 3], k: i64, x: &Expr) -
         tail = add([first, mul([factor, tail])]);
     }
     add([mul([slope, head]), mul([offset, tail])])
+}
+
+/// `x` for `|x|`, which has the same square.
+fn unsigned(e: &Expr) -> Expr {
+    match e {
+        Expr::Func(Func::Abs, x) => (**x).clone(),
+        _ => e.clone(),
+    }
 }
 
 /// `(s·x + t)·(a·x² + b·x + c)^-k` with other variables among the coefficients.

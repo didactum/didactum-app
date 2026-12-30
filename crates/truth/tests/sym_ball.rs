@@ -154,6 +154,8 @@ fn intervals_contain_every_image() {
         }
     }
     assert_eq!(ball(-1.0, 2.0).powi(2).unwrap(), ball(0.0, 4.0));
+    let everything = ball(-f64::MAX, f64::MAX);
+    assert_eq!((everything.sin(), everything.cos()), (Ok(ball(-1.0, 1.0)), Ok(ball(-1.0, 1.0))));
     let hump = ball(1.0, 2.0).sin().unwrap();
     assert!(hump.hi() == 1.0 && hump.lo() < 0.8415 && hump.lo() > 0.8414, "the crest lies inside: {hump}");
 }

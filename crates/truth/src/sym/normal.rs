@@ -8,7 +8,7 @@
 use super::canon::{add, func, mul, pow, scale, split_coefficient};
 use super::expr::{rat, Expr, Func, Rational, SymError, MAX_NODES};
 use super::poly::{Poly, Work};
-use super::prepare::prepare;
+use super::prepare::{prepare, Logs};
 use super::special::{gcd, lcm};
 use num_bigint::BigInt;
 use num_traits::{One, Signed, ToPrimitive, Zero};
@@ -28,7 +28,7 @@ pub(crate) enum ZeroTest {
 }
 
 pub(crate) fn zero_test(e: &Expr) -> Result<ZeroTest, SymError> {
-    let mut field = Field::default();
+    let mut field = Field::new(Logs::Absolute);
     let num = field.normalize(e)?.num;
     let independent = field.gens.iter().enumerate().all(|(i, g)| !num.uses(i) || matches!(g, Expr::Var(_)) || *g == Expr::I);
     Ok(if num.is_zero() {
@@ -42,7 +42,11 @@ pub(crate) fn zero_test(e: &Expr) -> Result<ZeroTest, SymError> {
 
 /// The expanded, cancelled form of `e`.
 pub(crate) fn reduced(e: &Expr) -> Result<Expr, SymError> {
-    let mut field = Field::default();
+    reduced_with(e, Logs::SameDomain)
+}
+
+pub(crate) fn reduced_with(e: &Expr, logs: Logs) -> Result<Expr, SymError> {
+    let mut field = Field::new(logs);
     let f = field.normalize(e)?;
     let shared = f.num.gcd(&f.den);
     let (num, den) = match (f.num.div_exact(&shared), f.den.div_exact(&shared)) {
@@ -54,9 +58,10 @@ pub(crate) fn reduced(e: &Expr) -> Result<Expr, SymError> {
     Ok(mul([field.expr(&num), pow(den, Expr::int(-1))]))
 }
 
-/// Numerator of `e` as a polynomial in the generators that depend on `var`, with the generators.
+/// Numerator of `e` as a polynomial in its generators, with the generators. It may vanish at points
+/// where a logarithm in `e` is undefined.
 pub(crate) fn numerator(e: &Expr) -> Result<(Field, Poly), SymError> {
-    let mut field = Field::default();
+    let mut field = Field::new(Logs::Absolute);
     let f = field.normalize(e)?;
     let shared = f.num.gcd(&f.den);
     let num = f.num.div_exact(&shared).unwrap_or(f.num);
@@ -106,6 +111,7 @@ struct Rule {
 /// The generators of one expression and the relations between them.
 pub(crate) struct Field {
     work: Work,
+    logs: Logs,
     pub(crate) gens: Vec<Expr>,
     index: BTreeMap<Expr, usize>,
     rules: BTreeMap<usize, Rule>,
@@ -113,19 +119,6 @@ pub(crate) struct Field {
     exponents: BTreeMap<(Expr, Expr), Rational>,
     /// The largest step that divides every multiple seen of each angle.
     angles: BTreeMap<Expr, Rational>,
-}
-
-impl Default for Field {
-    fn default() -> Self {
-        Self {
-            work: Work::new(FIELD_WORK),
-            gens: Vec::new(),
-            index: BTreeMap::new(),
-            rules: BTreeMap::new(),
-            exponents: BTreeMap::new(),
-            angles: BTreeMap::new(),
-        }
-    }
 }
 
 fn whole_power(k: &Rational) -> Result<i64, SymError> {
@@ -141,11 +134,23 @@ fn linear_terms(u: &Expr) -> Vec<(Rational, Expr)> {
 }
 
 impl Field {
+    fn new(logs: Logs) -> Self {
+        Self {
+            work: Work::new(FIELD_WORK),
+            logs,
+            gens: Vec::new(),
+            index: BTreeMap::new(),
+            rules: BTreeMap::new(),
+            exponents: BTreeMap::new(),
+            angles: BTreeMap::new(),
+        }
+    }
+
     fn normalize(&mut self, e: &Expr) -> Result<Frac, SymError> {
         if e.node_count() > MAX_NODES {
             return Err(SymError::TooLarge);
         }
-        let e = prepare(e)?;
+        let e = prepare(e, self.logs)?;
         self.survey(&e);
         let f = self.convert(&e)?;
         self.reduce(f)

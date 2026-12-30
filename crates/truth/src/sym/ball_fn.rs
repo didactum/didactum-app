@@ -154,7 +154,8 @@ fn may_hit(x: Ball, offset: Ball) -> Result<bool, BallError> {
 
 fn wave(x: Ball, at: impl Fn(f64) -> Out, crest: Ball, trough: Ball) -> Out {
     let mut out = at(x.lo())?.hull(at(x.hi())?);
-    if !x.is_point() {
+    // Once the ends span everything there is no crest left to look for.
+    if !x.is_point() && (out.lo() > -1.0 || out.hi() < 1.0) {
         if may_hit(x, crest)? {
             out = out.hull(Ball::ONE);
         }

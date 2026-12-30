@@ -16,6 +16,11 @@ pub(crate) fn constant_sign(e: &Expr) -> Option<Ordering> {
     fixed.then(|| eval_ball(e, &[]).ok()?.sign()).flatten()
 }
 
+/// Whether a real root of `e` may exist, which it does not for a negative constant such as `1 - π`.
+fn has_root(e: &Expr) -> bool {
+    constant_sign(e) != Some(Ordering::Less)
+}
+
 /// Real and never negative, wherever it is defined.
 pub(crate) fn is_nonneg(e: &Expr) -> bool {
     match e {
@@ -25,15 +30,17 @@ pub(crate) fn is_nonneg(e: &Expr) -> bool {
         Expr::Add(v) => v.iter().all(is_nonneg) || constant_sign(e) == Some(Ordering::Greater),
         Expr::Mul(v) => v.iter().all(is_nonneg) || constant_sign(e) == Some(Ordering::Greater),
         Expr::Pow(p) => {
-            let real = !e.has_i();
-            // A fractional or symbolic real power is only defined on a nonnegative base.
-            let principal = !matches!(&p[1], Expr::Num(n) if n.is_integer());
-            let whole = p[1].as_integer().is_some_and(is_even);
-            let negative_root = p[0].is_negative_num() && principal;
-            real && !negative_root && (is_nonneg(&p[0]) || principal || whole)
+            // A fractional power is a principal root. A symbolic one says nothing: n may be 1 in xⁿ.
+            let settled = match &p[1] {
+                Expr::Num(n) if n.is_integer() => is_even(n.numer()),
+                Expr::Num(_) => has_root(&p[0]),
+                _ => false,
+            };
+            !e.has_i() && (settled || is_nonneg(&p[0]))
         }
         Expr::Neg(_) => constant_sign(e) == Some(Ordering::Greater),
-        Expr::Func(Func::Abs | Func::Exp | Func::Sqrt | Func::Acos, x) => !x.has_i() && !x.is_negative_num(),
+        Expr::Func(Func::Sqrt, x) => !x.has_i() && has_root(x),
+        Expr::Func(Func::Abs | Func::Exp | Func::Acos, x) => !x.has_i(),
         Expr::Func(..) => constant_sign(e) == Some(Ordering::Greater),
     }
 }

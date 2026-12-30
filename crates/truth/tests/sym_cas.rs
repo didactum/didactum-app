@@ -6,7 +6,7 @@ use truth::calc_lab::{
 };
 use truth::sym::{
     diff, equivalent, eval_ball, integrate, nth_diff, parse_equation, parse_expr, simplify, solve, solve_equation,
-    verify_antiderivative, Ball, Equivalence, Expr, Solutions, SymError,
+    verify_antiderivative, Ball, BallError, Equivalence, Expr, Solutions, SymError,
 };
 
 fn p(source: &str) -> Expr {
@@ -93,6 +93,25 @@ fn simplified_forms_are_canonical_and_read_back() {
 }
 
 #[test]
+fn simplifying_keeps_what_is_undefined_or_unsigned() {
+    // 0^x is a value for positive x; only 0 to a negative power swallows what it meets.
+    let shown = |s: &str| simplify(&p(s)).to_string();
+    assert_eq!((shown("0^x + 1"), shown("5*0^x")), ("1 + 0^x".into(), "5*0^x".into()));
+    assert_eq!(diff(&p("0^x + x"), "x").unwrap(), p("1"));
+    assert_eq!((shown("abs(x^n)"), shown("abs(sqrt(1 - pi))")), ("abs(x^n)".into(), "abs(sqrt(1 - pi))".into()));
+    assert_eq!((shown("abs(x^(3/2))"), shown("abs(x^4)")), ("x^(3/2)".into(), "x^4".into()));
+
+    // The logarithm of a negative number is no real number, before and after.
+    for log in ["ln(-1)", "ln(-e)", "ln(-e^x)", "ln(-x^2 - 1)", "ln(-2) - ln(2)", "ln(-x) - ln(x)", "ln(-3x^2 - 6) + x"] {
+        for x in [-2.5, 0.75, 3.0] {
+            let at = eval_ball(&simplify(&p(log)), &[("x", Ball::point(x).unwrap())]);
+            assert!(matches!(at, Err(SymError::Ball(BallError::Domain(_)))), "{log} became {}", simplify(&p(log)));
+        }
+    }
+    assert_eq!((shown("ln(6) - ln(2)"), shown("ln(x^2 + 2x + 1)")), ("ln(3)".into(), "2*ln(abs(x + 1))".into()));
+}
+
+#[test]
 fn identities_are_proved_and_near_misses_refuted() {
     for (a, b) in [
         ("sin(2x)", "2 sin(x) cos(x)"),
@@ -170,16 +189,23 @@ fn every_integral_differentiates_back() {
         "2x e^(x^2)",
         "ln(3x + 3)(3x + 1)",
         "a x + b",
+        "1/(x^2 + 2a x + a^2)",
+        "x/(x^2 + 2a x + a^2)^2",
+        "1/(x^2 - a^2)",
+        "(x + 1)/(x^2 - a^2)^2",
     ] {
         let f = p(f);
         let big = integrate(&f, "x").unwrap_or_else(|e| panic!("∫ {f}: {e}"));
         assert!(verify_antiderivative(&f, &big, "x").unwrap().is_proved(), "∫ {f} = {big}");
     }
-    for f in ["e^(-x^2)", "sin(x)/x", "x^x", "1/ln(x)"] {
+    for f in ["e^(-x^2)", "sin(x)/x", "x^x", "1/ln(x)", "1/sqrt(-x^2 - 1)", "(-x^2 - a^2)^(-3/2)", "ln(-1)"] {
         assert!(matches!(integrate(&p(f), "x"), Err(SymError::NoClosedForm(_))), "{f} has no elementary integral");
     }
     let wrong = verify_antiderivative(&p("x cos(x)"), &p("x sin(x)"), "x").unwrap();
     assert!(wrong.verdict.is_refuted() && !wrong.is_proved());
+    let integral = |f: &str| integrate(&p(f), "x").unwrap();
+    assert_eq!(integral("1/(x^2 + 2a x + a^2)"), simplify(&p("-1/(x + a)")));
+    proved(&integral("1/(x^2 - a^2)").to_string(), "ln|(x - a)/(x + a)|/(2a)");
 }
 
 #[test]
@@ -218,6 +244,9 @@ fn solutions_are_exact_and_complete() {
     let complex = solve(&p("x^2 + x + 1"), "x").unwrap();
     assert_eq!(complex.roots().len(), 2);
     assert!(complex.roots().iter().all(|r| eval_ball(&r.value, &[]).is_err()), "both roots leave the real line");
+    let shifted = solve(&p("x^2 + a^2 + 1"), "x").unwrap();
+    let shifted: Vec<String> = shifted.roots().iter().map(|r| r.value.to_string()).collect();
+    assert_eq!(shifted, ["-i*sqrt(a^2 + 1)", "i*sqrt(a^2 + 1)"]);
 
     let waves = solve(&p("sin(2x) - 1/2"), "x").unwrap();
     assert!(!waves.roots().is_empty());
@@ -229,6 +258,22 @@ fn solutions_are_exact_and_complete() {
     }
     // Half of sin(x) = 0 lies where ln(x) is undefined, so no periodic family is an answer.
     assert!(matches!(solve(&p("sin(x) ln(x)"), "x"), Err(SymError::Unsolved(_))));
+    // A family is a solution for every integer or not at all. √x stops at zero, and 29·2π is where
+    // sin(x/29) first vanishes again.
+    for broken in ["sin(x)/cos(sqrt(x))", "sin(x)/sin(x/29)", "sin(x + sqrt(x) - sqrt(x))", "sin(x) cos(x^2)"] {
+        assert!(matches!(solve(&p(broken), "x"), Err(SymError::Unsolved(_))), "{broken}");
+    }
+    let families = |s: &str| {
+        let found = solve(&p(s), "x").unwrap();
+        let shown = |r: &truth::sym::Root| format!("{} + {}k", r.value, r.period.as_ref().unwrap());
+        found.roots().iter().map(shown).collect::<Vec<_>>()
+    };
+    assert_eq!(families("sin(x) + cos(x)"), ["-pi/4 + pik"]);
+    assert_eq!(families("sin(x)/sin(x/3)"), ["pi + 6*pik", "2*pi + 6*pik", "4*pi + 6*pik", "5*pi + 6*pik"]);
+    // The quotient under the bar would cancel to 1, but it has no value where cos(x) = 0.
+    assert_eq!(solve(&p("cos(x)/(tan(x)/tan(x))"), "x").unwrap(), Solutions::Roots(Vec::new()));
+    // Every x ≥ 0 solves this one, which no list of roots says.
+    assert!(matches!(solve(&p("|x| - x"), "x"), Err(SymError::Unsolved(_))));
     assert_eq!(solve(&p("2(x + 1) - 2x - 2"), "x").unwrap(), Solutions::All);
     assert!(matches!(solve(&p("x^5 - x - 1"), "x"), Err(SymError::Unsolved(_))));
 }
@@ -245,10 +290,27 @@ fn labs_answer_exactly() {
     let third = exact_integral("x^2", 0.0, 1.0).unwrap();
     assert!(third.lo <= 1.0 / 3.0 && 1.0 / 3.0 <= third.hi && third.hi - third.lo < 1e-14);
     assert!(matches!(exact_integral("1/x^2", -1.0, 2.0), Err(CalcError::Broken(_))));
+    let refused = |f: &str| match exact_integral(f, -1.0, 1.0) {
+        Err(CalcError::Symbolic(e)) => e,
+        other => panic!("∫ {f}: {other:?}"),
+    };
+    assert_eq!(refused("a*x"), SymError::Unbound("a".into()));
+    assert_eq!(refused("i*x"), SymError::NotReal);
+    for undefined in ["ln(-1)", "sqrt(x)", "sqrt(-x^2 - 1)"] {
+        assert!(matches!(refused(undefined), SymError::Ball(BallError::Domain(_))), "{undefined}");
+    }
+    assert!(exact_integral("i*i*x", 0.0, 1.0).is_ok(), "i² is real");
 
     // -1/x differentiates to 1/x², yet jumps at 0: it says nothing about the area across it.
     assert!(matches!(fundamental_theorem("1/x^2", "-1/x", -1.0, 2.0), Err(CalcError::Broken(_))));
     assert!((fundamental_theorem("1/sqrt(x)", "2*sqrt(x)", 1.0, 4.0).unwrap() - 2.0).abs() < 1e-12);
+    // Too small for a tolerance, and zero at every evenly spaced sample.
+    for wrong in ["x^3/3 + 1e-8*x", "x^3/3 + 0.00000001*x", "x^3/3 + sin(17*pi*x)"] {
+        assert!(matches!(fundamental_theorem("x^2", wrong, 0.0, 1.0), Err(CalcError::NotAntiderivative(_))), "{wrong}");
+    }
+    // x and |x| part ways only below zero.
+    assert!((fundamental_theorem("abs(x)", "x^2/2", 0.0, 1.0).unwrap() - 0.5).abs() < 1e-15);
+    assert!(matches!(fundamental_theorem("abs(x)", "x^2/2", -1.0, 1.0), Err(CalcError::NotAntiderivative(_))));
 
     let root = newton("x^3 - 2", 1.0).unwrap();
     assert_eq!(root.status, RootStatus::Converged);
