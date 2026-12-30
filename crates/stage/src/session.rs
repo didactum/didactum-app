@@ -1,4 +1,6 @@
 //! One stage being written. Form-agnostic: lines in, per-frame op deltas out.
+use crate::commands::{CommandError, CommandHistory, StageCommand};
+use crate::doc::StageDoc;
 use crate::form::{Block, ExpressionForm};
 use crate::ir::{Finding, Ir, Op, Severity, IR_VERSION};
 use crate::layout::LayoutState;
@@ -58,6 +60,10 @@ pub struct Session {
     prev_locked: bool,
     /// Pinned incremental node layout (never jumps while streaming).
     layout: LayoutState,
+    /// The typed edits made so far, for undo and redo. Survives a replace.
+    history: CommandHistory,
+    /// `finish` closed a block that `source` does not yet show as closed.
+    sealed: bool,
 }
 
 impl Session {
@@ -89,6 +95,8 @@ impl Session {
             prev_scene: Vec::new(),
             prev_locked: false,
             layout: LayoutState::new(),
+            history: CommandHistory::default(),
+            sealed: false,
         }
     }
 
@@ -152,6 +160,7 @@ impl Session {
         self.feed_from = self.log.len();
         self.tail.clear();
         self.source.clear();
+        self.sealed = false;
         self.beat = 0;
         self.line_no = 0;
         self.board.body.clear();
@@ -174,6 +183,48 @@ impl Session {
         }
         self.layout = LayoutState::new();
         self.log[self.feed_from..].to_vec()
+    }
+
+    /// The script as the list of forms a [`StageCommand`] edits.
+    pub fn document(&self) -> StageDoc {
+        StageDoc::from_source(&self.source)
+    }
+
+    pub fn history(&self) -> &CommandHistory {
+        &self.history
+    }
+
+    /// Does a typed command and redraws the stage. A refused command changes nothing.
+    pub fn execute(&mut self, command: StageCommand) -> Result<Vec<StageDelta>, CommandError> {
+        let mut doc = self.document();
+        self.history.execute(&mut doc, command)?;
+        Ok(self.redraw(&doc))
+    }
+
+    pub fn undo(&mut self) -> Result<(String, Vec<StageDelta>), CommandError> {
+        let mut doc = self.document();
+        let undone = self.history.undo(&mut doc)?;
+        Ok((undone, self.redraw(&doc)))
+    }
+
+    pub fn redo(&mut self) -> Result<(String, Vec<StageDelta>), CommandError> {
+        let mut doc = self.document();
+        let redone = self.history.redo(&mut doc)?;
+        Ok((redone, self.redraw(&doc)))
+    }
+
+    /// Records what writing lines changed since `before`, so it can be undone too.
+    pub(crate) fn record_since(&mut self, before: &StageDoc) {
+        let after = self.document();
+        self.history.record(before, &after);
+    }
+
+    fn redraw(&mut self, doc: &StageDoc) -> Vec<StageDelta> {
+        let mut deltas = self.reset_for_replace();
+        deltas.extend(self.feed(&doc.to_source()));
+        deltas.extend(self.finish());
+        self.bump_rev();
+        deltas
     }
 
     /// What the model should fix: each form's findings on its own lines, then generic checks
@@ -216,6 +267,7 @@ impl Session {
             self.line(&last);
         }
         self.prev_locked = false;
+        self.sealed |= self.block.is_some();
         self.close_block();
         self.log[self.feed_from..].to_vec()
     }
@@ -270,6 +322,10 @@ impl Session {
 
     fn line(&mut self, raw: &str) {
         self.line_no += 1;
+        // Keep `source` drawing the same when replayed in one go.
+        if std::mem::take(&mut self.sealed) && !raw.trim_start().starts_with('@') {
+            self.source.push_str("@end\n");
+        }
         self.source.push_str(raw);
         self.source.push('\n');
         let line = raw.trim();
@@ -367,7 +423,7 @@ impl Session {
         }
         if let Some(active) = self.block.as_ref() {
             if let Some(kind) = overlay_verb_kind(line) {
-                if !form_accepts_line(active, line) {
+                if !form_accepts_line(active.form, &active.name, &active.args, line) {
                     if matches!(kind, OverlayVerb::Board) {
                         // Auto-close code/shader/specialized blocks when the model omits `@end`
                         // and resumes drawing board objects (`put`, `link`, `write`, `set`, `drop`).
@@ -388,8 +444,17 @@ impl Session {
         self.emit(&frame, ops);
     }
 
-    /// `strudel`, then `strudel2`, `strudel3`: unnamed blocks of one form never share ids.
+    /// `strudel`, then `strudel2`, `strudel3`: an unnamed block never takes a name in use.
     fn default_name(&mut self, form_id: &'static str) -> String {
+        loop {
+            let name = self.counted_name(form_id);
+            if !self.scene.iter().any(|(frame, _)| *frame == name) {
+                return name;
+            }
+        }
+    }
+
+    fn counted_name(&mut self, form_id: &'static str) -> String {
         let base = form_id.rsplit('.').next().unwrap_or(form_id);
         let count = match self.opened.iter_mut().find(|(id, _)| *id == form_id) {
             Some((_, n)) => {
@@ -442,14 +507,14 @@ impl Session {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum OverlayVerb {
+pub(crate) enum OverlayVerb {
     /// Universal stage overlays that leave an open `@form` block active.
     Overlay,
     /// Board drawing verbs that auto-close an open `@form` block when `@end` was omitted.
     Board,
 }
 
-fn overlay_verb_kind(line: &str) -> Option<OverlayVerb> {
+pub(crate) fn overlay_verb_kind(line: &str) -> Option<OverlayVerb> {
     let verb = line.split_whitespace().next()?;
     match verb {
         "say" | "sound" | "mark" => Some(OverlayVerb::Overlay),
@@ -458,10 +523,10 @@ fn overlay_verb_kind(line: &str) -> Option<OverlayVerb> {
     }
 }
 
-fn form_accepts_line(block: &OpenBlock, line: &str) -> bool {
-    let view = Block { name: &block.name, args: &block.args, body: line };
-    let mut probe = Ir::new(&block.name);
-    block.form.compile_to_ir(&view, &mut probe);
+pub(crate) fn form_accepts_line(form: &dyn ExpressionForm, name: &str, args: &str, line: &str) -> bool {
+    let view = Block { name, args, body: line };
+    let mut probe = Ir::new(name);
+    form.compile_to_ir(&view, &mut probe);
     let skipped = probe.ops.is_empty()
         && probe
             .findings
