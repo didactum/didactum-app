@@ -2,6 +2,7 @@
 
 use super::canon::degree;
 use super::expr::{Constant, Expr, Func, Rational};
+use super::simplify::simplify;
 use num_traits::{One, Signed};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -32,6 +33,13 @@ impl fmt::Display for Expr {
 }
 
 impl Expr {
+    /// The [`simplify`]d expression as text, the same whatever order the operands of a sum or
+    /// product were written in: `1 + x` and `x + 1` both read `x + 1`. Expressions that read the
+    /// same are equal; whether two that read differently are is [`super::equivalent`]'s to decide.
+    pub fn to_canonical_string(&self) -> String {
+        simplify(self).to_string()
+    }
+
     pub fn to_latex(&self) -> String {
         Style { latex: true }.write(self).text
     }

@@ -93,6 +93,24 @@ fn simplified_forms_are_canonical_and_read_back() {
 }
 
 #[test]
+fn operand_order_does_not_change_the_canonical_string() {
+    for spellings in [
+        &["x + 1", "1 + x"][..],
+        &["a*b", "b*a", "b \\cdot a"],
+        &["c + a*b + sin(y + x)", "sin(x + y) + b*a + c"],
+        &["(y + 2)*(x + 1)", "(1 + x)*(2 + y)"],
+        &["x - y", "-y + x"],
+    ] {
+        let canonical = p(spellings[0]).to_canonical_string();
+        for spelling in spellings {
+            assert_eq!(p(spelling).to_canonical_string(), canonical, "{spelling}");
+        }
+        assert_eq!(p(&canonical).to_canonical_string(), canonical, "reads back as itself");
+    }
+    assert_ne!(p("x - y").to_canonical_string(), p("y - x").to_canonical_string());
+}
+
+#[test]
 fn simplifying_keeps_what_is_undefined_or_unsigned() {
     // 0^x is a value for positive x; only 0 to a negative power swallows what it meets.
     let shown = |s: &str| simplify(&p(s)).to_string();

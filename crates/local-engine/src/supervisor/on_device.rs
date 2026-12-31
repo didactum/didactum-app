@@ -16,7 +16,7 @@ use super::{
 };
 use crate::catalog::{
     clean_model_name, family_label, is_compact_memory_constrained, model_catalog_with_pressure,
-    model_family, model_short_name, name_apart,
+    model_family, model_short_name, name_apart, same_model,
 };
 use crate::discover::DiscoveredServer;
 use crate::engine::EngineKind;
@@ -42,6 +42,8 @@ struct Row {
     item: ModelCatalogItem,
     /// Something here can run this model.
     runs: bool,
+    /// A server's model already stands in this row.
+    served: bool,
 }
 
 fn missing_engine(model_id: &str) -> LocalEngineError {
@@ -277,8 +279,10 @@ impl LocalEngineSupervisor {
         )
         .into_iter()
         .map(|item| Row {
-            runs: self.builtin_can_run(&item.repo_id),
+            // A copy on disk is judged by its own folder, which `id` names.
+            runs: self.builtin_can_run(if item.installed { &item.id } else { &item.repo_id }),
             item,
+            served: false,
         })
         .collect();
 
@@ -337,17 +341,28 @@ impl LocalEngineSupervisor {
             format!("Ready on {name}")
         };
         let leaf = |id: &str| id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase();
-        let found = models.iter_mut().find(|m| {
+        let named = models.iter().position(|m| {
             m.item.id.eq_ignore_ascii_case(&server_id)
                 || m.item.repo_id.eq_ignore_ascii_case(&server_id)
                 || leaf(&m.item.repo_id) == leaf(&server_id)
         });
-        match found {
+        // A server may name a model its own way (`gemma-4-26b`). The built-in engine lists
+        // folders, which already match by name. A copy on disk takes it before a download.
+        let found = named.or_else(|| {
+            models
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| elsewhere && !m.served && same_model(&m.item.repo_id, &server_id))
+                .min_by_key(|(_, m)| !m.item.installed)
+                .map(|(at, _)| at)
+        });
+        match found.map(|at| &mut models[at]) {
             Some(row) => {
                 // Set aside, a model that also runs here stays on this Mac.
                 if elsewhere && !self.is_external() && self.can_leave_server_for(&row.item.id) {
                     return;
                 }
+                row.served = true;
                 row.item.id = server_id;
                 row.item.installed = true;
                 row.item.fit_label = label;
@@ -382,7 +397,7 @@ impl LocalEngineSupervisor {
                     installed: true,
                     local_path: None,
                 };
-                models.insert(0, Row { item, runs: true });
+                models.insert(0, Row { item, runs: true, served: true });
             }
         }
     }

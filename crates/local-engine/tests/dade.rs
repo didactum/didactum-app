@@ -607,3 +607,55 @@ async fn picking_a_single_model_leaves_the_panel() {
     assert_eq!(served_dir(root), models);
     supervisor.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_model_installed_or_served_under_another_name_has_one_card() {
+    const CARD: &str = "Gemma 4 · 26B";
+    const SEAT: &str = "gemma-4-26b";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let install = |name: &str| {
+        model(root, name, "gemma4");
+        let config = json!({ "model_type": "gemma4", "text_config": { "enable_moe_block": true } });
+        std::fs::write(root.join("models").join(name).join("config.json"), config.to_string()).unwrap();
+    };
+    let cards = |models: Vec<ModelCatalogItem>| {
+        let mut cards: Vec<(String, String, bool)> = models
+            .into_iter()
+            .filter(|m| m.display_name.starts_with(CARD))
+            .map(|m| (m.display_name, m.id, m.installed))
+            .collect();
+        cards.sort();
+        cards
+    };
+    let card = |name: &str, id: &str| (name.to_string(), id.to_string(), true);
+
+    // Another publisher's copy fills the catalog card; a second precision is told apart.
+    const COPY: &str = "gemma-4-26B-A4B-it-MLX-4bit";
+    install(&format!("lmstudio-community/{COPY}"));
+    install("lmstudio-community/gemma-4-26B-A4B-it-MLX-8bit");
+    std::fs::create_dir_all(root.join("base")).unwrap();
+    install_stub(root, "base/bin");
+    let local = LocalEngineSupervisor::new(LocalEngineConfig::new(root.join("base"), root.join("models")));
+    let eight = format!("{CARD} · 8-bit");
+    assert_eq!(
+        cards(local.picker_models(None, None, |_| true).await),
+        [card(CARD, COPY), card(&eight, "gemma-4-26B-A4B-it-MLX-8bit")]
+    );
+
+    // A server's seat of the same model joins the card instead of adding one.
+    let server = Server::start().await;
+    server.json("/health", json!({ "status": "ok", "default_model": SEAT }));
+    server.json("/v1/models", json!({ "data": [{ "id": SEAT }] }));
+    server.json("/v1/models/status", json!({ "models": [{ "id": SEAT, "loaded": true }] }));
+    let supervisor = attached(root, &server);
+    supervisor.refresh_health().await;
+    assert_eq!(
+        cards(supervisor.picker_models(None, None, |_| true).await),
+        [card(CARD, SEAT), card(&eight, "gemma-4-26B-A4B-it-MLX-8bit")]
+    );
+
+    // With nothing on disk the seat takes the download card's place.
+    std::fs::remove_dir_all(root.join("models")).unwrap();
+    assert_eq!(cards(supervisor.picker_models(None, None, |_| true).await), [card(CARD, SEAT)]);
+}

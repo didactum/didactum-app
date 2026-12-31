@@ -16,6 +16,10 @@ pub struct MathRenderOptions {
     pub stroke_width: f64,
 }
 
+/// Room above the layout box, in ems, whatever the padding: tall fractions, radical bars and
+/// raised scripts can draw past the height the layout reports.
+const HEADROOM_EM: f64 = 0.1;
+
 impl Default for MathRenderOptions {
     fn default() -> Self {
         Self {
@@ -65,5 +69,31 @@ pub fn render_latex_with_options(tex: &str, opts: &MathRenderOptions) -> RenderR
     };
 
     let svg = ratex_svg::render_to_svg(&display_list, &svg_opts);
-    Ok(SvgAsset::from_svg(svg))
+    Ok(SvgAsset::from_svg(with_headroom(
+        &svg,
+        HEADROOM_EM * opts.font_size,
+    )))
+}
+
+/// Raise the top of the root `viewBox`, growing the declared height to match.
+fn with_headroom(svg: &str, headroom: f64) -> String {
+    let (_, _, view_box) = crate::parse_svg_dimensions(svg);
+    let parts: Vec<&str> = view_box.iter().flat_map(|v| v.split_whitespace()).collect();
+    let [left, top, width, height] = parts[..] else {
+        return svg.to_string();
+    };
+    let (Ok(top_at), Ok(tall)) = (top.parse::<f64>(), height.parse::<f64>()) else {
+        return svg.to_string();
+    };
+    let raised = tall + headroom;
+    svg.replacen(
+        &format!("viewBox=\"{left} {top} {width} {height}\""),
+        &format!("viewBox=\"{left} {} {width} {raised}\"", top_at - headroom),
+        1,
+    )
+    .replacen(
+        &format!("height=\"{height}pt\""),
+        &format!("height=\"{raised}pt\""),
+        1,
+    )
 }

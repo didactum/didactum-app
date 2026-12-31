@@ -4,6 +4,7 @@
 //! under, so catalog ids can be passed straight to the inference API.
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use protocol::{HardwareProfile, ModelCatalogItem, ModelFit, ModelTier};
@@ -218,13 +219,70 @@ pub(crate) fn clean_model_name(model_id: &str) -> String {
     }
 }
 
-/// Two builds of one model would read the same: the ones outside the catalog add their size.
+/// The weight precision a folder or model name declares (`4-bit`, `8-bit`, `BF16`).
+fn declared_precision(model_id: &str) -> Option<String> {
+    let leaf = model_id.rsplit('/').next().unwrap_or(model_id).to_ascii_lowercase();
+    leaf.replace("-bit", "bit").split(['-', '_', ' ']).find_map(|token| {
+        if matches!(token, "bf16" | "fp16" | "mxfp4" | "mxfp8" | "nvfp4") {
+            return Some(token.to_ascii_uppercase());
+        }
+        // `4bit`, or a `q4`/`oQ4e` recipe.
+        let bits = match token.strip_suffix("bit") {
+            Some(bits) => bits,
+            None => {
+                let recipe = token.strip_prefix('o').unwrap_or(token).strip_prefix('q')?;
+                recipe.split(|c: char| !c.is_ascii_digit()).next()?
+            }
+        };
+        (!bits.is_empty() && bits.chars().all(|c| c.is_ascii_digit())).then(|| format!("{bits}-bit"))
+    })
+}
+
+/// Whether two names read as the same model: family, version and size.
+fn reads_alike(a: &str, b: &str) -> bool {
+    clean_model_name(a).eq_ignore_ascii_case(&clean_model_name(b))
+}
+
+/// Whether `server_id`, which only a server knows, can be the model named `model_id`. A name
+/// that states no precision matches any.
+pub(crate) fn same_model(model_id: &str, server_id: &str) -> bool {
+    reads_alike(model_id, server_id)
+        && declared_precision(server_id).is_none_or(|p| declared_precision(model_id) == Some(p))
+}
+
+/// Whether an installed folder is the model a catalog card offers: the same model at the same
+/// precision, and one the engine can run.
+fn fills_slot(entry: &CatalogEntry, model: &LocalModel) -> bool {
+    let offered = declared_precision(entry.repo_id);
+    let same_weights = match declared_precision(&model.id) {
+        // A folder that states none has to weigh about what the card does.
+        None if offered.is_some() => {
+            (model.size_bytes as f64 / 1e9 - entry.size_gb).abs() <= entry.size_gb * 0.25
+        }
+        found => found == offered,
+    };
+    same_weights
+        && reads_alike(&model.id, entry.repo_id)
+        && DadeEngine.supports_model(&model.id, Some(&model.path))
+}
+
+/// No two cards read the same: outside the catalog, twins add their precision, then their size,
+/// then the name they are stored or served under.
 pub(crate) fn name_apart(items: &mut [ModelCatalogItem]) {
-    let names: Vec<String> = items.iter().map(|m| m.display_name.clone()).collect();
-    for item in items.iter_mut() {
-        let twins = names.iter().filter(|n| **n == item.display_name).count();
-        if twins > 1 && item.size_gb > 0.0 && catalog_entry(&item.repo_id).is_none() {
-            item.display_name.push_str(&format!(" · {:.1} GB", item.size_gb));
+    let details: [fn(&ModelCatalogItem) -> Option<String>; 3] = [
+        |m| declared_precision(&m.repo_id),
+        |m| (m.size_gb > 0.0).then(|| format!("{:.1} GB", m.size_gb)),
+        |m| Some(m.repo_id.clone()),
+    ];
+    for detail in details {
+        let names: Vec<String> = items.iter().map(|m| m.display_name.clone()).collect();
+        for item in items.iter_mut() {
+            let twins = names.iter().filter(|n| **n == item.display_name).count();
+            if twins > 1 && catalog_entry(&item.repo_id).is_none() {
+                if let Some(detail) = detail(item) {
+                    item.display_name.push_str(&format!(" · {detail}"));
+                }
+            }
         }
     }
 }
@@ -407,12 +465,15 @@ pub fn model_catalog_with_pressure(
     let mut items = Vec::with_capacity(CATALOG.len() + local.len());
     for entry in CATALOG {
         let name = entry.repo_id.rsplit('/').next().unwrap_or(entry.repo_id);
+        // The catalog's own folder first, else another copy of the same model.
         let found = local
             .iter()
             .position(|m| m.id == name && (m.relative == name || m.relative == entry.repo_id))
+            .or_else(|| local.iter().position(|m| fills_slot(&entry, m)))
             .map(|index| local.remove(index));
         items.push(ModelCatalogItem {
-            id: name.to_string(),
+            // The engine serves a model under its folder's name.
+            id: found.as_ref().map_or_else(|| name.to_string(), |m| m.id.clone()),
             display_name: entry.display_name.to_string(),
             repo_id: entry.repo_id.to_string(),
             family: entry.family.to_string(),
@@ -669,10 +730,17 @@ pub fn validate_model_dir(path: &Path) -> Result<u64> {
         let weights = read_json(&index)
             .and_then(|v| v.get("weight_map")?.as_object().cloned())
             .ok_or_else(|| invalid("unreadable model.safetensors.index.json".into()))?;
-        for shard in weights.values().filter_map(|v| v.as_str()) {
-            if !shards.iter().any(|s| s == shard) {
-                return Err(invalid(format!("missing weight shard {shard}")));
-            }
+        let present = |shard: &str| shards.iter().any(|s| s == shard);
+        let indexed = || weights.values().filter_map(|v| v.as_str());
+        if let Some(missing) = indexed().find(|shard| !present(shard)) {
+            // Some repositories are re-sharded and keep the old index. The engine reads such a
+            // folder only when none of the indexed files exist.
+            let stale = if indexed().any(present) {
+                Err("the download is partial".to_string())
+            } else {
+                covers_index(path, &shards, &weights)
+            };
+            stale.map_err(|why| invalid(format!("missing weight shard {missing} ({why})")))?;
         }
     } else if let Some((total, present)) = numbered_shards(&shards) {
         if present < total {
@@ -695,6 +763,93 @@ fn numbered_shards(shards: &[String]) -> Option<(usize, usize)> {
         })
         .collect();
     Some((*totals.iter().max()?, totals.len()))
+}
+
+/// Whether the files on disk, whatever their names, hold every tensor the index lists. Reads
+/// headers only.
+fn covers_index(
+    dir: &Path,
+    shards: &[String],
+    weights: &serde_json::Map<String, serde_json::Value>,
+) -> std::result::Result<(), String> {
+    if weights.is_empty() {
+        return Err("the index lists no tensors".into());
+    }
+    if !is_complete_shard_set(shards) {
+        return Err("the files on disk are not a complete shard set".into());
+    }
+    let mut tensors = HashSet::new();
+    for shard in shards {
+        let held = read_tensor_names(&dir.join(shard)).map_err(|why| format!("{shard}: {why}"))?;
+        tensors.extend(held);
+    }
+    match weights.keys().find(|name| !tensors.contains(*name)) {
+        Some(name) => Err(format!("no file on disk holds tensor {name}")),
+        None => Ok(()),
+    }
+}
+
+/// `model.safetensors` alone, or `<name>-00001-of-0000N.safetensors` for every part up to N.
+fn is_complete_shard_set(shards: &[String]) -> bool {
+    if shards.len() == 1 && shards[0] == "model.safetensors" {
+        return true;
+    }
+    let parts: Option<Vec<(&str, usize, usize)>> = shards
+        .iter()
+        .map(|name| {
+            let (head, total) = name.strip_suffix(".safetensors")?.rsplit_once("-of-")?;
+            let (stem, part) = head.rsplit_once('-')?;
+            Some((stem, part.parse().ok()?, total.parse().ok()?))
+        })
+        .collect();
+    let Some(mut parts) = parts else {
+        return false;
+    };
+    parts.sort_unstable_by_key(|&(_, part, _)| part);
+    let stem = parts.first().map(|&(stem, _, _)| stem);
+    parts.iter().enumerate().all(|(at, &(s, part, total))| {
+        Some(s) == stem && part == at + 1 && total == shards.len()
+    })
+}
+
+/// The largest safetensors header read.
+const MAX_HEADER_BYTES: u64 = 64 << 20;
+
+/// The tensors a `.safetensors` file holds, from its header. Every tensor's bytes must lie
+/// inside the file.
+fn read_tensor_names(path: &Path) -> std::result::Result<Vec<String>, String> {
+    let unreadable = |_| "unreadable".to_string();
+    let mut file = std::fs::File::open(path).map_err(unreadable)?;
+    let file_len = file.metadata().map_err(unreadable)?.len();
+    let mut prefix = [0u8; 8];
+    file.read_exact(&mut prefix).map_err(|_| "truncated".to_string())?;
+    let header_len = u64::from_le_bytes(prefix);
+    if header_len > MAX_HEADER_BYTES || header_len > file_len.saturating_sub(8) {
+        return Err("invalid header length".into());
+    }
+    let mut header = vec![0u8; header_len as usize];
+    file.read_exact(&mut header).map_err(|_| "truncated".to_string())?;
+    let header: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&header).map_err(|_| "unreadable header".to_string())?;
+    let payload_len = file_len - 8 - header_len;
+    header
+        .into_iter()
+        .filter(|(name, _)| name != "__metadata__")
+        .map(|(name, entry)| {
+            let offsets = entry.get("data_offsets").and_then(|v| v.as_array());
+            match offsets.map(Vec::as_slice) {
+                Some([start, end])
+                    if start
+                        .as_u64()
+                        .zip(end.as_u64())
+                        .is_some_and(|(start, end)| start <= end && end <= payload_len) =>
+                {
+                    Ok(name)
+                }
+                _ => Err(format!("tensor {name} is truncated or malformed")),
+            }
+        })
+        .collect()
 }
 
 /// Validate a model folder the user picked and bring it into `models_dir`.
@@ -801,4 +956,65 @@ fn copy_tree(source: &Path, destination: &Path, depth: u8) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `.safetensors` file holding `names`, four bytes each.
+    fn safetensors(names: &[&str]) -> Vec<u8> {
+        let entries: serde_json::Map<String, serde_json::Value> = names
+            .iter()
+            .enumerate()
+            .map(|(at, name)| {
+                let offsets = [at * 4, at * 4 + 4];
+                let entry = serde_json::json!({"dtype": "F32", "shape": [1], "data_offsets": offsets});
+                (name.to_string(), entry)
+            })
+            .collect();
+        let header = serde_json::to_vec(&entries).unwrap();
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend(header);
+        file.resize(file.len() + names.len() * 4, 0);
+        file
+    }
+
+    #[test]
+    fn a_stale_index_is_accepted_only_when_the_files_hold_every_tensor() {
+        const ONE: &str = "model-00001-of-00002.safetensors";
+        const TWO: &str = "model-00002-of-00002.safetensors";
+        // The index of the five-shard layout these weights were re-sharded from.
+        let verdict = |tensors: &[&str], files: &[(&str, Vec<u8>)]| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("config.json"), "{}").unwrap();
+            let weight_map: serde_json::Map<String, serde_json::Value> = tensors
+                .iter()
+                .enumerate()
+                .map(|(at, name)| {
+                    let shard = format!("model-{:05}-of-00005.safetensors", at % 5 + 1);
+                    (name.to_string(), shard.into())
+                })
+                .collect();
+            let index = serde_json::json!({ "weight_map": weight_map }).to_string();
+            std::fs::write(dir.path().join("model.safetensors.index.json"), index).unwrap();
+            for (name, bytes) in files {
+                std::fs::write(dir.path().join(name), bytes).unwrap();
+            }
+            validate_model_dir(dir.path()).map_err(|e| e.to_string())
+        };
+        let (one, two) = (safetensors(&["a", "b"]), safetensors(&["c"]));
+        let size = (one.len() + two.len()) as u64;
+        let both = [(ONE, one.clone()), (TWO, two.clone())];
+
+        assert_eq!(verdict(&["a", "b", "c"], &both), Ok(size));
+        let rejected = |tensors: &[&str], files: &[(&str, Vec<u8>)], why: &str| {
+            let error = verdict(tensors, files).unwrap_err();
+            assert!(error.contains("missing weight shard") && error.contains(why), "{error}");
+        };
+        rejected(&["a", "b", "c", "d"], &both, "holds tensor d");
+        rejected(&["a", "b"], &[(ONE, one.clone())], "not a complete shard set");
+        let cut = two[..two.len() - 1].to_vec();
+        rejected(&["a", "c"], &[(ONE, one), (TWO, cut)], "tensor c is truncated");
+    }
 }
