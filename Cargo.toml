@@ -77,3 +77,27 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 opt-level = "s"
+
+# SQLite, TLS crypto, compression and hashing are hot in tests and unusably slow unoptimised.
+[profile.dev.package.rusqlite]
+opt-level = 2
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2
+
+[profile.dev.package.ring]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.sha2]
+opt-level = 2
+
+# What CI builds: optimised test binaries, keeping debug assertions and overflow checks.
+[profile.ci]
+inherits = "dev"
+opt-level = 2
+debug = 0
+incremental = false
+codegen-units = 256
