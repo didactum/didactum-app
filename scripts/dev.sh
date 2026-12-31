@@ -7,9 +7,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # sccache cannot cache incremental builds, so the two are switched together.
-if command -v sccache >/dev/null 2>&1; then
-  export RUSTC_WRAPPER="${RUSTC_WRAPPER:-sccache}"
-  export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+# RUSTC_WRAPPER='' opts out.
+if [[ -z "${RUSTC_WRAPPER+x}" ]] && command -v sccache >/dev/null 2>&1; then
+  export RUSTC_WRAPPER=sccache
+fi
+if [[ "${RUSTC_WRAPPER:-}" == *sccache ]]; then
+  export CARGO_INCREMENTAL=0
 fi
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing: $1 ($2)" >&2; exit 1; }; }
@@ -44,7 +47,13 @@ gate() {
   run "web typecheck"  bash -c 'cd web && npm run typecheck'
   run "web tests"      bash -c 'cd web && npm test'
   run "clippy"         cargo clippy --workspace --all-targets --locked -- -D warnings
-  run "cargo test"     cargo test --workspace --locked
+  if cargo nextest --version >/dev/null 2>&1; then
+    run "tests"        cargo nextest run --cargo-profile ci --profile ci --workspace --no-fail-fast --locked
+    run "native control selftest" cargo test --workspace --profile ci --test control_native --locked
+    run "doc tests"    cargo test --doc --workspace --profile ci --locked
+  else
+    run "cargo test"   cargo test --workspace --profile ci --locked
+  fi
   echo "GATE PASSED"
 }
 

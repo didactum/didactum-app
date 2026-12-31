@@ -56,23 +56,10 @@ jobs:
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      BRAND_ALLOW_MISSING_ASSETS: "1" # clippy only type-checks, so placeholder assets do
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            runtime/package-lock.json
-            web/package-lock.json
-      - name: Install JS dependencies
-        run: |
-          npm ci
-          npm ci --prefix runtime
-          npm ci --prefix web
-      - name: Build assets and web app
-        run: node scripts/build-assets.mjs
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -86,24 +73,17 @@ jobs:
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_TERM_COLOR: always
-      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            runtime/package-lock.json
-            web/package-lock.json
-      - name: Install JS dependencies
+          cache-dependency-path: runtime/package-lock.json
+      - name: Build runtime assets
         run: |
-          npm ci
           npm ci --prefix runtime
-          npm ci --prefix web
-      - name: Build assets and web app
-        run: node scripts/build-assets.mjs
+          node scripts/build-assets.mjs --runtime-only
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@nextest
