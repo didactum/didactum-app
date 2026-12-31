@@ -1,6 +1,7 @@
 //! Everything Didactum needs to run a model on this Mac: hardware probe, model catalog,
 //! engine process supervisor and model downloads. Also connects to model servers elsewhere.
 
+pub mod archive;
 pub mod bundle;
 pub mod catalog;
 pub mod cleanup;
@@ -34,7 +35,7 @@ pub use discover::{
     SERVER_URL_VARS,
 };
 pub use engine::{DadeEngine, DetectedBinary, EngineKind};
-pub use engine_update::EngineRelease;
+pub use engine_update::{EngineRelease, MAX_ENGINE_ARCHIVE_BYTES};
 pub use error::{LocalEngineError, Result};
 pub use hardware::{classify_hardware, memory_pressure, probe_hardware, swap_used_mb};
 pub use http::{post_for_json, post_json, PostOutcome};

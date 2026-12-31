@@ -3562,6 +3562,7 @@ name = "local-engine"
 version = "1.6.3"
 dependencies = [
  "dirs 5.0.1",
+ "flate2",
  "hex",
  "http",
  "http-body-util",

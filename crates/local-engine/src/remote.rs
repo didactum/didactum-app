@@ -9,7 +9,13 @@ use crate::http::{self, Request};
 
 /// GET `url` and parse the body as JSON. Redirects are followed; HTTPS never downgrades.
 pub async fn fetch_json(url: &str, allow_lan_http: bool) -> Result<serde_json::Value> {
+    fetch_json_as(url, None, allow_lan_http).await
+}
+
+/// [`fetch_json`] as the holder of `bearer`, which no redirect takes to another host.
+pub async fn fetch_json_as(url: &str, bearer: Option<&str>, allow_lan_http: bool) -> Result<serde_json::Value> {
     let mut request = Request::get(url);
+    request.bearer = bearer;
     request.allow_remote_http = allow_lan_http;
     let response = http::send(request).await?;
     if !response.status.is_success() {

@@ -671,11 +671,14 @@ async fn finish_desktop_setup(
         hardware_bench::probe_bandwidth(&probing).await;
     });
 
-    // Self-heal engine crashes (bounded circuit breaker) and re-attach a connected server.
-    let heal_local_engine = state.local_engine.clone();
+    // Self-heal engine crashes and GPU hangs (bounded circuit breaker) and re-attach a connected
+    // server. Every 5 s, so that a hung engine is back within 15.
+    let healing = Arc::clone(&state);
     tauri::async_runtime::spawn(async move {
-        heal_local_engine
-            .run_self_heal_loop(std::time::Duration::from_secs(15), std::future::pending())
+        let changed = |status| healing.emit(AppEvent::LocalEngineStatus(status));
+        healing
+            .local_engine
+            .run_self_heal_loop(std::time::Duration::from_secs(5), changed, std::future::pending())
             .await;
     });
 

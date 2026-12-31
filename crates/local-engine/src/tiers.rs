@@ -26,9 +26,9 @@ pub(crate) fn recommended_tier(total_ram_gb: f64) -> ModelTier {
 pub(crate) fn tier_for_size(size_gb: f64) -> Option<ModelTier> {
     match size_gb {
         gb if gb <= 0.0 => None,
-        gb if gb < 3.8 => Some(ModelTier::Fast),
-        gb if gb < 7.5 => Some(ModelTier::Balanced),
-        gb if gb < 18.0 => Some(ModelTier::Smart),
+        gb if gb < 5.5 => Some(ModelTier::Fast),
+        gb if gb < 17.0 => Some(ModelTier::Balanced),
+        gb if gb < 50.0 => Some(ModelTier::Smart),
         _ => Some(ModelTier::Genius),
     }
 }

@@ -9,9 +9,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ::http::Method;
+use protocol::fs::{write_json_atomic, JsonFileMode};
 use serde::{Deserialize, Serialize};
 
-use crate::bundle::{clear_quarantine_if_present, run_bounded, swap_bundle, DEFAULT_XATTR_CMD};
+use crate::archive::{extract_tar_gz, Limits};
+use crate::bundle::{clear_quarantine_if_present, run_bounded, swap_bundle_fast, CodeSign, DEFAULT_XATTR_CMD};
 use crate::error::{LocalEngineError, Result};
 use crate::supervisor::LocalEngineSupervisor;
 
@@ -20,7 +22,9 @@ const RELEASE_FILE: &str = "release.json";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// How long a new engine has to answer `/health`.
 const TRIAL: Duration = Duration::from_secs(15);
-const UNPACK_TIMEOUT: Duration = Duration::from_secs(120);
+/// The largest archive worth fetching.
+pub const MAX_ENGINE_ARCHIVE_BYTES: u64 = 256 << 20;
+const UNPACKED: Limits = Limits { bytes: 1 << 30, entries: 1024 };
 /// Releases remembered as not having worked here.
 const FAILED_KEPT: usize = 8;
 
@@ -75,8 +79,7 @@ impl Folders {
         let mut failed = self.failed();
         failed.push(release.sha256.to_ascii_lowercase());
         let kept = &failed[failed.len().saturating_sub(FAILED_KEPT)..];
-        let text = serde_json::to_vec(kept).unwrap_or_default();
-        if let Err(error) = std::fs::write(self.root.join("failed.json"), text) {
+        if let Err(error) = write_json_atomic(&self.root.join("failed.json"), &kept, JsonFileMode::Standard) {
             tracing::warn!(%error, "could not note the engine that failed");
         }
     }
@@ -145,10 +148,11 @@ impl LocalEngineSupervisor {
         have.is_some_and(|have| protocol::version::compare_versions(&release.version, &have).is_gt())
     }
 
-    /// Unpack `archive`, whose digest the caller has verified, and hold it ready to swap in.
-    pub async fn stage_engine(&self, archive: &Path, release: &EngineRelease) -> Result<()> {
+    /// Unpack `archive`, whose digest the caller has verified, and hold it ready to swap in once
+    /// its code passes `signed`.
+    pub async fn stage_engine(&self, archive: &Path, release: &EngineRelease, signed: &CodeSign) -> Result<()> {
         let staged = Folders::new(&self.config().base_dir).staged();
-        let result = unpack(archive, &staged, release).await;
+        let result = unpack(archive, &staged, release, signed).await;
         if result.is_err() {
             let _ = std::fs::remove_dir_all(&staged);
         }
@@ -171,57 +175,97 @@ impl LocalEngineSupervisor {
     }
 
     /// Swap the staged engine in and try it. One that does not answer within 15 s is taken out
-    /// again, and never fetched a second time. `false` when it is not the moment.
-    pub async fn swap_engine(&self) -> Result<bool> {
-        if self.is_external() || !self.engine_staged() || !self.engine_idle().await {
+    /// again, and never fetched a second time. `false` when it is not the moment: the engine is
+    /// answering, or `busy` says someone is about to ask it something.
+    pub async fn swap_engine(&self, busy: impl Fn() -> bool) -> Result<bool> {
+        if self.is_external() || !self.engine_staged() {
             return Ok(false);
         }
         let folders = Folders::new(&self.config().base_dir);
         let (serving, mark, outcome) = {
             let _starting = self.hold_server().await;
+            // Only now, with every other start held back. `busy` comes last: a turn counts from
+            // before it reaches the engine.
+            if self.is_external() || !self.engine_idle().await || busy() {
+                return Ok(false);
+            }
             let serving = self.process_ids().is_some();
             let mark = self.reload_mark();
             self.terminate().await?;
-            let swapped = swap_bundle(&folders.staged(), &folders.current(), &folders.prev())
+            let swapped = swap_bundle_fast(&folders.staged(), &folders.current(), &folders.prev())
                 .map_err(LocalEngineError::io("swap the engine"));
-            let tried = match swapped {
-                Ok(()) => tokio::time::timeout(TRIAL, self.launch(mark.generation))
+            let tried = match &swapped {
+                Ok(_) => tokio::time::timeout(TRIAL, self.launch(mark.generation))
                     .await
                     .unwrap_or_else(|_| Err(LocalEngineError::Unavailable("it did not answer in time".into()))),
-                Err(error) => Err(error),
+                Err(_) => Ok(()),
             };
             if tried.is_err() || !serving {
                 self.terminate().await?;
             }
-            if tried.is_err() {
-                if self.reload_mark().generation == mark.generation {
+            match &swapped {
+                Ok(_) if tried.is_ok() => {}
+                Ok(_) if self.reload_mark().generation == mark.generation => {
                     roll_back(&self.config().base_dir);
-                } else if let Err(error) = folders.restore() {
-                    // Stopped by the learner halfway: untried, so not held against it.
-                    tracing::warn!(%error, "could not put the previous engine back");
                 }
-                if serving {
-                    self.launch(mark.generation).await?;
+                // Stopped by the learner halfway: untried, so not held against it.
+                Ok(_) => {
+                    if let Err(error) = folders.restore() {
+                        tracing::warn!(%error, "could not put the previous engine back");
+                    }
+                }
+                // Nothing moved: `current` is still the engine that worked. The staged one is
+                // dropped, or it would stop the engine for nothing every time this Mac is idle.
+                Err(_) => {
+                    let _ = std::fs::remove_dir_all(folders.staged());
                 }
             }
-            (serving, mark, tried)
+            if serving && (swapped.is_err() || tried.is_err()) {
+                self.launch(mark.generation).await?;
+            }
+            let outcome = swapped.and_then(|stale| tried.map(|()| stale));
+            (serving, mark, outcome)
         };
         if serving {
             self.reload_marked(mark).await;
         }
-        outcome.map(|()| true)
+        let stale = outcome?;
+        if let Some(Err(error)) = stale.map(std::fs::remove_dir_all) {
+            tracing::warn!(%error, "could not remove an older engine");
+        }
+        Ok(true)
     }
 }
 
-async fn unpack(archive: &Path, staged: &Path, release: &EngineRelease) -> Result<()> {
+/// The engine in `staged` and the libraries it loads.
+fn code_in(staged: &Path) -> Vec<PathBuf> {
+    let mut code = vec![staged.join(ENGINE)];
+    let mut folders = vec![staged.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for path in std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()) {
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|e| e == "dylib" || e == "so") {
+                code.push(path);
+            }
+        }
+    }
+    code
+}
+
+async fn unpack(archive: &Path, staged: &Path, release: &EngineRelease, signed: &CodeSign) -> Result<()> {
     let _ = std::fs::remove_dir_all(staged);
-    std::fs::create_dir_all(staged).map_err(LocalEngineError::io("create the engine folder"))?;
-    let args = ["-xzf".as_ref(), archive.as_os_str(), "-C".as_ref(), staged.as_os_str()];
-    run_bounded(Path::new("/usr/bin/tar"), &args, UNPACK_TIMEOUT).await?;
+    let (from, to) = (archive.to_path_buf(), staged.to_path_buf());
+    tokio::task::spawn_blocking(move || extract_tar_gz(&from, &to, UNPACKED))
+        .await
+        .map_err(|e| LocalEngineError::Internal(format!("unpack task failed: {e}")))??;
     let engine = staged.join(ENGINE);
     if let Err(error) = clear_quarantine_if_present(Path::new(DEFAULT_XATTR_CMD), staged, &engine).await {
         tracing::debug!(%error, "no quarantine attribute to clear");
     }
+    // Before any of it runs, `--version` included.
+    let code = code_in(staged);
+    signed.verify(&code.iter().map(PathBuf::as_path).collect::<Vec<_>>(), false).await?;
     let found = version_of(&engine).await;
     if found.as_deref() != protocol::version::extract_semver(&release.version).as_deref() {
         return Err(LocalEngineError::Integrity(format!(
@@ -232,6 +276,6 @@ async fn unpack(archive: &Path, staged: &Path, release: &EngineRelease) -> Resul
     }
     let installed = Installed { release: release.clone(), app_version: APP_VERSION.into() };
     // Last: a folder without it is not an engine.
-    let text = serde_json::to_vec(&installed).map_err(|e| LocalEngineError::Internal(e.to_string()))?;
-    std::fs::write(staged.join(RELEASE_FILE), text).map_err(LocalEngineError::io("record the engine"))
+    write_json_atomic(&staged.join(RELEASE_FILE), &installed, JsonFileMode::Standard)
+        .map_err(|e| LocalEngineError::Internal(e.message))
 }

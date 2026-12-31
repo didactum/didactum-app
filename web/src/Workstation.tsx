@@ -7,6 +7,7 @@ import { BRAND, PRODUCT } from './brand.generated';
 import { CodeView } from './components/CodeView';
 import { BrandMark, Icon, type IconName } from './components/Icons';
 import { findLocalModel, folderId, LocalModelPicker } from './components/LocalModelPicker';
+import { SafeMode } from './components/SafeMode';
 import { notify, Toasts } from './components/ui';
 import { useAppUpdate, switchUpdateChannel } from './hooks/useAppUpdate';
 import { useChat } from './hooks/useChat';
@@ -271,6 +272,8 @@ function Chat({ chat, models, license }: { chat: ReturnType<typeof useChat>; mod
 
 function License({ license, setLicense }: { license: LicenseStatus | null; setLicense: (next: LicenseStatus) => void }) {
   const [key, setKey] = useState('');
+  /** Set while asking for a lost key: the address to send it to. */
+  const [email, setEmail] = useState<string | null>(null);
   if (!license || license.state === 'always_unlocked') return null;
 
   const line =
@@ -286,26 +289,61 @@ function License({ license, setLicense }: { license: LicenseStatus | null; setLi
     <section>
       <h2>{t('work.license')}</h2>
       <p>{line}</p>
-      <form
-        class="work-row"
-        onSubmit={(event) => {
-          event.preventDefault();
-          call<LicenseStatus>('license_activate', { key }).then((next) => {
-            setLicense(next);
-            setKey('');
-          }, fail);
-        }}
-      >
-        <input aria-label={t('work.licenseKey')} placeholder={t('work.licenseKey')} value={key} onInput={(e) => setKey(e.currentTarget.value)} />
-        <button type="submit" class="button small" disabled={!key.trim()}>
-          {t('work.activate')}
-        </button>
-        {license.plan && (
-          <button type="button" class="button small ghost" onClick={() => call<LicenseStatus>('license_deactivate').then(setLicense, fail)}>
-            {t('work.deactivate')}
+      {email !== null ? (
+        <form
+          class="work-row"
+          onSubmit={(event) => {
+            event.preventDefault();
+            call('license_recover', { email }).then(() => {
+              setEmail(null);
+              notify(t('work.keySent'));
+            }, fail);
+          }}
+        >
+          <input
+            type="email"
+            required
+            autoFocus
+            autocomplete="email"
+            aria-label={t('work.licenseEmail')}
+            placeholder={t('work.licenseEmail')}
+            value={email}
+            onInput={(e) => setEmail(e.currentTarget.value)}
+          />
+          <button type="submit" class="button small" disabled={!email.trim()}>
+            {t('work.sendKey')}
           </button>
-        )}
-      </form>
+          <button type="button" class="button small ghost" onClick={() => setEmail(null)}>
+            {t('common.cancel')}
+          </button>
+        </form>
+      ) : (
+        <form
+          class="work-row"
+          onSubmit={(event) => {
+            event.preventDefault();
+            call<LicenseStatus>('license_activate', { key }).then((next) => {
+              setLicense(next);
+              setKey('');
+            }, fail);
+          }}
+        >
+          <input aria-label={t('work.licenseKey')} placeholder={t('work.licenseKey')} value={key} onInput={(e) => setKey(e.currentTarget.value)} />
+          <button type="submit" class="button small" disabled={!key.trim()}>
+            {t('work.activate')}
+          </button>
+          {license.plan && (
+            <button type="button" class="button small ghost" onClick={() => call<LicenseStatus>('license_deactivate').then(setLicense, fail)}>
+              {t('work.deactivate')}
+            </button>
+          )}
+        </form>
+      )}
+      {PRODUCT.apiBase && !license.plan && email === null && (
+        <button type="button" class="button small ghost" onClick={() => setEmail('')}>
+          {t('work.lostKey')}
+        </button>
+      )}
     </section>
   );
 }
@@ -358,14 +396,6 @@ function Settings(props: { models: Models; license: LicenseStatus | null; setLic
               {findLocalModel(models.models ?? [], mac.measured.activeModel)?.displayName ?? mac.measured.activeModel} ·{' '}
               {Math.round(mac.measured.decodeTokS)} {t('code.speed')}
             </p>
-          )}
-          {models.status?.safeMode && (
-            <div class="work-row">
-              <span role="status">{t('work.safeMode')}</span>
-              <button type="button" class="button small ghost" disabled={models.busy} onClick={() => void models.fullSpeed()}>
-                {t('work.fullSpeed')}
-              </button>
-            </div>
           )}
         </section>
       )}
@@ -568,6 +598,7 @@ export function Workstation() {
         )}
       </nav>
       <main class="workspace">
+        <SafeMode status={models.status} busy={models.busy} onFullSpeed={() => void models.fullSpeed()} />
         {view === 'chat' && <Chat chat={chat} models={models} license={license} />}
         {view === 'code' && <CodeView onGetModel={() => setView('settings')} />}
         {view === 'settings' && <Settings models={models} license={license} setLicense={setLicense} />}

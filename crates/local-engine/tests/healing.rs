@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{recorder, script};
+use local_engine::bundle::CodeSign;
 use local_engine::supervisor::{HealOutcome, HealPolicy, RetryPolicy};
 use local_engine::{EngineRelease, LocalEngineConfig, LocalEngineError, LocalEngineFault, LocalEngineSupervisor};
 use serde_json::json;
@@ -279,6 +280,25 @@ async fn a_rate_limited_download_waits_resumes_and_still_checks_every_shard() {
 }
 
 #[tokio::test]
+async fn a_partial_file_the_server_cannot_continue_is_fetched_whole() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Scripted::start().await;
+    repository(
+        &server,
+        [
+            Reply::CutShort { body: WEIGHTS.to_vec(), send: 8 },
+            Reply::Status(416, ""),
+            Reply::Body(WEIGHTS.to_vec()),
+        ],
+    );
+    let supervisor = downloader(root.path(), &server).with_retry_policies(FAST_FILES, FAST_METADATA);
+    let (progress, _) = recorder();
+    supervisor.download_model("org/model", progress).await.unwrap();
+    let resumed = format!("{WEIGHTS_PATH} bytes=8-");
+    assert_eq!(server.requests_for(WEIGHTS_PATH), [WEIGHTS_PATH, &resumed, WEIGHTS_PATH]);
+}
+
+#[tokio::test]
 async fn a_404_fails_at_once_without_retrying() {
     let root = tempfile::tempdir().unwrap();
     let server = Scripted::start().await;
@@ -515,9 +535,12 @@ async fn the_heal_loop_restarts_a_crash_but_never_a_server_the_user_stopped() {
     supervisor.start().await.unwrap();
     let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
     let healer = supervisor.clone();
+    let heard: Arc<Mutex<Vec<(bool, bool)>>> = Arc::default();
+    let hears = heard.clone();
     let looping = tokio::spawn(async move {
+        let changed = |s: protocol::LocalEngineStatus| hears.lock().unwrap().push((s.running, s.safe_mode));
         healer
-            .run_self_heal_loop(Duration::from_millis(50), async {
+            .run_self_heal_loop(Duration::from_millis(50), changed, async {
                 let _ = cancelled.await;
             })
             .await;
@@ -529,6 +552,15 @@ async fn the_heal_loop_restarts_a_crash_but_never_a_server_the_user_stopped() {
         supervisor.process_ids().is_some_and(|(_, pid)| pid != before) && supervisor.status().running
     })
     .await;
+
+    // Nobody asks for its health here: the loop itself finds the GPU that no longer answers.
+    let hung = engine_pid(&supervisor);
+    std::fs::write(root.path().join("base/gpu-stalled"), "").unwrap();
+    until("the loop replaces the hung engine", || {
+        supervisor.process_ids().is_some_and(|(_, pid)| pid != hung) && supervisor.status().running
+    })
+    .await;
+    until("the app hears of safe mode", || heard.lock().unwrap().contains(&(true, true))).await;
 
     supervisor.stop().await.unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -602,7 +634,8 @@ async fn stage(supervisor: &LocalEngineSupervisor, root: &Path, body: &str, vers
     assert!(packed.success());
     let release = EngineRelease { version: version.into(), sha256: format!("{version:0>64}") };
     assert!(supervisor.wants_engine(&release).await);
-    supervisor.stage_engine(&archive, &release).await.unwrap();
+    let signed = CodeSign { tool: "/usr/bin/true".into(), team_id: None };
+    supervisor.stage_engine(&archive, &release, &signed).await.unwrap();
     release
 }
 
@@ -617,7 +650,10 @@ async fn an_engine_update_is_swapped_in_and_one_that_fails_is_taken_out_for_good
     assert!(!supervisor.wants_engine(&older).await);
 
     let good = stage(&supervisor, root.path(), &engine_script(root.path(), "0.3.0"), "0.3.0").await;
-    assert!(supervisor.swap_engine().await.unwrap());
+    let serving = engine_pid(&supervisor);
+    assert!(!supervisor.swap_engine(|| true).await.unwrap(), "a turn has just begun");
+    assert_eq!(engine_pid(&supervisor), serving);
+    assert!(supervisor.swap_engine(|| false).await.unwrap());
     assert_eq!(version(&supervisor).as_deref(), Some("0.3.0"));
     assert!(!supervisor.engine_staged() && !supervisor.wants_engine(&good).await);
     assert_eq!(loads(root.path()).lines().count(), 2, "the learner's model is loaded again");
@@ -625,10 +661,21 @@ async fn an_engine_update_is_swapped_in_and_one_that_fails_is_taken_out_for_good
     // Reports its version, then dies: the one before it is back and answering.
     let broken = "#!/bin/sh\n[ \"$1\" = --version ] && echo dade-server 0.4.0 && exit 0\nexit 3\n";
     let bad = stage(&supervisor, root.path(), broken, "0.4.0").await;
-    assert!(supervisor.swap_engine().await.is_err());
+    assert!(supervisor.swap_engine(|| false).await.is_err());
     assert!(supervisor.status().running);
     assert_eq!(version(&supervisor).as_deref(), Some("0.3.0"));
     assert!(!supervisor.wants_engine(&bad).await, "never fetched again");
+
+    // A swap that never happened says nothing against either engine.
+    let folder = root.path().join("base/engine");
+    let mode = |mode| std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    let next = stage(&supervisor, root.path(), &engine_script(root.path(), "0.5.0"), "0.5.0").await;
+    mode(0o555);
+    let stuck = supervisor.swap_engine(|| false).await;
+    mode(0o755);
+    assert!(stuck.is_err());
+    assert_eq!(version(&supervisor).as_deref(), Some("0.3.0"));
+    assert!(supervisor.status().running && supervisor.wants_engine(&next).await);
 
     // One that starts well and then keeps crashing is taken out too, before safe mode is tried.
     for _ in 0..2 {

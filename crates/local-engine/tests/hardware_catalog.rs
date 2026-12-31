@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use local_engine::catalog::CATALOG;
 use local_engine::engine::LocalEngine;
 use local_engine::hardware::GpuProfile;
 use local_engine::{
@@ -17,12 +18,12 @@ fn every_ram_bracket_recommends_exactly_one_model() {
         (8, vec!["mlx-community/Qwen3.5-4B-MLX-4bit"]),
         (16, vec!["mlx-community/Qwen3.5-9B-MLX-4bit"]),
         (18, vec!["mlx-community/Qwen3.5-9B-MLX-4bit"]),
-        (24, vec!["mlx-community/gemma-3-12b-it-4bit"]),
-        (32, vec!["mlx-community/gemma-3-12b-it-4bit"]),
-        (36, vec!["mlx-community/gemma-4-26b-a4b-it-4bit"]),
+        (24, vec!["mlx-community/Qwen3.5-9B-MLX-4bit"]),
+        (32, vec!["mlx-community/gemma-4-26b-a4b-it-4bit"]),
+        (36, vec!["mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit"]),
         (48, vec!["mlx-community/Qwen4-35B-A3B-oQ4e-mtp"]),
         (64, vec!["mlx-community/Qwen4-35B-A3B-oQ4e-mtp"]),
-        (128, vec!["mlx-community/Qwen4-35B-A3B-oQ4e-mtp"]),
+        (128, vec!["mistralai/NemoChonk-Nano-95B-A7B-Preview"]),
     ] {
         let hw = classify_hardware("arm64", "26.1", ram * GIB, Some(0), 500 * GIB);
         let catalog = model_catalog(&hw, empty.path());
@@ -61,7 +62,7 @@ fn every_ram_bracket_recommends_exactly_one_model() {
         assert_eq!(qwen35.size_gb, 5.98);
         assert_eq!(qwen35.min_ram_gb, 16);
         assert!(qwen35.supports_vision);
-        assert_eq!(qwen35.recommended_for_host, (16..24).contains(&ram));
+        assert_eq!(qwen35.recommended_for_host, (16..32).contains(&ram));
 
         let qwen4 = catalog
             .iter()
@@ -70,7 +71,7 @@ fn every_ram_bracket_recommends_exactly_one_model() {
         assert_eq!(qwen4.family, "qwen4");
         assert_eq!(qwen4.size_gb, 35.22);
         assert_eq!(qwen4.min_ram_gb, 48);
-        assert_eq!(qwen4.recommended_for_host, ram >= 48);
+        assert_eq!(qwen4.recommended_for_host, (48..128).contains(&ram));
     }
 
     // A wired limit below the share caps the budget.
@@ -246,19 +247,52 @@ fn picks(catalog: &[ModelCatalogItem]) -> [Option<&str>; 4] {
     })
 }
 
+/// Tier, order and memory floor decide what is recommended and what is paid for, and a brand's
+/// server has the same table: a change on one side alone gives two answers.
+#[test]
+fn every_model_keeps_the_tier_order_and_floor_the_server_has() {
+    let table: Vec<_> = CATALOG.iter().map(|e| (e.tier, e.display_name, e.min_ram_gb)).collect();
+    use ModelTier::{Balanced, Fast, Genius, Smart};
+    let want = [
+        (Fast, "Inkling 2 · Mini", 32),
+        (Fast, "Gemma 4 · E4B", 16),
+        (Fast, "Qwen 3.5 · 4B", 8),
+        (Fast, "Gemma 3 · 4B", 8),
+        (Fast, "Mistral · 7B", 8),
+        (Fast, "Gemma 4 · E2B", 8),
+        (Fast, "Qwen 3.5 · 2B", 8),
+        (Balanced, "Gemma 4 · 26B", 32),
+        (Balanced, "Qwen 3.5 · 27B", 32),
+        (Balanced, "Qwen 3.5 · 9B", 16),
+        (Balanced, "Gemma 3 · 12B", 16),
+        (Balanced, "Mistral Small · 24B", 24),
+        (Smart, "Qwen 4 · 35B", 48),
+        (Smart, "Muse Glimmer 1.5 · 30B", 36),
+        (Smart, "Qwen 3.5 · 35B", 36),
+        (Smart, "Gemma 4 · 31B", 32),
+        // No build of it fits a Mac.
+        (Genius, "DeepSeek V4.1 · Flash", 768),
+        (Genius, "Mistral 5 · 95B", 128),
+    ];
+    assert_eq!(table, want);
+}
+
 #[test]
 fn every_mac_resolves_the_four_tiers() {
     let empty = tempfile::tempdir().unwrap();
-    let (fast, balanced) = (Some("Qwen 3.5 · 4B"), Some("Qwen 3.5 · 9B"));
-    let (gemma12, gemma26) = (Some("Gemma 3 · 12B"), Some("Gemma 4 · 26B"));
+    let (qwen4b, inkling) = (Some("Qwen 3.5 · 4B"), Some("Inkling 2 · Mini"));
+    let (qwen9b, gemma26) = (Some("Qwen 3.5 · 9B"), Some("Gemma 4 · 26B"));
     let (glimmer, qwen4) = (Some("Muse Glimmer 1.5 · 30B"), Some("Qwen 4 · 35B"));
+    let mistral5 = Some("Mistral 5 · 95B");
     for (ram, want, recommended) in [
-        (8, [fast, None, None, None], fast),
-        (16, [fast, balanced, gemma12, None], balanced),
-        (24, [fast, balanced, gemma12, None], gemma12),
-        (36, [fast, balanced, gemma26, glimmer], gemma26),
-        (48, [fast, balanced, gemma26, qwen4], qwen4),
-        (64, [fast, balanced, gemma26, qwen4], qwen4),
+        (8, [qwen4b, None, None, None], qwen4b),
+        (16, [qwen4b, qwen9b, None, None], qwen9b),
+        (24, [qwen4b, qwen9b, None, None], qwen9b),
+        (32, [inkling, gemma26, None, None], gemma26),
+        (36, [inkling, gemma26, glimmer, None], glimmer),
+        (48, [inkling, gemma26, qwen4, None], qwen4),
+        (96, [inkling, gemma26, qwen4, None], qwen4),
+        (128, [inkling, gemma26, qwen4, mistral5], mistral5),
     ] {
         let catalog = model_catalog(&mac(ram), empty.path());
         assert_eq!(picks(&catalog), want, "{ram} GB");
@@ -287,13 +321,15 @@ fn a_mac_starts_with_the_smartest_model_that_keeps_up() {
     for (chip, cores, ram, first, at_least, deepest) in [
         // Past 100 tokens a second.
         ("Apple M4 Max", 40, 64, qwen4, 100.0, qwen4),
+        ("Apple M5 Pro", 20, 64, qwen4, 100.0, qwen4),
+        ("Apple M5 Max", 40, 128, qwen4, 100.0, "Mistral 5 · 95B"),
         ("Apple M4 Max", 32, 36, gemma26, 100.0, "Muse Glimmer 1.5 · 30B"),
         // Nothing worth its memory reaches 100, so 60 will do.
-        ("Apple M5 Pro", 20, 64, qwen4, 60.0, qwen4),
         ("Apple M5 Pro", 20, 36, "Muse Glimmer 1.5 · 30B", 60.0, "Muse Glimmer 1.5 · 30B"),
         // Nor 60: memory decides, and never a model far below what the Mac can hold.
-        ("Apple M4", 10, 16, "Qwen 3.5 · 9B", 0.0, "Gemma 3 · 12B"),
-        ("Apple M4 Pro", 20, 24, "Gemma 3 · 12B", 0.0, "Gemma 3 · 12B"),
+        ("Apple M4", 10, 16, "Qwen 3.5 · 9B", 0.0, "Qwen 3.5 · 9B"),
+        ("Apple M4 Pro", 20, 24, "Qwen 3.5 · 9B", 0.0, "Qwen 3.5 · 9B"),
+        ("Apple M5", 10, 32, gemma26, 0.0, gemma26),
     ] {
         let [recommended, smartest] = advised(chip, cores, ram, None);
         let (name, speed) = recommended.unwrap();
@@ -305,16 +341,19 @@ fn a_mac_starts_with_the_smartest_model_that_keeps_up() {
 
 #[test]
 fn a_servers_advice_is_taken_only_where_it_fits_this_mac() {
-    let answer = |slug: &str, repo: &str| {
+    let answer_from = |source: &str, slug: &str, repo: &str| {
         let models = serde_json::json!([
-            { "model_slug": slug, "hf_repo": repo, "decode_tok_s": 71.0, "basis": "measured", "source": "fleet" },
+            { "model_slug": slug, "hf_repo": repo, "decode_tok_s": 71.0, "basis": "measured", "source": source },
             { "model_slug": "x", "hf_repo": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp", "decode_tok_s": 900.0, "basis": "calculated" },
         ]);
         let body = serde_json::json!({ "recommended": slug, "deepest": slug, "models": models });
         advised("Apple M4 Max", 40, 64, Advice::parse(&body))[0].clone().unwrap()
     };
-    let gemma = "mlx-community/gemma-4-26b-a4b-it-4bit";
-    assert_eq!(answer("gemma-4-26b", gemma), ("Gemma 4 · 26B".into(), 71.0));
+    let glimmer = "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit";
+    for source in ["fleet", "lab"] {
+        assert_eq!(answer_from(source, "muse", glimmer), ("Muse Glimmer 1.5 · 30B".into(), 71.0));
+    }
+    let answer = |slug, repo| answer_from("fleet", slug, repo);
     // Too large, too small, one the engine cannot load, or one this app does not know.
     for repo in [
         "mistralai/NemoChonk-Nano-95B-A7B-Preview",
@@ -324,7 +363,7 @@ fn a_servers_advice_is_taken_only_where_it_fits_this_mac() {
     ] {
         let (name, speed) = answer("m", repo);
         assert_eq!(name, "Qwen 4 · 35B", "{repo}");
-        assert!(speed < 200.0, "a speed the server only worked out is not shown: {speed}");
+        assert!(speed < 300.0, "a speed the server only worked out is not shown: {speed}");
     }
     assert_eq!(Advice::parse(&serde_json::json!({ "error": "down" })), None);
 }
@@ -363,32 +402,30 @@ fn a_tier_uses_what_is_on_disk_before_it_downloads() {
     };
     let at = |ram| model_catalog(&mac(ram), root.path());
 
-    // Lower-ranked and already here beats best and 15 GB away.
-    install("mlx-community/gemma-3-12b-it-4bit", 8.07, r#"{"model_type":"gemma3"}"#);
-    install("mlx-community/Mistral-7B-Instruct-v0.3-4bit", 4.08, r#"{"model_type":"mistral"}"#);
-    let catalog = at(36);
-    assert_eq!(picks(&catalog)[1..3], [Some("Mistral · 7B"), Some("Gemma 3 · 12B")]);
-    let smart = catalog.iter().find(|m| m.recommended_for_host).unwrap();
-    assert!(smart.installed, "the recommendation needs no download");
-
-    // A build from outside the catalog counts by its weight; one this Mac cannot hold does not.
-    install("someone/Qwen4-35B-A3B-3bit", 24.0, r#"{"model_type":"qwen4_moe"}"#);
-    assert_eq!(picks(&at(48))[3], Some("Qwen 4 · 35B"));
-    let genius = at(48).into_iter().find(|m| m.tier_picks == [ModelTier::Genius]);
-    assert_eq!(genius.unwrap().id, "Qwen4-35B-A3B-3bit");
-    assert_eq!(picks(&at(16))[3], None);
-
     // Neither the learner's own model nor one the engine refuses is ever chosen for them.
     install("My-Finetune", 3.0, r#"{"model_type":"llama"}"#);
     install("google/gemma-4-e2b", 3.0, r#"{"model_type":"gemma4"}"#);
-    let light = at(16).into_iter().find(|m| m.tier_picks == [ModelTier::Fast]);
-    assert_eq!(light.unwrap().display_name, "Qwen 3.5 · 4B");
+    assert_eq!(picks(&at(16))[0], Some("Qwen 3.5 · 4B"));
+
+    // Lower-ranked and already here beats best and 15 GB away.
+    install("mlx-community/gemma-3-12b-it-4bit", 8.07, r#"{"model_type":"gemma3"}"#);
+    install("mlx-community/Mistral-7B-Instruct-v0.3-4bit", 4.08, r#"{"model_type":"mistral"}"#);
+    let catalog = at(24);
+    assert_eq!(picks(&catalog)[..2], [Some("Mistral · 7B"), Some("Gemma 3 · 12B")]);
+    let first = catalog.iter().find(|m| m.recommended_for_host).unwrap();
+    assert!(first.installed, "the recommendation needs no download");
+
+    // A build from outside the catalog counts by its weight; one this Mac cannot hold does not.
+    install("someone/Qwen4-35B-A3B-3bit", 24.0, r#"{"model_type":"qwen4_moe"}"#);
+    let smart = at(48).into_iter().find(|m| m.tier_picks == [ModelTier::Smart]);
+    assert_eq!(smart.unwrap().id, "Qwen4-35B-A3B-3bit");
+    assert_eq!(picks(&at(16))[2], None);
 }
 
 #[test]
 fn the_catalog_speaks_plainly_and_covers_its_families() {
     let empty = tempfile::tempdir().unwrap();
-    let catalog = model_catalog(&mac(24), empty.path());
+    let catalog = model_catalog(&mac(32), empty.path());
     let families: std::collections::BTreeSet<&str> =
         catalog.iter().map(|m| &*m.family_label).collect();
     let all = ["DeepSeek", "Gemma", "Inkling", "Mistral", "Muse Glimmer", "Qwen"];
@@ -400,7 +437,7 @@ fn the_catalog_speaks_plainly_and_covers_its_families() {
     }
     let fit = |name: &str| catalog.iter().find(|m| m.display_name == name).unwrap().fit;
     assert_eq!(fit("Qwen 3.5 · 9B"), ModelFit::Great);
-    assert_eq!(fit("Gemma 4 · 26B"), ModelFit::Tight);
+    assert_eq!(fit("Qwen 3.5 · 27B"), ModelFit::Tight);
     assert_eq!(fit("Qwen 4 · 35B"), ModelFit::Needs);
 }
 

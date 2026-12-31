@@ -17,6 +17,7 @@ import { type LibraryFilter, NavRail } from './components/NavRail';
 import { LocalEngineSetupModal } from './components/LocalEngineSetupModal';
 import { type CraftingCanvasProps, CraftingLayer, craftStep } from './components/CraftingCanvas';
 import { deriveWork, itemsKeyOf, PaneLine } from './components/PaneLine';
+import { SafeMode } from './components/SafeMode';
 import { SyllabusModal } from './components/SyllabusModal';
 import { DECK_STARTER_SLUG, FLAGSHIP_STARTER_SLUG, GAME_STARTER_SLUG, LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from './lib/starters';
 import { ProfileSwitcher } from './components/ProfileSwitcher';
@@ -232,6 +233,12 @@ function Studio(props: StudioProps) {
   const chat = useChat(tutorName, aiUp, seed);
   const chatResyncRef = useRef(chat.resync);
   chatResyncRef.current = chat.resync;
+  const [speeding, setSpeeding] = useState(false);
+  const fullSpeed = async () => {
+    setSpeeding(true);
+    await call<LocalEngineStatus>('local_engine_full_speed').then(setStatus, (e) => notify(errorText(e), 'bad'));
+    setSpeeding(false);
+  };
   const [theme, setTheme] = useState<Theme>(storedTheme);
   const [skin, setSkin] = useState<Skin>(storedSkin);
   const [thinking, setThinking] = useState(false);
@@ -1993,6 +2000,7 @@ function Studio(props: StudioProps) {
       />
 
       <main class="workspace">
+          {!locked && <SafeMode status={status} busy={speeding} onFullSpeed={() => void fullSpeed()} />}
           {mode === 'code' && !locked && <CodeView onGetModel={openSetup} />}
           <div class="studio" style={{ '--chat-width': `${chatWidth}px` }} inert={mode === 'code' && !locked}>
             <ChatPane

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use tokio::time::timeout_at;
 
 use ::http::Method;
+use protocol::brand::MARK;
 use protocol::constants::local_engine_defaults;
 use protocol::{HardwareProfile, LocalEngineStatus};
 use rand::RngCore;
@@ -362,6 +363,8 @@ const KEY_PREFIX: &str = "didactum-";
 const KEY_REJECTED: &str = "The on-device engine rejected the API key";
 /// What to do about it when the server is someone else's.
 pub const SERVER_KEY_REJECTED: &str = "The connected server rejected the API key. Enter the key it expects in Settings \u{2192} On-Device AI \u{2192} API key.";
+/// How long the self-heal loop waits for `/health`.
+const WATCHDOG_DEADLINE: Duration = Duration::from_secs(3);
 /// The longest one health refresh may take, every step included.
 const PROBE_DEADLINE: Duration = Duration::from_secs(8);
 /// Longest a startup probe stands in for new ones when no warm-up ends the window first.
@@ -706,12 +709,12 @@ impl LocalEngineSupervisor {
     fn note_fault(&self, fault: LocalEngineFault) {
         let ring = &self.inner.log_ring;
         let name = self.fault_name();
-        let note = match fault {
+        let what = match fault {
             LocalEngineFault::CrashExit { exit_code, signal, uptime_s, .. } => {
                 ring.push(&read_log_tail(&self.log_path(), LOG_RING_LINES).join("\n"));
                 let fmt = |v: Option<String>| v.unwrap_or_else(|| "-".into());
                 format!(
-                    "[didactum] {name} exited: code={} signal={} uptime_s={}",
+                    "{name} exited: code={} signal={} uptime_s={}",
                     fmt(exit_code.map(|v| v.to_string())),
                     fmt(signal.map(|v| v.to_string())),
                     fmt(uptime_s.map(|v| v.to_string())),
@@ -719,26 +722,26 @@ impl LocalEngineSupervisor {
             }
             LocalEngineFault::GpuHang { .. } => {
                 ring.push(&read_log_tail(&self.log_path(), LOG_RING_LINES).join("\n"));
-                format!("[didactum] {name} stopped: the GPU no longer answered")
+                format!("{name} stopped: the GPU no longer answered")
             }
             LocalEngineFault::StartupTimeout => {
                 ring.push(&read_log_tail(&self.log_path(), LOG_RING_LINES).join("\n"));
-                format!("[didactum] {name} did not answer within {} s", self.startup_timeout.as_secs())
+                format!("{name} did not answer within {} s", self.startup_timeout.as_secs())
             }
             LocalEngineFault::Oom507 => {
                 ring.push(&read_log_tail(&self.log_path(), LOG_RING_LINES).join("\n"));
-                format!("[didactum] {name}: HTTP 507, not enough memory to load the model")
+                format!("{name}: HTTP 507, not enough memory to load the model")
             }
-            LocalEngineFault::Auth401 => format!("[didactum] {name} rejected the API key (HTTP 401)"),
-            LocalEngineFault::Http(status) => format!("[didactum] {name} answered HTTP {status}"),
+            LocalEngineFault::Auth401 => format!("{name} rejected the API key (HTTP 401)"),
+            LocalEngineFault::Http(status) => format!("{name} answered HTTP {status}"),
             LocalEngineFault::SelfHealed { attempt } => {
-                format!("[didactum] {name} restarted after a crash (automatic restart {attempt})")
+                format!("{name} restarted after a crash (automatic restart {attempt})")
             }
             LocalEngineFault::HealCircuitOpen { restarts } => format!(
-                "[didactum] {name} crashed again after {restarts} automatic restarts; not restarting it for now"
+                "{name} crashed again after {restarts} automatic restarts; not restarting it for now"
             ),
         };
-        ring.push(&note);
+        ring.push(&format!("{MARK} {what}"));
     }
 
     /// The engine a fault is about: the connected server, else the one last launched.
@@ -1164,7 +1167,7 @@ impl LocalEngineSupervisor {
                 state.last_error = None;
                 self.inner
                     .log_ring
-                    .push(&format!("[didactum] {name} launched on port {port}"));
+                    .push(&format!("{MARK} {name} launched on port {port}"));
                 None
             }
         };
@@ -1248,6 +1251,29 @@ impl LocalEngineSupervisor {
         });
         if let Err(error) = self.shut_down(process).await {
             tracing::warn!(%error, "could not stop the hung engine");
+        }
+    }
+
+    /// Stop a managed server that says its GPU hung, so that healing restarts it. A server that is
+    /// starting, loading or being replaced is left to whoever is doing that.
+    async fn stop_if_hung(&self) {
+        let watched = {
+            let state = self.state();
+            state.process.as_ref().filter(|_| !state.loading).map(|p| (state.generation, p.pids()))
+        };
+        let (Some((generation, pids)), Some(server)) = (watched, self.server()) else {
+            return;
+        };
+        let deadline = tokio::time::Instant::now() + WATCHDOG_DEADLINE;
+        if !matches!(probe(&server, deadline).await.0, HealthProbe::Ready { gpu_stalled: true, .. }) {
+            return;
+        }
+        let Ok(_lifecycle) = self.inner.lifecycle.try_lock() else {
+            return;
+        };
+        // The answer is about this process, not one started since.
+        if self.process_ids() == Some(pids) {
+            self.stop_hung(generation).await;
         }
     }
 
@@ -2185,11 +2211,14 @@ impl LocalEngineSupervisor {
         }
     }
 
-    /// Restart a managed server that crashed, or re-attach a configured external one that
+    /// Restart a managed server that crashed or whose GPU hung, or re-attach a configured external one that
     /// came back. Never touches a server the user stopped, never downloads, and in Strict
     /// Offline Mode contacts nothing but loopback. Restarts go through the circuit breaker
     /// of [`HealPolicy`]; each one, and each opening of the circuit, is reported as a fault.
     pub async fn heal_if_crashed(&self) -> HealOutcome {
+        if !self.is_external() {
+            self.stop_if_hung().await;
+        }
         self.heal_if_crashed_inner(false).await
     }
 
@@ -2640,11 +2669,20 @@ impl LocalEngineSupervisor {
         }
     }
 
-    /// Every `interval`, notice a managed server that died and heal it (see
-    /// [`Self::heal_if_crashed`]), until `cancel` completes. The loop borrows this
-    /// supervisor, so a spawned loop keeps the server's owner alive until cancelled.
-    pub async fn run_self_heal_loop(&self, interval: Duration, cancel: impl Future<Output = ()>) {
+    /// Every `interval`, notice a managed server that died or hung and heal it (see
+    /// [`Self::heal_if_crashed`]), until `cancel` completes. `changed` hears the status whenever
+    /// the server went down, came back, or entered or left safe mode, a turn's own restart
+    /// included. The loop borrows this supervisor, so a spawned loop keeps the server's owner
+    /// alive until cancelled.
+    pub async fn run_self_heal_loop(
+        &self,
+        interval: Duration,
+        changed: impl Fn(LocalEngineStatus),
+        cancel: impl Future<Output = ()>,
+    ) {
         tokio::pin!(cancel);
+        let seen = |status: &LocalEngineStatus| (status.running, status.safe_mode);
+        let mut last = seen(&self.status());
         loop {
             tokio::select! {
                 biased;
@@ -2656,13 +2694,19 @@ impl LocalEngineSupervisor {
                 () = &mut cancel => return,
                 outcome = self.heal_if_crashed() => outcome,
             };
-            match outcome {
+            match &outcome {
                 HealOutcome::Healed { attempt } => {
                     tracing::info!(attempt, "the engine is back after a crash");
                 }
                 HealOutcome::Reattached => tracing::info!("the external server is back"),
                 HealOutcome::Failed(_) => tracing::debug!("engine self-heal did not succeed"),
                 _ => {}
+            }
+            let status = self.status();
+            let restarted = matches!(outcome, HealOutcome::Healed { .. } | HealOutcome::Reattached);
+            if restarted || seen(&status) != last {
+                last = seen(&status);
+                changed(status);
             }
         }
     }

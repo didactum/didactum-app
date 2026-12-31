@@ -117,8 +117,16 @@ pub async fn dispatch_command(
             let key = req_str(&args, "key")?.to_string();
             product_commands::license_activate(state, key).await
         }
+        "license_recover" => {
+            let email = req_str(&args, "email")?.to_string();
+            product_commands::license_recover(state, email).await
+        }
         "license_deactivate" => product_commands::license_deactivate(state).await,
-        "local_engine_full_speed" => to_json(state.local_engine.retry_full_speed().await?),
+        "local_engine_full_speed" => {
+            let status = state.local_engine.retry_full_speed().await?;
+            state.emit(AppEvent::LocalEngineStatus(status.clone()));
+            to_json(status)
+        }
         "local_engine_set_api_key" => cmd_local_engine_set_api_key(state, args).await,
         "local_engine_check_update" => cmd_local_engine_check_update(state).await,
         "local_engine_update" => cmd_local_engine_update().await,
@@ -2176,14 +2184,17 @@ async fn stage_engine_update(state: &Arc<AppState>) -> Result<(), ApiError> {
 
 /// Put a staged engine to work between two replies. One that fails is taken out again by itself.
 async fn swap_engine_when_free(state: &Arc<AppState>) {
-    if !state.local_engine.engine_staged() || state.is_busy() || state.gateway.in_flight() > 0 {
+    let busy = || state.is_busy() || state.gateway.in_flight() > 0;
+    // Asked again once every start is held back: a turn may begin in between.
+    if !state.local_engine.engine_staged() || busy() {
         return;
     }
-    match state.local_engine.swap_engine().await {
+    match state.local_engine.swap_engine(busy).await {
         Ok(true) => tracing::info!(version = ?state.local_engine.engine_version(), "the engine was updated"),
-        Ok(false) => {}
+        Ok(false) => return,
         Err(error) => tracing::warn!(%error, "the engine update was taken back"),
     }
+    state.emit(AppEvent::LocalEngineStatus(state.local_engine.status()));
 }
 
 /// Swaps a staged build in when nobody is using the Mac: as it goes to sleep, or after

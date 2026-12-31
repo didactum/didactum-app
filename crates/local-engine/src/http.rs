@@ -1057,6 +1057,12 @@ async fn download_once(
             // The server ignored the range: start over.
             hasher = Sha256::new();
             done = 0;
+        } else if done > 0 && response.status == StatusCode::RANGE_NOT_SATISFIABLE {
+            // What is on disk is not the start of this file: fetch it whole.
+            tokio::fs::remove_file(&part)
+                .await
+                .map_err(LocalEngineError::io("discard a stale download"))?;
+            return Err(LocalEngineError::Integrity("a partial download no longer matches its file".into()).into());
         } else if !response.status.is_success() {
             let code = response.status.as_u16();
             return Err(Failure::status(
@@ -1089,6 +1095,10 @@ async fn download_once(
             hasher.update(&chunk);
             done += chunk.len() as u64;
             progress(done);
+            // More than was promised: no reason to fill the disk with it.
+            if size.is_some_and(|total| done > total) {
+                break;
+            }
         }
         file.flush()
             .await

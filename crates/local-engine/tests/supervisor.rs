@@ -269,7 +269,8 @@ async fn a_crash_hands_the_observer_the_last_30_log_lines() {
     let (fault, lines) = seen.first().expect("the crash was reported");
     assert!(matches!(fault, local_engine::LocalEngineFault::CrashExit { exit_code: Some(7), .. }), "{fault:?}");
     assert_eq!(lines.len(), local_engine::LOG_RING_LINES);
-    assert_eq!(lines.last().unwrap(), "[didactum] Didactum Engine exited: code=7 signal=- uptime_s=0");
+    let exited = format!("{} {} Engine exited: code=7 signal=- uptime_s=0", protocol::brand::MARK, protocol::brand::DISPLAY);
+    assert_eq!(*lines.last().unwrap(), exited);
     assert_eq!(lines[lines.len() - 2], "Traceback: key=<api-key>", "the minted key never survives");
     assert!(lines.iter().any(|l| l == "boot step 39"));
     assert_eq!(supervisor.recent_logs(), *lines);

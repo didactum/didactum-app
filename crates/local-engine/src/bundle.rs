@@ -13,6 +13,7 @@ pub const DEFAULT_XATTR_CMD: &str = "/usr/bin/xattr";
 pub const QUARANTINE_ATTR: &str = "com.apple.quarantine";
 const QUARANTINE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const QUARANTINE_CLEAR_TIMEOUT: Duration = Duration::from_secs(120);
+const CODESIGN_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Run a tool with stdin closed, bounded by `limit`, and return its stdout.
 pub async fn run_bounded(program: &Path, args: &[&OsStr], limit: Duration) -> Result<String> {
@@ -38,6 +39,41 @@ pub async fn run_bounded(program: &Path, args: &[&OsStr], limit: Duration) -> Re
         )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Who has to have signed code before it is run or swapped in.
+#[derive(Debug, Clone)]
+pub struct CodeSign {
+    /// `/usr/bin/codesign`; tests put a stub here.
+    pub tool: PathBuf,
+    /// The Developer ID team a build is pinned to. Without one any whole signature will do.
+    pub team_id: Option<String>,
+}
+
+impl CodeSign {
+    /// `codesign --verify --strict` on each of `paths`, and on what is nested in them if `deep`.
+    pub async fn verify(&self, paths: &[&Path], deep: bool) -> Result<()> {
+        let requirement = match self.team_id.as_deref() {
+            // The team id goes into the requirement language: nothing but an id is let in.
+            Some(team) if team.len() == 10 && team.bytes().all(|b| b.is_ascii_alphanumeric()) => Some(format!(
+                "=anchor apple generic and certificate leaf[subject.OU] = \"{team}\""
+            )),
+            Some(_) => return Err(LocalEngineError::Integrity("this build has a malformed Developer ID team".into())),
+            None => None,
+        };
+        let mut args: Vec<&OsStr> = vec!["--verify".as_ref(), "--strict".as_ref()];
+        if deep {
+            args.push("--deep".as_ref());
+        }
+        if let Some(requirement) = &requirement {
+            args.extend::<[&OsStr; 2]>(["-R".as_ref(), requirement.as_ref()]);
+        }
+        args.extend(paths.iter().map(|path| path.as_os_str()));
+        run_bounded(&self.tool, &args, CODESIGN_TIMEOUT)
+            .await
+            .map(|_| ())
+            .map_err(|e| LocalEngineError::Integrity(format!("the update's code signature does not verify: {e}")))
+    }
 }
 
 /// Clear `com.apple.quarantine` recursively from `bundle` using `xattr_cmd`.

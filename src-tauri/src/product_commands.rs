@@ -247,8 +247,13 @@ pub async fn license_get(state: &Arc<AppState>) -> Result<Value, ApiError> {
 }
 
 pub async fn license_activate(state: &Arc<AppState>, key: String) -> Result<Value, ApiError> {
-    blocking(state, move |s| license::activate(&s.machine_db, Gate::BUILD, &key)).await?;
+    crate::license_server::activate(state, &key).await?;
     license_get(state).await
+}
+
+/// Email the keys bought with `email` to that address.
+pub async fn license_recover(state: &Arc<AppState>, email: String) -> Result<Value, ApiError> {
+    crate::license_server::recover(state, &email).await
 }
 
 /// Take this Mac off the licence.

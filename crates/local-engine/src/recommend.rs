@@ -3,6 +3,8 @@
 //! Writing a token reads the weights that work on it once, so memory bandwidth over those bytes
 //! is the speed. The first model offered is the smartest that keeps ahead of a fast reader.
 
+use std::cmp::Ordering;
+
 use protocol::{HardwareProfile, ModelCatalogItem, ModelTier};
 use serde_json::Value;
 
@@ -16,12 +18,13 @@ pub const TARGET_DECODE_TOK_S: f64 = 100.0;
 pub const LEAST_DECODE_TOK_S: f64 = 60.0;
 
 /// GB held in memory and GB read for each token, for the models with experts. A dense model holds
-/// and reads its whole file. From timed runs on an M5 Pro, scaled to the build the catalog offers.
+/// and reads its whole file. From timed runs on an M5 Pro,
+/// drafting counted in; a build we did not time is scaled from one we did.
 const EXPERTS: [(&str, f64, f64); 5] = [
     ("mlx-community/gemma-4-26b-a4b-it-4bit", 15.37, 3.24),
     ("lmstudio-community/Inkling-2-Mini-MLX-4bit", 17.27, 4.08),
     // 12.8 GB of the file are word tables, read from disk as they are needed.
-    ("mlx-community/Qwen4-35B-A3B-oQ4e-mtp", 22.4, 2.84),
+    ("mlx-community/Qwen4-35B-A3B-oQ4e-mtp", 22.4, 1.83),
     ("mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit", 19.54, 3.88),
     ("mistralai/NemoChonk-Nano-95B-A7B-Preview", 63.33, 7.6),
 ];
@@ -38,7 +41,7 @@ pub struct Pace {
 pub struct Advice {
     pub recommended: Option<String>,
     pub deepest: Option<String>,
-    /// Tokens a second measured on such Macs. A speed the server only worked out is left out.
+    /// Tokens a second measured on such Macs, by their owners or by the maker. A speed the server only worked out is left out.
     pub measured: Vec<(String, f64)>,
 }
 
@@ -51,7 +54,7 @@ impl Advice {
         };
         let measured = models
             .iter()
-            .filter(|m| m["basis"] == "measured" && m["source"] == "fleet")
+            .filter(|m| m["basis"] == "measured" && (m["source"] == "fleet" || m["source"] == "lab"))
             .filter_map(|m| Some((m["hf_repo"].as_str()?.to_string(), m["decode_tok_s"].as_f64()?)))
             .filter(|(_, speed)| speed.is_finite() && *speed > 0.0)
             .collect();
@@ -127,13 +130,22 @@ pub(crate) fn mark(
             .find(|(_, at)| good(*at) && items[*at].decode_tok_s.is_some_and(|s| s >= speed))
             .map(|(_, at)| *at)
     };
+    let fastest = || {
+        let near = picks.iter().filter(|(tier, at)| *tier as usize >= least && good(*at));
+        near.max_by(|(_, a), (_, b)| items[*a].decode_tok_s.partial_cmp(&items[*b].decode_tok_s).unwrap_or(Ordering::Equal))
+            .map(|(_, at)| *at)
+    };
     let recommended = match by_memory {
         // The learner's own build, or one a connected server has: nothing beats it unmeasured.
         Some(at) if items[at].decode_tok_s.is_none() => Some(at),
         _ => advised(advice.and_then(|a| a.recommended.as_ref()))
             .or_else(|| best(TARGET_DECODE_TOK_S))
             .or_else(|| best(LEAST_DECODE_TOK_S))
-            .or(by_memory),
+            .or(by_memory)
+            // Nothing in the tier this Mac's memory is for fits it: the fastest near it, else the
+            // smartest there is.
+            .or_else(fastest)
+            .or_else(|| picks.last().map(|(_, at)| *at)),
     };
     let deepest = advised(advice.and_then(|a| a.deepest.as_ref())).or_else(|| best(0.0));
     if let Some(at) = recommended {

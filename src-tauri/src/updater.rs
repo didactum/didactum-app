@@ -29,11 +29,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use base64::Engine as _;
-use local_engine::{EngineRelease, LocalEngineSupervisor};
+use local_engine::bundle::CodeSign;
+use local_engine::{EngineRelease, LocalEngineError, LocalEngineSupervisor, MAX_ENGINE_ARCHIVE_BYTES};
 use protocol::{ApiError, ErrorCode};
 use serde::{Deserialize, Serialize};
 
 use crate::hot_update::{HotBundleManager, StagedHotBundle};
+use crate::license::Gate;
 
 pub const MANIFEST_NAME: &str = "latest.json";
 /// Written by every healthy start; the relaunch helper waits for a fresh one.
@@ -118,6 +120,11 @@ impl UpdateSource {
     /// feed is HTTPS and stays that way.
     fn allows_lan_http(&self) -> bool {
         self.origin != SourceOrigin::Default
+    }
+
+    /// The release server the brand runs itself, and not GitHub or a place a person typed in.
+    fn is_own_feed(&self) -> bool {
+        self.origin == SourceOrigin::Default && self.github_repo.is_none()
     }
 
     /// A folder or plain-HTTP server a person typed in: the only place an unsigned
@@ -366,6 +373,14 @@ impl ChannelStore {
         let bucket = rand::random::<u16>() % BUCKETS;
         self.put(BUCKET_KEY, serde_json::json!(bucket))?;
         Ok(bucket)
+    }
+
+    /// The key this Mac holds, in a build that sells licences.
+    fn licence_key(&self, gate: Gate) -> Option<String> {
+        match self {
+            Self::Machine(db) if gate.enabled => crate::license::stored(db).ok().flatten(),
+            _ => None,
+        }
     }
 
     pub fn policy(&self) -> Result<ChannelPolicy, ApiError> {
@@ -670,7 +685,9 @@ pub fn network_gate(location: &Location, offline: bool) -> Result<(), ApiError> 
 struct EngineOffer {
     release: EngineRelease,
     archive: Location,
-    size: Option<u64>,
+    size: u64,
+    /// Whether a person named the source, which may then be on their own network.
+    allow_lan_http: bool,
 }
 
 /// `latest.json`, as `scripts/distribute-local.mjs --dist` writes it.
@@ -799,7 +816,7 @@ impl Manifest {
     }
 
     /// The engine this release brings, where it is and its size, if an app at `native` can run it.
-    fn engine(&self, manifest: &Location, native: &str) -> Result<Option<EngineOffer>, ApiError> {
+    fn engine(&self, source: &UpdateSource, native: &str) -> Result<Option<EngineOffer>, ApiError> {
         let (Some(version), Some(url), Some(sha256)) = (&self.engine_version, &self.engine_url, &self.engine_sha256) else {
             return Ok(None);
         };
@@ -807,13 +824,17 @@ impl Manifest {
         if !is_version(version) || !hex {
             return Err(ApiError::bad_request("the update manifest names an engine without a version or a digest"));
         }
+        let Some(size) = self.engine_size.filter(|size| (1..=MAX_ENGINE_ARCHIVE_BYTES).contains(size)) else {
+            return Err(ApiError::bad_request("the update manifest names an engine without a size, or one too large to fetch"));
+        };
         if self.min_native_version.as_deref().is_some_and(|least| compare_versions(least, native).is_gt()) {
             return Ok(None);
         }
         Ok(Some(EngineOffer {
             release: EngineRelease { version: version.clone(), sha256: sha256.clone() },
-            archive: resolve_relative(manifest, url)?,
-            size: self.engine_size,
+            archive: resolve_relative(&source.manifest, url)?,
+            size,
+            allow_lan_http: source.allows_lan_http(),
         }))
     }
 
@@ -902,9 +923,8 @@ fn resolve_relative(base: &Location, target: &str) -> Result<Location, ApiError>
 fn manifest_candidates(source: &UpdateSource, channel: Channel) -> Vec<Location> {
     let name = format!("{}.json", channel.as_str());
     // The brand's own feed keeps each channel in a folder.
-    let own_feed = source.origin == SourceOrigin::Default && source.github_repo.is_none();
     let folder = match &source.manifest {
-        Location::Url(url) if own_feed => url
+        Location::Url(url) if source.is_own_feed() => url
             .strip_suffix(MANIFEST_NAME)
             .map(|dir| Location::Url(format!("{dir}{}/{MANIFEST_NAME}", channel.as_str()))),
         _ => None,
@@ -934,7 +954,7 @@ fn manifest_candidates(source: &UpdateSource, channel: Channel) -> Vec<Location>
     folder.into_iter().chain(sibling).chain([source.manifest.clone()]).collect()
 }
 
-async fn fetch_manifest(location: &Location, allow_lan_http: bool) -> Result<serde_json::Value, ApiError> {
+async fn fetch_manifest(location: &Location, key: Option<&str>, allow_lan_http: bool) -> Result<serde_json::Value, ApiError> {
     match location {
         Location::Path(path) => {
             let bytes = tokio::fs::read(path).await.map_err(|e| {
@@ -943,16 +963,27 @@ async fn fetch_manifest(location: &Location, allow_lan_http: bool) -> Result<ser
             serde_json::from_slice(&bytes)
                 .map_err(|e| ApiError::bad_request(format!("unreadable update manifest: {e}")))
         }
-        Location::Url(url) => Ok(local_engine::remote::fetch_json(url, allow_lan_http).await?),
+        Location::Url(url) => Ok(local_engine::remote::fetch_json_as(url, key, allow_lan_http).await?),
     }
 }
 
-/// The brand's own release server decides by `bucket` which release a Mac is offered.
-fn ask_in_bucket(source: &UpdateSource, location: Location, bucket: u16) -> Location {
-    let own_feed = source.origin == SourceOrigin::Default && source.github_repo.is_none();
-    match location {
-        Location::Url(url) if own_feed => Location::Url(format!("{url}?bucket={bucket}")),
-        other => other,
+/// What the brand's own release server is told, and nobody else.
+#[derive(Default)]
+pub struct Asker {
+    /// By which it decides which release of a staged rollout this Mac is offered.
+    pub bucket: u16,
+    /// The licence key here, for a channel that takes one.
+    pub key: Option<String>,
+}
+
+impl Asker {
+    fn ask(&self, source: &UpdateSource, location: &Location) -> (Location, Option<&str>) {
+        match location {
+            Location::Url(url) if source.is_own_feed() => {
+                (Location::Url(format!("{url}?bucket={}", self.bucket)), self.key.as_deref())
+            }
+            other => (other.clone(), None),
+        }
     }
 }
 
@@ -962,15 +993,15 @@ pub async fn read_manifest(
     source: &UpdateSource,
     offline: bool,
     channel: Channel,
-    bucket: u16,
+    asker: &Asker,
     trust: &Trust,
 ) -> Result<Manifest, ApiError> {
     network_gate(&source.manifest, offline)?;
     let mut last = ApiError::not_found("no update manifest");
     let mut found = None;
     for location in manifest_candidates(source, channel) {
-        let asked = ask_in_bucket(source, location.clone(), bucket);
-        match fetch_manifest(&asked, source.allows_lan_http()).await {
+        let (asked, key) = asker.ask(source, &location);
+        match fetch_manifest(&asked, key, source.allows_lan_http()).await {
             Ok(value) => {
                 found = Some((value, location));
                 break;
@@ -1322,23 +1353,11 @@ fn check_signing_policy(source: &UpdateSource, trust: &Trust) -> Result<(), Refu
 
 /// `codesign --verify`, pinned to the release team in a Developer ID build.
 pub async fn verify_code_signature(app: &Path, tools: &Tools, trust: &Trust) -> Result<(), ApiError> {
-    let requirement = match trust.team_id.as_deref() {
-        // The team id goes into the requirement language: nothing but an id is let in.
-        Some(team) if team.len() == 10 && team.bytes().all(|b| b.is_ascii_alphanumeric()) => Some(format!(
-            "=anchor apple generic and certificate leaf[subject.OU] = \"{team}\""
-        )),
-        Some(_) => return Err(integrity("this build has a malformed Developer ID team".into())),
-        None => None,
-    };
-    let mut args: Vec<&OsStr> = vec!["--verify".as_ref(), "--deep".as_ref(), "--strict".as_ref()];
-    if let Some(requirement) = &requirement {
-        args.extend::<[&OsStr; 2]>(["-R".as_ref(), requirement.as_ref()]);
-    }
-    args.push(app.as_os_str());
-    local_engine::bundle::run_bounded(&tools.codesign, &args, TOOL_TIMEOUT)
-        .await
-        .map(|_| ())
-        .map_err(|e| integrity(format!("the update's code signature does not verify: {e}")))
+    let signed = CodeSign { tool: tools.codesign.clone(), team_id: trust.team_id.clone() };
+    signed.verify(&[app], true).await.map_err(|error| match error {
+        LocalEngineError::Integrity(why) => integrity(why),
+        error => error.into(),
+    })
 }
 
 /// When the app cannot be swapped in place, fetch the release's disk image instead and
@@ -1892,7 +1911,8 @@ impl Updater {
                 policy.channel.as_str()
             ))
         };
-        let manifest = read_manifest(source, offline, policy.channel, self.channels.bucket()?, &self.trust()).await?;
+        let asker = Asker { bucket: self.channels.bucket()?, key: self.channels.licence_key(Gate::BUILD) };
+        let manifest = read_manifest(source, offline, policy.channel, &asker, &self.trust()).await?;
         if let Some(seq) = manifest.seq {
             if seq < policy.mark.seen.max(policy.mark.applied) {
                 return Err(older(seq));
@@ -1907,7 +1927,7 @@ impl Updater {
         }
         // As below: never from a replayed manifest.
         // A malformed engine entry must not hold the app's own update back.
-        let engine = manifest.engine(&source.manifest, native).unwrap_or_else(|error| {
+        let engine = manifest.engine(source, native).unwrap_or_else(|error| {
             tracing::warn!(error = %error.message, "ignoring the engine in the update manifest");
             None
         });
@@ -2043,34 +2063,51 @@ impl Updater {
     /// swapped in later, between two replies.
     pub async fn stage_engine(&self, engine: &LocalEngineSupervisor, offline: bool) -> Result<(), ApiError> {
         let _work = self.work.lock().await;
-        let Some(offer) = self.engine.lock().unwrap_or_else(PoisonError::into_inner).take() else {
+        let Some(offer) = self.engine.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
             return Ok(());
         };
-        if !engine.wants_engine(&offer.release).await {
-            return Ok(());
+        let staged = match engine.wants_engine(&offer.release).await {
+            true => {
+                network_gate(&offer.archive, offline)?;
+                self.fetch_engine(engine, &offer).await
+            }
+            false => Ok(()),
+        };
+        // A bad archive stays bad. After anything else, a lost connection above all, the offer
+        // stands and the next round tries again.
+        if matches!(staged, Ok(()) | Err(LocalEngineError::Integrity(_))) {
+            *self.engine.lock().unwrap_or_else(PoisonError::into_inner) = None;
         }
+        Ok(staged?)
+    }
+
+    async fn fetch_engine(&self, engine: &LocalEngineSupervisor, offer: &EngineOffer) -> Result<(), LocalEngineError> {
+        let io = |context: &str| {
+            let context = context.to_string();
+            move |source| LocalEngineError::Io { context, source }
+        };
         let folder = engine.engine_staging_dir();
-        tokio::fs::create_dir_all(&folder)
-            .await
-            .map_err(|e| ApiError::internal(format!("cannot create {}: {e}", folder.display())))?;
+        tokio::fs::create_dir_all(&folder).await.map_err(io("create the engine folder"))?;
         let archive = folder.join("engine.tar.gz");
+        let sha256 = &offer.release.sha256;
         match &offer.archive {
             Location::Path(path) => {
-                tokio::fs::copy(path, &archive)
-                    .await
-                    .map_err(|e| ApiError::not_found(format!("cannot read {}: {e}", path.display())))?;
+                tokio::fs::copy(path, &archive).await.map_err(io("read the engine archive"))?;
             }
             Location::Url(url) => {
-                network_gate(&offer.archive, offline)?;
-                let sha256 = &offer.release.sha256;
-                local_engine::remote::download_verified(url, &archive, offer.size, sha256, true, &|_| {}).await?;
+                let lan = offer.allow_lan_http;
+                local_engine::remote::download_verified(url, &archive, Some(offer.size), sha256, lan, &|_| {}).await?;
             }
         }
         // Verified here for both: a folder copy has had no check yet.
-        let (digest, _) = sha256_file(&archive).await?;
-        let staged = match digest.eq_ignore_ascii_case(&offer.release.sha256) {
-            true => engine.stage_engine(&archive, &offer.release).await.map_err(ApiError::from),
-            false => Err(integrity("the engine archive does not match its published SHA-256".into())),
+        let hashed = sha256_file(&archive).await.map_err(|e| LocalEngineError::Internal(e.message));
+        let staged = match hashed {
+            Ok((digest, _)) if digest.eq_ignore_ascii_case(sha256) => {
+                let signed = CodeSign { tool: self.tools().codesign, team_id: self.trust().team_id };
+                engine.stage_engine(&archive, &offer.release, &signed).await
+            }
+            Ok(_) => Err(LocalEngineError::Integrity("the engine archive does not match its published SHA-256".into())),
+            Err(error) => Err(error),
         };
         let _ = tokio::fs::remove_file(&archive).await;
         staged
@@ -2317,7 +2354,7 @@ mod tests {
     async fn offline_check_reads_a_local_folder_and_never_touches_the_network() {
         let root = TestDir::new();
         let (dist, _) = dist_folder(&root.0, "99.0.0");
-        let manifest = read_manifest(&folder_source(&dist), true, Channel::Stable, 0, &local_trust())
+        let manifest = read_manifest(&folder_source(&dist), true, Channel::Stable, &Asker::default(), &local_trust())
             .await
             .unwrap();
         assert_eq!(manifest.version, "99.0.0");
@@ -2331,7 +2368,7 @@ mod tests {
             origin: SourceOrigin::Settings,
             github_repo: None,
         };
-        let refused = read_manifest(&remote, true, Channel::Stable, 0, &local_trust()).await;
+        let refused = read_manifest(&remote, true, Channel::Stable, &Asker::default(), &local_trust()).await;
         assert_eq!(refused.unwrap_err().code, ErrorCode::Forbidden);
 
         let updater = local_updater(stub_tools(&root.0, true));
@@ -2398,7 +2435,7 @@ mod tests {
         let staging = root.0.join("Applications/.Didactum.app.new-99.0.0");
         let source = folder_source(&dist);
         let trust = local_trust();
-        let manifest = read_manifest(&source, true, Channel::Stable, 0, &trust).await.unwrap();
+        let manifest = read_manifest(&source, true, Channel::Stable, &Asker::default(), &trust).await.unwrap();
 
         let tampered = Manifest { sha256: sha.chars().rev().collect(), ..manifest.clone() };
         let error = stage(&source, &tampered, true, &app, &stub_tools(&root.0, true), &trust).await.unwrap_err();
@@ -2424,7 +2461,7 @@ mod tests {
         std::fs::create_dir_all(&old_staging).unwrap();
         let source = folder_source(&dist);
         let trust = local_trust();
-        let manifest = read_manifest(&source, true, Channel::Stable, 0, &trust).await.unwrap();
+        let manifest = read_manifest(&source, true, Channel::Stable, &Asker::default(), &trust).await.unwrap();
         stage(&source, &manifest, true, &app, &stub_tools(&root.0, true), &trust).await.unwrap();
         assert!(!old_staging.exists());
         assert!(app.is_dir());
@@ -2442,7 +2479,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_brands_own_feed_hears_the_rollout_number_which_never_changes() {
+    fn only_the_brands_own_feed_hears_the_rollout_number_and_the_licence_key() {
         let store = ChannelStore::Memory(Mutex::default());
         let bucket = store.bucket().unwrap();
         assert!(bucket < BUCKETS && store.bucket().unwrap() == bucket);
@@ -2453,14 +2490,25 @@ mod tests {
             github_repo: repo.map(str::to_string),
         };
         let own = at(SourceOrigin::Default, None);
+        let asker = Asker { bucket: 42, key: Some("ACME1.key.sig".into()) };
         let asked: Vec<String> = manifest_candidates(&own, Channel::Beta)
             .into_iter()
-            .map(|location| ask_in_bucket(&own, location, 42).to_string())
+            .map(|location| asker.ask(&own, &location).0.to_string())
             .collect();
         assert_eq!(asked[0], "https://updates.example.test/releases/beta/latest.json?bucket=42");
+        assert_eq!(asker.ask(&own, &own.manifest).1, Some("ACME1.key.sig"));
         for other in [at(SourceOrigin::Settings, None), at(SourceOrigin::Default, Some("o/r"))] {
-            assert_eq!(ask_in_bucket(&other, other.manifest.clone(), 42), other.manifest);
+            assert_eq!(asker.ask(&other, &other.manifest), (other.manifest.clone(), None));
         }
+
+        // Only a build that sells licences has a key to show.
+        let db = db::DidactumDb::open_in_memory().unwrap();
+        let (pair, gate) = crate::license::tests::publisher();
+        let held = crate::license::tests::key(&pair, r#"{"plan":"pro"}"#);
+        crate::license::activate(&db, gate, &held).unwrap();
+        let store = ChannelStore::Machine(db);
+        assert_eq!(store.licence_key(gate), Some(held));
+        assert_eq!(store.licence_key(Gate { enabled: false, ..gate }), None);
     }
 
     /// A folder with `dade-server` in it that says it is `version`, packed as a release packs it.
@@ -2477,7 +2525,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_engine_is_staged_from_its_manifest_only_when_its_digest_matches() {
+    async fn an_engine_is_staged_from_its_manifest_only_when_its_digest_and_signature_match() {
         let root = TestDir::new();
         let (dist, _) = dist_folder(&root.0, current_version());
         let archive = engine_archive(&dist, "99.1.0");
@@ -2486,20 +2534,40 @@ mod tests {
         engine_archive(&installed, "0.1.0");
 
         let (good, _) = protocol::sha256::sha256_file(&archive).unwrap();
-        for (digest, native, staged) in [("0".repeat(64), "9.0.0", false), (good.clone(), "0.0.1", false), (good, "9.0.0", true)] {
+        let size = std::fs::metadata(&archive).unwrap().len();
+        let bad = "0".repeat(64);
+        for (digest, native, signed, staged) in [
+            (&bad, "9.0.0", true, false),
+            (&good, "0.0.1", true, false),
+            (&good, "9.0.0", false, false),
+            (&good, "9.0.0", true, true),
+        ] {
             let engine = LocalEngineSupervisor::with_hardware(
                 local_engine::LocalEngineConfig::new(root.0.join("engine"), root.0.join("models")),
                 local_engine::classify_hardware("arm64", "27.0", 32 << 30, None, 0),
             );
-            let manifest: Manifest = serde_json::from_value(serde_json::json!({
-                "version": "1.0.0", "sha256": "a".repeat(64), "url": "x.tar.gz", "minNativeVersion": "1.0.0",
-                "engineVersion": "99.1.0", "engineUrl": "dade-server.tar.gz", "engineSha256": digest,
-            }))
-            .unwrap();
-            let updater = local_updater(stub_tools(&root.0, true));
-            *updater.engine.lock().unwrap() = manifest.engine(&folder_source(&dist).manifest, native).unwrap();
+            let manifest = |size: u64| -> Manifest {
+                serde_json::from_value(serde_json::json!({
+                    "version": "1.0.0", "sha256": "a".repeat(64), "url": "x.tar.gz", "minNativeVersion": "1.0.0",
+                    "engineVersion": "99.1.0", "engineUrl": "dade-server.tar.gz", "engineSha256": digest, "engineSize": size,
+                }))
+                .unwrap()
+            };
+            let source = folder_source(&dist);
+            let updater = local_updater(stub_tools(&root.0, signed));
+            let offer = manifest(size).engine(&source, native).unwrap();
+            if let Some(offer) = offer.clone() {
+                // Out of reach for now, as after a dropped connection: asked for again next time.
+                let gone = EngineOffer { archive: Location::Path(dist.join("gone.tar.gz")), ..offer };
+                *updater.engine.lock().unwrap() = Some(gone);
+                assert!(updater.stage_engine(&engine, true).await.is_err());
+                assert!(updater.engine.lock().unwrap().is_some(), "the offer stands");
+            }
+            *updater.engine.lock().unwrap() = offer;
             let outcome = updater.stage_engine(&engine, true).await;
-            assert_eq!(engine.engine_staged(), staged, "{digest} on {native}: {outcome:?}");
+            assert_eq!(engine.engine_staged(), staged, "{digest} on {native}, signed {signed}: {outcome:?}");
+            assert!(updater.engine.lock().unwrap().is_none(), "a bad archive is not fetched again");
+            assert!(manifest(MAX_ENGINE_ARCHIVE_BYTES + 1).engine(&source, native).is_err() || native == "0.0.1");
         }
     }
 

@@ -3,7 +3,8 @@
 //! A key is `<tag>.<payload>.<signature>`: the tag two to six capitals and the format version
 //! (`AB1`), both parts unpadded base64url. The signature is over `<tag>.<payload>` as written,
 //! so nothing else the publisher signs with this key can pass for a licence. The key alone decides:
-//! a server is only ever asked for a newer one (see `license_server`).
+//! a server only gives this Mac its
+//! place, a newer key, or one for the short key an account shows (see `license_server`).
 //!
 //! Without a licence gate (`license_enabled = false`) every call answers `AlwaysUnlocked`.
 //! With one: fourteen days with everything, then chat on Fast and Balanced models and one
@@ -26,6 +27,8 @@ pub const FREE_AGENTS: usize = 1;
 const DAY: i64 = 86_400;
 
 const SETTING_KEY: &str = "license_key";
+/// Whether the publisher's server has yet to hear that this Mac uses the key.
+const SETTING_PENDING_ENROLL: &str = "license_pending_enroll";
 const SETTING_TRIAL_STARTED: &str = "license_trial_started";
 /// The latest time seen, so winding the clock back does not restart a trial or a term.
 const SETTING_SEEN: &str = "license_seen_at";
@@ -253,6 +256,16 @@ pub fn activate(db: &db::DidactumDb, gate: Gate, token: &str) -> Result<(), ApiE
     Ok(db.set_setting(SETTING_KEY, &Value::from(token.trim()))?)
 }
 
+/// Whether the server has not said yet that this Mac has a place on its licence. A key from before
+/// that was asked counts as one it has not heard of.
+pub(crate) fn pending_enroll(db: &db::DidactumDb) -> Result<bool, ApiError> {
+    Ok(db.get_setting(SETTING_PENDING_ENROLL)?.and_then(|v| v.as_bool()).unwrap_or(true))
+}
+
+pub(crate) fn set_pending_enroll(db: &db::DidactumDb, pending: bool) -> Result<(), ApiError> {
+    Ok(db.set_setting(SETTING_PENDING_ENROLL, &Value::from(pending))?)
+}
+
 /// The key on this Mac.
 pub(crate) fn stored(db: &db::DidactumDb) -> Result<Option<String>, ApiError> {
     Ok(db.get_setting(SETTING_KEY)?.and_then(|v| v.as_str().map(str::to_string)))
@@ -291,6 +304,7 @@ pub(crate) fn renew(db: &db::DidactumDb, gate: Gate, held: &str, fresh: &str) ->
 }
 
 pub fn remove(db: &db::DidactumDb) -> Result<(), ApiError> {
+    db.set_setting(SETTING_PENDING_ENROLL, &Value::Null)?;
     Ok(db.set_setting(SETTING_KEY, &Value::Null)?)
 }
 

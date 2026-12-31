@@ -347,6 +347,24 @@
   }
 }
 
+.workspace:has(> .safe-mode) {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.workspace > .safe-mode ~ :is(.code, .studio, .work-chat, .work-settings) {
+  grid-area: 2 / 1;
+}
+
+.safe-mode {
+  grid-area: 1 / 1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 20px;
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+
 .work-row,
 .work-progress {
   display: flex;
