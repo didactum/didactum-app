@@ -1,0 +1,17 @@
+[profile.default]
+# control_native has its own main (harness = false) and cannot be listed by nextest; run it with
+# `cargo test --workspace --profile ci --test control_native`.
+default-filter = "not binary(control_native)"
+test-threads = "num-cpus"
+
+[profile.ci]
+fail-fast = false
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+# These OCR through the machine's one Vision service and fail when run against each other.
+[test-groups]
+serial = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "test(=media::tests::photo_ocr_returns_top_left_line_boxes_in_reading_order) | test(=media::tests::scanned_pdf_pages_are_ocrd_one_by_one_with_line_boxes) | test(=media::tests::ocr_warmup_exercises_full_vision_recognition_pipeline) | test(=text_only_endpoint_and_persisted_vision_sidecar_skip_blob_reprocessing)"
+test-group = "serial"

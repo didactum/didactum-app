@@ -13,12 +13,9 @@ permissions:
   contents: read
 
 jobs:
-  gate:
+  js-gate:
     runs-on: macos-15
-    timeout-minutes: 60
-    env:
-      CARGO_BUILD_JOBS: "3"
-      CARGO_TERM_COLOR: always
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,14 +28,71 @@ jobs:
             package-lock.json
             runtime/package-lock.json
             web/package-lock.json
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
       - name: Install JS dependencies
         run: |
           npm ci
           npm ci --prefix runtime
           npm ci --prefix web
-      - name: Gate
-        run: scripts/dev.sh gate
+      - name: Build assets and web app
+        run: node scripts/build-assets.mjs
+      - name: Hygiene
+        run: node scripts/check-hygiene.mjs
+      - name: Release script tests
+        run: node --test scripts/distribute-local.test.mjs
+      - name: Runtime typecheck and tests
+        working-directory: runtime
+        run: |
+          npm run typecheck
+          npm test
+      - name: Web typecheck and tests
+        working-directory: web
+        run: |
+          npm run typecheck
+          npm test
+
+  rust-lint:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      BRAND_ALLOW_MISSING_ASSETS: "1" # clippy only type-checks, so placeholder assets do
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  rust-test:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: runtime/package-lock.json
+      - name: Build runtime assets
+        run: |
+          npm ci --prefix runtime
+          node scripts/build-assets.mjs --runtime-only
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
+      - name: Tests
+        run: |
+          # One test thread per core, each with its own library: macOS's default of 256 open files is too few.
+          ulimit -n 10240 2>/dev/null || true
+          cargo nextest run --cargo-profile ci --profile ci --workspace --no-fail-fast --locked
+      - name: Native control selftest
+        run: cargo test --workspace --profile ci --test control_native --locked
+      - name: Doc tests
+        run: cargo test --doc --workspace --profile ci --locked
