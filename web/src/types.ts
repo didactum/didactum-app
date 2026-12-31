@@ -537,6 +537,8 @@ export interface ModelCatalogItem {
   tierPicks?: ModelTier[];
   installed: boolean;
   localPath: string | null;
+  /** The folder of the copy on disk, `name` or `org/name`; absent from an older app. */
+  localId?: string | null;
 }
 
 export interface LocalEngineStatus {

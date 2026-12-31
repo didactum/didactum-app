@@ -4,13 +4,14 @@ use render::diagram::{
 };
 use render::eyes::{
     audit_boxes, audit_boxes_in_viewport, detect_blank_frame, meets_wcag_aa, rasterize_svg_png,
-    rasterize_svg_rgba, wcag_contrast_ratio, AuditBox, LayoutIssue,
+    rasterize_svg_rgba, safe_usvg_options, safe_usvg_resolvers, wcag_contrast_ratio, AuditBox,
+    LayoutIssue,
 };
 use render::ink::{
     freehand_stroke, measure_text_box, sketch_arrow, sketch_line, sketch_rect, FreehandOptions,
     SketchOptions, StrokePoint, TextDirection,
 };
-use render::math::render_latex;
+use render::math::{render_latex, render_latex_with_options, MathRenderOptions};
 use render::music::render_abc;
 use render::shader::{compile_wgsl, ShaderError};
 
@@ -33,6 +34,28 @@ fn math_renders_outlined_paths_with_zero_text_and_mhchem() {
     let pu = render_latex(r"\pu{9.81 m/s^2}").expect("mhchem \\pu failed");
     assert!(pu.svg.contains("<path"), "expected outlined <path> in \\pu");
     assert_eq!(pu.svg.matches("<text").count(), 0, "must have zero <text> in \\pu");
+}
+
+#[test]
+fn tall_formulas_keep_their_ink_below_the_top_edge() {
+    let unpadded = MathRenderOptions {
+        padding: 0.0,
+        ..Default::default()
+    };
+    for tex in [
+        r"\frac{\frac{1}{x^2}}{\frac{y^3}{\sqrt{2}}}",
+        r"\left(\frac{\frac{a}{b}}{\frac{c}{d}}\right)^{10}",
+        r"x^{2^{2^{2}}}",
+    ] {
+        let math = render_latex_with_options(tex, &unpadded).unwrap();
+        let resolvers = safe_usvg_resolvers();
+        let tree = resvg::usvg::Tree::from_str(&math.svg, &safe_usvg_options(), &resolvers).unwrap();
+        let ink = tree.root().abs_stroke_bounding_box();
+        assert!(ink.is_some_and(|b| b.top() >= 0.0), "{tex}: {ink:?}");
+        // The declared height grew with the viewBox, so nothing is scaled down to fit.
+        let drawn = f64::from(tree.size().width() / tree.size().height());
+        assert!((drawn - math.width / math.height).abs() < 1e-3, "{tex}");
+    }
 }
 
 // ---------------------------------------------------------------------------

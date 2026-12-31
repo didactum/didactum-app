@@ -77,7 +77,8 @@ async function copyMcpConfig() {
 
 /** The folder's own `owner/name`, since two owners can share a model name. */
 const deleteId = (model: ModelCatalogItem): string =>
-  model.repoId.includes('/') && model.localPath?.endsWith(`/${model.repoId}`) ? model.repoId : model.id;
+  model.localId ??
+  (model.repoId.includes('/') && model.localPath?.endsWith(`/${model.repoId}`) ? model.repoId : model.id);
 
 export function LocalEngineSetupModal(props: {
   status: LocalEngineStatus | null;

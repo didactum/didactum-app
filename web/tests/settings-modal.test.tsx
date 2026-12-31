@@ -499,7 +499,13 @@ describe('Settings', () => {
   it('deletes one local model and cleans up all models via 2-step inline confirms', async () => {
     const localModels = catalog.map((m) =>
       m.id === 'Qwen3.5-9B-MLX-4bit'
-        ? { ...m, installed: true, localPath: '/models/mlx-community/Qwen3.5-9B-MLX-4bit' }
+        ? // Another publisher's copy stands in the catalog card.
+          {
+            ...m,
+            installed: true,
+            localPath: '/models/lmstudio-community/Qwen3.5-9B-MLX-4bit',
+            localId: 'lmstudio-community/Qwen3.5-9B-MLX-4bit',
+          }
         : m.id === 'Qwen3.5-4B-MLX-4bit'
           ? { ...m, installed: true, localPath: '/models/mlx-community/Qwen3.5-4B-MLX-4bit' }
           : m,
@@ -531,7 +537,7 @@ describe('Settings', () => {
     await act(() => void confirmBtn!.click());
     await flush(6);
     // By its folder, which no other owner's model shares.
-    expect(call).toHaveBeenCalledWith('local_engine_delete_model', { modelId: 'mlx-community/Qwen3.5-9B-MLX-4bit' });
+    expect(call).toHaveBeenCalledWith('local_engine_delete_model', { modelId: 'lmstudio-community/Qwen3.5-9B-MLX-4bit' });
 
     // Clean up all models footer: shows total size + 2-step inline confirm.
     const footer = root.querySelector('[data-testid="model-storage-footer"]');

@@ -92,6 +92,31 @@ impl Painter {
         self.push(role, FacetShape::Arrow(a, b), self.depth(&[from, to]), 1.0);
     }
 
+    /// Marks along an axis at each unit, or every few units on a long one. They are drawn square
+    /// to the axis on screen, so no view flattens them.
+    fn ticks(&mut self, axis: DVec3, len: f64) {
+        let (from, to) = (self.flat(DVec3::ZERO), self.flat(axis * len));
+        // An axis seen nearly end on has no room for marks.
+        if (to - from).length() < len * 0.25 {
+            return;
+        }
+        let half = (to - from).normalize_or_zero().perp() * len * 0.03;
+        let step = (len / 5.0).ceil().max(1.0);
+        let marks: Vec<Vec<DVec2>> = (1..)
+            .map(|k| f64::from(k) * step)
+            // Clear of the arrow head.
+            .take_while(|&at| at < len * 0.9)
+            .map(|at| {
+                let p = self.flat(axis * at);
+                vec![p - half, p + half]
+            })
+            .collect();
+        if !marks.is_empty() {
+            let depth = self.depth(&[DVec3::ZERO, axis * len]);
+            self.push(Role::Axis, FacetShape::Strokes(marks), depth, 1.0);
+        }
+    }
+
     /// A solid of two rings (or a ring and a point): filled outline, then each rim.
     fn solid(&mut self, rims: &[Vec<DVec3>], tip: Option<DVec3>) {
         let all: Vec<DVec3> = rims.iter().flatten().copied().chain(tip).collect();
@@ -111,6 +136,7 @@ impl Painter {
             Prim3D::Axes3D { len } => {
                 for (axis, name) in [(DVec3::X, "x"), (DVec3::Y, "y"), (DVec3::Z, "z")] {
                     self.arrow(Role::Axis, DVec3::ZERO, axis * *len);
+                    self.ticks(axis, *len);
                     self.label(name, axis * *len * 1.14);
                 }
             }

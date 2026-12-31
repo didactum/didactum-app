@@ -800,6 +800,7 @@ async fn cmd_local_engine_download_model(state: &Arc<AppState>, args: Value) -> 
             tier_picks: Vec::new(),
             installed: true,
             local_path: None,
+            local_id: None,
         });
 
     to_json(item)

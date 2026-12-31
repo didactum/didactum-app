@@ -607,3 +607,134 @@ async fn picking_a_single_model_leaves_the_panel() {
     assert_eq!(served_dir(root), models);
     supervisor.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_model_installed_or_served_under_another_name_has_one_card() {
+    const CARD: &str = "Gemma 4 · 26B";
+    const SEAT: &str = "gemma-4-26b";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let install = |name: &str| {
+        model(root, name, "gemma4");
+        let config = json!({ "model_type": "gemma4", "text_config": { "enable_moe_block": true } });
+        std::fs::write(root.join("models").join(name).join("config.json"), config.to_string()).unwrap();
+    };
+    let cards = |models: Vec<ModelCatalogItem>| {
+        let mut cards: Vec<(String, String, bool)> = models
+            .into_iter()
+            .filter(|m| m.display_name.starts_with(CARD))
+            .map(|m| (m.display_name, m.id, m.installed))
+            .collect();
+        cards.sort();
+        cards
+    };
+    let card = |name: &str, id: &str| (name.to_string(), id.to_string(), true);
+
+    // Another publisher's copy fills the catalog card; a second precision is told apart.
+    const COPY: &str = "gemma-4-26B-A4B-it-MLX-4bit";
+    install(&format!("lmstudio-community/{COPY}"));
+    install("lmstudio-community/gemma-4-26B-A4B-it-MLX-8bit");
+    std::fs::create_dir_all(root.join("base")).unwrap();
+    install_stub(root, "base/bin");
+    let local = LocalEngineSupervisor::new(LocalEngineConfig::new(root.join("base"), root.join("models")));
+    let eight = format!("{CARD} · 8-bit");
+    assert_eq!(
+        cards(local.picker_models(None, None, |_| true).await),
+        [card(CARD, COPY), card(&eight, "gemma-4-26B-A4B-it-MLX-8bit")]
+    );
+
+    // A server's seat of the same model joins the card instead of adding one.
+    let server = Server::start().await;
+    server.json("/health", json!({ "status": "ok", "default_model": SEAT }));
+    server.json("/v1/models", json!({ "data": [{ "id": SEAT }] }));
+    let listed = [(SEAT, true), ("other/gemma-4-26b", false)];
+    let listed = listed.map(|(id, loaded)| json!({ "id": id, "loaded": loaded }));
+    server.json("/v1/models/status", json!({ "models": listed }));
+    let supervisor = attached(root, &server);
+    supervisor.refresh_health().await;
+    let models = supervisor.picker_models(None, None, |_| true).await;
+    let seat = models.iter().find(|m| m.id == SEAT).unwrap();
+    // The server's model is not the copy on disk, so the card offers nothing to delete.
+    assert_eq!((&seat.local_path, &seat.local_id), (&None, &None));
+    assert!(seat.fit_label.starts_with("Loaded"), "{}", seat.fit_label);
+    assert_eq!(cards(models), [card(CARD, SEAT), card(&eight, "gemma-4-26B-A4B-it-MLX-8bit")]);
+
+    // The catalog's card takes a name without a precision before an 8-bit copy on disk does.
+    std::fs::remove_dir_all(root.join("models/lmstudio-community").join(COPY)).unwrap();
+    assert_eq!(
+        cards(supervisor.picker_models(None, None, |_| true).await),
+        [card(CARD, SEAT), card(&eight, "gemma-4-26B-A4B-it-MLX-8bit")]
+    );
+
+    // With nothing on disk the seat takes the download card's place.
+    std::fs::remove_dir_all(root.join("models")).unwrap();
+    assert_eq!(cards(supervisor.picker_models(None, None, |_| true).await), [card(CARD, SEAT)]);
+}
+
+/// The names a server gives catalog models that their repositories spell differently.
+#[tokio::test]
+async fn a_server_name_matches_the_card_that_reads_the_same() {
+    const NAMES: [&str; 3] = ["mistral-7b", "mistral-small-24b", "mistral-5-95b"];
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start().await;
+    server.json("/health", json!({ "status": "ok" }));
+    server.json("/v1/models", json!({ "data": NAMES.map(|id| json!({ "id": id })) }));
+    let supervisor = attached(dir.path(), &server);
+    supervisor.refresh_health().await;
+    let mut cards: Vec<String> = supervisor
+        .picker_models(None, None, |_| true)
+        .await
+        .into_iter()
+        .filter(|m| m.display_name.starts_with("Mistral"))
+        .map(|m| m.id)
+        .collect();
+    cards.sort();
+    assert_eq!(cards, ["mistral-5-95b", "mistral-7b", "mistral-small-24b"]);
+}
+
+/// A folder under two publishers, and the Mac's engine to serve it.
+fn published_twice(root: &Path, name: &str, types: [&str; 2]) -> LocalEngineSupervisor {
+    for (org, model_type) in ["org-a", "org-b"].into_iter().zip(types) {
+        model(root, &format!("{org}/{name}"), model_type);
+    }
+    std::fs::create_dir_all(root.join("base")).unwrap();
+    std::fs::write(root.join("base/ready"), "").unwrap();
+    install_stub(root, "base/bin");
+    let mut config = LocalEngineConfig::new(root.join("base"), root.join("models"));
+    config.port = 0;
+    LocalEngineSupervisor::new(config).with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
+}
+
+#[tokio::test]
+async fn a_card_is_deleted_by_its_folder_when_two_publishers_share_the_name() {
+    // Fills the catalog's Gemma 3 card from under either publisher.
+    const COPY: &str = "gemma-3-12b-it-4bit";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let supervisor = published_twice(root, COPY, ["gemma3", "gemma3"]);
+    let card = row(&supervisor, COPY).await.unwrap();
+    assert_eq!(card.local_id.as_deref(), Some(format!("org-a/{COPY}").as_str()));
+
+    assert!(supervisor.delete_model(COPY).await.is_err(), "the bare name is two folders");
+    supervisor.delete_model(card.local_id.as_deref().unwrap()).await.unwrap();
+    assert!(!root.join("models/org-a").join(COPY).exists());
+    assert!(root.join("models/org-b").join(COPY).exists());
+}
+
+#[tokio::test]
+async fn an_unrunnable_copy_does_not_hide_the_one_that_runs() {
+    // The stub engine lists this bare name, which is org-a's folder.
+    const NAME: &str = "Qwen3-4B";
+    let dir = tempfile::tempdir().unwrap();
+    let supervisor = published_twice(dir.path(), NAME, ["mllama", "qwen3"]);
+    let runnable = format!("org-b/{NAME}");
+    supervisor.start().await.unwrap();
+    supervisor.refresh_health().await;
+    assert!(supervisor.server_models().iter().any(|m| m == NAME), "the engine lists it");
+
+    let card = row(&supervisor, &runnable).await.expect("the copy that runs is offered");
+    assert_eq!(card.local_id.as_deref(), Some(runnable.as_str()));
+    assert!(card.local_path.is_some());
+    supervisor.set_active_model(&card.id).await.unwrap();
+    supervisor.stop().await.unwrap();
+}

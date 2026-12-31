@@ -4,6 +4,7 @@
 //! runs the model here; picking one only that server has goes back to it. The picker lists
 //! both, and says so when nothing here can run a model.
 
+use std::path::Path;
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::time::Duration;
 
@@ -15,11 +16,11 @@ use super::{
     LocalEngineSupervisor,
 };
 use crate::catalog::{
-    clean_model_name, family_label, is_compact_memory_constrained, model_catalog_with_pressure,
-    model_family, model_short_name, name_apart,
+    catalog_entry, clean_model_name, family_label, is_compact_memory_constrained,
+    model_catalog_with_pressure, model_family, model_short_name, name_apart, same_model,
 };
 use crate::discover::DiscoveredServer;
-use crate::engine::EngineKind;
+use crate::engine::{DadeEngine, EngineKind, LocalEngine};
 use crate::error::{LocalEngineError, Result};
 use crate::http::{self, Server};
 use crate::panel::PANEL_MODEL;
@@ -42,6 +43,8 @@ struct Row {
     item: ModelCatalogItem,
     /// Something here can run this model.
     runs: bool,
+    /// A server's model already stands in this row, and whether it is loaded.
+    seat: Option<bool>,
 }
 
 fn missing_engine(model_id: &str) -> LocalEngineError {
@@ -277,8 +280,10 @@ impl LocalEngineSupervisor {
         )
         .into_iter()
         .map(|item| Row {
-            runs: self.builtin_can_run(&item.repo_id),
+            // A copy on disk is judged by its own folder, whatever else has its name.
+            runs: DadeEngine.supports_model(&item.repo_id, item.local_path.as_deref().map(Path::new)),
             item,
+            seat: None,
         })
         .collect();
 
@@ -337,16 +342,60 @@ impl LocalEngineSupervisor {
             format!("Ready on {name}")
         };
         let leaf = |id: &str| id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase();
-        let found = models.iter_mut().find(|m| {
+        // The server's id is this card's own: its id, or its folder on disk.
+        let holds = |m: &Row| {
             m.item.id.eq_ignore_ascii_case(&server_id)
-                || m.item.repo_id.eq_ignore_ascii_case(&server_id)
-                || leaf(&m.item.repo_id) == leaf(&server_id)
+                || m.item.local_id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(&server_id))
+        };
+        let named = models.iter().position(holds).or_else(|| {
+            models.iter().position(|m| {
+                m.item.repo_id.eq_ignore_ascii_case(&server_id)
+                    || leaf(&m.item.repo_id) == leaf(&server_id)
+                    || leaf(&m.item.id) == leaf(&server_id)
+            })
         });
-        match found {
+        // The built-in engine names folders. A folder other than the card's has no card of its
+        // own: its `org/name`, or the bare name when the card's copy is a later one.
+        let other_folder = |at: usize| {
+            let card = &models[at];
+            card.item.local_path.is_some()
+                && !holds(card)
+                && (card.item.id.contains('/')
+                    || self.inner.config.models_dir.join(&server_id).is_dir())
+        };
+        if !elsewhere && named.is_some_and(other_folder) {
+            return;
+        }
+        // A server may name a model its own way (`gemma-4-26b`). The catalog's card takes it
+        // first, then a copy on disk.
+        let found = named.or_else(|| {
+            models
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    elsewhere
+                        && m.seat.is_none()
+                        && same_model(&m.item.repo_id, &m.item.display_name, &server_id)
+                })
+                .min_by_key(|(_, m)| (catalog_entry(&m.item.repo_id).is_none(), !m.item.installed))
+                .map(|(at, _)| at)
+        });
+        // A card on disk keeps its delete key only while the server's model is that copy.
+        let remote = found.is_some_and(|at| !holds(&models[at]));
+        match found.map(|at| &mut models[at]) {
             Some(row) => {
+                // The loaded model keeps its card over another the same server only lists.
+                if row.seat == Some(true) && !loaded {
+                    return;
+                }
                 // Set aside, a model that also runs here stays on this Mac.
                 if elsewhere && !self.is_external() && self.can_leave_server_for(&row.item.id) {
                     return;
+                }
+                row.seat = Some(loaded);
+                if remote {
+                    row.item.local_path = None;
+                    row.item.local_id = None;
                 }
                 row.item.id = server_id;
                 row.item.installed = true;
@@ -381,8 +430,9 @@ impl LocalEngineSupervisor {
                     tier_picks: Vec::new(),
                     installed: true,
                     local_path: None,
+                    local_id: None,
                 };
-                models.insert(0, Row { item, runs: true });
+                models.insert(0, Row { item, runs: true, seat: Some(loaded) });
             }
         }
     }

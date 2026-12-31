@@ -134,6 +134,52 @@ fn all_nine_primitives_stay_in_their_box_at_every_zoom() {
 }
 
 #[test]
+fn axes_carry_their_names_inside_the_box_and_a_mark_per_unit() {
+    let axes = Model { prim: Prim3D::Axes3D { len: 3.0 }, label: None };
+    for camera in cameras() {
+        let facets = project_scene(std::slice::from_ref(&axes), camera, INTO);
+        assert_inside(&facets, INTO);
+        let mut names: Vec<&str> = facets
+            .iter()
+            .filter_map(|f| match &f.shape {
+                FacetShape::Label(text, _) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["x", "y", "z"]);
+        let arrows: Vec<(DVec2, DVec2)> = facets
+            .iter()
+            .filter_map(|f| match f.shape {
+                FacetShape::Arrow(a, b) => Some((a, b)),
+                _ => None,
+            })
+            .collect();
+        let marks: Vec<&Vec<DVec2>> = facets
+            .iter()
+            .filter_map(|f| match &f.shape {
+                FacetShape::Strokes(runs) => Some(runs),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        // At 1 and 2 on each axis, centred on it and square to it.
+        assert_eq!(marks.len(), 6, "{camera:?}");
+        for mark in marks {
+            let middle = (mark[0] + mark[1]) * 0.5;
+            let across = (mark[1] - mark[0]).normalize();
+            assert!(
+                arrows.iter().any(|&(a, b)| {
+                    let along = (b - a).normalize();
+                    along.perp_dot(middle - a).abs() < 1e-6 && along.dot(across).abs() < 1e-6
+                }),
+                "{camera:?}: {mark:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_vector_of_no_length_and_a_zero_normal_still_project() {
     let p = dvec3(1.0, 1.0, 1.0);
     let flat = [

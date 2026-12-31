@@ -634,6 +634,10 @@ pub struct ModelCatalogItem {
     pub tier_picks: Vec<ModelTier>,
     pub installed: bool,
     pub local_path: Option<String>,
+    /// The folder of the copy on disk, `name` or `org/name` under the models folder. Deleting by
+    /// it is unambiguous; `id` can be shared.
+    #[serde(default)]
+    pub local_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
