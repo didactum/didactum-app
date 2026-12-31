@@ -1013,3 +1013,67 @@ export interface DeletedItem {
   deletedAt: number;
   expiresAt: number;
 }
+
+/* ---- Code mode, licence and this Mac ---- */
+
+export interface CodingAgent {
+  id: string;
+  name: string;
+  /** What connecting does: run on the local model, add it to the choices, or add a tool. */
+  effect: 'default' | 'model' | 'tool';
+  detected: boolean;
+  enrolled: boolean;
+  configPath: string;
+  backupPath: string | null;
+  /** Unified diff of the change connecting makes (or made). */
+  diff: string;
+  problem: string | null;
+  /** What is left to do in the agent itself. */
+  nextStep?: string | null;
+}
+
+export interface AgentList {
+  agents: CodingAgent[];
+  model: string | null;
+  gatewayUrl: string;
+  problem: string | null;
+}
+
+export interface AgentTraffic {
+  localWordsWritten: number;
+  externalWordsSent: number;
+  requests: {
+    id: number;
+    at: number;
+    agent: string;
+    path: string;
+    words: number;
+    ms: number;
+    ok: boolean;
+    /** Tokens a second while the model was writing. */
+    tokS: number | null;
+    /** Still being written. */
+    live: boolean;
+  }[];
+}
+
+export interface LicenseStatus {
+  state: 'always_unlocked' | 'trial' | 'licensed' | 'owned' | 'free';
+  unlocked: boolean;
+  plan: string | null;
+  daysLeft: number | null;
+  expires: string | null;
+  fallbackVersion: string | null;
+}
+
+export interface HardwareReport {
+  chip: string;
+  gpuCores: number | null;
+  arch: string;
+  macosVersion: string;
+  ramGb: number;
+  tier: string;
+  recommendedModels: string[];
+  /** How the local model did on its last real reply. */
+  measured: { activeModel: string; decodeTokS: number; promptTokS: number; ttftMs: number; ssdWritesBytes: number } | null;
+}

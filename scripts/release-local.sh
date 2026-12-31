@@ -6,13 +6,22 @@
 #
 # The key never goes to the build Mac: it writes an unsigned manifest, and `publish` checks every
 # file against that manifest before signing and uploading.
-# DIDACTUM_RELEASE_PUBKEY (keyId=base64) must be set for both. `build` writes the notes from the
+# <PREFIX>_RELEASE_PUBKEY (keyId=base64) must be set for both, where the prefix is the brand's
+# env_prefix: DIDACTUM, or that of the BRAND_TOML overlay. `build` writes the notes from the
 # commits since the last Stable, or takes RELEASE_NOTES. Publishing Stable needs the owner's word:
 # OWNER_SHIPS_NOW=<version>.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 die() { echo "release: $*" >&2; exit 1; }
-[[ -n "${DIDACTUM_RELEASE_PUBKEY:-}" ]] || die "DIDACTUM_RELEASE_PUBKEY is not set"
+brand() { KEY="$1" node --input-type=module -e '
+  import { readBrandConfig } from "./scripts/brand-config.mjs";
+  process.stdout.write(readBrandConfig().brand[process.env.KEY]);'; }
+APP_DISPLAY="$(brand display)"
+PREFIX="$(brand env_prefix)"
+PUBKEY_VAR="${PREFIX}_RELEASE_PUBKEY"
+KEY_ID_VAR="${PREFIX}_RELEASE_KEY_ID"
+[[ -n "$APP_DISPLAY" && -n "$PREFIX" ]] || die "brand.toml names no app"
+[[ -n "${!PUBKEY_VAR:-}" ]] || die "$PUBKEY_VAR is not set"
 # The macOS SDK the released app reports. It decides how macOS draws and treats the app, so it
 # changes on purpose, never because the build Mac was updated.
 APP_SDK=15.5
@@ -53,7 +62,7 @@ build() {
   cargo update --workspace
   rm -rf dist target/release/bundle/macos
   node scripts/distribute-local.mjs --dist --out dist/first
-  local app=target/release/bundle/macos/Didactum.app bin
+  local app=target/release/bundle/macos/"$APP_DISPLAY".app bin
   for bin in "$app"/Contents/MacOS/*; do
     [[ -f "$bin" ]] || continue
     local min_os; min_os="$(xcrun vtool -show-build "$bin" | awk '/minos/{print $2; exit}')"
@@ -89,18 +98,19 @@ publish() {
   version="$(FILE="$file" node -p 'JSON.parse(require("fs").readFileSync(process.env.FILE, "utf8")).version')"
   # Asked before anything is signed.
   [[ "$channel" != stable || "${OWNER_SHIPS_NOW:-}" == "$version" ]] || die "Stable needs the owner's word: OWNER_SHIPS_NOW=$version"
-  DIST="$dist" FILE="$file" KEY="$key" SHA="$sha" node --input-type=module -e '
+  DIST="$dist" FILE="$file" KEY="$key" SHA="$sha" TRUSTED="${!PUBKEY_VAR}" KEY_ID="${!KEY_ID_VAR:-}" node --input-type=module -e '
     import { readFileSync, statSync, writeFileSync } from "node:fs";
     import { createHash } from "node:crypto";
-    import { buildInstallScript, parseArgs, publicKeyBase64, signManifest } from "./scripts/distribute-local.mjs";
-    const { DIST, FILE, KEY, SHA, DIDACTUM_RELEASE_PUBKEY: trusted, DIDACTUM_RELEASE_KEY_ID: id = "didactum-release-1" } = process.env;
+    import { ARCHIVE_NAME, buildInstallScript, DEFAULT_KEY_ID, DMG_NAME, parseArgs, publicKeyBase64, signManifest } from "./scripts/distribute-local.mjs";
+    const { DIST, FILE, KEY, SHA, TRUSTED: trusted } = process.env;
+    const id = process.env.KEY_ID || DEFAULT_KEY_ID;
     const pem = readFileSync(KEY, "utf8");
     const m = JSON.parse(readFileSync(FILE, "utf8"));
     const fail = (why) => { console.error(`release: ${why}`); process.exit(1); };
     if (!trusted.split(",").includes(`${id}=${publicKeyBase64(pem)}`)) fail("the app does not trust this key");
     if (!/^[0-9a-f]{40}$/.test(SHA)) fail(`${SHA} is not a commit`);
     if (!/^[0-9a-f]{7,40}$/.test(m.buildSha) || !SHA.startsWith(m.buildSha)) fail(`manifest is for "${m.buildSha}", not ${SHA}`);
-    const uploaded = { url: "Didactum.app.tar.gz", dmgUrl: "Didactum-Installer.dmg", hotUrl: "hot-bundle.tar.gz" };
+    const uploaded = { url: ARCHIVE_NAME, dmgUrl: DMG_NAME, hotUrl: "hot-bundle.tar.gz" };
     for (const [key, name] of Object.entries(uploaded)) if (m[key] !== name) fail(`${key} is ${m[key]}, not ${name}`);
     for (const [name, sum, size] of [[m.url, m.sha256, m.size], [m.dmgUrl, m.dmgSha256], [m.hotUrl, m.hotSha256, m.hotSize]]) {
       const path = `${DIST}/${name}`;
@@ -113,7 +123,7 @@ publish() {
     writeFileSync(FILE, body);
     writeFileSync(`${DIST}/latest.json`, body);'
   notes="$(FILE="$file" node -p 'JSON.parse(require("fs").readFileSync(process.env.FILE, "utf8")).notes')"
-  assets=("$dist"/hot-bundle.tar.gz "$dist"/Didactum.app.tar.gz "$dist"/Didactum-Installer.dmg "$dist"/install.sh)
+  assets=("$dist"/hot-bundle.tar.gz "$dist/$APP_DISPLAY.app.tar.gz" "$dist/$APP_DISPLAY-Installer.dmg" "$dist"/install.sh)
   if [[ -n "${DRY_RUN:-}" ]]; then echo "WOULD PUBLISH $channel $version $sha"; return; fi
   rolling="channel-$channel"
   gh release view "$rolling" >/dev/null 2>&1 || gh release create "$rolling" --target "$sha" --prerelease --latest=false \

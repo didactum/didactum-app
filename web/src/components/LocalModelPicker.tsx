@@ -16,6 +16,11 @@ const leaf = (id: string): string => id.trim().split('/').pop()!.toLowerCase();
 export const findLocalModel = <T extends { id: string }>(models: T[], id: string | null | undefined): T | undefined =>
   id ? (models.find((m) => m.id === id) ?? models.find((m) => leaf(m.id) === leaf(id))) : undefined;
 
+/** The folder's own `owner/name`, since two owners can share a model name. */
+export const folderId = (model: ModelCatalogItem): string =>
+  model.localId ??
+  (model.repoId.includes('/') && model.localPath?.endsWith(`/${model.repoId}`) ? model.repoId : model.id);
+
 /** What the engine serves but the catalog does not list. */
 function unlisted(models: ModelCatalogItem[], status: LocalEngineStatus | null): ModelCatalogItem[] {
   const id = servedModel(status);
@@ -42,6 +47,8 @@ export function LocalModelPicker(props: {
   /** Changing it takes back an open confirm. */
   confirmReset?: number;
   deletingId?: string | null;
+  /** What a model costs on this plan, where that differs between models. */
+  priceOf?: (model: ModelCatalogItem) => string;
 }) {
   const { status, activeId } = props;
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -54,6 +61,7 @@ export function LocalModelPicker(props: {
     [
       model.installed ? t('model.downloaded') : t('model.notDownloaded', { size: gigabytes(model.sizeGb) }),
       fitText(model, status?.hardware.totalRamGb),
+      props.priceOf?.(model),
     ].filter(Boolean);
 
   return (

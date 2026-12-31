@@ -1,4 +1,5 @@
 pub mod agy;
+pub mod agents;
 pub mod airdrop;
 pub mod airplay_bridge;
 mod background;
@@ -7,6 +8,9 @@ pub mod cast_sender;
 pub mod cast_lesson;
 pub mod cast_study;
 pub mod cast_sight;
+pub mod gateway;
+pub mod hardware_bench;
+pub mod license;
 pub mod steward;
 pub mod cast_webrtc;
 pub mod claude_cli;
@@ -21,6 +25,7 @@ pub mod lesson_builds;
 pub mod mcp_control;
 pub mod menu;
 pub mod phone_drop;
+mod product_commands;
 pub mod profiles;
 pub mod state;
 pub mod telemetry;
@@ -360,7 +365,7 @@ extern "C" fn on_native_dock_action(action: i32) {
         _ => return,
     };
     focus_main_window(handle);
-    let _ = handle.emit("didactum:menu", payload);
+    let _ = handle.emit(state::EVENT_MENU, payload);
 }
 
 #[cfg(target_os = "macos")]
@@ -526,8 +531,14 @@ async fn finish_desktop_setup(
         return;
     }
 
+    // Dock counts, macOS Services, handouts by AirDrop, OCR of pages and lesson builds are
+    // all for studying.
+    let study = protocol::product::has_mode("study");
+
     #[cfg(target_os = "macos")]
-    drain_pending_service_captures(&app_handle, &state);
+    if study {
+        drain_pending_service_captures(&app_handle, &state);
+    }
 
     app_handle.manage(Arc::clone(&state));
     gate.resolve(Ok(Arc::clone(&state)));
@@ -540,28 +551,32 @@ async fn finish_desktop_setup(
 
     // Compile macOS Vision's text model once per app version on a background-QoS thread.
     #[cfg(target_os = "macos")]
-    spawn_ocr_warmup(Arc::clone(&state), Arc::clone(&shut_down));
+    if study {
+        spawn_ocr_warmup(Arc::clone(&state), Arc::clone(&shut_down));
+    }
     // From here on a Rust panic is written to machine.db before the process dies.
     telemetry::install_panic_hook(state.telemetry.clone(), Some(state.local_engine.log_ring()));
 
     // The Dock badge follows the due count: on every library, profile or language change, and
     // when the next card falls due.
-    let dock = dock::Dock::new(dock_sink());
-    let dock_loop = (Arc::clone(&dock), Arc::clone(&state));
-    tauri::async_runtime::spawn(async move {
-        loop {
-            let (dock, state) = (Arc::clone(&dock_loop.0), Arc::clone(&dock_loop.1));
-            let rest = tauri::async_runtime::spawn_blocking(move || dock.tick(&state))
-                .await
-                .unwrap_or(std::time::Duration::from_secs(60));
-            tokio::time::sleep(rest).await;
-        }
-    });
+    let dock = study.then(|| dock::Dock::new(dock_sink()));
+    if let Some(dock) = dock.clone() {
+        let state = Arc::clone(&state);
+        tauri::async_runtime::spawn(async move {
+            loop {
+                let (dock, state) = (Arc::clone(&dock), Arc::clone(&state));
+                let rest = tauri::async_runtime::spawn_blocking(move || dock.tick(&state))
+                    .await
+                    .unwrap_or(std::time::Duration::from_secs(60));
+                tokio::time::sleep(rest).await;
+            }
+        });
+    }
 
     // Bridge all backend AppEvents to Tauri window listeners.
     let mut rx = state.event_tx.subscribe();
     let bridge_handle = app_handle.clone();
-    let bridge_dock = (Arc::clone(&dock), Arc::clone(&state));
+    let bridge_dock = dock.map(|dock| (dock, Arc::clone(&state)));
     tauri::async_runtime::spawn(async move {
         loop {
             match rx.recv().await {
@@ -571,8 +586,8 @@ async fn finish_desktop_setup(
                             state.touch_activity();
                         }
                     }
-                    if dock::event_changes_dock(&ev) {
-                        let (dock, state) = (Arc::clone(&bridge_dock.0), Arc::clone(&bridge_dock.1));
+                    if let Some((dock, state)) = bridge_dock.as_ref().filter(|_| dock::event_changes_dock(&ev)) {
+                        let (dock, state) = (Arc::clone(dock), Arc::clone(state));
                         tauri::async_runtime::spawn_blocking(move || {
                             dock.tick(&state);
                         });
@@ -612,21 +627,25 @@ async fn finish_desktop_setup(
     #[cfg(target_os = "macos")]
     wire_macos_kiosk(&app_handle, &state);
 
-    if std::env::var_os("DIDACTUM_DATA_DIR").is_none() {
+    if std::env::var_os(protocol::brand_env!("DATA_DIR")).is_none() {
         if let Some(cache) = dirs::cache_dir() {
-            state.set_share_cache_dir(cache.join("didactum"));
+            state.set_share_cache_dir(cache.join(protocol::brand::SLUG));
         }
     }
     state.schedule_orphan_sweep();
-    state.steward.schedule_sweep(&state);
-    state.builds.start(&state);
-    if let Some(config) = airdrop::AirDropConfig::from_env() {
-        Arc::clone(&state).start_airdrop_watcher(config);
+    if study {
+        state.steward.schedule_sweep(&state);
+        state.builds.start(&state);
+        if let Some(config) = airdrop::AirDropConfig::from_env() {
+            Arc::clone(&state).start_airdrop_watcher(config);
+        }
     }
 
     // Stage updates quietly while the learner studies; they go in on quit, on sleep,
     // or once nobody has touched the Mac for a while.
     tauri::async_runtime::spawn(commands::stage_updates_in_background(Arc::clone(&state)));
+    tauri::async_runtime::spawn(product_commands::resume_agent_gateway(Arc::clone(&state)));
+    tauri::async_runtime::spawn(hardware_bench::submit_in_background(Arc::clone(&state)));
     if let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) {
         let handle = app_handle.clone();
         let relaunch_state = Arc::clone(&state);
@@ -747,7 +766,7 @@ pub fn run() {
     let shut_down_for_run = Arc::clone(&shut_down);
 
     let app = tauri::Builder::default()
-        .register_asynchronous_uri_scheme_protocol("didactum-hot", |ctx, request, responder| {
+        .register_asynchronous_uri_scheme_protocol(protocol::brand::HOT_SCHEME, |ctx, request, responder| {
             let handle = ctx.app_handle().clone();
             let path = request.uri().path().to_string();
             tauri::async_runtime::spawn(async move {
@@ -796,7 +815,7 @@ pub fn run() {
                         handle.exit(0);
                     }
                     "new_chat" | "search_library" | "toggle_sidebar" | "refresh_view" | "kiosk_toggle" => {
-                        let _ = handle.emit("didactum:menu", json!({ "action": id }));
+                        let _ = handle.emit(state::EVENT_MENU, json!({ "action": id }));
                     }
                     _ => {}
                 }
@@ -806,10 +825,10 @@ pub fn run() {
             spawn_macos_self_unquarantine();
 
             #[cfg(target_os = "macos")]
-            install_macos_services(app.handle());
-
-            #[cfg(target_os = "macos")]
-            install_macos_dock(app.handle());
+            if protocol::product::has_mode("study") {
+                install_macos_services(app.handle());
+                install_macos_dock(app.handle());
+            }
 
             #[cfg(target_os = "macos")]
             if let Err(err) = control::native::install(app.handle()) {
@@ -829,7 +848,7 @@ pub fn run() {
             commands::didactum_invoke,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Didactum");
+        .expect("error while building the app");
 
     app.run(move |app_handle, event| match event {
         RunEvent::ExitRequested { api, .. } => {

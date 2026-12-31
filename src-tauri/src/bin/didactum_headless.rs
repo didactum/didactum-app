@@ -15,13 +15,13 @@ async fn main() {
         )
         .init();
 
-    let bind = std::env::var("DIDACTUM_BIND")
+    let bind = std::env::var(protocol::brand_env!("BIND"))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "127.0.0.1:0".to_string());
 
-    let web_dist = std::env::var_os("DIDACTUM_WEB_DIST")
+    let web_dist = std::env::var_os(protocol::brand_env!("WEB_DIST"))
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {

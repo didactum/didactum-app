@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import type { ComponentChildren } from 'preact';
+import { BRAND } from '../brand.generated';
 import { type MessageKey, t, tn } from '../i18n';
 import type { Conversation, Subject, Topic } from '../types';
 import { BrandMark, Icon, type IconName } from './Icons';
@@ -80,6 +81,9 @@ export interface NavRailProps {
   collapsed: boolean;
   filter: LibraryFilter;
   libraryActive: boolean;
+  /** Opens Code mode; absent in builds without it and while Kiosk Mode is locked. */
+  onCode?: () => void;
+  codeActive?: boolean;
   dueCount: number;
   subjects: Subject[];
   conversations: Conversation[];
@@ -154,7 +158,7 @@ export function NavRail(props: NavRailProps) {
       <div class="rail-head">
         <div class="brand">
           <BrandMark />
-          <span class="wordmark">Didactum</span>
+          <span class="wordmark">{BRAND.DISPLAY}</span>
         </div>
         <button type="button" class="rail-search" onClick={props.onSearch} title={t('nav.quickSearchTitle')}>
           <Icon name="search" />
@@ -192,6 +196,23 @@ export function NavRail(props: NavRailProps) {
             );
           })}
         </ul>
+
+        {props.onCode && (
+          <ul class="rail-list">
+            <li>
+              <button
+                type="button"
+                class="rail-item"
+                aria-current={props.codeActive ? 'page' : undefined}
+                title={t('nav.code')}
+                onClick={props.onCode}
+              >
+                <Icon name="tool" />
+                <span>{t('nav.code')}</span>
+              </button>
+            </li>
+          </ul>
+        )}
 
         <section class="rail-section">
           <header>

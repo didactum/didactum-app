@@ -2,7 +2,7 @@
 
 use protocol::brand;
 use protocol::locale::Locale;
-use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+use tauri::menu::{IsMenuItem, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::{AppHandle, Runtime};
 
 /// Every label the menu bar shows. `{app}` stands for the product name.
@@ -131,9 +131,12 @@ pub fn install<R: Runtime>(app: &AppHandle<R>, locale: Locale) -> tauri::Result<
         .item(&kiosk_toggle)
         .build()?;
 
-    let menu = MenuBuilder::new(app)
-        .items(&[&app_menu, &file_menu, &edit_menu, &view_menu])
-        .build()?;
+    // Everything in View belongs to the studio.
+    let mut menus: Vec<&dyn IsMenuItem<R>> = vec![&app_menu, &file_menu, &edit_menu];
+    if protocol::product::has_mode("study") {
+        menus.push(&view_menu);
+    }
+    let menu = MenuBuilder::new(app).items(&menus).build()?;
     app.set_menu(menu)?;
     Ok(())
 }

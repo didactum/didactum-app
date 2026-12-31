@@ -49,14 +49,14 @@ struct Row {
 
 fn missing_engine(model_id: &str) -> LocalEngineError {
     LocalEngineError::Unavailable(format!(
-        "This copy of Didactum is missing the engine that runs {}. Reinstall Didactum.",
+        concat!("This copy of ", protocol::brand_display!(), " is missing the engine that runs {}. Reinstall ", protocol::brand_display!(), "."),
         model_short_name(model_id)
     ))
 }
 
 pub(super) fn engine_name(kind: Option<EngineKind>) -> &'static str {
     match kind {
-        Some(EngineKind::Dade) => "Didactum Engine",
+        Some(EngineKind::Dade) => concat!(protocol::brand_display!(), " Engine"),
         None => "server",
     }
 }

@@ -278,6 +278,15 @@ pub fn build_system_prompt_for_turn(
     DIDACTUM_STATIC_SYSTEM_PROMPT.to_string()
 }
 
+/// The system prompt of a build without study mode: an assistant, with no tutor persona or tools.
+pub fn plain_system_prompt() -> String {
+    format!(
+        "You are {}, an assistant running on this Mac. Answer directly, in the user's language. \
+         Put code in fenced Markdown blocks and math in $...$ or $$...$$.",
+        protocol::brand::DISPLAY
+    )
+}
+
 /// Like [`build_system_prompt_for_turn`], accepting a layered [`SkillRegistry`].
 ///
 /// **Tier 0/1/2 KV-Cache Invariant:** Returns ONLY the static Tier-0 core so the `system`

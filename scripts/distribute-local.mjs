@@ -1,15 +1,16 @@
 #!/usr/bin/env node
 /**
- * Build Didactum's distribution folder and hand it out: over the LAN (zero-quarantine curl
+ * Build the app's distribution folder and hand it out: over the LAN (zero-quarantine curl
  * rail), via AirDrop DMG, or as a folder a classroom copies to a USB stick or file share.
  *
  * Every mode first produces the canonical distribution files (also read by the in-app updater):
- *   Didactum.app.tar.gz      the ad-hoc (or Developer ID) signed app
- *   Didactum-Installer.dmg   1-click installer command + drag-to-Applications image + install notes
+ *   <App>.app.tar.gz         the ad-hoc (or Developer ID) signed app
+ *   <App>-Installer.dmg      1-click installer command + drag-to-Applications image + install notes
  *   install.sh               zero-quarantine curl installer (SHA-256 + codesign + lsregister)
  *   latest.json              version, build SHA and SHA-256 of archive and DMG
  * With --channel the manifest is also written as <channel>.json (schemaVersion 2), and with
  * --sign-key it carries an Ed25519 signature the app verifies before trusting any hash.
+ * The name and the settings' prefix come from brand.toml, or the BRAND_TOML overlay.
  * Zero external dependencies (Node ESM built-ins + macOS CLI tools).
  */
 import { createHash, createPrivateKey, createPublicKey, sign as cryptoSign } from 'node:crypto';
@@ -36,23 +37,32 @@ import { createServer } from 'node:http';
 import { homedir, networkInterfaces, tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readBrandConfig } from './brand-config.mjs';
+import { writeBundleOverlay } from './bundle-overlay.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const { brand, product } = readBrandConfig();
+const APP = brand.display;
+const STUDY = product.modes.includes('study');
+/** The app reads its settings from `<PREFIX>_*`, and so do these scripts. */
+const envName = (name) => `${brand.env_prefix}_${name}`;
 const DIST_DIR = join(ROOT, 'dist');
-const ARCHIVE_NAME = 'Didactum.app.tar.gz';
+export const APP_NAME = `${APP}.app`;
+export const ARCHIVE_NAME = `${APP_NAME}.tar.gz`;
 const HOT_BUNDLE_NAME = 'hot-bundle.tar.gz';
-const DMG_NAME = 'Didactum-Installer.dmg';
+export const DMG_NAME = `${APP}-Installer.dmg`;
 const INSTALL_SCRIPT_NAME = 'install.sh';
-const DMG_INSTALL_COMMAND = 'Install Didactum.command';
+const DMG_INSTALL_COMMAND = `Install ${APP}.command`;
 const MANIFEST_NAME = 'latest.json';
 const CHANNELS = ['stable', 'beta', 'nightly'];
-const DEFAULT_KEY_ID = 'didactum-release-1';
-const DEFAULT_RELEASE_BASE_URL =
-  'https://github.com/didactum/didactum-app/releases/latest/download';
+export const DEFAULT_KEY_ID = `${brand.slug}-release-1`;
+// The brand's releases on GitHub, else its own server. A brand with neither names --base-url.
+const DEFAULT_RELEASE_BASE_URL = brand.update_repo
+  ? `https://github.com/${brand.update_repo}/releases/latest/download`
+  : product.releaseChannelBase;
 const LSREGISTER =
   '/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister';
 const DEFAULT_PORT = 8765;
-const APP_NAME = 'Didactum.app';
 const APP_CANDIDATES = [
   join(ROOT, 'target', 'release', 'bundle', 'macos', APP_NAME),
   join(ROOT, 'src-tauri', 'target', 'release', 'bundle', 'macos', APP_NAME),
@@ -72,7 +82,7 @@ Modes (each builds the distribution folder first):
 Options:
   --out <dir>             Write the distribution folder here instead of dist/
   --base-url <url>        Default download base URL baked into dist/${INSTALL_SCRIPT_NAME}
-                          (default: DIDACTUM_DIST_URL or ${DEFAULT_RELEASE_BASE_URL})
+                          (default: ${envName('DIST_URL')} or ${DEFAULT_RELEASE_BASE_URL})
   --notes <text>          Release notes shown in the app's update banner
   --min-native <ver>      Minimum native binary version compatible with ${HOT_BUNDLE_NAME}
                           (default: current major.minor.0, e.g. 0.2.0)
@@ -80,17 +90,17 @@ Options:
   --seq <n>               Release sequence number; must rise with every publish on a channel
                           (default: seconds since the epoch)
   --sign-key <key>        Ed25519 private key (PEM): a file, or env:NAME to read a variable.
-                          keyId comes from DIDACTUM_RELEASE_KEY_ID (default ${DEFAULT_KEY_ID})
+                          keyId comes from ${envName('RELEASE_KEY_ID')} (default ${DEFAULT_KEY_ID})
   --hot-only              Publish only a new ${HOT_BUNDLE_NAME}; the native archive and DMG stay
                           those of the previous manifest in the output folder
-  --skip-build            Reuse existing target/release/bundle/macos/Didactum.app
+  --skip-build            Reuse existing target/release/bundle/macos/${APP_NAME}
   --sign-adhoc            Bottom-up ad-hoc codesign (default: true; disable with --no-sign-adhoc)
   --developer-id <id>     Sign with a Developer ID identity (hardened runtime + timestamp)
   --port <port>           HTTP port for --serve (default: ${DEFAULT_PORT})
   --serve-models <dir>    Also serve local MLX model files at /models/<file> for classroom sync
 
 Examples:
-  node scripts/distribute-local.mjs --dist --out /Volumes/Classroom/didactum --notes "Faster quizzes"
+  node scripts/distribute-local.mjs --dist --out /Volumes/Classroom/${brand.slug} --notes "Faster quizzes"
   node scripts/distribute-local.mjs --serve
   node scripts/distribute-local.mjs --skip-build --serve --port 8765 --serve-models ~/models
   node scripts/distribute-local.mjs --airdrop
@@ -103,7 +113,7 @@ export function parseArgs(argv) {
     serve: false,
     airdrop: false,
     out: DIST_DIR,
-    baseUrl: (process.env.DIDACTUM_DIST_URL || DEFAULT_RELEASE_BASE_URL).replace(/\/+$/, ''),
+    baseUrl: (process.env[envName('DIST_URL')] || DEFAULT_RELEASE_BASE_URL).replace(/\/+$/, ''),
     notes: '',
     minNative: null,
     skipBuild: false,
@@ -291,7 +301,7 @@ export function buildReleaseRustflags(env = process.env, rootDir = ROOT, homeDir
   const rustupHome = env.RUSTUP_HOME || join(homeDir, '.rustup');
   const flags = [
     env.RUSTFLAGS?.trim() || '',
-    `--remap-path-prefix=${rootDir}=/didactum`,
+    `--remap-path-prefix=${rootDir}=/${brand.slug}`,
     `--remap-path-prefix=${cargoHome}=/cargo`,
     `--remap-path-prefix=${rustupHome}=/rustup`,
     `--remap-path-prefix=${homeDir}=/home`,
@@ -445,21 +455,47 @@ export function vendorDadeServer(macosDir, env = process.env) {
   return dest;
 }
 
+/** The study tools' server and the screen receiver, with the receiver's licence. */
+function addStudySidecars(appPath) {
+  const macosDir = join(appPath, 'Contents', 'MacOS');
+  const bridge = join(ROOT, 'crates', 'airplay-bridge');
+  for (const [name, source] of [
+    ['didactum-mcp', join(ROOT, 'target', 'release', 'didactum-mcp')],
+    ['didactum-airplay-bridge', join(bridge, 'target', 'release', 'didactum-airplay-bridge')],
+  ]) {
+    if (!existsSync(source)) throw new Error(`Missing built ${name} binary at ${source}`);
+    copyFileSync(source, join(macosDir, name));
+    chmodSync(join(macosDir, name), 0o755);
+  }
+  const license = join(bridge, 'LICENSE-LGPL-3.0.txt');
+  const resourcesDir = join(appPath, 'Contents', 'Resources');
+  if (existsSync(license) && existsSync(resourcesDir)) {
+    copyFileSync(license, join(resourcesDir, 'LICENSE-LGPL-3.0-airplay-bridge.txt'));
+  }
+}
+
 function buildAppIfNeeded(opts) {
+  const releaseEnv = {
+    ...process.env,
+    CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS || '2',
+    RUSTFLAGS: buildReleaseRustflags(),
+  };
   if (!opts.skipBuild) {
     console.log('[distribute] Building runtime and web assets...');
     run(process.execPath, [join('scripts', 'build-assets.mjs')]);
     console.log('[distribute] Checking hygiene...');
     run(process.execPath, [join('scripts', 'check-hygiene.mjs')]);
     console.log('[distribute] Building macOS app bundle...');
-    const releaseEnv = {
-      ...process.env,
-      CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS || '2',
-      RUSTFLAGS: buildReleaseRustflags(),
-    };
-    run('npx', ['tauri', 'build', '--bundles', 'app'], {
-      env: releaseEnv,
-    });
+    const overlay = process.env.BRAND_TOML ? mkdtempSync(join(tmpdir(), 'bundle-overlay-')) : null;
+    try {
+      const config = overlay ? ['--config', writeBundleOverlay(join(overlay, 'config'))] : [];
+      run('npx', ['tauri', 'build', '--bundles', 'app', ...config], { env: releaseEnv });
+    } finally {
+      if (overlay) rmSync(overlay, { recursive: true, force: true });
+    }
+  }
+  // The study tools' own server and the screen receiver ship only with study mode.
+  if (!opts.skipBuild && STUDY) {
     console.log('[distribute] Building didactum-mcp unified stdio/HTTP binary...');
     run(
       'cargo',
@@ -487,37 +523,12 @@ function buildAppIfNeeded(opts) {
     );
   }
 
+  // Tauri bundles every binary of the crate; the headless server is for development and CI.
+  if (!STUDY) rmSync(join(appPath, 'Contents', 'MacOS', 'didactum_headless'), { force: true });
   if (!opts.skipBuild) {
-    const mcpBinSrc = join(ROOT, 'target', 'release', 'didactum-mcp');
-    const mcpBinDest = join(appPath, 'Contents', 'MacOS', 'didactum-mcp');
-    if (!existsSync(mcpBinSrc)) {
-      throw new Error(`Missing built didactum-mcp binary at ${mcpBinSrc}`);
-    }
-    copyFileSync(mcpBinSrc, mcpBinDest);
-    chmodSync(mcpBinDest, 0o755);
-    const airplayBridgeSrc = join(
-      ROOT,
-      'crates',
-      'airplay-bridge',
-      'target',
-      'release',
-      'didactum-airplay-bridge',
-    );
-    const airplayBridgeDest = join(appPath, 'Contents', 'MacOS', 'didactum-airplay-bridge');
-    if (!existsSync(airplayBridgeSrc)) {
-      throw new Error(`Missing built didactum-airplay-bridge binary at ${airplayBridgeSrc}`);
-    }
-    copyFileSync(airplayBridgeSrc, airplayBridgeDest);
-    chmodSync(airplayBridgeDest, 0o755);
-    const airplayLicenseSrc = join(ROOT, 'crates', 'airplay-bridge', 'LICENSE-LGPL-3.0.txt');
+    if (STUDY) addStudySidecars(appPath);
     const renderCrateDir = join(ROOT, 'crates', 'render');
     const resourcesDir = join(appPath, 'Contents', 'Resources');
-    if (existsSync(airplayLicenseSrc) && existsSync(resourcesDir)) {
-      copyFileSync(
-        airplayLicenseSrc,
-        join(resourcesDir, 'LICENSE-LGPL-3.0-airplay-bridge.txt'),
-      );
-    }
     if (existsSync(renderCrateDir) && existsSync(resourcesDir)) {
       for (const entry of readdirSync(renderCrateDir).sort()) {
         if (entry.toLowerCase().endsWith('.txt')) {
@@ -590,7 +601,7 @@ export function buildInstallScript({ baseUrl, archiveSha256 = '', modelFiles = [
   const modelSnippet =
     modelFiles.length > 0
       ? `
-MODELS_DIR="$HOME/Library/Application Support/didactum/models"
+MODELS_DIR="$HOME/Library/Application Support/${brand.slug}/models"
 echo "Syncing ${modelFiles.length} local model file(s) into $MODELS_DIR..."
 mkdir -p "$MODELS_DIR"
 ${modelFiles
@@ -608,7 +619,7 @@ curl -fSL --progress-bar "$BASE_URL/models/${encoded}" -o "$MODELS_DIR"/${qRel}`
 set -eu
 
 DEFAULT_BASE_URL=${shellSingleQuote(normalizedBaseUrl)}
-BASE_URL="\${DIDACTUM_DIST_URL:-$DEFAULT_BASE_URL}"
+BASE_URL="\${${envName('DIST_URL')}:-$DEFAULT_BASE_URL}"
 BASE_URL="\${BASE_URL%/}"
 EXPECTED_SHA256=${shellSingleQuote(archiveSha256)}
 LSREGISTER=${shellSingleQuote(LSREGISTER)}
@@ -616,7 +627,7 @@ LSREGISTER=${shellSingleQuote(LSREGISTER)}
 TMPDIR_INSTALL="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR_INSTALL"' EXIT INT TERM
 
-if [ -z "$EXPECTED_SHA256" ] || [ -n "\${DIDACTUM_DIST_URL:-}" ]; then
+if [ -z "$EXPECTED_SHA256" ] || [ -n "\${${envName('DIST_URL')}:-}" ]; then
   echo "Fetching release manifest from $BASE_URL/${MANIFEST_NAME}..."
   MANIFEST_JSON="$(curl -fsSL "$BASE_URL/${MANIFEST_NAME}")"
   EXPECTED_SHA256="$(printf '%s\\n' "$MANIFEST_JSON" | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\\([0-9a-fA-F]\\{64\\}\\)".*/\\1/p' | head -n 1)"
@@ -659,7 +670,7 @@ if [ -x "$LSREGISTER" ]; then
   "$LSREGISTER" -f "$TARGET" >/dev/null 2>&1 || true
 fi
 ${modelSnippet}
-echo "Installed Didactum to $TARGET"
+echo "Installed ${APP} to $TARGET"
 open "$TARGET"
 `;
 }
@@ -688,7 +699,7 @@ TARGET="$DEST/${APP_NAME}"
 STAGING="$DEST/.${APP_NAME}.installing.$$"
 trap 'rm -rf "$STAGING"' EXIT INT TERM
 
-echo "Installing Didactum to $TARGET..."
+echo "Installing ${APP} to $TARGET..."
 rm -rf "$STAGING"
 ditto "$SRC" "$STAGING"
 rm -rf "$TARGET"
@@ -702,8 +713,8 @@ if [ -x "$LSREGISTER" ]; then
 fi
 
 echo ""
-echo "Didactum has been installed to $TARGET and unquarantined."
-echo "Opening Didactum..."
+echo "${APP} has been installed to $TARGET and unquarantined."
+echo "Opening ${APP}..."
 open "$TARGET"
 `;
 }
@@ -822,14 +833,14 @@ function serveDistribution(dist, opts) {
   process.on('SIGTERM', shutdown);
 }
 
-export const README_INSTALL = `Didactum — Install
+export const README_INSTALL = `${APP} — Install
 ==================
 
 Option 1 — 1-Click Installer (from this disk image)
 ---------------------------------------------------
-Double-click "Install Didactum.command" (or right-click -> Open).
-It copies Didactum.app to Applications, clears macOS download quarantine,
-registers the app, and opens Didactum automatically.
+Double-click "Install ${APP}.command" (or right-click -> Open).
+It copies ${APP_NAME} to Applications, clears macOS download quarantine,
+registers the app, and opens ${APP} automatically.
 
 Option 2 — Zero-Quarantine 1-Line Terminal Install (no Gatekeeper warning)
 --------------------------------------------------------------------------
@@ -837,25 +848,25 @@ Option 2 — Zero-Quarantine 1-Line Terminal Install (no Gatekeeper warning)
 
 Option 3 — Manual Drag-and-Drop
 -------------------------------
-1. Drag Didactum.app onto the Applications folder icon.
-2. Open Didactum from Applications.
+1. Drag ${APP_NAME} onto the Applications folder icon.
+2. Open ${APP} from Applications.
 
-If macOS says Didactum "cannot be opened" or "is damaged" (macOS 15 Sequoia+):
+If macOS says ${APP} "cannot be opened" or "is damaged" (macOS 15 Sequoia+):
 
    System Settings > Privacy & Security > scroll to Security > "Open Anyway",
    then confirm with your password or Touch ID.
 
 Or clear quarantine once in Terminal:
 
-   xattr -dr com.apple.quarantine /Applications/Didactum.app && open /Applications/Didactum.app
+   xattr -dr com.apple.quarantine /Applications/${APP_NAME} && open /Applications/${APP_NAME}
 
-Updates: Didactum updates itself quietly from GitHub Releases (or a local/LAN
-distribution folder).
+Updates: ${APP} updates itself quietly, online or from a local/LAN
+distribution folder.
 `;
 
 function packageDmg(appPath, outDir) {
   const dmgPath = join(outDir, DMG_NAME);
-  const stageDir = mkdtempSync(join(tmpdir(), 'didactum-dmg-'));
+  const stageDir = mkdtempSync(join(tmpdir(), `${brand.slug}-dmg-`));
   try {
     run('ditto', [appPath, join(stageDir, APP_NAME)]);
     symlinkSync('/Applications', join(stageDir, 'Applications'));
@@ -867,7 +878,7 @@ function packageDmg(appPath, outDir) {
     run('hdiutil', [
       'create',
       '-volname',
-      'Didactum',
+      APP,
       '-srcfolder',
       stageDir,
       '-ov',
@@ -908,7 +919,7 @@ export function signManifest(manifest, privateKeyPem, keyId = DEFAULT_KEY_ID) {
   return { ...unsigned, sig: sig.toString('base64') };
 }
 
-/** The raw public key, base64: what DIDACTUM_RELEASE_PUBKEY and updater.rs hold. */
+/** The raw public key, base64: what <PREFIX>_RELEASE_PUBKEY and updater.rs hold. */
 export function publicKeyBase64(privateKeyPem) {
   const der = createPublicKey(createPrivateKey(privateKeyPem)).export({ type: 'spki', format: 'der' });
   return der.subarray(-32).toString('base64');
@@ -1016,7 +1027,7 @@ export function packageHotBundle(
   }
 
   const { entryJs, entryCss } = parseWebDistEntries(readFileSync(indexPath, 'utf8'));
-  const stageDir = mkdtempSync(join(tmpdir(), 'didactum-hot-'));
+  const stageDir = mkdtempSync(join(tmpdir(), `${brand.slug}-hot-`));
   const hotBundlePath = join(outDir, HOT_BUNDLE_NAME);
   try {
     const files = {};
@@ -1189,9 +1200,9 @@ function produceDist(appPath, opts) {
     publishedAt: new Date().toISOString(),
   };
   if (signingKey) {
-    manifest = signManifest(manifest, signingKey, process.env.DIDACTUM_RELEASE_KEY_ID || DEFAULT_KEY_ID);
+    manifest = signManifest(manifest, signingKey, process.env[envName('RELEASE_KEY_ID')] || DEFAULT_KEY_ID);
   } else {
-    console.warn('[distribute] UNSIGNED manifest: the app takes it only with DIDACTUM_ALLOW_UNSIGNED_LOCAL=1.');
+    console.warn(`[distribute] UNSIGNED manifest: the app takes it only with ${envName('ALLOW_UNSIGNED_LOCAL')}=1.`);
   }
   // <channel>.json and latest.json are the same bytes.
   const body = `${JSON.stringify(manifest, null, 2)}\n`;
@@ -1201,7 +1212,7 @@ function produceDist(appPath, opts) {
     renameSync(`${target}.tmp`, target);
   }
   console.log(
-    `[distribute] Distribution folder ready: ${outDir} (Didactum ${manifest.version}, ${manifest.buildSha}, hot=${hotSize}B)`,
+    `[distribute] Distribution folder ready: ${outDir} (${APP} ${manifest.version}, ${manifest.buildSha}, hot=${hotSize}B)`,
   );
   return { archivePath, hotBundlePath, dmgPath, installScriptPath, manifestPath, channelPath, manifest };
 }

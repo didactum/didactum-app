@@ -286,7 +286,7 @@ impl ControlHub {
         let default = protocol::control::default_data_dir()
             .unwrap_or_else(|| PathBuf::from(".").join(protocol::control::DATA_DIR_NAME));
         let env_full = env_full_allowed(
-            std::env::var("DIDACTUM_CONTROL").ok().as_deref(),
+            std::env::var(protocol::brand_env!("CONTROL")).ok().as_deref(),
             data_dir,
             &policy::real_libraries(default),
         );
@@ -1776,7 +1776,7 @@ pub fn format_state_line(state: &crate::state::AppState, level: Level) -> String
         .map(|p| p.name.as_str())
         .unwrap_or(profiles.active_profile_id.as_str());
     let mut parts = vec![
-        format!("Didactum {}", env!("CARGO_PKG_VERSION")),
+        format!(concat!(protocol::brand_display!(), " {}"), env!("CARGO_PKG_VERSION")),
         format!("profile \"{profile_name}\""),
     ];
     let view = state.control.current_view();

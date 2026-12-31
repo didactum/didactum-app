@@ -3,7 +3,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { BRAND } from './brand.generated';
+import { BRAND, PRODUCT } from './brand.generated';
 import { t } from './i18n';
 import { getActiveControlAgent } from './lib/controlState';
 import type { DeckCommandAction, DeckState } from './channel';
@@ -77,7 +77,10 @@ export async function call<T>(cmd: string, args: Record<string, unknown> = {}): 
       body: JSON.stringify(args),
     });
   } catch {
-    throw new ApiError('unavailable', 'The study engine is not reachable.');
+    throw new ApiError(
+      'unavailable',
+      PRODUCT.modes.includes('study') ? 'The study engine is not reachable.' : 'The local engine is not reachable.',
+    );
   }
   const body: unknown = await response.json().catch(() => null);
   if (!response.ok) throw toApiError(body, `${cmd} failed (${response.status})`);

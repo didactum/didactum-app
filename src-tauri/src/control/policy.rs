@@ -56,11 +56,11 @@ impl Refusal {
 
     pub const fn message(self) -> &'static str {
         match self {
-            Self::NeedsAllow => "Full control requires the learner to allow this peer in Didactum.",
+            Self::NeedsAllow => concat!("Full control requires the learner to allow this peer in ", protocol::brand_display!(), "."),
             Self::Kiosk => "Kiosk Mode is active; only tutor reach is allowed.",
             Self::Declined => "The learner declined the control request.",
-            Self::Held => "This action is held while an external agent controls Didactum.",
-            Self::LearnerActive => "The learner is actively using Didactum right now.",
+            Self::Held => concat!("This action is held while an external agent controls ", protocol::brand_display!(), "."),
+            Self::LearnerActive => concat!("The learner is actively using ", protocol::brand_display!(), " right now."),
         }
     }
 }
@@ -238,7 +238,12 @@ pub fn is_held(cmd: &str, args: &Value) -> bool {
         | "phone_drop_start"
         | "share_app_via_airdrop"
         | "voice_dictation_start"
-        | "open_privacy_settings" => true,
+        | "open_privacy_settings"
+        // These rewrite other apps' settings, or change what was paid for.
+        | "agents_enroll"
+        | "agents_disenroll"
+        | "license_activate"
+        | "license_remove" => true,
         // These change what leaves this Mac, or who it answers to.
         "update_settings" => has_any(
             args,
@@ -355,6 +360,10 @@ mod tests {
             "share_app_via_airdrop",
             "voice_dictation_start",
             "open_privacy_settings",
+            "agents_enroll",
+            "agents_disenroll",
+            "license_activate",
+            "license_remove",
         ];
 
         for cmd in held {

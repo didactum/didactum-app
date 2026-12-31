@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-pub const EVENT_KIOSK_STATUS: &str = "didactum:kiosk-status";
-pub const EVENT_KIOSK_UNLOCK_REQUESTED: &str = "didactum:kiosk-unlock-requested";
+pub const EVENT_KIOSK_STATUS: &str = protocol::brand_msg!("kiosk-status");
+pub const EVENT_KIOSK_UNLOCK_REQUESTED: &str = protocol::brand_msg!("kiosk-unlock-requested");
 
 pub const PBKDF2_ITERATIONS: u32 = 600_000;
 const PBKDF2_SALT_LEN: usize = 16;

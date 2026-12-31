@@ -304,7 +304,7 @@ async fn list_files(
     }
     if !files.iter().any(|f| f.path.ends_with(".safetensors")) {
         return Err(LocalEngineError::InvalidInput(format!(
-            "{repo_id} has no safetensors weights, so Didactum Engine cannot run it"
+            "{repo_id} has no safetensors weights, so this engine cannot run it"
         )));
     }
     // Skip duplicate weights in formats the engine never reads.

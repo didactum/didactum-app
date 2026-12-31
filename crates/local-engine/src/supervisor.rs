@@ -572,7 +572,7 @@ impl LocalEngineSupervisor {
             download_retry: RetryPolicy::DOWNLOAD,
             metadata_retry: RetryPolicy::METADATA,
             heal_policy: HealPolicy::default(),
-            panel: std::env::var_os("DIDACTUM_PANEL").is_some_and(|v| v == "1"),
+            panel: std::env::var_os(protocol::brand_env!("PANEL")).is_some_and(|v| v == "1"),
             swept: Arc::default(),
         }
     }
@@ -2621,7 +2621,7 @@ fn extract_status_models(value: &serde_json::Value) -> Vec<String> {
 
 fn unsupported_model(model_id: &str) -> LocalEngineError {
     LocalEngineError::Unavailable(format!(
-        "Didactum Engine cannot run {} yet; choose another model",
+        concat!(protocol::brand_display!(), " Engine cannot run {} yet; choose another model"),
         model_short_name(model_id)
     ))
 }

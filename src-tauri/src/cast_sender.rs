@@ -33,7 +33,7 @@ use tokio::time::timeout;
 use crate::cast::{computer_name, AIRPLAY_SCREEN_MIRRORING_BIT, DEFAULT_CAST_PORT};
 use crate::state::AppEvent;
 
-pub const EVENT_CAST_SEND_STATUS: &str = "didactum:cast-send-status";
+pub const EVENT_CAST_SEND_STATUS: &str = protocol::brand_msg!("cast-send-status");
 
 const DEFAULT_SOURCE: &str = "display";
 const ACTIVE_FRAME_INTERVAL: Duration = Duration::from_millis(200);
@@ -46,7 +46,7 @@ const DISCOVERY_LOOKUP_TIMEOUT: Duration = Duration::from_millis(1_200);
 const MAX_DISCOVERED_PEERS: usize = 16;
 /// AirPlay instances resolved before filtering: speakers take slots too.
 const MAX_AIRPLAY_INSTANCES: usize = 32;
-const DIDACTUM_SERVICE: &str = "_didactum-cast._tcp";
+const BRAND_SERVICE: &str = protocol::brand::CAST_SERVICE;
 const AIRPLAY_SERVICE: &str = "_airplay._tcp";
 /// `kDNSServiceErr_PolicyDenied`: Bonjour refused this app Local Network access.
 const DNSSD_POLICY_DENIED: &str = "-65570";
@@ -761,19 +761,19 @@ async fn discover_with(lan: Lan, this_mac: ThisMac) -> CastDiscoveryResult {
         (lan.dnssd)(args, DISCOVERY_BROWSE_TIMEOUT)
     };
     let (didactum_out, airplay_out) =
-        tokio::join!(browse(DIDACTUM_SERVICE), browse(AIRPLAY_SERVICE));
+        tokio::join!(browse(BRAND_SERVICE), browse(AIRPLAY_SERVICE));
     let mut blocked = [&didactum_out, &airplay_out]
         .iter()
         .any(|out| out.contains(DNSSD_POLICY_DENIED));
 
-    let mut didactum = parse_dnssd_browse_output(&didactum_out, DIDACTUM_SERVICE);
+    let mut didactum = parse_dnssd_browse_output(&didactum_out, BRAND_SERVICE);
     let mut airplay = parse_dnssd_browse_output(&airplay_out, AIRPLAY_SERVICE);
     // Didactum receivers also answer on `_airplay._tcp`; they belong in the Didactum list only.
     airplay.retain(|name| !didactum.contains(name) && !this_mac.names.contains(name));
     didactum.truncate(MAX_DISCOVERED_PEERS);
     airplay.truncate(MAX_AIRPLAY_INSTANCES);
     let (didactum, airplay) = tokio::join!(
-        resolve_instances(&lan, DIDACTUM_SERVICE, didactum),
+        resolve_instances(&lan, BRAND_SERVICE, didactum),
         resolve_instances(&lan, AIRPLAY_SERVICE, airplay),
     );
 
@@ -1663,7 +1663,7 @@ mod tests {
  9:30:00.120  Add        2   6 local.               _didactum-cast._tcp. Staying Mac
  9:30:00.140  Rmv        0   6 local.               _didactum-cast._tcp. Ephemeral Mac
 ";
-        assert_eq!(parse_dnssd_browse_output(browse, DIDACTUM_SERVICE), vec!["Staying Mac"]);
+        assert_eq!(parse_dnssd_browse_output(browse, BRAND_SERVICE), vec!["Staying Mac"]);
     }
 
     #[tokio::test]
@@ -1755,7 +1755,7 @@ Timestamp     A/R    Flags  if Domain               Service Type         Instanc
  9:30:00.120  Add        2   6 local.               _didactum-cast._tcp. Didactum Teacher Mac
  9:30:00.140  Rmv        0   6 local.               _didactum-cast._tcp. Didactum Old
 ";
-        let instances = parse_dnssd_browse_output(browse, DIDACTUM_SERVICE);
+        let instances = parse_dnssd_browse_output(browse, BRAND_SERVICE);
         assert_eq!(instances, vec!["Didactum Sephira", "Didactum Teacher Mac"]);
 
         let lookup = "\
@@ -1977,7 +1977,7 @@ Lookup Didactum Sephira._didactum-cast._tcp.local
             };
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             let out = match args.as_slice() {
-                ["-B", DIDACTUM_SERVICE, _] => add(DIDACTUM_SERVICE, "Didactum (Room Mac)"),
+                ["-B", BRAND_SERVICE, _] => add(BRAND_SERVICE, "Didactum (Room Mac)"),
                 ["-B", AIRPLAY_SERVICE, _] => [
                     "Living Room",
                     "Hall Soundbar",
@@ -1987,7 +1987,7 @@ Lookup Didactum Sephira._didactum-cast._tcp.local
                 ]
                 .map(|name| add(AIRPLAY_SERVICE, name))
                 .concat(),
-                ["-L", "Didactum (Room Mac)", DIDACTUM_SERVICE, _] => {
+                ["-L", "Didactum (Room Mac)", BRAND_SERVICE, _] => {
                     at("room-mac.local", 7788, "path=/cast version=1")
                 }
                 ["-L", "Living Room", ..] => at(

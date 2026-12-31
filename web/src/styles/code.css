@@ -1,0 +1,377 @@
+/* Code mode, and the window of a build without study mode. */
+
+/* Over the studio, which stays mounted so nothing in it is lost. */
+.workspace > .code {
+  grid-area: 1 / 1;
+  z-index: 30;
+}
+
+/* The studio beneath keeps the same cell, or the grid would give it a second row. */
+.workspace > .code + .studio {
+  grid-area: 1 / 1;
+  /* Its panels stack among themselves, never over Code. */
+  isolation: isolate;
+}
+
+.code {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(240px, 320px);
+  min-height: 0;
+  overflow: hidden;
+  background: var(--canvas);
+}
+
+.code-agents {
+  overflow: auto;
+  padding: 36px clamp(20px, 5vw, 56px);
+
+  h1 {
+    margin: 0;
+    font-size: 24px;
+  }
+
+  header p,
+  .code-note,
+  .code-missing {
+    color: var(--ink-muted);
+  }
+
+  .code-problem {
+    color: var(--bad);
+
+    .button {
+      margin-inline-start: 6px;
+      color: var(--ink);
+    }
+  }
+}
+
+.code-all {
+  display: flex;
+  margin-block-start: 16px;
+  gap: 8px;
+}
+
+.agents {
+  list-style: none;
+  margin: 20px 0;
+  padding: 0;
+}
+
+.agent {
+  border-block-start: 1px solid var(--line);
+}
+
+.agent-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-block: 12px;
+}
+
+.agent-name {
+  flex: 1;
+  min-width: 0;
+
+  strong,
+  small {
+    display: block;
+  }
+
+  small {
+    color: var(--ink-muted);
+  }
+}
+
+.switch {
+  flex: none;
+  position: relative;
+  width: 38px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 11px;
+  background: var(--line-strong);
+  cursor: pointer;
+
+  &::after {
+    content: '';
+    position: absolute;
+    top: 3px;
+    inset-inline-start: 3px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--ink);
+    transition: inset-inline-start 0.12s;
+  }
+
+  &[aria-checked='true'] {
+    background: var(--accent);
+  }
+
+  &[aria-checked='true']::after {
+    inset-inline-start: 19px;
+    background: var(--on-accent);
+  }
+
+  &:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+}
+
+.agent-changes {
+  padding-block-end: 12px;
+  font-size: 13px;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.agent-diff {
+  max-height: 300px;
+  overflow: auto;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 12px;
+
+  .add {
+    color: var(--good);
+  }
+
+  .del {
+    color: var(--bad);
+  }
+}
+
+.traffic {
+  overflow: auto;
+  padding: 36px 20px;
+  background: var(--panel);
+  border-inline-start: 1px solid var(--line);
+
+  h2 {
+    margin: 0;
+    font-size: 15px;
+  }
+}
+
+.traffic-address,
+.traffic-idle {
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+
+.traffic-address {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tally {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 28px;
+
+  dt {
+    color: var(--ink-muted);
+    font-size: 13px;
+  }
+
+  dd {
+    margin: 0;
+    font-size: 28px;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.flow {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  font-size: 13px;
+
+  li {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 2px 8px;
+    padding-block: 8px;
+    border-block-start: 1px solid var(--line);
+  }
+
+  time,
+  code,
+  span {
+    color: var(--ink-muted);
+  }
+
+  code {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .failed strong {
+    color: var(--bad);
+  }
+}
+
+@media (max-width: 900px) {
+  .code {
+    grid-template-columns: minmax(0, 1fr);
+    overflow: auto;
+  }
+
+  .code-agents,
+  .traffic {
+    overflow: visible;
+  }
+}
+
+/* ---- a build without study mode ---- */
+
+.work-recent {
+  margin-block-start: 16px;
+}
+
+.work-active {
+  grid-row: 1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 20px;
+  color: var(--ink-muted);
+  font-size: 13px;
+
+  select {
+    width: auto;
+    max-width: 60%;
+  }
+}
+
+.work-chat {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  min-height: 0;
+}
+
+.work-log {
+  grid-row: 2;
+  overflow: auto;
+  padding: 24px max(20px, calc((100% - 760px) / 2));
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+
+  h1 {
+    margin: auto;
+    font-size: 24px;
+    font-weight: 500;
+  }
+}
+
+.work-message {
+  overflow-wrap: anywhere;
+
+  &.user {
+    align-self: flex-end;
+    max-width: 85%;
+    padding: 0 14px;
+    border-radius: 12px;
+    background: var(--card);
+    white-space: pre-wrap;
+  }
+
+  small {
+    color: var(--ink-muted);
+  }
+}
+
+.work-thinking {
+  color: var(--ink-muted);
+}
+
+.work-error {
+  color: var(--bad);
+}
+
+.work-composer {
+  grid-row: 3;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+  padding: 12px max(20px, calc((100% - 760px) / 2)) 20px;
+
+  textarea {
+    flex: 1;
+    min-width: 0;
+    resize: none;
+    padding: 10px 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: 10px;
+    background: var(--card);
+    color: var(--ink);
+    font: inherit;
+  }
+}
+
+.work-files {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 13px;
+
+  li {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+}
+
+.work-settings {
+  overflow: auto;
+  padding: 36px max(20px, calc((100% - 560px) / 2));
+
+  section {
+    margin-block-end: 28px;
+  }
+
+  h2 {
+    font-size: 15px;
+  }
+}
+
+.work-row,
+.work-progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+
+  input {
+    flex: 1;
+    min-width: 0;
+  }
+}
+
+.work-prefs {
+  display: grid;
+  gap: 12px;
+
+  label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }
+
+  .work-check {
+    justify-content: start;
+    gap: 8px;
+  }
+}

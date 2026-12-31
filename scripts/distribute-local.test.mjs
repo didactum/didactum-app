@@ -4,6 +4,8 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, writeFileS
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { productConfig } from './brand-config.mjs';
+import { infoPlistOverlay, tauriOverlay } from './bundle-overlay.mjs';
 import { defaultMinNativeVersion, meetsIpcFloor, vendorDadeServer } from './distribute-local.mjs';
 
 const skip = process.platform !== 'darwin' && 'needs cc and otool';
@@ -108,4 +110,20 @@ test('a live bundle is never offered to a binary without its engine commands', (
   assert.deepEqual(defaults, ['1.6.1', '1.6.1', '1.6.1', '1.7.0', '2.0.0']);
   assert.deepEqual(['1.5.9', '1.6.0', '1.6.0-beta.2'].filter(meetsIpcFloor), []);
   assert.ok(['1.6.1-nightly.5', 'v1.6.1', '1.10.0', '2.0.0'].every(meetsIpcFloor));
+});
+
+test('the bundle of a brand without study mode names neither Didactum nor its subject', () => {
+  const brand = { slug: 'acme', display: 'Acme', reverse_dns: 'test.acme' };
+  const config = { brand, product: productConfig({ profile: 'personal' }) };
+  const tracked = (name) => readFileSync(new URL(`../src-tauri/${name}`, import.meta.url), 'utf8');
+  const conf = JSON.parse(tracked('tauri.conf.json'));
+  const overlay = tauriOverlay(config, conf, { icons: [], infoPlist: 'Info.plist' });
+  // What Tauri ends up with: the overlay's keys over the tracked ones.
+  const merged = JSON.stringify({ ...conf, ...overlay, bundle: { ...conf.bundle, ...overlay.bundle } });
+  const plist = infoPlistOverlay(config, tracked('Info.plist'));
+  assert.doesNotMatch(merged + plist, /didactum|tutor|flashcard|study/i);
+  // Every text of the tracked plist that says so is replaced, not left beside the new ones.
+  for (const [, key, value] of tracked('Info.plist').matchAll(/^\t<key>(\w+)<\/key>\n([\s\S]*?)(?=^\t<key>|^<\/dict>)/gm)) {
+    if (/didactum/i.test(value)) assert.ok(plist.includes(`<key>${key}</key>`), key);
+  }
 });

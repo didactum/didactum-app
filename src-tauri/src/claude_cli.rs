@@ -38,9 +38,9 @@ use crate::cli_sandbox::{
 pub const PROVIDER_CLAUDE: &str = "claude";
 pub const DEFAULT_CLAUDE_MODEL: &str = "sonnet";
 
-pub const ENV_CLAUDE_BIN: &str = "DIDACTUM_CLAUDE_BIN";
-pub const ENV_CLAUDE_NO_SEATBELT: &str = "DIDACTUM_CLAUDE_NO_SEATBELT";
-pub const ENV_MCP_BIN: &str = "DIDACTUM_MCP_BIN";
+pub const ENV_CLAUDE_BIN: &str = protocol::brand_env!("CLAUDE_BIN");
+pub const ENV_CLAUDE_NO_SEATBELT: &str = protocol::brand_env!("CLAUDE_NO_SEATBELT");
+pub const ENV_MCP_BIN: &str = protocol::brand_env!("MCP_BIN");
 
 /// Exact in-app MCP tools allowlisted for contained Claude Code turns: only what `<didactum_tool>`
 /// action tags and `<stage>` blocks do not give (`find`, `look`, `read`, `see`, `show`, `wait`).

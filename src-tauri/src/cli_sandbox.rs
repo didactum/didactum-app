@@ -125,7 +125,7 @@ pub const OFFLINE_FORBIDDEN_MSG: &str =
 
 /// Unified test-only Seatbelt bypass environment flag (never honored in production builds unless
 /// an explicit binary override env var is also configured).
-pub const ENV_TEST_SKIP_SEATBELT: &str = "DIDACTUM_TEST_SKIP_SEATBELT";
+pub const ENV_TEST_SKIP_SEATBELT: &str = protocol::brand_env!("TEST_SKIP_SEATBELT");
 
 /// How long an `installed: false` CLI probe result is cached before automatically re-probing so
 /// post-launch CLI installations are discovered without restarting Didactum.

@@ -35,6 +35,34 @@ const HOT_BUNDLES_DIR: &str = "hot-bundles";
 const STAGED_DIR: &str = "staged";
 const ACTIVE_POINTER_FILE: &str = "active.json";
 const PENDING_BOOT_FILE: &str = "pending_boot.json";
+const HEALTH_FILE: &str = "health.json";
+const MAX_REMEMBERED_FAILURES: usize = 16;
+
+/// What the publisher has withdrawn, and what this Mac could not boot.
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+struct Health {
+    min_healthy_version: Option<String>,
+    rollback_to: Option<String>,
+    /// Bundle folders that failed to boot here.
+    failed: Vec<String>,
+}
+
+impl Health {
+    fn withdraws(&self, version: &str) -> bool {
+        use std::cmp::Ordering::{Greater, Less};
+        let below = |min: &String| updater::compare_versions(version, min) == Less;
+        let above = |to: &String| updater::compare_versions(version, to) == Greater;
+        self.min_healthy_version.as_ref().is_some_and(below) || self.rollback_to.as_ref().is_some_and(above)
+    }
+}
+
+/// The staged folder a release unpacks into.
+fn bundle_folder(version: &str, sha256: &str) -> Option<String> {
+    let version = sanitize_dir_token(version.trim());
+    let sha = sha256.trim().to_ascii_lowercase();
+    (!version.is_empty()).then(|| format!("{version}-{}", &sha[..12.min(sha.len())]))
+}
 
 /// `manifest.json` packaged inside `hot-bundle.tar.gz`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -273,6 +301,14 @@ impl HotBundleManager {
             return HotStartupOutcome::None;
         };
 
+        if self.read_health_locked().withdraws(&pointer.version) {
+            self.drop_active_locked(&pointer, runtime_slot, false);
+            return HotStartupOutcome::RolledBack {
+                version: pointer.version,
+                reason: "withdrawn".into(),
+            };
+        }
+
         // Native-Wins Guard: a strictly newer native binary supersedes older hot bundles of its
         // own channel. Another channel's bundle was chosen on purpose and stays.
         if !pointer.is_from_another_channel()
@@ -306,10 +342,7 @@ impl HotBundleManager {
             if pending.bundle_dir == pointer.bundle_dir {
                 if pending.attempts >= MAX_UNCONFIRMED_BOOT_ATTEMPTS {
                     let version = pointer.version.clone();
-                    let bad_dir = self.bundle_dir_for(&pointer.bundle_dir);
-                    self.clear_active_locked();
-                    let _ = std::fs::remove_dir_all(&bad_dir);
-                    content::write_runtime_override(runtime_slot, None);
+                    self.drop_active_locked(&pointer, runtime_slot, true);
                     return HotStartupOutcome::RolledBack {
                         version,
                         reason: "unconfirmed_boot".into(),
@@ -390,11 +423,6 @@ impl HotBundleManager {
         }
 
         let version = manifest.version.trim();
-        let safe_ver = sanitize_dir_token(version);
-        if safe_ver.is_empty() {
-            return Err(ApiError::bad_request("invalid version in update manifest"));
-        }
-        let sha_short = &expected_sha[..12.min(expected_sha.len())].to_ascii_lowercase();
         let release = manifest
             .channel
             .as_deref()
@@ -404,7 +432,8 @@ impl HotBundleManager {
                 seq: manifest.seq,
                 complete: true,
             });
-        let bundle_dir_name = format!("{safe_ver}-{sha_short}");
+        let bundle_dir_name = bundle_folder(version, expected_sha)
+            .ok_or_else(|| ApiError::bad_request("invalid version in update manifest"))?;
 
         let staged_root = self.staged_root();
         tokio::fs::create_dir_all(&staged_root)
@@ -615,16 +644,67 @@ impl HotBundleManager {
     /// clears `active.json` and `pending_boot.json`, and restores compiled-in runtime assets.
     pub fn rollback_active(&self, runtime_slot: &RuntimeAssetsSlot) -> Option<String> {
         let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let pointer = self.read_active_pointer_locked();
+        let Some(pointer) = self.read_active_pointer_locked() else {
+            self.clear_active_locked();
+            content::write_runtime_override(runtime_slot, None);
+            return None;
+        };
+        self.drop_active_locked(&pointer, runtime_slot, true);
+        Some(pointer.version)
+    }
+
+    /// Deactivate and delete the active bundle; `failed` remembers it so it is not fetched again.
+    fn drop_active_locked(&self, pointer: &ActiveHotPointer, runtime_slot: &RuntimeAssetsSlot, failed: bool) {
+        if failed {
+            let mut health = self.read_health_locked();
+            health.failed.retain(|name| *name != pointer.bundle_dir);
+            health.failed.push(pointer.bundle_dir.clone());
+            let excess = health.failed.len().saturating_sub(MAX_REMEMBERED_FAILURES);
+            health.failed.drain(..excess);
+            if let Err(error) = write_json_atomic(&self.health_path(), &health, JsonFileMode::Standard) {
+                tracing::warn!(%error, "could not remember the failed live update");
+            }
+        }
         self.clear_active_locked();
         content::write_runtime_override(runtime_slot, None);
-        if let Some(p) = pointer {
-            let bad_dir = self.bundle_dir_for(&p.bundle_dir);
-            let _ = std::fs::remove_dir_all(&bad_dir);
-            Some(p.version)
-        } else {
-            None
+        let _ = std::fs::remove_dir_all(self.bundle_dir_for(&pointer.bundle_dir));
+    }
+
+    fn health_path(&self) -> PathBuf {
+        self.root.join(HEALTH_FILE)
+    }
+
+    fn read_health_locked(&self) -> Health {
+        std::fs::read(self.health_path())
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// The channel's current word on which versions are healthy. The active bundle is checked
+    /// against it at the next launch or reload, or replaced by the next activation.
+    pub fn record_policy(&self, min_healthy: Option<&str>, rollback_to: Option<&str>) -> Result<(), ApiError> {
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut health = self.read_health_locked();
+        let (min_healthy, rollback_to) = (min_healthy.map(str::to_string), rollback_to.map(str::to_string));
+        if health.min_healthy_version == min_healthy && health.rollback_to == rollback_to {
+            return Ok(());
         }
+        health.min_healthy_version = min_healthy;
+        health.rollback_to = rollback_to;
+        std::fs::create_dir_all(&self.root)
+            .map_err(|e| ApiError::internal(format!("cannot create {}: {e}", self.root.display())))?;
+        write_json_atomic(&self.health_path(), &health, JsonFileMode::Standard)
+    }
+
+    /// Whether this exact bundle already failed to start here.
+    pub fn failed_before(&self, manifest: &Manifest) -> bool {
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let folder = manifest
+            .hot_sha256
+            .as_deref()
+            .and_then(|sha| bundle_folder(&manifest.version, sha));
+        folder.is_some_and(|folder| self.read_health_locked().failed.contains(&folder))
     }
 
     /// Drop the pointer without touching what is serving now: a native build was just
@@ -655,16 +735,16 @@ impl HotBundleManager {
             let Some(pointer) = self.read_active_pointer_locked() else {
                 return not_found(None);
             };
+            if self.read_health_locked().withdraws(&pointer.version) {
+                self.drop_active_locked(&pointer, runtime_slot, false);
+                return not_found(Some(pointer.version));
+            }
             // Automatic rollback guard on repeated unconfirmed WebView boot/reload.
             if let Some(mut pending) = self.read_pending_boot_locked() {
                 if pending.bundle_dir == pointer.bundle_dir {
                     if pending.attempts >= MAX_UNCONFIRMED_BOOT_ATTEMPTS {
-                        let rolled_version = pointer.version.clone();
-                        let bad_dir = self.bundle_dir_for(&pointer.bundle_dir);
-                        self.clear_active_locked();
-                        let _ = std::fs::remove_dir_all(&bad_dir);
-                        content::write_runtime_override(runtime_slot, None);
-                        return not_found(Some(rolled_version));
+                        self.drop_active_locked(&pointer, runtime_slot, true);
+                        return not_found(Some(pointer.version));
                     }
                     pending.attempts += 1;
                     let _ = write_json_atomic(&self.pending_boot_path(), &pending, JsonFileMode::Standard);

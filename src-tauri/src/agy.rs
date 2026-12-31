@@ -44,8 +44,8 @@ pub fn canonical_provider(id: &str) -> &str {
     if id == LEGACY_ENGINE_PROVIDER_ID { PROVIDER_LOCAL_ENGINE } else { id }
 }
 
-pub const ENV_AGY_BIN: &str = "DIDACTUM_AGY_BIN";
-pub const ENV_NO_SEATBELT: &str = "DIDACTUM_AGY_NO_SEATBELT";
+pub const ENV_AGY_BIN: &str = protocol::brand_env!("AGY_BIN");
+pub const ENV_NO_SEATBELT: &str = protocol::brand_env!("AGY_NO_SEATBELT");
 
 pub const OFFLINE_FORBIDDEN_MSG: &str =
     "Strict Offline Mode blocks cloud models like agy. Switch to an on-device model or turn off Strict Offline Mode.";

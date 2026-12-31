@@ -32,6 +32,9 @@ import { consumeHotReloadState, useAppUpdate, useHotUpdateReload } from './hooks
 import { announceCancelled, expectCancel, useDownloadCancel } from './hooks/useDownloadCancel';
 import { buildOpen, useLessonBuilds } from './hooks/useLessonBuilds';
 import { useChat } from './hooks/useChat';
+import { PRODUCT } from './brand.generated';
+import { CodeView } from './components/CodeView';
+import { Workstation } from './Workstation';
 import { useControl } from './hooks/useControl';
 import { useTrail } from './hooks/useTrail';
 import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLocale, t, tn, useLocale } from './i18n';
@@ -83,7 +86,7 @@ import type {
   Topic,
 } from './types';
 
-type Mode = 'studio' | 'review' | 'graph';
+type Mode = 'studio' | 'review' | 'graph' | 'code';
 
 const OFFLINE_LESSON_SLUGS = [LAB_STARTER_SLUG, GAME_STARTER_SLUG, DECK_STARTER_SLUG, SOLVE_STARTER_SLUG];
 
@@ -136,6 +139,11 @@ const typing = (target: EventTarget | null) =>
  * learner (an open chat, a lesson on stage, a half-typed message) survives into the next one.
  */
 export function App() {
+  // Fixed by brand.toml at build time, so the hooks below never change order.
+  return PRODUCT.modes.includes('study') ? <StudyApp /> : <Workstation />;
+}
+
+function StudyApp() {
   const [profiles, setProfiles] = useState<ProfilesState | null>(null);
   const [epoch, setEpoch] = useState(0);
   const activeId = useRef<string | null>(null);
@@ -234,7 +242,7 @@ function Studio(props: StudioProps) {
   const trail = useTrail(chat.activeId, revision);
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [progress, setProgress] = useState<InstallProgress | null>(null);
-  const [mode, setMode] = useState<Mode>('studio');
+  const [mode, setMode] = useState<Mode>(PRODUCT.defaultMode === 'code' ? 'code' : 'studio');
   const [filter, setFilter] = useState<LibraryFilter>({ view: 'all' });
   const [reviewScope, setReviewScope] = useState<ReviewScope | null>(null);
   // The learner's place in a review lives here, so asking the tutor or opening a lesson never loses it.
@@ -1100,7 +1108,7 @@ function Studio(props: StudioProps) {
     isStreaming: isStreaming || lessonBuilds.anyOpen,
     conversationId: chat.activeId,
     activeExplainerId: target?.idOrSlug ?? null,
-    mode,
+    mode: mode === 'code' ? 'studio' : mode,
     filter,
     castStageOpen,
     focus,
@@ -1214,6 +1222,7 @@ function Studio(props: StudioProps) {
 
   const newChat = useCallback(() => {
     setMode('studio');
+    modeRef.current = 'studio';
     setFocus(false);
     void chat.select(null);
   }, [chat.select]);
@@ -1248,7 +1257,7 @@ function Studio(props: StudioProps) {
   );
 
   const control = useControl({
-    mode,
+    mode: mode === 'code' ? 'studio' : mode,
     setMode: showView,
     target,
     source,
@@ -1898,7 +1907,7 @@ function Studio(props: StudioProps) {
       <header class="titlebar" data-tauri-drag-region>
         <IconButton icon="sidebar" label={t('app.toggleSidebar')} onClick={() => setRailCollapsed(!railCollapsed)} />
         <p class="titlebar-title" data-tauri-drag-region dir="auto">
-          {mode === 'review' ? t('app.review') : mode === 'graph' ? t('app.conceptGraph') : target && !source ? null : t('app.studio')}
+          {mode === 'code' && !locked ? t('nav.code') : mode === 'review' ? t('app.review') : mode === 'graph' ? t('app.conceptGraph') : target && !source ? null : t('app.studio')}
         </p>
         {cast?.running && !viewingCastStage && (
           <button
@@ -1928,7 +1937,16 @@ function Studio(props: StudioProps) {
       <NavRail
         collapsed={railCollapsed}
         filter={filter}
-        libraryActive={mode === 'studio' ? target === null && source === null : mode === 'graph' ? filter.view === 'graph' : filter.view === 'due'}
+        codeActive={mode === 'code' && !locked}
+        onCode={
+          PRODUCT.modes.includes('code') && !locked
+            ? () => {
+                setMode('code');
+                modeRef.current = 'code';
+              }
+            : undefined
+        }
+        libraryActive={mode === 'code' ? false : mode === 'studio' ? target === null && source === null : mode === 'graph' ? filter.view === 'graph' : filter.view === 'due'}
         dueCount={stats?.dueFlashcards ?? 0}
         subjects={subjects}
         conversations={chat.conversations}
@@ -1937,7 +1955,11 @@ function Studio(props: StudioProps) {
         onFilter={applyFilter}
         onSearch={() => setSearching(true)}
         onNewChat={newChat}
-        onSelectChat={(id) => openChat(id)}
+        onSelectChat={(id) => {
+          setMode('studio');
+          modeRef.current = 'studio';
+          openChat(id);
+        }}
         onDeleteChat={(id) => void chat.remove(id)}
         onLibraryChanged={reloadLibraryNow}
         libraryReady={libraryReady}
@@ -1971,14 +1993,15 @@ function Studio(props: StudioProps) {
       />
 
       <main class="workspace">
-          <div class="studio" style={{ '--chat-width': `${chatWidth}px` }}>
+          {mode === 'code' && !locked && <CodeView onGetModel={openSetup} />}
+          <div class="studio" style={{ '--chat-width': `${chatWidth}px` }} inert={mode === 'code' && !locked}>
             <ChatPane
               lessonBuilds={lessonBuilds}
               predictionOnStage={showLivingSheet && mode === 'studio' && !source}
               chat={chat}
               aiReady={status === null || ready}
               tutorName={tutorName}
-              mode={mode}
+              mode={mode === 'code' ? 'studio' : mode}
               activeExplainer={
                 onStage && {
                   id: onStage.id,

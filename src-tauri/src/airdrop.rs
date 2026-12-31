@@ -29,7 +29,7 @@ pub const DEFAULT_SCAN_INTERVAL: Duration = Duration::from_millis(1500);
 pub const DEFAULT_SETTLE: Duration = Duration::from_millis(400);
 /// A learner archive carries their media, so it may exceed a single study file.
 const ARCHIVE_BYTES: u64 = 1 << 30;
-pub const AIRDROP_DIR_ENV: &str = "DIDACTUM_AIRDROP_DIR";
+pub const AIRDROP_DIR_ENV: &str = protocol::brand_env!("AIRDROP_DIR");
 /// Hard byte ceiling for peeking document titles during AirDrop registration.
 pub const TITLE_PEEK_BYTES: usize = 4096;
 /// Maximum character count accepted from a macOS Services text selection before visible truncation.
@@ -323,7 +323,7 @@ impl AirDropInbox {
     /// Validates and reads an announced file (AirDrop, Open with, or macOS Service selection).
     pub fn read_for_ingest(&self, path: &Path) -> Result<(ReceivedFile, Vec<u8>), String> {
         let received = self.get(path).ok_or_else(|| {
-            "Only files Didactum announced as received can be studied this way.".to_string()
+            concat!("Only files ", protocol::brand_display!(), " announced as received can be studied this way.").to_string()
         })?;
         let source = &received.path;
         if received.service_action.is_some() {
@@ -863,10 +863,11 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 
 fn emit_watcher_warning(dir: &Path, err: &std::io::Error, events: &broadcast::Sender<AppEvent>) {
     let message = if err.kind() == ErrorKind::PermissionDenied {
-        "Didactum cannot see your Downloads folder, so AirDropped files will not appear. Allow it in System Settings → Privacy & Security → Files and Folders.".to_string()
+        concat!(protocol::brand_display!(), " cannot see your Downloads folder, so AirDropped files will not appear. Allow it in System Settings → Privacy & Security → Files and Folders.").to_string()
     } else {
         format!(
-            "Didactum cannot watch {} for AirDropped files: {err}",
+            "{} cannot watch {} for AirDropped files: {err}",
+            protocol::brand::DISPLAY,
             dir.display()
         )
     };
@@ -979,12 +980,12 @@ pub fn spawn_watcher(
 
 /// The `.app` bundle this process runs from.
 pub fn running_app_bundle() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot locate Didactum: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate the app: {e}"))?;
     exe.ancestors()
         .find(|p| p.extension() == Some(OsStr::new("app")))
         .map(Path::to_path_buf)
         .ok_or_else(|| {
-            "Sharing works from the installed Didactum.app; this is a development build."
+            concat!("Sharing works from the installed ", protocol::brand_display!(), ".app; this is a development build.")
                 .to_string()
         })
 }
@@ -1004,10 +1005,10 @@ fn run(cmd: &mut std::process::Command) -> Result<(), String> {
     }
 }
 
-const README_INSTALL: &str = "Install Didactum\n\n\
-1. Drag Didactum into the Applications folder.\n\
+const README_INSTALL: &str = concat!("Install ", protocol::brand_display!(), "\n\n\
+1. Drag ", protocol::brand_display!(), " into the Applications folder.\n\
 2. Open it from Applications. If macOS says it came from the internet, Control-click it,\n   choose Open, then Open again.\n\n\
-Nothing from the sender's Mac comes with it: no chats, no library, no settings.\n";
+Nothing from the sender's Mac comes with it: no chats, no library, no settings.\n");
 
 /// Builds `Didactum-<version>.dmg` in `cache_dir`, or reuses it while the bundle is unchanged.
 /// The image holds only the app bundle, an Applications link and a README: learner data lives
@@ -1021,8 +1022,8 @@ pub fn build_share_dmg(app: &Path, cache_dir: &Path, version: &str) -> Result<Pa
         .map_or(0, |d| d.as_secs());
     std::fs::create_dir_all(cache_dir).map_err(|e| format!("{}: {e}", cache_dir.display()))?;
 
-    let dmg = cache_dir.join(format!("Didactum-{version}.dmg"));
-    let stamp_path = cache_dir.join(format!("Didactum-{version}.stamp"));
+    let dmg = cache_dir.join(format!("{}-{version}.dmg", protocol::brand::DISPLAY));
+    let stamp_path = cache_dir.join(format!("{}-{version}.stamp", protocol::brand::DISPLAY));
     let stamp = format!("{version}:{bundle_mtime}");
     if dmg.is_file() && std::fs::read_to_string(&stamp_path).is_ok_and(|s| s == stamp) {
         prune_share_dmg_cache(cache_dir, version);
@@ -1035,14 +1036,14 @@ pub fn build_share_dmg(app: &Path, cache_dir: &Path, version: &str) -> Result<Pa
     let built = (|| {
         run(std::process::Command::new("/usr/bin/ditto")
             .arg(app)
-            .arg(staging.join("Didactum.app")))?;
+            .arg(staging.join(concat!(protocol::brand_display!(), ".app"))))?;
         #[cfg(unix)]
         std::os::unix::fs::symlink("/Applications", staging.join("Applications"))
             .map_err(|e| format!("Applications link: {e}"))?;
         std::fs::write(staging.join("README-Install.txt"), README_INSTALL)
             .map_err(|e| format!("README: {e}"))?;
         run(std::process::Command::new("/usr/bin/hdiutil")
-            .args(["create", "-volname", "Didactum", "-srcfolder"])
+            .args(["create", "-volname", protocol::brand::DISPLAY, "-srcfolder"])
             .arg(&staging)
             .args(["-ov", "-format", "UDZO"])
             .arg(&dmg))
@@ -1060,8 +1061,8 @@ pub fn prune_share_dmg_cache(cache_dir: &Path, current_version: &str) -> usize {
     let Ok(entries) = std::fs::read_dir(cache_dir) else {
         return 0;
     };
-    let current_dmg = format!("Didactum-{current_version}.dmg");
-    let current_stamp = format!("Didactum-{current_version}.stamp");
+    let current_dmg = format!("{}-{current_version}.dmg", protocol::brand::DISPLAY);
+    let current_stamp = format!("{}-{current_version}.stamp", protocol::brand::DISPLAY);
     let mut removed = 0;
     for entry in entries.flatten().take(256) {
         if !entry.file_type().is_ok_and(|t| t.is_file()) {
@@ -1069,12 +1070,12 @@ pub fn prune_share_dmg_cache(cache_dir: &Path, current_version: &str) -> usize {
         }
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let old_dmg = name.starts_with("Didactum-")
+        let old_dmg = name.starts_with(concat!(protocol::brand_display!(), "-"))
             && name.ends_with(".dmg")
             && !name.ends_with("-Installer.dmg")
             && *name != current_dmg;
         let old_stamp =
-            name.starts_with("Didactum-") && name.ends_with(".stamp") && *name != current_stamp;
+            name.starts_with(concat!(protocol::brand_display!(), "-")) && name.ends_with(".stamp") && *name != current_stamp;
         if (old_dmg || old_stamp) && std::fs::remove_file(entry.path()).is_ok() {
             removed += 1;
         }
