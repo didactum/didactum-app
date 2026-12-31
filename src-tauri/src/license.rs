@@ -2,8 +2,8 @@
 //!
 //! A key is `<tag>.<payload>.<signature>`: the tag two to six capitals and the format version
 //! (`AB1`), both parts unpadded base64url. The signature is over `<tag>.<payload>` as written,
-//! so nothing else the publisher signs with this key can pass for a licence. Nothing is ever
-//! asked of a server.
+//! so nothing else the publisher signs with this key can pass for a licence. The key alone decides:
+//! a server is only ever asked for a newer one (see `license_server`).
 //!
 //! Without a licence gate (`license_enabled = false`) every call answers `AlwaysUnlocked`.
 //! With one: fourteen days with everything, then chat on Fast and Balanced models and one
@@ -236,7 +236,7 @@ pub fn status_at(db: &db::DidactumDb, gate: Gate, now: i64, version: &str) -> Re
             now
         }
     };
-    let token = db.get_setting(SETTING_KEY)?.and_then(|v| v.as_str().map(str::to_string));
+    let token = stored(db)?;
     Ok(evaluate(gate, token.as_deref(), started, now, version))
 }
 
@@ -251,6 +251,43 @@ pub fn activate(db: &db::DidactumDb, gate: Gate, token: &str) -> Result<(), ApiE
     }
     verify(token, gate).map_err(ApiError::bad_request)?;
     Ok(db.set_setting(SETTING_KEY, &Value::from(token.trim()))?)
+}
+
+/// The key on this Mac.
+pub(crate) fn stored(db: &db::DidactumDb) -> Result<Option<String>, ApiError> {
+    Ok(db.get_setting(SETTING_KEY)?.and_then(|v| v.as_str().map(str::to_string)))
+}
+
+/// The last day a key covers; a key without one never lapses.
+fn last_day(payload: &Payload) -> i64 {
+    payload.expires.as_deref().and_then(day_number).unwrap_or(i64::MAX)
+}
+
+/// Whole days until the stored key's term ends, or `None` when it has none.
+pub(crate) fn days_left(db: &db::DidactumDb, gate: Gate, now: i64) -> Option<i64> {
+    let payload = verify(&stored(db).ok()??, gate).ok()?;
+    payload.expires.as_deref().and_then(day_number).map(|last| last - now.div_euclid(DAY))
+}
+
+/// Put `fresh` in the place of `held`, unless it is worth less or the person has changed the key
+/// meanwhile. Whether it was kept.
+pub(crate) fn renew(db: &db::DidactumDb, gate: Gate, held: &str, fresh: &str) -> Result<bool, ApiError> {
+    let new = verify(fresh, gate).map_err(ApiError::bad_request)?;
+    if let Ok(old) = verify(held, gate) {
+        let owned = |p: &Payload| p.perpetual_fallback_version.clone();
+        let owns_less = match (owned(&old), owned(&new)) {
+            (Some(old), Some(new)) => compare_versions(&new, &old).is_lt(),
+            (Some(_), None) => last_day(&new) != i64::MAX,
+            (None, _) => false,
+        };
+        if last_day(&new) < last_day(&old) || owns_less {
+            return Ok(false);
+        }
+    }
+    if fresh == held || stored(db)?.as_deref() != Some(held) {
+        return Ok(false);
+    }
+    activate(db, gate, fresh).map(|()| true)
 }
 
 pub fn remove(db: &db::DidactumDb) -> Result<(), ApiError> {
@@ -280,17 +317,17 @@ pub fn check_agents(status: &LicenseStatus, others: usize) -> Result<(), ApiErro
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
-    fn publisher() -> (Ed25519KeyPair, Gate) {
+    pub(crate) fn publisher() -> (Ed25519KeyPair, Gate) {
         let pair = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
         let key: &'static str = Box::leak(STANDARD.encode(pair.public_key().as_ref()).into_boxed_str());
         (pair, Gate { enabled: true, public_key_b64: key, prefix: "" })
     }
 
-    fn key(pair: &Ed25519KeyPair, payload: &str) -> String {
+    pub(crate) fn key(pair: &Ed25519KeyPair, payload: &str) -> String {
         let signed = format!("ACME1.{}", URL_SAFE_NO_PAD.encode(payload));
         let signature = URL_SAFE_NO_PAD.encode(pair.sign(signed.as_bytes()).as_ref());
         format!("{signed}.{signature}")

@@ -35,7 +35,7 @@ async fn license_status(state: &Arc<AppState>) -> Result<LicenseStatus, ApiError
 }
 
 fn catalog(state: &AppState) -> Vec<ModelCatalogItem> {
-    local_engine::model_catalog(&state.local_engine.status().hardware, &state.models_dir)
+    state.local_engine.catalog()
 }
 
 /// The entry for `model`, by any of the names it goes by.
@@ -251,8 +251,9 @@ pub async fn license_activate(state: &Arc<AppState>, key: String) -> Result<Valu
     license_get(state).await
 }
 
-pub async fn license_remove(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    blocking(state, |s| license::remove(&s.machine_db)).await?;
+/// Take this Mac off the licence.
+pub async fn license_deactivate(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    crate::license_server::deactivate(state).await?;
     license_get(state).await
 }
 

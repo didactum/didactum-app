@@ -1,9 +1,10 @@
 use std::path::Path;
 
 use local_engine::engine::LocalEngine;
+use local_engine::hardware::GpuProfile;
 use local_engine::{
     classify_hardware, import_local_model_dir, model_catalog, model_catalog_with_pressure,
-    model_family, model_short_name, DadeEngine, LocalEngineError, DUAL_MODEL_TIERS,
+    model_family, model_short_name, Advice, DadeEngine, LocalEngineError, Pace, DUAL_MODEL_TIERS,
 };
 use protocol::{HardwareProfile, ModelCatalogItem, ModelFit, ModelTier};
 
@@ -86,7 +87,7 @@ fn every_ram_bracket_recommends_exactly_one_model() {
 fn compact_host_under_swap_pressure_recommends_the_light_model_and_warns_before_download() {
     let empty = tempfile::tempdir().unwrap();
     let hw16 = classify_hardware("arm64", "27.0", 16 * GIB, Some(0), 90 * GIB);
-    let constrained = model_catalog_with_pressure(&hw16, empty.path(), Some(3802), Some("normal"));
+    let constrained = model_catalog_with_pressure(&hw16, empty.path(), Some(3802), Some("normal"), &Pace::default());
     let qwen4b = constrained
         .iter()
         .find(|m| m.repo_id == "mlx-community/Qwen3.5-4B-MLX-4bit")
@@ -214,12 +215,13 @@ fn local_folders_are_validated_imported_and_marked_installed() {
 }
 
 #[test]
-fn the_engine_runs_every_catalog_model_but_inkling_and_lists_the_panel_members() {
+fn the_engine_runs_all_but_four_catalog_models_and_lists_the_panel_members() {
     let empty = tempfile::tempdir().unwrap();
     let catalog = model_catalog(&mac(64), empty.path());
     for m in &catalog {
         let runs = DadeEngine.supports_model(&m.repo_id, None);
-        assert_eq!(runs, m.family != "inkling", "{}", m.repo_id);
+        let refused = ["Gemma 4 · E4B", "Gemma 4 · E2B", "Gemma 4 · 31B", "Qwen 3.5 · 35B"];
+        assert_eq!(runs, !refused.contains(&&*m.display_name), "{}", m.repo_id);
     }
     for tier in DUAL_MODEL_TIERS {
         for member in [tier.lead, tier.verifier] {
@@ -265,11 +267,73 @@ fn every_mac_resolves_the_four_tiers() {
     }
 }
 
+/// What a Mac with this chip is told to start with, and its smartest, by display name.
+fn advised(chip: &str, gpu_cores: u64, ram: u64, advice: Option<Advice>) -> [Option<(String, f64)>; 2] {
+    let empty = tempfile::tempdir().unwrap();
+    let gpu = GpuProfile { chip: chip.into(), gpu_cores: Some(gpu_cores), probed_gb_s: None };
+    let catalog = model_catalog_with_pressure(&mac(ram), empty.path(), None, None, &Pace { gpu, advice });
+    let named = |wanted: fn(&ModelCatalogItem) -> bool| {
+        let mut marked = catalog.iter().filter(|m| wanted(m));
+        let first = marked.next().map(|m| (m.display_name.clone(), m.decode_tok_s.unwrap()));
+        assert!(marked.next().is_none());
+        first
+    };
+    [named(|m| m.recommended_for_host), named(|m| m.deepest_for_host)]
+}
+
+#[test]
+fn a_mac_starts_with_the_smartest_model_that_keeps_up() {
+    let (gemma26, qwen4) = ("Gemma 4 · 26B", "Qwen 4 · 35B");
+    for (chip, cores, ram, first, at_least, deepest) in [
+        // Past 100 tokens a second.
+        ("Apple M4 Max", 40, 64, qwen4, 100.0, qwen4),
+        ("Apple M4 Max", 32, 36, gemma26, 100.0, "Muse Glimmer 1.5 · 30B"),
+        // Nothing worth its memory reaches 100, so 60 will do.
+        ("Apple M5 Pro", 20, 64, qwen4, 60.0, qwen4),
+        ("Apple M5 Pro", 20, 36, "Muse Glimmer 1.5 · 30B", 60.0, "Muse Glimmer 1.5 · 30B"),
+        // Nor 60: memory decides, and never a model far below what the Mac can hold.
+        ("Apple M4", 10, 16, "Qwen 3.5 · 9B", 0.0, "Gemma 3 · 12B"),
+        ("Apple M4 Pro", 20, 24, "Gemma 3 · 12B", 0.0, "Gemma 3 · 12B"),
+    ] {
+        let [recommended, smartest] = advised(chip, cores, ram, None);
+        let (name, speed) = recommended.unwrap();
+        assert_eq!(name, first, "{chip} {ram} GB");
+        assert!(speed >= at_least, "{chip} {ram} GB: {speed}");
+        assert_eq!(smartest.unwrap().0, deepest, "{chip} {ram} GB");
+    }
+}
+
+#[test]
+fn a_servers_advice_is_taken_only_where_it_fits_this_mac() {
+    let answer = |slug: &str, repo: &str| {
+        let models = serde_json::json!([
+            { "model_slug": slug, "hf_repo": repo, "decode_tok_s": 71.0, "basis": "measured", "source": "fleet" },
+            { "model_slug": "x", "hf_repo": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp", "decode_tok_s": 900.0, "basis": "calculated" },
+        ]);
+        let body = serde_json::json!({ "recommended": slug, "deepest": slug, "models": models });
+        advised("Apple M4 Max", 40, 64, Advice::parse(&body))[0].clone().unwrap()
+    };
+    let gemma = "mlx-community/gemma-4-26b-a4b-it-4bit";
+    assert_eq!(answer("gemma-4-26b", gemma), ("Gemma 4 · 26B".into(), 71.0));
+    // Too large, too small, one the engine cannot load, or one this app does not know.
+    for repo in [
+        "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        "mlx-community/Qwen3.5-2B-MLX-4bit",
+        "mlx-community/gemma-4-31b-it-4bit",
+        "someone/else",
+    ] {
+        let (name, speed) = answer("m", repo);
+        assert_eq!(name, "Qwen 4 · 35B", "{repo}");
+        assert!(speed < 200.0, "a speed the server only worked out is not shown: {speed}");
+    }
+    assert_eq!(Advice::parse(&serde_json::json!({ "error": "down" })), None);
+}
+
 #[test]
 fn a_16_gb_mac_deep_in_swap_starts_balanced_light_unless_it_has_the_model() {
     let root = tempfile::tempdir().unwrap();
     let under = |swap, pressure| {
-        model_catalog_with_pressure(&mac(16), root.path(), Some(swap), Some(pressure))
+        model_catalog_with_pressure(&mac(16), root.path(), Some(swap), Some(pressure), &Pace::default())
     };
     for catalog in [under(3802, "normal"), under(0, "critical")] {
         assert_eq!(picks(&catalog)[1], Some("Qwen 3.5 · 4B"));
@@ -322,13 +386,13 @@ fn a_tier_uses_what_is_on_disk_before_it_downloads() {
 }
 
 #[test]
-fn the_catalog_speaks_plainly_and_covers_the_five_families() {
+fn the_catalog_speaks_plainly_and_covers_its_families() {
     let empty = tempfile::tempdir().unwrap();
     let catalog = model_catalog(&mac(24), empty.path());
     let families: std::collections::BTreeSet<&str> =
         catalog.iter().map(|m| &*m.family_label).collect();
-    let five = ["Gemma", "Inkling", "Mistral", "Muse Glimmer", "Qwen"];
-    assert_eq!(families.into_iter().collect::<Vec<_>>(), five);
+    let all = ["DeepSeek", "Gemma", "Inkling", "Mistral", "Muse Glimmer", "Qwen"];
+    assert_eq!(families.into_iter().collect::<Vec<_>>(), all);
     for m in &catalog {
         for jargon in ["bit", "Panel", "VLM", "Compact", "Capacity", "A3B", "A4B", "MLX", "(", "_"] {
             assert!(!m.display_name.contains(jargon), "{}", m.display_name);

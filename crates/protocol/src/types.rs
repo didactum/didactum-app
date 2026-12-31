@@ -620,6 +620,12 @@ pub struct ModelCatalogItem {
     pub min_ram_gb: u32,
     pub supports_vision: bool,
     pub recommended_for_host: bool,
+    /// The smartest model that fits this Mac's memory with nothing written to the SSD.
+    #[serde(default)]
+    pub deepest_for_host: bool,
+    /// How fast it writes on this Mac: measured on Macs like it, else worked out.
+    #[serde(default)]
+    pub decode_tok_s: Option<f64>,
     /// This Mac has less memory than `min_ram_gb`.
     #[serde(default)]
     pub short_of_ram: bool,
@@ -659,6 +665,9 @@ pub struct LocalEngineStatus {
     pub served_model_name: Option<String>,
     pub hardware: HardwareProfile,
     pub last_error: Option<String>,
+    /// It kept crashing, so it runs without its fastest paths until the learner asks for them.
+    #[serde(default)]
+    pub safe_mode: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -243,7 +243,7 @@ pub fn is_held(cmd: &str, args: &Value) -> bool {
         | "agents_enroll"
         | "agents_disenroll"
         | "license_activate"
-        | "license_remove" => true,
+        | "license_deactivate" => true,
         // These change what leaves this Mac, or who it answers to.
         "update_settings" => has_any(
             args,
@@ -363,7 +363,7 @@ mod tests {
             "agents_enroll",
             "agents_disenroll",
             "license_activate",
-            "license_remove",
+            "license_deactivate",
         ];
 
         for cmd in held {

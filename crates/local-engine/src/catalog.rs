@@ -12,6 +12,7 @@ use protocol::{HardwareProfile, ModelCatalogItem, ModelFit, ModelTier};
 use crate::engine::{DadeEngine, LocalEngine};
 use crate::error::{LocalEngineError, Result};
 use crate::hardware::{free_disk_bytes, TIER_COMPACT, TIER_UNSUPPORTED};
+use crate::recommend::Pace;
 use crate::tiers;
 
 /// RAM bracket edges (GiB). A "24 GB" Mac reports 24.0; the half-gigabyte slack keeps a
@@ -74,6 +75,9 @@ pub const GEMMA3_FAMILY: &str = "gemma3";
 pub const LLAMA_FAMILY: &str = "llama";
 pub const MISTRAL_FAMILY: &str = "mistral";
 pub const MUSE_GLIMMER_FAMILY: &str = "muse_glimmer";
+pub const DEEPSEEK_FAMILY: &str = "deepseek";
+/// The most memory any Mac is sold with (GB).
+pub(crate) const MOST_RAM_GB: u32 = 512;
 
 /// True when `lower` holds `base`, an optional `-`, then `tail` (`gemma4`/`gemma-4`).
 fn has_versioned(lower: &str, base: &str, tail: &str) -> bool {
@@ -114,6 +118,8 @@ pub fn model_family(model_id: &str) -> &'static str {
         MISTRAL_FAMILY
     } else if lower.contains("llama") {
         LLAMA_FAMILY
+    } else if lower.contains("deepseek") {
+        DEEPSEEK_FAMILY
     } else {
         "mlx"
     }
@@ -136,6 +142,7 @@ pub fn model_short_name(model_id: &str) -> String {
         }
         MISTRAL_FAMILY => "Mistral".to_string(),
         MUSE_GLIMMER_FAMILY => "Muse Glimmer".to_string(),
+        DEEPSEEK_FAMILY => "DeepSeek".to_string(),
         _ if model_id == crate::panel::PANEL_MODEL => "Paired tutor".to_string(),
         _ => {
             let trimmed = model_id.trim().trim_end_matches('/');
@@ -149,7 +156,7 @@ pub fn model_short_name(model_id: &str) -> String {
     }
 }
 
-/// The five families the picker groups by. Every release of a family reads the same; empty for
+/// The families the picker groups by. Every release of a family reads the same; empty for
 /// any other.
 pub fn family_label(family: &str) -> &'static str {
     match family {
@@ -158,6 +165,7 @@ pub fn family_label(family: &str) -> &'static str {
         MISTRAL_FAMILY => "Mistral",
         QWEN_FAMILY | QWEN4_FAMILY => "Qwen",
         MUSE_GLIMMER_FAMILY => "Muse Glimmer",
+        DEEPSEEK_FAMILY => "DeepSeek",
         _ => "",
     }
 }
@@ -320,9 +328,9 @@ pub struct CatalogEntry {
 }
 
 /// The catalog, best first within each tier. Repository ids and sizes were checked against
-/// huggingface.co on 2026-12-28. `dade-server` loads all of them except Inkling, which is
-/// offered only where a connected server has it.
-pub const CATALOG: [CatalogEntry; 12] = [
+/// huggingface.co on 2026-12-31. `dade-server` does not load the dense Gemma 4 sizes or
+/// Qwen 3.5 35B: those are offered only where a connected server has them.
+pub const CATALOG: [CatalogEntry; 18] = [
     CatalogEntry {
         tier: ModelTier::Fast,
         family: QWEN_FAMILY,
@@ -351,6 +359,26 @@ pub const CATALOG: [CatalogEntry; 12] = [
         size_gb: 1.75,
         min_ram_gb: 8,
         comfort_ram_gb: 8,
+        supports_vision: true,
+    },
+    CatalogEntry {
+        tier: ModelTier::Fast,
+        family: GEMMA4_FAMILY,
+        repo_id: "mlx-community/gemma-4-e4b-it-4bit",
+        display_name: "Gemma 4 · E4B",
+        size_gb: 5.15,
+        min_ram_gb: 16,
+        comfort_ram_gb: 16,
+        supports_vision: true,
+    },
+    CatalogEntry {
+        tier: ModelTier::Fast,
+        family: GEMMA4_FAMILY,
+        repo_id: "mlx-community/gemma-4-e2b-it-4bit",
+        display_name: "Gemma 4 · E2B",
+        size_gb: 3.55,
+        min_ram_gb: 8,
+        comfort_ram_gb: 16,
         supports_vision: true,
     },
     CatalogEntry {
@@ -396,9 +424,9 @@ pub const CATALOG: [CatalogEntry; 12] = [
     CatalogEntry {
         tier: ModelTier::Smart,
         family: INKLING_FAMILY,
-        repo_id: "mlx-community/Inkling-2-Mini-oQ4e-mtp",
+        repo_id: "lmstudio-community/Inkling-2-Mini-MLX-4bit",
         display_name: "Inkling 2 · Mini",
-        size_gb: 16.87,
+        size_gb: 17.27,
         min_ram_gb: 24,
         comfort_ram_gb: 36,
         supports_vision: true,
@@ -412,6 +440,36 @@ pub const CATALOG: [CatalogEntry; 12] = [
         min_ram_gb: 24,
         comfort_ram_gb: 32,
         supports_vision: false,
+    },
+    CatalogEntry {
+        tier: ModelTier::Smart,
+        family: QWEN_FAMILY,
+        repo_id: "mlx-community/Qwen3.5-27B-4bit",
+        display_name: "Qwen 3.5 · 27B",
+        size_gb: 16.05,
+        min_ram_gb: 32,
+        comfort_ram_gb: 36,
+        supports_vision: true,
+    },
+    CatalogEntry {
+        tier: ModelTier::Smart,
+        family: GEMMA4_FAMILY,
+        repo_id: "mlx-community/gemma-4-31b-it-4bit",
+        display_name: "Gemma 4 · 31B",
+        size_gb: 18.41,
+        min_ram_gb: 32,
+        comfort_ram_gb: 36,
+        supports_vision: true,
+    },
+    CatalogEntry {
+        tier: ModelTier::Smart,
+        family: QWEN_FAMILY,
+        repo_id: "mlx-community/Qwen3.5-35B-A3B-4bit",
+        display_name: "Qwen 3.5 · 35B",
+        size_gb: 20.39,
+        min_ram_gb: 36,
+        comfort_ram_gb: 48,
+        supports_vision: true,
     },
     CatalogEntry {
         tier: ModelTier::Genius,
@@ -443,6 +501,16 @@ pub const CATALOG: [CatalogEntry; 12] = [
         comfort_ram_gb: 96,
         supports_vision: true,
     },
+    CatalogEntry {
+        tier: ModelTier::Genius,
+        family: DEEPSEEK_FAMILY,
+        repo_id: "deepseek-ai/DeepSeek-V4.1-Flash",
+        display_name: "DeepSeek V4.1 · Flash",
+        size_gb: 510.3,
+        min_ram_gb: 768,
+        comfort_ram_gb: 1024,
+        supports_vision: false,
+    },
 ];
 
 pub(crate) fn catalog_entry(repo_id: &str) -> Option<&'static CatalogEntry> {
@@ -464,7 +532,7 @@ pub struct LocalModel {
 /// Catalog entries (marked installed when present on disk) followed by any other
 /// local MLX model folders.
 pub fn model_catalog(hw: &HardwareProfile, models_dir: &Path) -> Vec<ModelCatalogItem> {
-    model_catalog_with_pressure(hw, models_dir, None, None)
+    model_catalog_with_pressure(hw, models_dir, None, None, &Pace::default())
 }
 
 /// Catalog entries annotated with live macOS swap / memory-pressure awareness.
@@ -477,6 +545,7 @@ pub fn model_catalog_with_pressure(
     models_dir: &Path,
     swap_used_mb: Option<u64>,
     memory_pressure: Option<&str>,
+    pace: &Pace,
 ) -> Vec<ModelCatalogItem> {
     let mut local = scan_models_dir(models_dir);
     let twins = later_twins(&local);
@@ -508,6 +577,8 @@ pub fn model_catalog_with_pressure(
             min_ram_gb: entry.min_ram_gb,
             supports_vision: found.as_ref().map_or(entry.supports_vision, |m| m.supports_vision),
             recommended_for_host: false,
+            deepest_for_host: false,
+            decode_tok_s: None,
             short_of_ram: short_of_ram(hw, entry.min_ram_gb),
             fit_label: String::new(),
             fit: ModelFit::Great,
@@ -533,7 +604,7 @@ pub fn model_catalog_with_pressure(
         items.push(item);
     }
     let constrained = is_compact_memory_constrained(hw, swap_used_mb, memory_pressure);
-    tiers::assign(hw, constrained, &mut items, |item| {
+    tiers::assign(hw, pace, constrained, &mut items, |item| {
         DadeEngine.supports_model(&item.repo_id, item.local_path.as_deref().map(Path::new))
     });
     for item in &mut items {
@@ -577,6 +648,8 @@ fn local_item(model: &LocalModel) -> ModelCatalogItem {
         min_ram_gb,
         supports_vision: model.supports_vision,
         recommended_for_host: false,
+        deepest_for_host: false,
+        decode_tok_s: None,
         short_of_ram: false,
         fit_label: "Local model".to_string(),
         fit: ModelFit::Great,

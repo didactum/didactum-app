@@ -85,7 +85,13 @@ function useModels() {
     setBusy(false);
   };
 
-  return { status, models, active, progress, busy, cancelling, cancel, use, remove };
+  const fullSpeed = async () => {
+    setBusy(true);
+    await call<LocalEngineStatus>('local_engine_full_speed').then(setStatus, fail);
+    setBusy(false);
+  };
+
+  return { status, models, active, progress, busy, cancelling, cancel, use, remove, fullSpeed };
 }
 
 /** The plan this Mac is on, for the settings and for what each model costs. */
@@ -111,6 +117,7 @@ function ModelChoice({ models, license }: { models: Models; license: LicenseStat
         onPick={(model) => void models.use(model)}
         onDelete={(model) => void models.remove(model)}
         priceOf={license?.state === 'free' ? priceOf : undefined}
+        figures
       />
       {models.busy && (
         <p class="work-progress" role="status">
@@ -294,8 +301,8 @@ function License({ license, setLicense }: { license: LicenseStatus | null; setLi
           {t('work.activate')}
         </button>
         {license.plan && (
-          <button type="button" class="button small ghost" onClick={() => call<LicenseStatus>('license_remove').then(setLicense, fail)}>
-            {t('work.removeKey')}
+          <button type="button" class="button small ghost" onClick={() => call<LicenseStatus>('license_deactivate').then(setLicense, fail)}>
+            {t('work.deactivate')}
           </button>
         )}
       </form>
@@ -352,6 +359,14 @@ function Settings(props: { models: Models; license: LicenseStatus | null; setLic
               {Math.round(mac.measured.decodeTokS)} {t('code.speed')}
             </p>
           )}
+          {models.status?.safeMode && (
+            <div class="work-row">
+              <span role="status">{t('work.safeMode')}</span>
+              <button type="button" class="button small ghost" disabled={models.busy} onClick={() => void models.fullSpeed()}>
+                {t('work.fullSpeed')}
+              </button>
+            </div>
+          )}
         </section>
       )}
       <License license={license} setLicense={props.setLicense} />
@@ -377,23 +392,6 @@ function Settings(props: { models: Models; license: LicenseStatus | null; setLic
             {LANGUAGES.map((l) => (
               <option key={l.code} value={l.code}>
                 {l.native}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          {t('work.channel')}
-          <select
-            value={app?.channel ?? 'stable'}
-            onChange={(e) => {
-              const next = e.currentTarget.value as UpdateChannel;
-              if (app) setApp({ ...app, channel: next });
-              switchUpdateChannel(next).then(setApp, fail);
-            }}
-          >
-            {CHANNELS.map(([id, key]) => (
-              <option key={id} value={id}>
-                {t(key)}
               </option>
             ))}
           </select>
@@ -441,6 +439,26 @@ function Settings(props: { models: Models; license: LicenseStatus | null; setLic
             </button>
           </div>
         )}
+        <details>
+          <summary>{t('work.advanced')}</summary>
+          <label>
+            {t('work.channel')}
+            <select
+              value={app?.channel ?? 'stable'}
+              onChange={(e) => {
+                const next = e.currentTarget.value as UpdateChannel;
+                if (app) setApp({ ...app, channel: next });
+                switchUpdateChannel(next).then(setApp, fail);
+              }}
+            >
+              {CHANNELS.map(([id, key]) => (
+                <option key={id} value={id}>
+                  {t(key)}
+                </option>
+              ))}
+            </select>
+          </label>
+        </details>
       </section>
     </div>
   );

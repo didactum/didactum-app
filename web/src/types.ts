@@ -527,6 +527,10 @@ export interface ModelCatalogItem {
   minRamGb: number;
   supportsVision: boolean;
   recommendedForHost: boolean;
+  /** The most capable model that runs whole in this Mac's memory. Absent from an older app. */
+  deepestForHost?: boolean;
+  /** Tokens a second it should write on this Mac, when that can be told. */
+  decodeTokS?: number | null;
   /** This Mac has less memory than `minRamGb`. */
   shortOfRam: boolean;
   fitLabel: string;
@@ -557,6 +561,8 @@ export interface LocalEngineStatus {
   servedModelName?: string | null;
   hardware: HardwareProfile;
   lastError: string | null;
+  /** The engine crashed twice in a row and runs without its fast paths. */
+  safeMode?: boolean;
 }
 
 export interface KioskStatus {
@@ -1072,6 +1078,7 @@ export interface HardwareReport {
   arch: string;
   macosVersion: string;
   ramGb: number;
+  dramBwGbs?: number | null;
   tier: string;
   recommendedModels: string[];
   /** How the local model did on its last real reply. */

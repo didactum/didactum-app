@@ -50,6 +50,12 @@ fn dade_launch_flags_and_key() {
         ..config()
     });
     assert_eq!(panel.args[10..], ["/tmp/base/panel"]);
+    let safe = DadeEngine.launch_spec(&LaunchConfig {
+        safe_mode: true,
+        ..config()
+    });
+    assert_eq!(safe.args[10..], ["/tmp/models", "--no-load", "--no-dflash"]);
+    assert!(safe.env.contains(&var("DADE_NO_METAL4_NAX", "1")));
 }
 
 #[test]
@@ -68,6 +74,8 @@ fn debug_output_never_holds_the_key() {
 fn dade_serves_its_families_and_no_others() {
     for id in [
         "ukisai/Swift-Qwen4-35B-A3B-MLX-4bit",
+        "lmstudio-community/Inkling-2-Mini-MLX-4bit",
+        "mlx-community/Qwen3.5-27B-4bit",
         "mistralai/NemoChonk-Nano-95B",
         "Mistral-5-Nano",
         "mlx-community/Mistral-7B-Instruct-v0.3-4bit",
@@ -101,6 +109,7 @@ fn dade_serves_its_families_and_no_others() {
         "lmstudio-community/gemma-4-12B-it-MLX-4bit",
         "thinkingmachines/Inkling-Small",
         "mlx-community/Inkling-2-Mini-oQ4e-mtp",
+        "mlx-community/Qwen3.5-35B-A3B-4bit",
         "microsoft/Phi-4-mini",
         "Qwen3_8-27B",
         "Qwen3.8-27B-oQ4e-mtp",
@@ -197,6 +206,7 @@ fn health_answers_are_read() {
     let ready = |model: &str| HealthProbe::Ready {
         default_model: Some(model.into()),
         version: Some("0.2.3".into()),
+        gpu_stalled: false,
     };
     let dade = br#"{"status":"ok","version":"0.2.3","loaded_model":"a"}"#;
     assert_eq!(DadeEngine.parse_health(200, dade), ready("a"));

@@ -6,6 +6,7 @@
 
 use std::path::Path;
 use std::sync::atomic::Ordering as AtomicOrdering;
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use ::http::Method;
@@ -18,12 +19,14 @@ use super::{
 use crate::catalog::{
     catalog_entry, clean_model_name, family_label, is_compact_memory_constrained,
     model_catalog_with_pressure, model_family, model_short_name, name_apart, same_model,
+    MOST_RAM_GB,
 };
 use crate::discover::DiscoveredServer;
 use crate::engine::{DadeEngine, EngineKind, LocalEngine};
 use crate::error::{LocalEngineError, Result};
 use crate::http::{self, Server};
 use crate::panel::PANEL_MODEL;
+use crate::recommend::Pace;
 use crate::tiers;
 
 const SET_ASIDE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -261,6 +264,21 @@ impl LocalEngineSupervisor {
         self.set_active_model(model_id).await
     }
 
+    /// What this Mac's speed is judged by.
+    pub fn pace(&self) -> Pace {
+        self.inner.pace.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub fn update_pace(&self, change: impl FnOnce(&mut Pace)) {
+        change(&mut self.inner.pace.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// The catalog and local folders, judged by this Mac's speed.
+    pub fn catalog(&self) -> Vec<ModelCatalogItem> {
+        let models_dir = &self.inner.config.models_dir;
+        model_catalog_with_pressure(&self.inner.hardware, models_dir, None, None, &self.pace())
+    }
+
     /// The picker: the catalog and local folders, plus what the connected (or set-aside)
     /// server has, each tier's pick marked. `vision` answers for a model only a server knows.
     /// A model nothing here can run is left out.
@@ -272,11 +290,13 @@ impl LocalEngineSupervisor {
     ) -> Vec<ModelCatalogItem> {
         let status = self.status();
         let external = self.is_external();
+        let pace = self.pace();
         let mut models: Vec<Row> = model_catalog_with_pressure(
             &status.hardware,
             &self.inner.config.models_dir,
             swap_used_mb,
             memory_pressure,
+            &pace,
         )
         .into_iter()
         .map(|item| Row {
@@ -311,11 +331,13 @@ impl LocalEngineSupervisor {
             // A managed engine lists every folder it sees, runnable or not.
             self.merge(&mut models, id, name, loaded, external, &vision);
         }
+        // A model larger than any Mac is listed only by whoever has it.
+        let listed = |m: &Row| m.runs && (m.item.installed || m.item.min_ram_gb <= MOST_RAM_GB);
         let mut models: Vec<ModelCatalogItem> =
-            models.into_iter().filter(|m| m.runs).map(|m| m.item).collect();
+            models.into_iter().filter(listed).map(|m| m.item).collect();
         let constrained =
             is_compact_memory_constrained(&status.hardware, swap_used_mb, memory_pressure);
-        tiers::assign(&status.hardware, constrained, &mut models, |_| true);
+        tiers::assign(&status.hardware, &pace, constrained, &mut models, |_| true);
         name_apart(&mut models);
         models
     }
@@ -423,6 +445,8 @@ impl LocalEngineSupervisor {
                     size_gb: 0.0,
                     min_ram_gb: 0,
                     recommended_for_host: false,
+                    deepest_for_host: false,
+                    decode_tok_s: None,
                     short_of_ram: false,
                     fit_label: label,
                     fit: ModelFit::Great,
@@ -440,8 +464,6 @@ impl LocalEngineSupervisor {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::PoisonError;
-
     use super::*;
     use crate::supervisor::LocalEngineConfig;
 

@@ -13,6 +13,28 @@ permissions:
   contents: read
 
 jobs:
+  # Whether anything but documentation changed. Only root pages and docs/ count as documentation:
+  # skills/ and the like are built into the app.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2 # a pull request is checked out as its merge commit; the parent is the base
+      - id: diff
+        run: |
+          code=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            changed=$(git diff --name-only HEAD^1 HEAD)
+            if [ -n "$changed" ] && ! grep -qvE '^(docs/.*|[^/]+\.md|llms\.txt|LICENSE)$' <<< "$changed"; then
+              code=false
+            fi
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   js-gate:
     runs-on: macos-15
     timeout-minutes: 30
@@ -51,6 +73,8 @@ jobs:
           npm test
 
   rust-lint:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -68,11 +92,18 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   rust-test:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -91,8 +122,11 @@ jobs:
         run: |
           # One test thread per core, each with its own library: macOS's default of 256 open files is too few.
           ulimit -n 10240 2>/dev/null || true
-          cargo nextest run --cargo-profile ci --profile ci --workspace --no-fail-fast --locked
+          cargo nextest run --cargo-profile ci --profile ci --workspace --no-fail-fast --locked --partition hash:${{ matrix.shard }}/2
+      # nextest runs neither of these, so one shard does.
       - name: Native control selftest
+        if: matrix.shard == 1
         run: cargo test --workspace --profile ci --test control_native --locked
       - name: Doc tests
+        if: matrix.shard == 1
         run: cargo test --doc --workspace --profile ci --locked

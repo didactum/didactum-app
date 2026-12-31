@@ -340,8 +340,8 @@ fn install_stub(root: &Path, at: &str) {
 async fn row(supervisor: &LocalEngineSupervisor, id: &str) -> Option<ModelCatalogItem> {
     let models = supervisor.picker_models(None, None, |_| true).await;
     assert!(
-        models.iter().all(|m| m.family_label != "Inkling"),
-        "nothing here runs Inkling"
+        models.iter().all(|m| m.display_name != "Gemma 4 · E4B" && m.display_name != "DeepSeek V4.1 · Flash"),
+        "what nothing here runs, or no Mac holds, is not offered"
     );
     models.into_iter().find(|m| m.id == id)
 }

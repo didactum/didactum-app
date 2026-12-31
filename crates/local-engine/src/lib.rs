@@ -8,12 +8,14 @@ pub mod discover;
 mod download;
 pub mod engine;
 mod engine_routing;
+mod engine_update;
 pub mod error;
 pub mod hardware;
 pub mod http;
 pub mod panel;
 mod process;
 mod progress;
+pub mod recommend;
 pub mod remote;
 pub mod supervisor;
 mod tiers;
@@ -32,11 +34,13 @@ pub use discover::{
     SERVER_URL_VARS,
 };
 pub use engine::{DadeEngine, DetectedBinary, EngineKind};
+pub use engine_update::EngineRelease;
 pub use error::{LocalEngineError, Result};
 pub use hardware::{classify_hardware, memory_pressure, probe_hardware, swap_used_mb};
-pub use http::{post_json, PostOutcome};
+pub use http::{post_for_json, post_json, PostOutcome};
 pub use panel::sync_dual_panel;
 pub use progress::ProgressSink;
+pub use recommend::{Advice, Pace};
 pub use supervisor::{
     FaultObserver, LogRing, LocalEngineConfig, LocalEngineFault, LocalEngineSupervisor, LOG_RING_LINES,
     SERVER_KEY_REJECTED,

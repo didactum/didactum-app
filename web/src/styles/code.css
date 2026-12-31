@@ -374,4 +374,8 @@
     justify-content: start;
     gap: 8px;
   }
+
+  details label {
+    margin-block-start: 12px;
+  }
 }

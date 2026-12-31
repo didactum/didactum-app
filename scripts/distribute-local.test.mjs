@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { productConfig } from './brand-config.mjs';
 import { infoPlistOverlay, tauriOverlay } from './bundle-overlay.mjs';
-import { defaultMinNativeVersion, meetsIpcFloor, vendorDadeServer } from './distribute-local.mjs';
+import { defaultMinNativeVersion, meetsIpcFloor, packageEngine, vendorDadeServer } from './distribute-local.mjs';
 
 const skip = process.platform !== 'darwin' && 'needs cc and otool';
 const host = (...parts) => ['', ...parts].join('/');
@@ -102,6 +102,21 @@ test('a build with no lib folder is taken as it is', { skip }, () => {
   const f = fixture();
   cc([join(f.root, 'alone.c'), '-o', f.bin]);
   execFileSync(vendorDadeServer(f.macos, { DADE_SERVER_BIN: f.bin }));
+});
+
+test('an engine published on its own unpacks to one that runs, with its libraries beside it', { skip }, () => {
+  const f = fixture();
+  writeFileSync(join(f.root, 'main.c'), '#include <stdio.h>\nint answer(void);\nint main(void) { printf("dade-server 1.2.3\\n"); return answer() != 42; }\n');
+  const env = engine(f, { installName: '@rpath/libanswer.dylib', rpaths: ['@loader_path/lib'] });
+  writeFileSync(join(f.build, 'lib', 'mlx.metallib'), 'kernels');
+  const { engineVersion, engineUrl, engineSize } = packageEngine(f.root, {}, env);
+  assert.equal(engineVersion, '1.2.3');
+  assert.ok(engineSize > 0);
+  const out = join(f.root, 'out');
+  mkdirSync(out);
+  execFileSync('tar', ['-xzf', join(f.root, engineUrl), '-C', out]);
+  assert.equal(execFileSync(join(out, 'dade-server'), { encoding: 'utf8' }), 'dade-server 1.2.3\n');
+  assert.ok(lstatSync(join(out, 'lib', 'mlx.metallib')).isFile(), 'the file itself, not a link out of the folder');
 });
 
 test('a live bundle is never offered to a binary without its engine commands', () => {

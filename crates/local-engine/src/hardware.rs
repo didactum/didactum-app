@@ -5,6 +5,7 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use protocol::HardwareProfile;
 
@@ -18,7 +19,7 @@ pub const TIER_UNSUPPORTED: &str = "unsupported";
 pub const MIN_MACOS_MAJOR: u32 = 15;
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-const BALANCED_RAM_SHARE: f64 = 0.65;
+pub(crate) const BALANCED_RAM_SHARE: f64 = 0.65;
 
 /// Probe the current Mac. `data_dir` selects the volume whose free space is reported;
 /// it does not need to exist yet.
@@ -110,6 +111,95 @@ fn parse_gpu_core_count(ioreg: &str) -> Option<u64> {
         let (key, value) = line.split_once('=')?;
         (key.trim() == "\"gpu-core-count\"").then(|| value.trim().parse().ok())?
     })
+}
+
+/// `(chip, [(rated memory bandwidth in GB/s, GPU cores)])`, from Apple's specifications. A chip
+/// sold with two GPUs lists the smaller first.
+const CHIPS: [(&str, [(f64, u64); 2]); 18] = [
+    ("m1", [(68.0, 7), (68.0, 8)]),
+    ("m1-pro", [(200.0, 14), (200.0, 16)]),
+    ("m1-max", [(400.0, 24), (400.0, 32)]),
+    ("m1-ultra", [(800.0, 48), (800.0, 64)]),
+    ("m2", [(100.0, 8), (100.0, 10)]),
+    ("m2-pro", [(200.0, 16), (200.0, 19)]),
+    ("m2-max", [(400.0, 30), (400.0, 38)]),
+    ("m2-ultra", [(800.0, 60), (800.0, 76)]),
+    ("m3", [(100.0, 8), (100.0, 10)]),
+    ("m3-pro", [(150.0, 14), (150.0, 18)]),
+    ("m3-max", [(300.0, 30), (400.0, 40)]),
+    ("m3-ultra", [(819.0, 60), (819.0, 80)]),
+    ("m4", [(120.0, 8), (120.0, 10)]),
+    ("m4-pro", [(273.0, 16), (273.0, 20)]),
+    ("m4-max", [(410.0, 32), (546.0, 40)]),
+    ("m5", [(153.0, 8), (153.0, 10)]),
+    ("m5-pro", [(307.0, 16), (307.0, 20)]),
+    ("m5-max", [(460.0, 32), (614.0, 40)]),
+];
+/// The share of the rated bandwidth a model gets while it writes: 245 of 307 GB/s on an M5 Pro.
+const BANDWIDTH_REACHED: f64 = 0.8;
+/// What a model gets for each GB/s the engine's probe reads. The probe times one kernel, not the
+/// memory: it reads 180 on an M5 Pro and 65 on an M4, where models get 246 and 96.
+const REACHED_PER_PROBED: f64 = 1.42;
+
+/// What decides how fast a model writes on this Mac.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GpuProfile {
+    /// `Apple M4 Pro`.
+    pub chip: String,
+    pub gpu_cores: Option<u64>,
+    /// GB/s the engine's own probe read.
+    pub probed_gb_s: Option<f64>,
+}
+
+/// `Apple M5 Pro` and `m5-pro` are the same chip.
+pub fn chip_slug(chip: &str) -> String {
+    let lower = chip.trim().to_ascii_lowercase();
+    let name = lower.strip_prefix("apple ").unwrap_or(&lower);
+    name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-")
+}
+
+impl GpuProfile {
+    /// The rated bandwidth (GB/s) of the closest configuration sold.
+    fn rated_gb_s(&self) -> Option<f64> {
+        let slug = chip_slug(&self.chip);
+        let (_, sold) = CHIPS.iter().find(|(chip, _)| *chip == slug)?;
+        let fits = |&&(_, cores): &&(f64, u64)| self.gpu_cores.is_some_and(|own| cores <= own);
+        Some(sold.iter().rev().find(fits).unwrap_or(&sold[0]).0)
+    }
+
+    /// GB/s a model gets while it writes: from the probe, else from the chip table. A busy Mac
+    /// probes low, so a chip in the table is held near its rating.
+    pub fn dram_bw_gbs(&self) -> Option<f64> {
+        let probed = self.probed_gb_s.map(|gb_s| gb_s * REACHED_PER_PROBED);
+        let gb_s = match (self.rated_gb_s(), probed) {
+            (Some(rated), Some(probed)) => probed.clamp(rated * BANDWIDTH_REACHED * 0.9, rated),
+            (Some(rated), None) => rated * BANDWIDTH_REACHED,
+            (None, probed) => probed?,
+        };
+        Some(round1(gb_s))
+    }
+}
+
+/// The longest the engine's probe may take.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// GB/s from `dade-server --probe-hw`: two seconds of GPU work on made-up weights that reads no
+/// model and writes nothing. `None` for an engine without the probe, or a Mac short of memory.
+pub async fn probe_bandwidth(binary: &Path) -> Option<f64> {
+    let printed = crate::bundle::run_bounded(binary, &["--probe-hw".as_ref()], PROBE_TIMEOUT).await;
+    parse_probe(&printed.inspect_err(|error| tracing::info!(%error, "no hardware probe")).ok()?)
+}
+
+fn parse_probe(printed: &str) -> Option<f64> {
+    let line = printed.lines().rev().find(|line| line.trim_start().starts_with('{'))?;
+    let report: serde_json::Value = serde_json::from_str(line).ok()?;
+    let best = report["cells"]
+        .as_array()?
+        .iter()
+        .filter_map(|cell| cell["exact_gb_s"].as_f64())
+        .filter(|gb_s| gb_s.is_finite() && *gb_s > 0.0)
+        .fold(0.0, f64::max);
+    (best > 0.0).then_some(best)
 }
 
 /// `iogpu.wired_limit_mb`; 0 means the macOS default.
@@ -300,6 +390,26 @@ mod telemetry_fact_tests {
             [1, 2, 4, 0].map(memory_pressure_label),
             [Some("normal"), Some("warn"), Some("critical"), None]
         );
+    }
+
+    #[test]
+    fn bandwidth_comes_from_the_probe_or_the_chip_table() {
+        let printed = r#"{"schema_version":1,"cells":[{"exact_gb_s":64.7,"int8_ms":null},{"exact_gb_s":54.6}]}"#;
+        assert_eq!(parse_probe(printed), Some(64.7));
+        for bad in ["", "unknown option --probe-hw", r#"{"cells":[]}"#, r#"{"cells":[{"exact_gb_s":0}]}"#] {
+            assert_eq!(parse_probe(bad), None, "{bad}");
+        }
+
+        let of = |chip: &str, gpu_cores, probed_gb_s| {
+            GpuProfile { chip: chip.into(), gpu_cores, probed_gb_s }.dram_bw_gbs()
+        };
+        // The same chip name is sold with two memory speeds.
+        assert_eq!(of("Apple M4 Max", Some(32), None), Some(328.0));
+        assert_eq!(of("Apple M4 Max", Some(40), None), Some(436.8));
+        assert_eq!(of("Apple M4", Some(10), Some(64.7)), Some(91.9));
+        assert_eq!(of("Apple M4", Some(10), Some(9.0)), Some(86.4), "probed on a busy Mac");
+        assert_eq!(of("Apple M9", Some(10), Some(100.0)), Some(142.0), "newer than the table");
+        assert_eq!(of("Apple M9", Some(10), None), None);
     }
 
     #[test]

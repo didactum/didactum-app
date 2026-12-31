@@ -55,6 +55,8 @@ pub struct LaunchConfig {
     pub api_key: Option<String>,
     /// A panel folder to serve instead of `models_dir`.
     pub panel_dir: Option<PathBuf>,
+    /// Leave out the engine's fastest paths, after it crashed twice in a row.
+    pub safe_mode: bool,
 }
 
 /// Hand-written so the key never reaches a log.
@@ -67,6 +69,7 @@ impl fmt::Debug for LaunchConfig {
             .field("models_dir", &self.models_dir)
             .field("api_key", &self.api_key.as_ref().map(|_| REDACTED))
             .field("panel_dir", &self.panel_dir)
+            .field("safe_mode", &self.safe_mode)
             .finish()
     }
 }
@@ -148,6 +151,8 @@ pub enum HealthProbe {
     Ready {
         default_model: Option<String>,
         version: Option<String>,
+        /// Work sent to the GPU never came back; it stays so until a restart.
+        gpu_stalled: bool,
     },
     Loading,
     Down(String),
@@ -173,6 +178,7 @@ pub(crate) fn health_fields(body: &serde_json::Value, model_field: &str) -> Heal
         version: body["version"]
             .as_str()
             .and_then(protocol::version::extract_semver),
+        gpu_stalled: body["gpu_stalled"] == true,
     }
 }
 

@@ -9,6 +9,7 @@ use crate::catalog::{
     catalog_entry, fits_comfortably, BRACKET_16, BRACKET_24, BRACKET_48, CATALOG, LIGHT_REPO_ID,
 };
 use crate::hardware::TIER_UNSUPPORTED;
+use crate::recommend::{self, Pace};
 
 /// The tier a Mac with this much memory (GiB) is offered first.
 pub(crate) fn recommended_tier(total_ram_gb: f64) -> ModelTier {
@@ -32,10 +33,11 @@ pub(crate) fn tier_for_size(size_gb: f64) -> Option<ModelTier> {
     }
 }
 
-/// Mark each tier's pick in `items`, and the pick this Mac is recommended. `constrained` is a
+/// Mark each tier's pick in `items`, and the ones this Mac is recommended. `constrained` is a
 /// 16 GB Mac short of memory right now; `runs` says whether anything here can run a model.
 pub(crate) fn assign(
     hw: &HardwareProfile,
+    pace: &Pace,
     constrained: bool,
     items: &mut [ModelCatalogItem],
     runs: impl Fn(&ModelCatalogItem) -> bool,
@@ -43,17 +45,21 @@ pub(crate) fn assign(
     for item in items.iter_mut() {
         item.tier_picks.clear();
         item.recommended_for_host = false;
+        item.deepest_for_host = false;
     }
     if hw.tier == TIER_UNSUPPORTED {
         return;
     }
-    let recommended = recommended_tier(hw.total_ram_gb);
+    let mut picks = Vec::new();
     for tier in ModelTier::ALL {
         if let Some(at) = pick(hw, constrained, tier, items, &runs) {
             items[at].tier_picks.push(tier);
-            items[at].recommended_for_host |= tier == recommended;
+            picks.push((tier, at));
         }
     }
+    // Speed is no guide while the Mac is swapping: its memory decides.
+    let pace = if constrained { &Pace::default() } else { pace };
+    recommend::mark(hw, pace, &picks, items, runs);
 }
 
 fn pick(

@@ -30,14 +30,14 @@ describe('the personal profile', () => {
       if (cmd === 'local_engine_models')
         return ['fast', 'genius'].map((tier) => ({
           id: tier, repoId: `o/${tier}`, displayName: tier, shortName: tier, family: 'qwen', familyLabel: 'Qwen', sizeGb: 3, minRamGb: 8,
-          supportsVision: false, recommendedForHost: false, shortOfRam: false, fitLabel: '', installed: true, localPath: `/m/${tier}`, tier,
+          supportsVision: false, recommendedForHost: tier === 'fast', deepestForHost: tier === 'genius', decodeTokS: tier === 'fast' ? 118 : 24, shortOfRam: false, fitLabel: '', installed: true, localPath: `/m/${tier}`, tier,
         }));
       if (cmd === 'local_engine_status')
-        return { installed: true, running: true, activeModel: 'o/fast', offlineMode: true, hardware: { totalRamGb: 32 } };
+        return { installed: true, running: true, activeModel: 'o/fast', offlineMode: true, safeMode: true, hardware: { totalRamGb: 32 } };
       if (cmd === 'app_update_status') return { state: 'up_to_date', currentVersion: '1.2.3' };
       if (cmd === 'get_settings') return { telemetryEnabled: false };
       if (cmd === 'agents_list') return { agents: [], model: 'm', gatewayUrl: 'http://127.0.0.1:1', problem: null };
-      if (cmd === 'license_status') return { state: 'free', unlocked: false };
+      if (cmd === 'license_status') return { state: 'free', unlocked: false, plan: 'pro' };
       if (cmd === 'hardware_bench') return { chip: 'Apple', ramGb: 32, macosVersion: '27', measured: null };
       return null;
     });
@@ -64,6 +64,14 @@ describe('the personal profile', () => {
     // Settings is open: what costs money says so, and reports are off until asked for.
     expect(root.querySelector('[data-model="genius"]')!.textContent).toContain('Paid');
     expect(root.querySelector('[data-model="fast"]')!.textContent).toContain('Free');
+    expect(root.querySelector('[data-model="fast"]')!.textContent).toContain('Recommended · 100+ tok/s');
+    expect(root.querySelector('[data-model="genius"]')!.textContent).toContain('Deepest · 0 B SSD');
+    const press = (name: string) =>
+      act(() => void [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === name)!.click());
+    await press('Retry full speed');
+    expect(call).toHaveBeenCalledWith('local_engine_full_speed');
+    await press('Deactivate this Mac');
+    expect(call).toHaveBeenCalledWith('license_deactivate');
     const reports = [...root.querySelectorAll('label')].find((l) => l.textContent!.includes('Share anonymous'))!.querySelector('input')!;
     expect(reports.checked).toBe(false);
     await act(() => void reports.click());

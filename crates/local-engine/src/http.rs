@@ -50,7 +50,7 @@ pub const LOCAL_NETWORK_PERMISSION_MSG: &str = concat!("macOS blocked Local Netw
 pub(crate) const DOWNLOAD_MAX_ATTEMPTS: u32 = 4;
 
 /// How a transfer recovers from a transient failure: a dropped, stalled or cut-short
-/// connection, a timeout, or HTTP 408, 429, 500, 502, 503 or 504. Anything else (401, 403,
+/// connection, a timeout, or HTTP 408, 429 or 5xx. Anything else (401, 403,
 /// 404, a refused redirect, a local disk error) fails at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
@@ -113,13 +113,13 @@ impl Failure {
         }
     }
 
-    /// An error status: transient for 408, 429 and 5xx gateway trouble, with the
+    /// An error status: transient for 408, 429 and 5xx, with the
     /// server's `Retry-After` honoured on 429 and 503.
     pub fn status(status: StatusCode, headers: &Headers, error: LocalEngineError) -> Self {
         let code = status.as_u16();
         Self {
             error,
-            transient: matches!(code, 408 | 429 | 500 | 502 | 503 | 504),
+            transient: matches!(code, 408 | 429 | 500..=599),
             retry_after: matches!(code, 429 | 503)
                 .then(|| retry_after(headers))
                 .flatten(),
@@ -282,6 +282,17 @@ pub async fn post_json(url: &str, body: serde_json::Value, limit: Duration) -> R
         status: response.status.as_u16(),
         retry_after: retry_after(&response.headers),
     })
+}
+
+/// [`post_json`] for a caller that needs the answer: the status, and the body when it is JSON.
+pub async fn post_for_json(url: &str, body: serde_json::Value, limit: Duration) -> Result<(u16, serde_json::Value)> {
+    let mut request = Request::get(url);
+    request.method = Method::POST;
+    request.json = Some(body);
+    request.timeout = limit;
+    let response = send(request).await?;
+    let status = response.status.as_u16();
+    Ok((status, response.json().await.unwrap_or_default()))
 }
 
 /// `Retry-After` as delta-seconds. The HTTP-date form is ignored: callers back off anyway.

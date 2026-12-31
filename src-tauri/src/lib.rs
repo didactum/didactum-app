@@ -8,9 +8,11 @@ pub mod cast_sender;
 pub mod cast_lesson;
 pub mod cast_study;
 pub mod cast_sight;
+mod device_id;
 pub mod gateway;
 pub mod hardware_bench;
 pub mod license;
+mod license_server;
 pub mod steward;
 pub mod cast_webrtc;
 pub mod claude_cli;
@@ -646,6 +648,8 @@ async fn finish_desktop_setup(
     tauri::async_runtime::spawn(commands::stage_updates_in_background(Arc::clone(&state)));
     tauri::async_runtime::spawn(product_commands::resume_agent_gateway(Arc::clone(&state)));
     tauri::async_runtime::spawn(hardware_bench::submit_in_background(Arc::clone(&state)));
+    tauri::async_runtime::spawn(hardware_bench::follow_advice(Arc::clone(&state)));
+    tauri::async_runtime::spawn(license_server::refresh_in_background(Arc::clone(&state)));
     if let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) {
         let handle = app_handle.clone();
         let relaunch_state = Arc::clone(&state);
@@ -658,10 +662,13 @@ async fn finish_desktop_setup(
 
     // Warm the engine so the first message finds it up.
     let warm_local_engine = state.local_engine.clone();
+    let probing = Arc::clone(&state);
     tauri::async_runtime::spawn(async move {
         if let Err(error) = warm_local_engine.ensure_started().await {
             tracing::warn!(%error, "could not warm the engine at launch");
         }
+        // Behind the warm-up, so the first message never waits for it.
+        hardware_bench::probe_bandwidth(&probing).await;
     });
 
     // Self-heal engine crashes (bounded circuit breaker) and re-attach a connected server.
@@ -676,10 +683,11 @@ async fn finish_desktop_setup(
     let hw_state = Arc::clone(&state);
     tauri::async_runtime::spawn(state.telemetry.clone().run(move || {
         let status = hw_state.local_engine.status();
-        hw_state.telemetry.set_local_engine_version(status.local_engine_version.clone());
+        let version = status.local_engine_version.clone().or_else(|| hw_state.local_engine.engine_version());
+        hw_state.telemetry.set_local_engine_version(version.clone());
         Some(telemetry::hardware_snapshot(
             &status.hardware,
-            status.local_engine_version.as_deref(),
+            version.as_deref(),
             status.install_source.as_deref(),
             status.active_model.as_deref(),
         ))

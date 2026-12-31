@@ -120,6 +120,7 @@ pub const STUDY_SESSION_KINDS: &[&str] = &[
 
 pub const ERROR_CATEGORIES: &[&str] = &[
     "local_engine_crash_exit",
+    "local_engine_gpu_hang",
     "local_engine_startup_timeout",
     "local_engine_oom_507",
     "local_engine_auth_401",
@@ -1038,7 +1039,7 @@ impl Telemetry {
     fn record_local_engine_fault_sync(&self, fault: LocalEngineFault) {
         let mut extra = Map::new();
         let category = match fault {
-            LocalEngineFault::CrashExit { exit_code, signal, uptime_s } => {
+            LocalEngineFault::CrashExit { exit_code, signal, uptime_s, .. } => {
                 for (key, value) in [
                     ("exit_code", exit_code.map(i64::from)),
                     ("signal", signal.map(i64::from)),
@@ -1049,6 +1050,12 @@ impl Telemetry {
                     }
                 }
                 "local_engine_crash_exit"
+            }
+            LocalEngineFault::GpuHang { uptime_s, .. } => {
+                if let Some(uptime_s) = uptime_s.and_then(|s| i64::try_from(s).ok()) {
+                    extra.insert("uptime_s".into(), uptime_s.into());
+                }
+                "local_engine_gpu_hang"
             }
             LocalEngineFault::StartupTimeout => "local_engine_startup_timeout",
             LocalEngineFault::Oom507 => {
@@ -1342,11 +1349,46 @@ impl Telemetry {
         Some(report)
     }
 
+    /// Tell the brand's server, if it has one and the person turned reports on, how the engine
+    /// went down: the kind of end and the kind of Mac. No log, no path, no model. `false` when
+    /// this is not such a crash, or there is no such server, and nothing was done.
+    pub fn send_engine_crash(&self, fault: LocalEngineFault, hardware: &HardwareProfile) -> bool {
+        let crash = matches!(fault, LocalEngineFault::CrashExit { .. } | LocalEngineFault::GpuHang { .. });
+        if protocol::product::API_BASE.is_empty() || !crash {
+            return false;
+        }
+        let hardware = hardware.clone();
+        let engine_version = self.local_engine_version();
+        let this = self.clone();
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        handle.spawn(async move {
+            let report = tokio::task::spawn_blocking(move || {
+                let consent = Consent::read(&this.db);
+                let chip = chip_and_cores().0.as_deref();
+                let base = protocol::product::API_BASE;
+                engine_crash(base, consent, fault, &hardware, chip, engine_version.as_deref()).map(|r| (this.transport.clone(), r))
+            });
+            if let Ok(Some((transport, (url, body)))) = report.await {
+                match transport.post(&url, body).await {
+                    Ok(outcome) if (200..300).contains(&outcome.status) => {}
+                    Ok(outcome) => tracing::info!(status = outcome.status, "engine crash report not accepted"),
+                    Err(error) => tracing::info!(%error, "engine crash report not sent"),
+                }
+            }
+        });
+        true
+    }
+
     /// A local engine crash, startup timeout or out-of-memory, with the newest engine log lines.
     /// Other faults are ordinary error events only.
     pub fn record_local_engine_crash_report(&self, fault: LocalEngineFault, log_lines: &[String]) -> bool {
         let (category, summary, uptime_s) = match fault {
-            LocalEngineFault::CrashExit { exit_code, signal, uptime_s } => {
+            LocalEngineFault::GpuHang { uptime_s, .. } => {
+                ("local_engine_gpu_hang", concat!(protocol::brand_display!(), " Engine stopped: the GPU no longer answered").into(), uptime_s)
+            }
+            LocalEngineFault::CrashExit { exit_code, signal, uptime_s, .. } => {
                 let how = match (exit_code, signal) {
                     (_, Some(signal)) => format!("signal {signal}"),
                     (Some(code), None) => format!("exit code {code}"),
@@ -1587,6 +1629,56 @@ pub fn local_engine_source_token(source: Option<&str>) -> Option<&'static str> {
         s if s.contains("router") => "router",
         _ => "discovered",
     })
+}
+
+/// Where an engine crash is reported and what is said, or `None` when it must stay here. The
+/// signature carries the signal by name: servers group crashes with the numbers left out.
+fn engine_crash(
+    api_base: &str,
+    consent: Consent,
+    fault: LocalEngineFault,
+    hardware: &HardwareProfile,
+    chip: Option<&str>,
+    engine_version: Option<&str>,
+) -> Option<(String, Value)> {
+    let base = api_base.trim_end_matches('/');
+    if base.is_empty() || !consent.may_send() {
+        return None;
+    }
+    let (how, safe_mode) = match fault {
+        LocalEngineFault::GpuHang { safe_mode, .. } => ("signal=GPU_HANG exit_code=none".to_string(), safe_mode),
+        // It ended cleanly: nothing crashed.
+        LocalEngineFault::CrashExit { exit_code: Some(0), .. } => return None,
+        LocalEngineFault::CrashExit { exit_code, signal, safe_mode, .. } => {
+            let signal = match signal {
+                Some(4) => "SIGILL".into(),
+                Some(5) => "SIGTRAP".into(),
+                Some(6) => "SIGABRT".into(),
+                Some(9) => "SIGKILL".into(),
+                Some(10) => "SIGBUS".into(),
+                Some(11) => "SIGSEGV".into(),
+                Some(15) => "SIGTERM".into(),
+                Some(other) => other.to_string(),
+                None => "none".to_string(),
+            };
+            let code = exit_code.map_or("none".into(), |code| code.to_string());
+            (format!("signal={signal} exit_code={code}"), safe_mode)
+        }
+        _ => return None,
+    };
+    let mut body = json!({
+        "app_version": app_version(),
+        "channel": crate::updater::compiled_channel().as_str(),
+        "os_version": hardware.macos_version,
+        "chip_id": chip?,
+        "ram_gb": hardware.total_ram_gb.round() as u32,
+        "panic_signature": format!("engine exit {how} safe_mode={safe_mode}"),
+        "backtrace_hashes": [],
+    });
+    if let Some(version) = engine_version {
+        body["engine_version"] = version.into();
+    }
+    Some((format!("{base}/v1/telemetry/crash"), body))
 }
 
 /// The chip name and GPU core count: fixed for the life of the process, and `ioreg` is not free,
@@ -1995,7 +2087,7 @@ mod tests {
         telemetry.set_local_engine_version(Some("0.8.1".into()));
         let mut lines: Vec<String> = (0..40).map(|n| format!("step {n}")).collect();
         lines.push(format!("Traceback: {}/venv/lib/x.py contact ops@example.com", home("erin")));
-        let fault = LocalEngineFault::CrashExit { exit_code: None, signal: Some(9), uptime_s: Some(42) };
+        let fault = LocalEngineFault::CrashExit { exit_code: None, signal: Some(9), uptime_s: Some(42), safe_mode: false };
         assert!(telemetry.record_local_engine_crash_report(fault, &lines));
         assert!(!telemetry.record_local_engine_crash_report(LocalEngineFault::Auth401, &lines), "only crashes carry logs");
         let report = &report_rows(&telemetry)[0];
@@ -2036,6 +2128,31 @@ mod tests {
         assert_eq!((&report["kind"], &report["category"]), (&json!("omlx_crash"), &json!("omlx_startup_timeout")));
         assert_eq!(report["omlx_version"], "0.8.1");
         assert!(!report.to_string().contains("local_engine"), "{report}");
+    }
+
+    #[test]
+    fn an_engine_crash_says_how_it_ended_on_what_kind_of_mac_and_only_with_consent() {
+        let yes = Consent { enabled: true, offline_mode: false };
+        let hardware = local_engine::classify_hardware("arm64", "27.3", 32 << 30, None, 0);
+        let killed = LocalEngineFault::CrashExit { exit_code: None, signal: Some(9), uptime_s: Some(42), safe_mode: true };
+        let sent = |base, consent, fault| engine_crash(base, consent, fault, &hardware, Some("Apple M5"), Some("0.2.3"));
+
+        let (url, body) = sent("https://api.example.test/", yes, killed).unwrap();
+        assert_eq!(url, "https://api.example.test/v1/telemetry/crash");
+        assert_eq!(
+            body,
+            json!({
+                "app_version": app_version(), "channel": "stable", "os_version": "27.3", "chip_id": "Apple M5", "ram_gb": 32,
+                "engine_version": "0.2.3", "panic_signature": "engine exit signal=SIGKILL exit_code=none safe_mode=true",
+                "backtrace_hashes": []
+            })
+        );
+        let clean = LocalEngineFault::CrashExit { exit_code: Some(0), signal: None, uptime_s: None, safe_mode: false };
+        assert!(sent("https://api.example.test", yes, clean).is_none());
+        assert!(sent("", yes, killed).is_none());
+        for no in [Consent { enabled: false, ..yes }, Consent { offline_mode: true, ..yes }] {
+            assert!(sent("https://api.example.test", no, killed).is_none());
+        }
     }
 
     #[test]
@@ -2110,6 +2227,7 @@ mod tests {
         let sample_local_engine = LocalEngineFault::StartupTimeout;
         match sample_local_engine {
             LocalEngineFault::CrashExit { .. }
+            | LocalEngineFault::GpuHang { .. }
             | LocalEngineFault::StartupTimeout
             | LocalEngineFault::Oom507
             | LocalEngineFault::Auth401
@@ -2119,10 +2237,11 @@ mod tests {
         }
         let local_engine_faults = [
             (
-                LocalEngineFault::CrashExit { exit_code: Some(1), signal: Some(9), uptime_s: Some(42) },
+                LocalEngineFault::CrashExit { exit_code: Some(1), signal: Some(9), uptime_s: Some(42), safe_mode: false },
                 "local_engine_crash_exit",
                 None,
             ),
+            (LocalEngineFault::GpuHang { uptime_s: Some(42), safe_mode: false }, "local_engine_gpu_hang", None),
             (LocalEngineFault::StartupTimeout, "local_engine_startup_timeout", None),
             (LocalEngineFault::Oom507, "local_engine_oom_507", Some(("http_status", json!(507)))),
             (LocalEngineFault::Auth401, "local_engine_auth_401", Some(("http_status", json!(401)))),
@@ -2169,6 +2288,7 @@ mod tests {
 
         let crate_error_cases: &[(&str, Value)] = &[
             ("local_engine_crash_exit", json!({ "exit_code": 1, "uptime_s": 5 })),
+            ("local_engine_gpu_hang", json!({ "uptime_s": 5 })),
             ("local_engine_startup_timeout", json!({})),
             ("local_engine_oom_507", json!({ "http_status": 507 })),
             ("local_engine_auth_401", json!({ "http_status": 401 })),

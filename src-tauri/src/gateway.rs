@@ -81,6 +81,23 @@ struct Traffic {
     words: AtomicU64,
     ids: AtomicU64,
     recent: Mutex<VecDeque<LoggedRequest>>,
+    in_flight: AtomicU64,
+}
+
+/// Counts a request from its arrival to the last byte of its reply.
+struct InFlight(Arc<Traffic>);
+
+impl InFlight {
+    fn new(traffic: &Arc<Traffic>) -> Self {
+        traffic.in_flight.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(traffic))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Traffic {
@@ -139,6 +156,11 @@ impl Gateway {
                 .cloned()
                 .collect(),
         }
+    }
+
+    /// Requests being answered now.
+    pub fn in_flight(&self) -> u64 {
+        self.traffic.in_flight.load(Ordering::SeqCst)
     }
 
     /// Listen, unless already listening.
@@ -363,6 +385,7 @@ impl Server {
 
     async fn forward(&self, request: Request<Incoming>) -> Reply {
         let started = Instant::now();
+        let in_flight = InFlight::new(&self.traffic);
         let (parts, body) = request.into_parts();
         let path = parts.uri.path().to_string();
         let agent = agent_name(
@@ -385,6 +408,7 @@ impl Server {
         }
         let path_and_query = parts.uri.path_and_query().map_or(path.as_str(), |p| p.as_str()).to_string();
         let mut meter = Meter::new(Arc::clone(&self.traffic), agent, path, started);
+        meter.in_flight = Some(in_flight);
         let response = match self
             .send(&upstream, &path_and_query, &parts.headers, body.to_string().into_bytes())
             .await
@@ -402,7 +426,7 @@ impl Server {
             .is_some_and(|t| t.trim().eq_ignore_ascii_case("text/event-stream"));
         parts.headers.remove(header::CONNECTION);
         parts.headers.remove(header::TRANSFER_ENCODING);
-        Response::from_parts(parts, ReplyBody::Counted { inner: body, meter })
+        Response::from_parts(parts, ReplyBody::Counted { inner: body, meter: Box::new(meter) })
     }
 
     /* ---------------- MCP, for Cursor and Windsurf ---------------- */
@@ -474,6 +498,7 @@ impl Server {
     }
 
     async fn ask(&self, prompt: &str) -> Result<String, String> {
+        let _in_flight = InFlight::new(&self.traffic);
         let upstream = self.upstream().await.map_err(|(_, message)| message)?;
         let body = json!({ "model": upstream.model, "stream": false,
             "messages": [{ "role": "user", "content": prompt }] });
@@ -624,6 +649,7 @@ struct Meter {
     stream: bool,
     buffer: Vec<u8>,
     words: WordCounter,
+    in_flight: Option<InFlight>,
 }
 
 impl Meter {
@@ -640,6 +666,7 @@ impl Meter {
             stream: false,
             buffer: Vec::new(),
             words: WordCounter::default(),
+            in_flight: None,
         }
     }
 
@@ -700,7 +727,7 @@ impl Drop for Meter {
 
 enum ReplyBody {
     Full(Full<Bytes>),
-    Counted { inner: Incoming, meter: Meter },
+    Counted { inner: Incoming, meter: Box<Meter> },
 }
 
 impl Body for ReplyBody {
