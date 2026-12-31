@@ -40,22 +40,23 @@ use crate::telemetry::Telemetry;
 use crate::updater::{Tools as UpdaterTools, Updater};
 
 /// Sent to every reader after the bus dropped events for it.
-pub const EVENT_RESYNC: &str = "didactum:resync";
+pub const EVENT_RESYNC: &str = protocol::brand_msg!("resync");
 
-pub const EVENT_TUTOR: &str = "didactum:tutor-event";
-pub const EVENT_INSTALL_PROGRESS: &str = "didactum:install-progress";
-pub const EVENT_LIBRARY_CHANGED: &str = "didactum:library-changed";
-pub const EVENT_LESSON_BUILD: &str = "didactum:lesson-build";
-pub const EVENT_LOCAL_ENGINE_STATUS: &str = "didactum:local-engine-status";
-pub const EVENT_AIRDROP_RECEIVED: &str = "didactum:airdrop-received";
-pub const EVENT_AIRDROP_WARNING: &str = "didactum:airdrop-warning";
-pub const EVENT_APP_UPDATE_READY: &str = "didactum:app-update-ready";
-pub const EVENT_HOT_UPDATE_APPLIED: &str = "didactum:hot-update-applied";
-pub const EVENT_PROFILE_SWITCHED: &str = "didactum:profile-switched";
-pub const EVENT_LANGUAGE_CHANGED: &str = "didactum:language-changed";
-pub const EVENT_STAGE_PULSE: &str = "didactum:stage-pulse";
-pub const EVENT_STAGE_RPC_OPS: &str = "didactum:stage-rpc-ops";
-pub const EVENT_CONTROL: &str = "didactum:control";
+pub const EVENT_TUTOR: &str = protocol::brand_msg!("tutor-event");
+pub const EVENT_INSTALL_PROGRESS: &str = protocol::brand_msg!("install-progress");
+pub const EVENT_LIBRARY_CHANGED: &str = protocol::brand_msg!("library-changed");
+pub const EVENT_LESSON_BUILD: &str = protocol::brand_msg!("lesson-build");
+pub const EVENT_LOCAL_ENGINE_STATUS: &str = protocol::brand_msg!("local-engine-status");
+pub const EVENT_AIRDROP_RECEIVED: &str = protocol::brand_msg!("airdrop-received");
+pub const EVENT_AIRDROP_WARNING: &str = protocol::brand_msg!("airdrop-warning");
+pub const EVENT_APP_UPDATE_READY: &str = protocol::brand_msg!("app-update-ready");
+pub const EVENT_HOT_UPDATE_APPLIED: &str = protocol::brand_msg!("hot-update-applied");
+pub const EVENT_PROFILE_SWITCHED: &str = protocol::brand_msg!("profile-switched");
+pub const EVENT_LANGUAGE_CHANGED: &str = protocol::brand_msg!("language-changed");
+pub const EVENT_STAGE_PULSE: &str = protocol::brand_msg!("stage-pulse");
+pub const EVENT_STAGE_RPC_OPS: &str = protocol::brand_msg!("stage-rpc-ops");
+pub const EVENT_CONTROL: &str = protocol::brand_msg!("control");
+pub const EVENT_MENU: &str = protocol::brand_msg!("menu");
 
 const DEFAULT_APP_ORIGINS: &[&str] = &[
     "tauri://localhost",
@@ -392,7 +393,8 @@ impl Default for AppSettings {
             active_model: None,
             onboarding_completed: false,
             update_url: None,
-            telemetry_enabled: true,
+            // Opt-out where a classroom's own policy covers it, opt-in everywhere else.
+            telemetry_enabled: protocol::product::has_mode("study"),
             kiosk_allow_airdrop: true,
             thinking_enabled: false,
             engine_provider: default_engine_provider(),
@@ -607,7 +609,7 @@ pub fn first_env_non_empty(keys: &[&str]) -> Option<String> {
 /// The library folder: `DIDACTUM_DATA_DIR`, else `didactum` in the platform data directory.
 /// The app, the headless server and the MCP sidecar all open the library through this.
 pub fn resolve_data_dir() -> PathBuf {
-    std::env::var_os("DIDACTUM_DATA_DIR")
+    std::env::var_os(protocol::brand_env!("DATA_DIR"))
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -659,6 +661,11 @@ pub struct AppState {
     pub hot_updates: Arc<HotBundleManager>,
     pub updater: Updater,
     pub telemetry: Telemetry,
+    /// The loopback address coding agents are pointed at; listens once one is connected.
+    pub gateway: crate::gateway::Gateway,
+    /// Held while a coding agent is connected, updated or restored.
+    pub agents_lock: tokio::sync::Mutex<()>,
+    pub bench: crate::hardware_bench::Bench,
     pub event_tx: broadcast::Sender<AppEvent>,
     pub active_turns: Mutex<HashMap<String, CancelToken>>,
     pub active_continuation_turns: Mutex<HashMap<String, CancelToken>>,
@@ -953,6 +960,9 @@ impl AppState {
             hot_updates,
             updater,
             telemetry,
+            gateway: crate::gateway::Gateway::new(protocol::product::GATEWAY_PORT),
+            agents_lock: tokio::sync::Mutex::new(()),
+            bench: crate::hardware_bench::Bench::default(),
             event_tx,
             active_turns: Mutex::new(HashMap::new()),
             active_continuation_turns: Mutex::new(HashMap::new()),
@@ -1812,6 +1822,7 @@ impl AppState {
             watcher.abort();
         }
         self.control.stop();
+        self.gateway.stop().await;
         self.phone_drop.stop();
         self.cast_sender.stop().await;
         self.cast_sight.stop().await;
@@ -1921,6 +1932,39 @@ fn write_lesson_page(
 #[cfg(test)]
 mod settings_tests {
     use super::{validate_custom_endpoint, AppSettings};
+
+    /// The window listens under the brand's prefix, so an event named otherwise is never heard.
+    #[test]
+    fn every_event_carries_the_brands_prefix() {
+        for name in [
+            super::EVENT_RESYNC,
+            super::EVENT_TUTOR,
+            super::EVENT_INSTALL_PROGRESS,
+            super::EVENT_LIBRARY_CHANGED,
+            super::EVENT_LESSON_BUILD,
+            super::EVENT_LOCAL_ENGINE_STATUS,
+            super::EVENT_AIRDROP_RECEIVED,
+            super::EVENT_AIRDROP_WARNING,
+            super::EVENT_APP_UPDATE_READY,
+            super::EVENT_HOT_UPDATE_APPLIED,
+            super::EVENT_PROFILE_SWITCHED,
+            super::EVENT_LANGUAGE_CHANGED,
+            super::EVENT_STAGE_PULSE,
+            super::EVENT_STAGE_RPC_OPS,
+            super::EVENT_CONTROL,
+            super::EVENT_MENU,
+            crate::kiosk::EVENT_KIOSK_STATUS,
+            crate::kiosk::EVENT_KIOSK_UNLOCK_REQUESTED,
+            crate::cast::EVENT_CAST_STATUS,
+            crate::cast::EVENT_CAST_FRAME,
+            crate::cast::EVENT_DECK_COMMAND,
+            crate::cast_sender::EVENT_CAST_SEND_STATUS,
+            crate::cast_sight::EVENT_CAST_SIGHT_UPDATE,
+            crate::phone_drop::EVENT_PHONE_DROP_ATTACHED,
+        ] {
+            assert!(name.starts_with(protocol::brand::MSG_PREFIX), "{name}");
+        }
+    }
 
     #[test]
     fn strict_offline_mode_allows_only_loopback_custom_endpoints() {

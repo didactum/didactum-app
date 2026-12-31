@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { PRODUCT } from '../brand.generated';
 import { t } from '../i18n';
 import { call, errorText } from '../api';
 import { notify } from '../components/ui';
@@ -44,8 +45,9 @@ interface SendOptions {
 const SETTLE_TRIES = 6;
 const SETTLE_WAIT_MS = 300;
 const STOP_GRACE_MS = 2000;
-export const ATTACHMENT_ONLY_PROMPT =
-  'Turn these notes, snapshot, or worksheet into an interactive lesson and playable practice workbench.';
+export const ATTACHMENT_ONLY_PROMPT = PRODUCT.modes.includes('study')
+  ? 'Turn these notes, snapshot, or worksheet into an interactive lesson and playable practice workbench.'
+  : 'Summarize the attached files.';
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 

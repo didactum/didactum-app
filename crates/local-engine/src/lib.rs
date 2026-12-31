@@ -19,7 +19,7 @@ pub mod supervisor;
 mod tiers;
 
 pub use catalog::{
-    dual_model_tier, family_label, import_local_model_dir, model_catalog, model_catalog_with_pressure, model_family, model_short_name, DualModelTier, DUAL_MODEL_TIERS,
+    dual_model_tier, family_label, import_local_model_dir, model_catalog, model_catalog_with_pressure, model_context_tokens, model_family, model_short_name, published_model, DualModelTier, DUAL_MODEL_TIERS,
 };
 pub use cleanup::{
     delete_all_local_models, delete_local_model, model_ids_match, reclaim_legacy_engines,

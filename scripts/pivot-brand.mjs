@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { generatedBrandTs, parseBrandToml, productConfig, PROFILES } from './brand-config.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
@@ -17,6 +18,8 @@ function parseArgs(argv) {
     cleanHistory: false,
     skipBuild: false,
     release: false,
+    profile: null,
+    dryRun: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -28,10 +31,15 @@ function parseArgs(argv) {
     else if (a === '--clean-history') opts.cleanHistory = true;
     else if (a === '--skip-build') opts.skipBuild = true;
     else if (a === '--release') opts.release = true;
+    else if (a === '--profile') opts.profile = argv[++i];
+    else if (a === '--dry-run') opts.dryRun = true;
     else throw new Error(`Unknown argument: ${a}`);
   }
   if (!opts.slug || !/^[a-z][a-z0-9-]{1,31}$/.test(opts.slug)) {
     throw new Error('--slug is required and must match ^[a-z][a-z0-9-]{1,31}$');
+  }
+  if (opts.profile !== null && !PROFILES[opts.profile]) {
+    throw new Error(`--profile must be one of ${Object.keys(PROFILES).join(', ')}`);
   }
   opts.display ??= opts.slug[0].toUpperCase() + opts.slug.slice(1);
   opts.env ??= opts.slug.toUpperCase().replace(/-/g, '_');
@@ -70,10 +78,25 @@ function main() {
     reverse_dns: opts.reverseDns,
     domain_invalid: opts.domainInvalid,
   };
-  const brandToml = readFileSync(brandPath, 'utf8').replace(
+  let brandToml = readFileSync(brandPath, 'utf8').replace(
     /^(slug|display|env_prefix|reverse_dns|domain_invalid)\s*=.*$/gm,
     (_, key) => `${key} = "${values[key]}"`,
   );
+  if (opts.profile) {
+    const preset = PROFILES[opts.profile];
+    brandToml = brandToml
+      .replace(/^profile\s*=.*$/m, `profile = "${opts.profile}"`)
+      .replace(/^modes\s*=.*$/m, `modes = [${preset.modes.map((m) => `"${m}"`).join(', ')}]`)
+      .replace(/^default_mode\s*=.*$/m, `default_mode = "${preset.default_mode}"`)
+      .replace(/^tagline\s*=.*$/m, `tagline = "${preset.tagline}"`);
+  }
+  // Refuses a table that cannot build before anything is written.
+  const parsed = parseBrandToml(brandToml);
+  const config = { brand: parsed.brand, product: productConfig(parsed.product) };
+  if (opts.dryRun) {
+    console.log(`[pivot-brand] dry run, nothing written\n${brandToml}\n${generatedBrandTs(config)}`);
+    return;
+  }
   writeFileSync(brandPath, brandToml, 'utf8');
 
   // 2. Update [[bin]] name in crates/cli/Cargo.toml, if there is a CLI crate

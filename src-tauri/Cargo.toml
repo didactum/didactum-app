@@ -64,3 +64,11 @@ tokio-rustls.workspace = true
 socket2.workspace = true
 str0m.workspace = true
 ring = "0.17.14"
+# Format-preserving edits of coding agents' own config files.
+jsonc-parser = { version = "0.35", features = ["cst", "serde_json"] }
+toml_edit = "0.25"
+yaml-rust2 = { version = "0.13", default-features = false }
+similar = "3"
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -8,7 +8,7 @@ use std::ffi::OsStr;
 use std::path::PathBuf;
 
 /// Canonical directory name under the platform application-data folder.
-pub const DATA_DIR_NAME: &str = "didactum";
+pub const DATA_DIR_NAME: &str = crate::brand::SLUG;
 
 /// Unix domain socket filename for local IPC control (`<data_dir>/control.sock`).
 pub const CONTROL_SOCK_NAME: &str = "control.sock";
@@ -17,7 +17,7 @@ fn non_empty_os(val: Option<&OsStr>) -> Option<&OsStr> {
     val.filter(|v| !v.is_empty())
 }
 
-/// `<home>/Library/Application Support/didactum`, for a caller that knows the home folder.
+/// `<home>/Library/Application Support/<slug>`, for a caller that knows the home folder.
 #[cfg(any(target_os = "macos", test))]
 pub fn macos_data_dir(home: Option<&OsStr>) -> Option<PathBuf> {
     let home = non_empty_os(home)?;
@@ -52,10 +52,10 @@ fn windows_data_dir(appdata: Option<&OsStr>) -> Option<PathBuf> {
     Some(PathBuf::from(appdata).join(DATA_DIR_NAME))
 }
 
-/// Returns the platform-default Didactum data directory without adding external dependencies:
-/// - macOS: `~/Library/Application Support/didactum`
-/// - Linux/other Unix: `$XDG_DATA_HOME/didactum` (if absolute) or `~/.local/share/didactum`
-/// - Windows: `%APPDATA%\didactum`
+/// Returns the platform-default data directory without adding external dependencies:
+/// - macOS: `~/Library/Application Support/<slug>`
+/// - Linux/other Unix: `$XDG_DATA_HOME/<slug>` (if absolute) or `~/.local/share/<slug>`
+/// - Windows: `%APPDATA%\<slug>`
 pub fn default_data_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
@@ -86,16 +86,16 @@ mod tests {
 
     #[test]
     fn canonical_constants_match_contract() {
-        assert_eq!(DATA_DIR_NAME, "didactum");
+        assert_eq!(DATA_DIR_NAME, crate::brand::SLUG);
         assert_eq!(CONTROL_SOCK_NAME, "control.sock");
     }
 
     #[test]
-    fn data_dir_helpers_use_didactum_not_bundle_id() {
+    fn data_dir_helpers_use_the_slug_not_the_bundle_id() {
         let mac = macos_data_dir(Some(OsStr::new("/home/example"))).unwrap();
         assert_eq!(
             mac,
-            PathBuf::from("/home/example/Library/Application Support/didactum")
+            PathBuf::from("/home/example/Library/Application Support").join(DATA_DIR_NAME)
         );
         assert_eq!(macos_data_dir(None), None);
         assert_eq!(macos_data_dir(Some(OsStr::new(""))), None);
@@ -105,7 +105,7 @@ mod tests {
             Some(OsStr::new("/home/ada")),
         )
         .unwrap();
-        assert_eq!(xdg_custom, PathBuf::from("/var/lib/study/didactum"));
+        assert_eq!(xdg_custom, PathBuf::from("/var/lib/study").join(DATA_DIR_NAME));
 
         // Relative XDG_DATA_HOME is ignored per XDG spec, falling back to $HOME/.local/share.
         let xdg_rel = xdg_data_dir(
@@ -113,18 +113,18 @@ mod tests {
             Some(OsStr::new("/home/ada")),
         )
         .unwrap();
-        assert_eq!(xdg_rel, PathBuf::from("/home/ada/.local/share/didactum"));
+        assert_eq!(xdg_rel, PathBuf::from("/home/ada/.local/share").join(DATA_DIR_NAME));
 
         let xdg_fallback = xdg_data_dir(None, Some(OsStr::new("/home/ada"))).unwrap();
         assert_eq!(
             xdg_fallback,
-            PathBuf::from("/home/ada/.local/share/didactum")
+            PathBuf::from("/home/ada/.local/share").join(DATA_DIR_NAME)
         );
 
         let win = windows_data_dir(Some(OsStr::new("C:\\Users\\ada\\AppData\\Roaming"))).unwrap();
         assert_eq!(
             win,
-            PathBuf::from("C:\\Users\\ada\\AppData\\Roaming").join("didactum")
+            PathBuf::from("C:\\Users\\ada\\AppData\\Roaming").join(DATA_DIR_NAME)
         );
     }
 }

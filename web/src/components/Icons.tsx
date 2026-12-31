@@ -1,5 +1,7 @@
 // One icon set, drawn on a 24px grid with a single stroke weight.
 
+import { DISPLAY, MARK_URI, PRODUCT } from '../brand.generated';
+
 const PATHS = {
   search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Zm5 12 4 4',
   plus: 'M12 5v14M5 12h14',
@@ -83,19 +85,26 @@ export function Icon({ name, size = 16, class: className }: { name: IconName; si
   );
 }
 
-/** The Didactum mark: adapts to Classic chalkboard, Modern badge, or Minimalist frame via tokens. */
+/** Initials drawn by hand in chalk; any other is set in type. */
+const CHALK: Record<string, string> = {
+  D: 'M12 9.5v10M12 9.7c6.2-.6 9.4 1.6 9.3 4.9-.1 3.4-3.2 5.4-9.1 4.9',
+};
+
+/** The mark: with study mode a board with the initial, in the colours of the skin; else the brand's own. */
 export function BrandMark({ size = 26 }: { size?: number }) {
+  if (!PRODUCT.modes.includes('study')) return <img class="brand-mark" src={MARK_URI} width={size} height={size} alt="" />;
+  const initial = DISPLAY.charAt(0);
   return (
     <svg class="brand-mark" width={size} height={size} viewBox="0 0 32 32" aria-hidden="true">
       <rect x="1" y="2" width="30" height="25" rx="4" fill="var(--mark-frame, #6B4F37)" />
       <rect x="3.5" y="4.5" width="25" height="20" rx="2" fill="var(--mark-board, #15251F)" />
-      <path
-        d="M12 9.5v10M12 9.7c6.2-.6 9.4 1.6 9.3 4.9-.1 3.4-3.2 5.4-9.1 4.9"
-        fill="none"
-        stroke="var(--mark-d, #F7D16C)"
-        stroke-width="2.3"
-        stroke-linecap="round"
-      />
+      {CHALK[initial] ? (
+        <path d={CHALK[initial]} fill="none" stroke="var(--mark-d, #F7D16C)" stroke-width="2.3" stroke-linecap="round" />
+      ) : (
+        <text x="16" y="20" text-anchor="middle" font-size="15" font-weight="700" fill="var(--mark-d, #F7D16C)">
+          {initial}
+        </text>
+      )}
       <rect class="brand-mark-ledge" x="4" y="27" width="24" height="2.4" rx="1.2" fill="var(--mark-frame, #6B4F37)" />
       <rect class="brand-mark-chalk" x="19" y="25.6" width="6" height="1.6" rx="0.8" fill="var(--mark-chalk, #F5F1E8)" />
     </svg>

@@ -4,7 +4,9 @@
   if (typeof window === 'undefined') return;
 
   const isTauri = '__TAURI_INTERNALS__' in window;
-  const ORIGIN = isTauri ? 'didactum-hot://localhost' : '/__hot';
+  // The build writes the brand's scheme on the script tag.
+  const SCHEME = document.currentScript?.dataset.hot ?? 'didactum-hot';
+  const ORIGIN = isTauri ? `${SCHEME}://localhost` : '/__hot';
   const TIMEOUT_MS = 2000;
   const safePath = (p) =>
     typeof p === 'string' &&
@@ -64,7 +66,7 @@
       if (manifest.entryCss && safePath(manifest.entryCss)) {
         hotLink = document.createElement('link');
         hotLink.rel = 'stylesheet';
-        hotLink.setAttribute('data-didactum-hot', 'css');
+        hotLink.setAttribute(`data-${SCHEME}`, 'css');
         hotLink.href = `${ORIGIN}/web/${manifest.entryCss}`;
         await new Promise((resolve) => {
           const done = () => resolve();

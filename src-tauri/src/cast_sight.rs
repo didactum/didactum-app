@@ -37,7 +37,7 @@ use crate::cast::{
 };
 use crate::state::{AppEvent, AppState};
 
-pub const EVENT_CAST_SIGHT_UPDATE: &str = "didactum:cast-sight-update";
+pub const EVENT_CAST_SIGHT_UPDATE: &str = protocol::brand_msg!("cast-sight-update");
 pub const MAX_TIMELINE_BEATS: usize = 8;
 pub const MAX_AUDIO_UTTERANCES: usize = 16;
 pub const SIGHT_MAX_TOKENS: u32 = 340;

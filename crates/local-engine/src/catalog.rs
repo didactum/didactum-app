@@ -707,6 +707,25 @@ fn inspect_model(path: &Path, id: String, relative: String) -> Option<LocalModel
     })
 }
 
+/// How many tokens the model in `dir` reads at once, as its own files say.
+pub fn model_context_tokens(dir: &Path) -> Option<u32> {
+    let config = read_json(&dir.join("config.json"))?;
+    [&config["text_config"], &config]
+        .iter()
+        .find_map(|c| c["max_position_embeddings"].as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n > 0)
+}
+
+/// The published name of `model` when it is one this app offers, never a person's own folder.
+pub fn published_model(model: &str) -> Option<&'static str> {
+    let leaf = model.rsplit('/').next()?;
+    CATALOG
+        .iter()
+        .map(|entry| entry.repo_id)
+        .find(|repo| repo.rsplit('/').next().is_some_and(|name| name.eq_ignore_ascii_case(leaf)))
+}
+
 fn read_json(path: &Path) -> Option<serde_json::Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }

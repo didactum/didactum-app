@@ -40,9 +40,9 @@ pub const BOOT_OK_STAMP: &str = "update_boot_ok";
 /// How long a new build has to start before it is rolled back.
 pub const ROLLBACK_WINDOW_SECS: u32 = 10;
 /// The public repository whose GitHub releases are the built-in feed.
-pub const PUBLIC_REPO: &str = "didactum/didactum-app";
+pub const PUBLIC_REPO: &str = protocol::brand::UPDATE_REPO;
 /// A different `<owner>/<repo>` baked in at build time; `none` or empty disables the feed.
-const BAKED_REPO: Option<&str> = option_env!("DIDACTUM_UPDATE_REPO");
+const BAKED_REPO: Option<&str> = option_env!(protocol::brand_env!("UPDATE_REPO"));
 /// How long nobody may have touched the Mac before a staged build is swapped in.
 pub const DEFAULT_IDLE_APPLY_SECS: u64 = 600;
 
@@ -228,14 +228,14 @@ pub fn resolve_source(
     }))
 }
 
-/// The built-in feed's repository: `didactum/didactum-app` unless the build said otherwise.
+/// The built-in feed's repository: the brand's, unless the build said otherwise.
 pub fn default_repo() -> Option<&'static str> {
     baked_repo(BAKED_REPO)
 }
 
 fn baked_repo(raw: Option<&'static str>) -> Option<&'static str> {
     match raw.map(str::trim) {
-        None => Some(PUBLIC_REPO),
+        None => (!PUBLIC_REPO.is_empty()).then_some(PUBLIC_REPO),
         Some(off) if off.is_empty() || off.eq_ignore_ascii_case("none") => None,
         Some(repo) => Some(repo),
     }
@@ -243,7 +243,16 @@ fn baked_repo(raw: Option<&'static str>) -> Option<&'static str> {
 
 /// The source this app would use now.
 pub fn configured_source(setting: Option<&str>) -> Result<Option<UpdateSource>, ApiError> {
-    let env = std::env::var("DIDACTUM_UPDATE_URL").ok();
+    let env = std::env::var(protocol::brand_env!("UPDATE_URL")).ok();
+    let chosen = [env.as_deref(), setting].iter().flatten().any(|s| !s.trim().is_empty());
+    let feed = protocol::product::RELEASE_CHANNEL_BASE.trim_end_matches('/');
+    if !chosen && !feed.is_empty() {
+        return Ok(Some(UpdateSource {
+            manifest: Location::Url(format!("{feed}/{MANIFEST_NAME}")),
+            origin: SourceOrigin::Default,
+            github_repo: None,
+        }));
+    }
     resolve_source(env.as_deref(), setting, default_repo())
 }
 
@@ -276,7 +285,7 @@ impl Channel {
 
 /// The train this binary was built for (`DIDACTUM_CHANNEL` at build time).
 pub fn compiled_channel() -> Channel {
-    option_env!("DIDACTUM_CHANNEL")
+    option_env!(protocol::brand_env!("CHANNEL"))
         .and_then(Channel::parse)
         .unwrap_or(Channel::Stable)
 }
@@ -393,7 +402,7 @@ impl ChannelStore {
 
 /// Release verification keys, raw 32-byte Ed25519 in base64, by `keyId`. Two so that one can
 /// be rotated out. Owner gate: empty until the keys are minted, and an empty slot trusts nothing.
-const BAKED_KEYS: [(&str, &str); 2] = [("didactum-release-1", ""), ("didactum-release-2", "")];
+const BAKED_KEYS: [(&str, &str); 2] = [(protocol::brand::RELEASE_KEY_1, ""), (protocol::brand::RELEASE_KEY_2, "")];
 
 /// What a manifest and a native build must prove before they are installed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -408,9 +417,9 @@ pub struct Trust {
 impl Default for Trust {
     fn default() -> Self {
         Self {
-            keys: release_keys(option_env!("DIDACTUM_RELEASE_PUBKEY")),
-            allow_unsigned_local: std::env::var("DIDACTUM_ALLOW_UNSIGNED_LOCAL").as_deref() == Ok("1"),
-            team_id: option_env!("DIDACTUM_TEAM_ID")
+            keys: release_keys(option_env!(protocol::brand_env!("RELEASE_PUBKEY"))),
+            allow_unsigned_local: std::env::var(protocol::brand_env!("ALLOW_UNSIGNED_LOCAL")).as_deref() == Ok("1"),
+            team_id: option_env!(protocol::brand_env!("TEAM_ID"))
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .map(str::to_string),
@@ -519,8 +528,8 @@ pub fn verify_manifest(
         }
     } else if !(source.is_local() && trust.allow_unsigned_local) {
         return Err(integrity(
-            "the update manifest is not signed; nothing was installed. For your own folder or LAN \
-             server, sign it or start Didactum with DIDACTUM_ALLOW_UNSIGNED_LOCAL=1."
+            concat!("the update manifest is not signed; nothing was installed. For your own folder or LAN \
+             server, sign it or start ", protocol::brand_display!(), " with DIDACTUM_ALLOW_UNSIGNED_LOCAL=1.")
                 .into(),
         ));
     }
@@ -541,6 +550,7 @@ pub fn verify_manifest(
 
 /* ---------------- versions ---------------- */
 
+use protocol::version::is_version;
 pub use protocol::version::compare_versions;
 
 /* ---------------- when to swap ---------------- */
@@ -583,7 +593,7 @@ impl Trigger {
 
 /// The idle threshold: `DIDACTUM_UPDATE_IDLE_SECS`, else ten minutes.
 pub fn idle_threshold() -> Duration {
-    let secs = std::env::var("DIDACTUM_UPDATE_IDLE_SECS")
+    let secs = std::env::var(protocol::brand_env!("UPDATE_IDLE_SECS"))
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_IDLE_APPLY_SECS);
@@ -690,6 +700,12 @@ pub struct Manifest {
     /// The version inside the `url` archive, when a live-only release reuses an older one.
     #[serde(default)]
     pub native_version: Option<String>,
+    /// Installed live bundles older than this are dropped.
+    #[serde(default, alias = "min_healthy_version")]
+    pub min_healthy_version: Option<String>,
+    /// The release to go back to: newer live bundles are dropped, and this one is offered.
+    #[serde(default, alias = "rollback_to")]
+    pub rollback_to: Option<String>,
 }
 
 impl Manifest {
@@ -708,6 +724,11 @@ impl Manifest {
         }
         if manifest.native_version.as_deref().is_some_and(|v| !is_version(v)) {
             return Err(ApiError::bad_request("update manifest nativeVersion is not a version number"));
+        }
+        for policy in [&manifest.min_healthy_version, &manifest.rollback_to] {
+            if policy.as_deref().is_some_and(|v| !is_version(v)) {
+                return Err(ApiError::bad_request("update manifest health policy is not a version number"));
+            }
         }
         if manifest.url.trim().is_empty() {
             return Err(ApiError::bad_request("update manifest has no archive url"));
@@ -787,14 +808,6 @@ impl Manifest {
         };
         resolve_relative(manifest, url).map(Some)
     }
-}
-
-/// `1.2.3`, `v1.2`, `1.2.3-rc1`: two or more numeric parts, optionally a suffix.
-fn is_version(raw: &str) -> bool {
-    let core = raw.trim().trim_start_matches(['v', 'V']);
-    let core = core.split(['-', '+']).next().unwrap_or_default();
-    let parts: Vec<&str> = core.split('.').collect();
-    parts.len() >= 2 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn resolve_relative(base: &Location, target: &str) -> Result<Location, ApiError> {
@@ -986,8 +999,8 @@ pub fn locate_app(exe: &Path) -> Result<PathBuf, Refusal> {
     if text.contains("/AppTranslocation/") {
         return refuse(
             Blocked::NeedsUserApplicationsFallback,
-            "macOS is running a quarantined copy of Didactum. Move Didactum.app into Applications \
-             (or ~/Applications) and open it from there to receive updates."
+            concat!("macOS is running a quarantined copy of ", protocol::brand_display!(), ". Move ", protocol::brand_display!(), ".app into Applications \
+             (or ~/Applications) and open it from there to receive updates.")
                 .into(),
         );
     }
@@ -1008,8 +1021,8 @@ pub fn locate_app(exe: &Path) -> Result<PathBuf, Refusal> {
     if app.starts_with("/Volumes") {
         return refuse(
             Blocked::ReadOnlyVolume,
-            "Didactum is running from a disk image or external volume. Drag it into Applications \
-             first, then updates install in place."
+            concat!(protocol::brand_display!(), " is running from a disk image or external volume. Drag it into Applications \
+             first, then updates install in place.")
                 .into(),
         );
     }
@@ -1018,8 +1031,8 @@ pub fn locate_app(exe: &Path) -> Result<PathBuf, Refusal> {
         return refuse(
             Blocked::NeedsUserApplicationsFallback,
             format!(
-                "Didactum cannot write to {}. Move Didactum.app to ~/Applications to update it \
-                 without an administrator.",
+                concat!(protocol::brand_display!(), " cannot write to {}. Move ", protocol::brand_display!(), ".app to ~/Applications to update it \
+                 without an administrator."),
                 parent.display()
             ),
         );
@@ -1029,7 +1042,7 @@ pub fn locate_app(exe: &Path) -> Result<PathBuf, Refusal> {
 
 /// Whether this user can create entries in `dir`: tried, not guessed from mode bits.
 fn writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".didactum-write-probe-{}", uuid::Uuid::new_v4().simple()));
+    let probe = dir.join(format!(".{}-write-probe-{}", protocol::brand::SLUG, uuid::Uuid::new_v4().simple()));
     match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
         Ok(_) => std::fs::remove_file(&probe).is_ok(),
         Err(_) => false,
@@ -1097,7 +1110,7 @@ fn prune_installers(folder: &Path, latest: &Path) {
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with("Didactum-") && name.ends_with("-Installer.dmg") && entry.path() != latest {
+        if name.starts_with(concat!(protocol::brand_display!(), "-")) && name.ends_with("-Installer.dmg") && entry.path() != latest {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -1120,7 +1133,7 @@ pub async fn stage(
     let app_name = app
         .file_name()
         .and_then(OsStr::to_str)
-        .unwrap_or("Didactum.app");
+        .unwrap_or(concat!(protocol::brand_display!(), ".app"));
     let version = manifest.native_version();
     if version.contains(['/', '\0']) || version.starts_with('.') {
         return Err(ApiError::bad_request("invalid version in update manifest"));
@@ -1146,7 +1159,7 @@ async fn stage_into(
     tools: &Tools,
     trust: &Trust,
 ) -> Result<StagedUpdate, ApiError> {
-    let archive = staging.join("Didactum.app.tar.gz");
+    let archive = staging.join(concat!(protocol::brand_display!(), ".app.tar.gz"));
     match manifest.archive(&source.manifest)? {
         Location::Path(path) => {
             tokio::fs::copy(&path, &archive).await.map_err(|e| {
@@ -1198,7 +1211,7 @@ async fn stage_into(
         .ok_or_else(|| integrity("the update's Info.plist has no version".into()))?;
     if compare_versions(&bundle_version, manifest.native_version()) != Ordering::Equal {
         return Err(integrity(format!(
-            "the archive holds Didactum {bundle_version}, not the {} its manifest promises",
+            "the archive holds version {bundle_version}, not the {} its manifest promises",
             manifest.native_version()
         )));
     }
@@ -1232,8 +1245,8 @@ fn check_signing_policy(source: &UpdateSource, trust: &Trust) -> Result<(), Refu
     }
     Err(Refusal {
         reason: Blocked::UnsignedBuild,
-        message: "This copy of Didactum has no pinned release signing key, so it will not replace \
-                  itself. Install the new version from its disk image."
+        message: concat!("This copy of ", protocol::brand_display!(), " has no pinned release signing key, so it will not replace \
+                  itself. Install the new version from its disk image.")
             .into(),
     })
 }
@@ -1281,7 +1294,7 @@ async fn fetch_installer(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
         .collect();
-    let installer = folder.join(format!("Didactum-{version}-Installer.dmg"));
+    let installer = folder.join(format!("{}-{version}-Installer.dmg", protocol::brand::DISPLAY));
     let matches = |digest: &str| digest.eq_ignore_ascii_case(expected);
     if sha256_file(&installer).await.is_ok_and(|(digest, _)| matches(&digest)) {
         prune_installers(folder, &installer);
@@ -1360,14 +1373,14 @@ async fn remove_dir(path: &Path) -> Result<(), ApiError> {
 
 /// `.Didactum.app.prev` beside the app: the build a failed boot rolls back to.
 pub fn previous_path(app: &Path) -> PathBuf {
-    let name = app.file_name().and_then(OsStr::to_str).unwrap_or("Didactum.app");
+    let name = app.file_name().and_then(OsStr::to_str).unwrap_or(concat!(protocol::brand_display!(), ".app"));
     app.with_file_name(format!(".{name}.prev"))
 }
 
 /// `.Didactum.app.failed` beside the app: a build the relaunch helper rolled back.
 /// Hidden, so Finder never offers a broken copy to open; the next start reports and removes it.
 pub fn failed_path(app: &Path) -> PathBuf {
-    let name = app.file_name().and_then(OsStr::to_str).unwrap_or("Didactum.app");
+    let name = app.file_name().and_then(OsStr::to_str).unwrap_or(concat!(protocol::brand_display!(), ".app"));
     app.with_file_name(format!(".{name}.failed"))
 }
 
@@ -1776,7 +1789,7 @@ impl Updater {
             return Ok(None);
         }
         let effective = self.effective_running_version(current_native_version);
-        match self.offered(&source, offline, &effective).await {
+        match self.offered(&source, offline, &effective, current_native_version).await {
             Ok(Some(manifest)) => {
                 self.set(Phase::Available(manifest.clone()), Some(source.clone()));
                 Ok(Some((source, manifest)))
@@ -1798,27 +1811,53 @@ impl Updater {
         source: &UpdateSource,
         offline: bool,
         running: &str,
+        native: &str,
     ) -> Result<Option<Manifest>, ApiError> {
         let policy = self.channels.policy()?;
+        let older = |seq: u64| {
+            integrity(format!(
+                "the update manifest is older than one already seen on {} (seq {seq}); nothing was installed",
+                policy.channel.as_str()
+            ))
+        };
         let manifest = read_manifest(source, offline, policy.channel, &self.trust()).await?;
         if let Some(seq) = manifest.seq {
             if seq < policy.mark.seen.max(policy.mark.applied) {
-                return Err(integrity(format!(
-                    "the update manifest is older than one already seen on {} (seq {seq}); nothing was installed",
-                    policy.channel.as_str()
-                )));
+                return Err(older(seq));
             }
+        }
+        if let Some(seq) = manifest.seq {
             self.channels.saw(policy.channel, seq)?;
+            // Another check may have read a newer one since `policy`.
+            if seq < self.channels.policy()?.mark.seen {
+                return Err(older(seq));
+            }
+        }
+        // From a verified manifest only, and only once its number is the newest seen: a replayed
+        // one must not bring back an older rollback policy.
+        if let Some(hot_manager) = &self.hot_manager {
+            hot_manager.record_policy(
+                manifest.min_healthy_version.as_deref(),
+                manifest.rollback_to.as_deref(),
+            )?;
+        }
+        if let Some(seq) = manifest.seq {
             if !policy.switching && seq <= policy.mark.applied {
                 return Ok(None);
             }
         }
+        // The publisher's own way back, as far down as the installed app: never an older binary.
+        let rolls_back = manifest
+            .rollback_to
+            .as_deref()
+            .is_some_and(|to| compare_versions(&manifest.version, to) == Ordering::Equal)
+            && compare_versions(&manifest.version, native) != Ordering::Less;
         match compare_versions(&manifest.version, running) {
             Ordering::Equal => {
                 self.channels.installed(manifest.release(policy.channel, false))?;
                 Ok(None)
             }
-            Ordering::Less if !policy.switching => Ok(None),
+            Ordering::Less if !policy.switching && !rolls_back => Ok(None),
             _ => Ok(Some(manifest)),
         }
     }
@@ -1875,6 +1914,11 @@ impl Updater {
                 return Ok(Some(StagedOutcome::Live(staged)));
             }
             if manifest.supports_live_hot_update(current_native_version) {
+                // It did not start here before; wait for the next release.
+                if hot_manager.failed_before(&manifest) {
+                    self.set(Phase::UpToDate, Some(source));
+                    return Ok(None);
+                }
                 self.set(Phase::Staging(manifest.clone()), Some(source.clone()));
                 return match hot_manager.stage(&source, &manifest, offline).await {
                     Ok(staged) => {

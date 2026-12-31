@@ -864,6 +864,12 @@ async fn automatic_rollback_triggers_when_hot_bundle_fails_to_confirm_boot_ok() 
         "expected hot_update_rollback telemetry event, got: {events:?}"
     );
 
+    // The same bundle is not fetched again; only a new release is.
+    let again = dispatch_command(&state, "app_update_stage", json!({}))
+        .await
+        .unwrap();
+    assert_ne!(again["state"], "ready", "{again}");
+
     // ContentServer immediately falls back to compiled-in runtime version!
     let embedded_ver = content::runtime_version();
     let (st, _) = http_get(
@@ -1713,4 +1719,47 @@ fn the_release_script_signs_what_the_app_accepts() {
         let (ok, said) = publish(field, value, extra);
         assert!(!ok && said.contains(refusal), "{refusal}: {said}");
     }
+}
+
+#[tokio::test]
+async fn a_withdrawn_release_gives_way_to_its_rollback_target() {
+    let tmp = TempDir::new("withdrawn");
+    let state = init_test_state(&tmp.path().join("data")).await;
+    let dist = tmp.path().join("dist");
+    std::fs::create_dir_all(&dist).unwrap();
+    let publish = |version: &str, seq: u64, policy: Value| {
+        let (mut manifest, bytes) = hot_release(tmp.path(), version);
+        manifest.as_object_mut().unwrap().extend(policy.as_object().unwrap().clone());
+        std::fs::write(dist.join(format!("hot-{version}.tar.gz")), bytes).unwrap();
+        std::fs::write(dist.join("latest.json"), release(manifest, "stable", seq)).unwrap();
+    };
+    let update = || async {
+        dispatch_command(&state, "app_update_stage", json!({})).await.unwrap();
+        dispatch_command(&state, "app_update_apply", json!({})).await.unwrap();
+        state.hot_updates.confirm_boot_ok().unwrap();
+        state.hot_updates.active_version()
+    };
+    dispatch_command(&state, "app_update_set_source", json!({ "source": dist.display().to_string() }))
+        .await
+        .unwrap();
+    publish("99.4.0", 1, json!({}));
+    assert_eq!(update().await.as_deref(), Some("99.4.0"));
+
+    // An older release is normally ignored; named as the way back, it is installed.
+    publish("99.3.0", 2, json!({ "rollbackTo": "99.3.0" }));
+    assert_eq!(update().await.as_deref(), Some("99.3.0"));
+
+    // A replayed older manifest is refused before it can put its own rollback policy back.
+    let health = || std::fs::read_to_string(state.hot_updates.root_dir().join("health.json")).unwrap();
+    let current = health();
+    publish("99.4.0", 1, json!({ "min_healthy_version": "99.4.0", "rollbackTo": "99.4.0" }));
+    dispatch_command(&state, "app_update_check", json!({})).await.unwrap_err();
+    assert_eq!(health(), current);
+
+    // And anything below the healthy floor is dropped at the next launch.
+    publish("99.3.0", 3, json!({ "min_healthy_version": "99.3.1" }));
+    dispatch_command(&state, "app_update_check", json!({})).await.unwrap();
+    let outcome = state.hot_updates.startup_sync(updater::current_version(), &Default::default());
+    assert!(matches!(outcome, HotStartupOutcome::RolledBack { .. }), "{outcome:?}");
+    assert_eq!(state.hot_updates.active_version(), None);
 }

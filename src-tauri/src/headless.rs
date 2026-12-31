@@ -65,8 +65,11 @@ impl HeadlessServer {
 
         let state = Arc::new(AppState::init(config).await?);
         state.schedule_orphan_sweep();
-        state.steward.schedule_sweep(&state);
-        state.builds.start(&state);
+        if protocol::product::has_mode("study") {
+            state.steward.schedule_sweep(&state);
+            state.builds.start(&state);
+        }
+        tokio::spawn(crate::product_commands::resume_agent_gateway(Arc::clone(&state)));
         // Headless watches only an explicit folder, never a real Downloads.
         if let Some(airdrop) = crate::airdrop::AirDropConfig::from_env_override() {
             state.start_airdrop_watcher(airdrop);

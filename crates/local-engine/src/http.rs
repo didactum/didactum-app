@@ -44,7 +44,7 @@ const USER_AGENT: &str = "didactum";
 
 /// Actionable macOS Local Network privacy diagnostic when LAN dialing fails with
 /// `EHOSTUNREACH` (macOS errno 65) or `PermissionDenied`.
-pub const LOCAL_NETWORK_PERMISSION_MSG: &str = "macOS blocked Local Network access for Didactum. Open System Settings → Privacy & Security → Local Network and enable Didactum (if already on, toggle it off and back on after updating).";
+pub const LOCAL_NETWORK_PERMISSION_MSG: &str = concat!("macOS blocked Local Network access for ", protocol::brand_display!(), ". Open System Settings → Privacy & Security → Local Network and enable ", protocol::brand_display!(), " (if already on, toggle it off and back on after updating).");
 
 /// Tries [`download`] makes before a transient failure is surfaced.
 pub(crate) const DOWNLOAD_MAX_ATTEMPTS: u32 = 4;

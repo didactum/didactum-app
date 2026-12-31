@@ -49,14 +49,14 @@ use crate::cast_study::{
 use crate::kiosk::constant_time_eq;
 use crate::state::AppEvent;
 
-pub const EVENT_CAST_STATUS: &str = "didactum:cast-status";
-pub const EVENT_CAST_FRAME: &str = "didactum:cast-frame";
-pub const EVENT_DECK_COMMAND: &str = "didactum:deck-command";
+pub const EVENT_CAST_STATUS: &str = protocol::brand_msg!("cast-status");
+pub const EVENT_CAST_FRAME: &str = protocol::brand_msg!("cast-frame");
+pub const EVENT_DECK_COMMAND: &str = protocol::brand_msg!("deck-command");
 
-pub const ENV_CAST_BIND: &str = "DIDACTUM_CAST_BIND";
-pub const ENV_CAST_NO_DISCOVERY: &str = "DIDACTUM_CAST_NO_DISCOVERY";
-pub const ENV_CAST_SETTLE_MS: &str = "DIDACTUM_CAST_SETTLE_MS";
-pub const ENV_AIRPLAY_BRIDGE_BIN: &str = "DIDACTUM_AIRPLAY_BRIDGE_BIN";
+pub const ENV_CAST_BIND: &str = protocol::brand_env!("CAST_BIND");
+pub const ENV_CAST_NO_DISCOVERY: &str = protocol::brand_env!("CAST_NO_DISCOVERY");
+pub const ENV_CAST_SETTLE_MS: &str = protocol::brand_env!("CAST_SETTLE_MS");
+pub const ENV_AIRPLAY_BRIDGE_BIN: &str = protocol::brand_env!("AIRPLAY_BRIDGE_BIN");
 
 pub const MAX_CAST_BODY_BYTES: usize = 4 * 1024 * 1024;
 const CAST_FRAME_MAX_DIM: u32 = 2048;
@@ -5457,7 +5457,7 @@ fn build_bonjour_registration_specs_with_airplay_and_ip(
     let mut didactum_spec = vec![
         "-R".into(),
         advertised,
-        "_didactum-cast._tcp".into(),
+        protocol::brand::CAST_SERVICE.into(),
         "local".into(),
         port_str,
         "path=/cast".into(),

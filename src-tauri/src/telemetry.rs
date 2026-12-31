@@ -30,10 +30,10 @@ use tutor::{GuardBlockEvent, InferenceSample, TurnFault};
 
 use crate::state::AppSettings;
 
-pub const DEFAULT_ENDPOINT: &str = "https://didactum.org/api/telemetry/events";
-pub const ENDPOINT_ENV: &str = "DIDACTUM_TELEMETRY_URL";
-pub const DEFAULT_DIAGNOSTICS_ENDPOINT: &str = "https://didactum.org/api/telemetry/diagnostics";
-pub const DIAGNOSTICS_ENDPOINT_ENV: &str = "DIDACTUM_DIAGNOSTICS_URL";
+/// The brand's own server; empty for a brand without one, which then sends nothing.
+pub const DEFAULT_ENDPOINT: &str = protocol::product::TELEMETRY_URL;
+pub const ENDPOINT_ENV: &str = protocol::brand_env!("TELEMETRY_URL");
+pub const DIAGNOSTICS_ENDPOINT_ENV: &str = protocol::brand_env!("DIAGNOSTICS_URL");
 pub const PROPERTY: &str = "didactum-app";
 
 pub const SETTING_INSTALL_ID: &str = "telemetry_install_id";
@@ -535,7 +535,8 @@ impl Telemetry {
     /// `DIDACTUM_DIAGNOSTICS_URL` does the same for crash reports, which otherwise go beside the
     /// events endpoint.
     pub fn new(db: DidactumDb) -> Self {
-        let endpoint = endpoint_from_env(ENDPOINT_ENV).unwrap_or_else(|| Some(DEFAULT_ENDPOINT.to_string()));
+        let endpoint = endpoint_from_env(ENDPOINT_ENV)
+            .unwrap_or_else(|| Some(DEFAULT_ENDPOINT.to_string()).filter(|url| !url.is_empty()));
         let diagnostics = endpoint_from_env(DIAGNOSTICS_ENDPOINT_ENV)
             .unwrap_or_else(|| diagnostics_endpoint_for(endpoint.as_deref()));
         Self::with_transport(db, endpoint, Arc::new(RustlsTransport)).with_diagnostics_endpoint(diagnostics)
@@ -1351,12 +1352,12 @@ impl Telemetry {
                     (Some(code), None) => format!("exit code {code}"),
                     (None, None) => "an unknown status".into(),
                 };
-                ("local_engine_crash_exit", format!("Didactum Engine exited with {how}"), uptime_s)
+                ("local_engine_crash_exit", format!("{} Engine exited with {how}", protocol::brand::DISPLAY), uptime_s)
             }
             LocalEngineFault::StartupTimeout => {
-                ("local_engine_startup_timeout", "Didactum Engine did not answer before the startup deadline".into(), None)
+                ("local_engine_startup_timeout", concat!(protocol::brand_display!(), " Engine did not answer before the startup deadline").into(), None)
             }
-            LocalEngineFault::Oom507 => ("local_engine_oom_507", "Didactum Engine ran out of memory loading a model (HTTP 507)".into(), None),
+            LocalEngineFault::Oom507 => ("local_engine_oom_507", concat!(protocol::brand_display!(), " Engine ran out of memory loading a model (HTTP 507)").into(), None),
             LocalEngineFault::Auth401
             | LocalEngineFault::Http(_)
             | LocalEngineFault::SelfHealed { .. }
@@ -1590,7 +1591,7 @@ pub fn local_engine_source_token(source: Option<&str>) -> Option<&'static str> {
 
 /// The chip name and GPU core count: fixed for the life of the process, and `ioreg` is not free,
 /// so probed once.
-fn chip_and_cores() -> &'static (Option<String>, Option<u64>) {
+pub(crate) fn chip_and_cores() -> &'static (Option<String>, Option<u64>) {
     static CHIP: OnceLock<(Option<String>, Option<u64>)> = OnceLock::new();
     CHIP.get_or_init(|| (local_engine::hardware::chip_model(), local_engine::hardware::gpu_core_count()))
 }
@@ -2092,7 +2093,7 @@ mod tests {
 
     #[test]
     fn diagnostics_follow_a_custom_events_endpoint_and_never_guess_otherwise() {
-        assert_eq!(diagnostics_endpoint_for(Some(DEFAULT_ENDPOINT)).as_deref(), Some(DEFAULT_DIAGNOSTICS_ENDPOINT));
+        assert_eq!(diagnostics_endpoint_for(Some(DEFAULT_ENDPOINT)).as_deref(), Some("https://didactum.org/api/telemetry/diagnostics"));
         assert_eq!(
             diagnostics_endpoint_for(Some("https://staging.example/api/telemetry/events/")).as_deref(),
             Some("https://staging.example/api/telemetry/diagnostics")

@@ -264,6 +264,25 @@ pub fn free_disk_bytes(path: &Path) -> u64 {
     }
 }
 
+/// Bytes the process `pid` has written to disk since it started.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn disk_bytes_written(pid: u32) -> Option<u64> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    // SAFETY: `rusage_info_v2` is plain old data and is the struct `RUSAGE_INFO_V2` fills;
+    // the pointer outlives the call.
+    unsafe {
+        let mut usage: libc::rusage_info_v2 = std::mem::zeroed();
+        let read = libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, std::ptr::from_mut(&mut usage).cast());
+        (read == 0).then_some(usage.ri_diskio_byteswritten)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn disk_bytes_written(_pid: u32) -> Option<u64> {
+    None
+}
+
 fn round1(value: f64) -> f64 {
     (value * 10.0).round() / 10.0
 }

@@ -39,7 +39,7 @@ import type {
 } from '../types';
 import { CustomServerPicker } from './CustomServerPicker';
 import { Icon } from './Icons';
-import { findLocalModel, LocalModelPicker, runnable } from './LocalModelPicker';
+import { findLocalModel, folderId, LocalModelPicker, runnable } from './LocalModelPicker';
 import { hasTiers, ProviderSwitch, TierPicker, TutorDownload } from './TierPicker';
 import { IconButton, Modal, notify } from './ui';
 
@@ -74,11 +74,6 @@ async function copyMcpConfig() {
     notify(t('common.copyFailed'), 'bad');
   }
 }
-
-/** The folder's own `owner/name`, since two owners can share a model name. */
-const deleteId = (model: ModelCatalogItem): string =>
-  model.localId ??
-  (model.repoId.includes('/') && model.localPath?.endsWith(`/${model.repoId}`) ? model.repoId : model.id);
 
 export function LocalEngineSetupModal(props: {
   status: LocalEngineStatus | null;
@@ -243,7 +238,7 @@ export function LocalEngineSetupModal(props: {
     setDeletingModelId(model.id);
     void run('delete-model', async () => {
       const report = await changesModels(() =>
-        call<ModelCleanupReport>('local_engine_delete_model', { modelId: deleteId(model) }),
+        call<ModelCleanupReport>('local_engine_delete_model', { modelId: folderId(model) }),
       );
       const freed = gigabytes((report?.reclaimedBytes ?? 0) / 1e9);
       notify(t('model.removedToast', { name: model.displayName || model.shortName, size: freed }));

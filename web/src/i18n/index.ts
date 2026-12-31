@@ -2,6 +2,7 @@
 // `t` reads the current locale; the App re-renders the tree when it changes (`useLocale`).
 
 import { useEffect, useState } from 'preact/hooks';
+import { DISPLAY } from '../brand.generated';
 import { readPref, writePref } from '../lib/prefs';
 import { en, type MessageKey, type Messages } from './en';
 import { ar } from './locales/ar';
@@ -128,9 +129,12 @@ export function useLocale(): Locale {
 const fill = (template: string, vars: Record<string, string | number>) =>
   template.replace(/\{(\w+)\}/g, (whole, name: string) => (name in vars ? String(vars[name]) : whole));
 
+/** The dictionaries name Didactum; every build says its own name. */
+const branded = (text: string): string => text.replaceAll('Didactum', DISPLAY);
+
 /** A UI string in the current language, with `{name}` placeholders filled. */
 export function t(key: MessageKey, vars: Record<string, string | number> = {}): string {
-  return fill(DICTIONARIES[current][key] || en[key], vars);
+  return fill(branded(DICTIONARIES[current][key] || en[key]), vars);
 }
 
 type PluralBase = MessageKey extends infer K ? (K extends `${infer B}.one` ? B : never) : never;

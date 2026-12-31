@@ -47,6 +47,14 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
     }
 }
 
+/// `1.2.3`, `v1.2`, `1.2.3-rc1`: two or more numeric parts, optionally a suffix.
+pub fn is_version(raw: &str) -> bool {
+    let core = raw.trim().trim_start_matches(['v', 'V']);
+    let core = core.split(['-', '+']).next().unwrap_or_default();
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() >= 2 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The first `v?major.minor.patch[.more]` in `input`, with its prerelease if it has one.
 pub fn extract_semver(input: &str) -> Option<String> {
     let bytes = input.as_bytes();

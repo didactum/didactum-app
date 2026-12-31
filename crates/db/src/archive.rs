@@ -80,12 +80,12 @@ impl Archive {
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, DbError> {
         let archive: Archive = serde_json::from_slice(bytes)
-            .map_err(|_| DbError::InvalidInput("this is not a Didactum archive".to_string()))?;
+            .map_err(|_| DbError::InvalidInput(concat!("this is not a ", protocol::brand_display!(), " archive").to_string()))?;
         if archive.format != ARCHIVE_FORMAT {
-            return Err(DbError::InvalidInput("this is not a Didactum archive".to_string()));
+            return Err(DbError::InvalidInput(concat!("this is not a ", protocol::brand_display!(), " archive").to_string()));
         }
         if archive.version > ARCHIVE_VERSION {
-            return Err(DbError::InvalidInput("this archive was made by a newer Didactum".to_string()));
+            return Err(DbError::InvalidInput(concat!("this archive was made by a newer ", protocol::brand_display!()).to_string()));
         }
         Ok(archive)
     }
@@ -295,7 +295,7 @@ impl DidactumDb {
         snapshot_dir: Option<&Path>,
     ) -> Result<MergeReport, DbError> {
         if archive.format != ARCHIVE_FORMAT || archive.version > ARCHIVE_VERSION {
-            return Err(DbError::InvalidInput("this is not a Didactum archive".to_string()));
+            return Err(DbError::InvalidInput(concat!("this is not a ", protocol::brand_display!(), " archive").to_string()));
         }
         // Verify every file before touching anything.
         let mut planned = Vec::new();

@@ -151,26 +151,35 @@ static CGImageRef didactum_rasterize_pdf_page(PDFPage *page, CGFloat dpi, CGFloa
     return image;
 }
 
-/// One entry per recognized line: text, confidence and a bounding box normalized to 0...1 with a
-/// top-left origin (Vision reports bottom-left), in reading order.
-static NSArray<NSDictionary *> *didactum_run_vision_ocr_lines(CGImageRef cgImage) {
+/// What Vision reads in an image, one request at a time: requests that run together compete for
+/// the same model and may fail. A failure is tried once more, then logged, because to a caller
+/// it looks like an image without text.
+static NSArray<VNRecognizedTextObservation *> *didactum_recognize_text(CGImageRef cgImage) {
     if (cgImage == NULL) {
         return @[];
     }
-
-    VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
-    request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-    request.usesLanguageCorrection = YES;
-
-    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cgImage options:@{}];
-    NSError *error = nil;
-    BOOL ok = [handler performRequests:@[request] error:&error];
-    if (!ok || error != nil) {
+    @synchronized([VNRecognizeTextRequest class]) {
+        NSError *error = nil;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
+            request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+            request.usesLanguageCorrection = YES;
+            VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cgImage options:@{}];
+            error = nil;
+            if ([handler performRequests:@[request] error:&error] && error == nil) {
+                return request.results ?: @[];
+            }
+        }
+        NSLog(@"text recognition failed: %@", error);
         return @[];
     }
+}
 
+/// One entry per recognized line: text, confidence and a bounding box normalized to 0...1 with a
+/// top-left origin (Vision reports bottom-left), in reading order.
+static NSArray<NSDictionary *> *didactum_run_vision_ocr_lines(CGImageRef cgImage) {
     NSMutableArray<NSDictionary *> *lines = [NSMutableArray array];
-    for (VNRecognizedTextObservation *obs in request.results) {
+    for (VNRecognizedTextObservation *obs in didactum_recognize_text(cgImage)) {
         NSArray<VNRecognizedText *> *candidates = [obs topCandidates:1];
         if (candidates.count == 0 || candidates[0].string.length == 0) {
             continue;
@@ -206,23 +215,8 @@ static NSString *didactum_lines_text(NSArray<NSDictionary *> *lines) {
 }
 
 static NSString *didactum_run_vision_ocr(CGImageRef cgImage) {
-    if (cgImage == NULL) {
-        return @"";
-    }
-
-    VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
-    request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-    request.usesLanguageCorrection = YES;
-
-    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cgImage options:@{}];
-    NSError *error = nil;
-    BOOL ok = [handler performRequests:@[request] error:&error];
-    if (!ok || error != nil) {
-        return @"";
-    }
-
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
-    for (VNRecognizedTextObservation *obs in request.results) {
+    for (VNRecognizedTextObservation *obs in didactum_recognize_text(cgImage)) {
         NSArray<VNRecognizedText *> *candidates = [obs topCandidates:1];
         if (candidates.count > 0 && candidates[0].string.length > 0) {
             [lines addObject:candidates[0].string];

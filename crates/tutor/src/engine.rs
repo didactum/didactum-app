@@ -26,7 +26,7 @@ use crate::capabilities::Richness;
 use crate::make::{execute_make, execute_plan, queue_make, ToolOutcome, TurnMade, BODY_FIELDS};
 use crate::media::{AttachmentKind, ProcessedAttachment};
 use crate::prompt::{
-    build_system_prompt_for_turn_with_registry, build_tier2_context_tail, builds_tail,
+    build_system_prompt_for_turn_with_registry, build_tier2_context_tail, builds_tail, plain_system_prompt,
     push_explainer_outline_line,
 };
 use crate::tools::{
@@ -112,6 +112,8 @@ pub struct TutorEngine {
     recovery: Option<EndpointRecovery>,
     max_turns: usize,
     tools: Vec<ToolDefinition>,
+    /// Chat only: no tutor persona, study tools, learner context or hint ladder.
+    plain: bool,
 }
 
 impl TutorEngine {
@@ -121,7 +123,14 @@ impl TutorEngine {
             recovery: None,
             max_turns: limits::MAX_TOOL_TURNS,
             tools: tutor_tool_definitions(),
+            plain: !protocol::product::has_mode("study"),
         }
+    }
+
+    /// Answer as a plain assistant, as builds without study mode do.
+    pub fn plain_chat(mut self) -> Self {
+        self.plain = true;
+        self
     }
 
     pub fn with_max_turns(mut self, max_turns: usize) -> Self {
@@ -184,13 +193,17 @@ impl TutorEngine {
         let locale = resolve_locale(profile.as_ref().map_or("", |p| p.language.as_str()));
         // Skills the learner's message calls for join the end of the prompt: no extra round trip.
         let skills = host.skill_registry();
-        let system_prompt = build_system_prompt_for_turn_with_registry(
-            &outline,
-            req.active_explainer.as_ref(),
-            profile.as_ref(),
-            &req.user_text,
-            &skills,
-        );
+        let system_prompt = if self.plain {
+            plain_system_prompt()
+        } else {
+            build_system_prompt_for_turn_with_registry(
+                &outline,
+                req.active_explainer.as_ref(),
+                profile.as_ref(),
+                &req.user_text,
+                &skills,
+            )
+        };
         let mut history = history_turns(&req.history, HISTORY_CHAR_BUDGET);
         // A question that never got an answer joins this one, so roles keep alternating.
         let unanswered = history.pop_if(|(role, _)| *role == "user");
@@ -222,7 +235,11 @@ impl TutorEngine {
         }
         let mut turn_made = turn_state(&req);
         let foreground_tools = host.builds().map(|_| foreground_tool_definitions());
-        let tools = foreground_tools.as_deref().unwrap_or(&self.tools);
+        let tools: &[ToolDefinition] = match foreground_tools.as_deref() {
+            _ if self.plain => &[],
+            Some(foreground) => foreground,
+            None => &self.tools,
+        };
         let active_prior_stage = prior_stage_from_read(active_explainer_read.as_ref());
         let recent_forms = extract_recent_forms(active_prior_stage.as_ref(), &req.history);
         let tier2_tail = build_tier2_context_tail(
@@ -234,8 +251,13 @@ impl TutorEngine {
             &req.trail,
             open_origin(active_explainer_read.as_ref(), &conv_id),
         ) + &builds_block(host).await;
-        append_text(&mut user_message, &tier2_tail);
-        let guard_ctx = AnswerGuardContext::extract(
+        if !self.plain {
+            append_text(&mut user_message, &tier2_tail);
+        }
+        let guard_ctx = if self.plain {
+            AnswerGuardContext::default()
+        } else {
+            AnswerGuardContext::extract(
             &req.user_text,
             &req.history,
             &req.attachments,
@@ -247,7 +269,8 @@ impl TutorEngine {
                     .unwrap_or(&[]),
                 active_misconceptions: &outline.active_misconceptions,
             },
-        );
+        )
+        };
         if let Some(cue) = guard_ctx.turn_ladder_cue() {
             append_text(&mut user_message, &cue);
         }
@@ -326,12 +349,13 @@ impl TutorEngine {
                 let tx_for_stage = event_tx.clone();
                 let conv_for_stage = conv_id.clone();
                 let mut emitted_thinking = false;
-                let mut stream_filter = ProtocolArtifactFilter::new();
+                let mut stream_filter = ProtocolArtifactFilter { off: self.plain, ..ProtocolArtifactFilter::new() };
                 let mut drafts = crate::sketch::DraftTracker::new();
                 let mut stage_filter =
                     ExternalActionFilter::with_stage_id(format!("stage-{conv_id}-t{}", turn + 1))
                         .with_conversation(&conv_id)
-                        .with_prior_stage(active_prior_stage.clone());
+                        .with_prior_stage(active_prior_stage.clone())
+                        .pass_through(self.plain);
                 let mut visible_buf = String::new();
                 let emitted_stage_this_attempt = std::sync::atomic::AtomicBool::new(false);
                 let attempt = client
@@ -556,8 +580,13 @@ impl TutorEngine {
                 }
                 accumulated_reasoning.push_str(&resp.reasoning);
             }
-            let sanitized_content = strip_protocol_artifacts(&streamed_visible);
-            let turn_content = if !resp.tool_calls.is_empty()
+            let sanitized_content = if self.plain {
+                streamed_visible.clone()
+            } else {
+                strip_protocol_artifacts(&streamed_visible)
+            };
+            let turn_content = if !self.plain
+                && !resp.tool_calls.is_empty()
                 && looks_like_leaked_tool_fragment(&sanitized_content)
             {
                 debug!(
@@ -1260,6 +1289,8 @@ pub fn strip_protocol_artifacts(text: &str) -> String {
 /// tokens before they reach the learner's UI while passing all normal text through with zero
 /// added latency.
 struct ProtocolArtifactFilter {
+    /// Everything passes: in a plain chat, markup is something the person asked for.
+    off: bool,
     pending: String,
     swallowing_trailing_ws: bool,
 }
@@ -1267,12 +1298,16 @@ struct ProtocolArtifactFilter {
 impl ProtocolArtifactFilter {
     fn new() -> Self {
         Self {
+            off: false,
             pending: String::new(),
             swallowing_trailing_ws: false,
         }
     }
 
     fn push(&mut self, chunk: &str) -> String {
+        if self.off {
+            return chunk.to_string();
+        }
         if chunk.is_empty() {
             return String::new();
         }
@@ -2949,6 +2984,8 @@ async fn persist_stage_capture(
 /// incrementally through `stage::Session` (deduplicating identical consecutive `<stage>` blocks)
 /// with zero `<stage>` text leaking into chat.
 pub struct ExternalActionFilter {
+    /// No tag means anything: a plain chat has no board and no tools.
+    off: bool,
     router: stage::TagRouter<ExternalRouteKey>,
     deduper: stage::StageBlockDeduper,
     stage_session: stage::Session,
@@ -2991,6 +3028,7 @@ impl ExternalActionFilter {
     pub fn with_stage_id(stage_id: impl Into<String>) -> Self {
         let sid = stage_id.into();
         Self {
+            off: false,
             router: stage::TagRouter::new(EXTERNAL_ROUTES),
             deduper: stage::StageBlockDeduper::new(),
             stage_session: stage::Session::new(sid.clone()),
@@ -3012,6 +3050,12 @@ impl ExternalActionFilter {
 
     pub fn with_conversation(mut self, id: &str) -> Self {
         self.conversation_id = id.to_string();
+        self
+    }
+
+    /// Pass every byte through, tags included.
+    pub fn pass_through(mut self, off: bool) -> Self {
+        self.off = off;
         self
     }
 
@@ -3039,6 +3083,11 @@ impl ExternalActionFilter {
         mut emit_stage: impl FnMut(&stage::StageDelta, bool),
     ) {
         if chunk.is_empty() {
+            return;
+        }
+        if self.off {
+            self.visible.push_str(chunk);
+            emit_text(chunk.to_string());
             return;
         }
         let mut pieces = Vec::new();
@@ -3361,39 +3410,44 @@ fn build_external_prompt_parts(
     attachments: &[ProcessedAttachment],
     external_mcp_tools: &[&str],
     builds: bool,
+    plain: bool,
 ) -> (String, String) {
     let mut system_out = String::with_capacity(system_prompt.len() + 22_000);
     system_out.push_str(system_prompt);
-    let note = external_protocol_note(external_mcp_tools);
-    let defs = if builds {
-        // The builder has the Study Kit; the chat only briefs it.
-        system_out.push_str(&note.replace(
-            "The `kit` and `packs` playbooks are printed below",
-            "The `packs` playbook is printed below",
-        ));
-        foreground_tool_definitions()
-    } else {
-        system_out.push_str(&note);
-        tutor_tool_definitions()
-    };
-    let selected: Vec<_> = defs
-        .iter()
-        .filter(|d| EXTERNAL_TOOL_NAMES.contains(&d.function.name.as_str()))
-        .map(|d| &d.function)
-        .collect();
-    if let Ok(json_tools) = serde_json::to_string(&selected) {
-        system_out.push_str(&json_tools);
-    }
-    if let Some(kit) = crate::skills::find_skill("kit").filter(|_| !builds) {
-        system_out.push_str("\n\nPLAYBOOK kit\n");
-        system_out.push_str(kit.instructions);
-    }
-    if let Some(packs) = crate::skills::find_skill("packs") {
-        system_out.push_str("\n\nPLAYBOOK packs\n");
-        system_out.push_str(packs.instructions);
+    // The tools and playbooks are for making study material.
+    if !plain {
+        let note = external_protocol_note(external_mcp_tools);
+        let defs = if builds {
+            // The builder has the Study Kit; the chat only briefs it.
+            system_out.push_str(&note.replace(
+                "The `kit` and `packs` playbooks are printed below",
+                "The `packs` playbook is printed below",
+            ));
+            foreground_tool_definitions()
+        } else {
+            system_out.push_str(&note);
+            tutor_tool_definitions()
+        };
+        let selected: Vec<_> = defs
+            .iter()
+            .filter(|d| EXTERNAL_TOOL_NAMES.contains(&d.function.name.as_str()))
+            .map(|d| &d.function)
+            .collect();
+        if let Ok(json_tools) = serde_json::to_string(&selected) {
+            system_out.push_str(&json_tools);
+        }
+        if let Some(kit) = crate::skills::find_skill("kit").filter(|_| !builds) {
+            system_out.push_str("\n\nPLAYBOOK kit\n");
+            system_out.push_str(kit.instructions);
+        }
+        if let Some(packs) = crate::skills::find_skill("packs") {
+            system_out.push_str("\n\nPLAYBOOK packs\n");
+            system_out.push_str(packs.instructions);
+        }
     }
 
     let mut user_out = String::with_capacity(1536);
+    let (asker, answerer) = if plain { ("User", "Assistant") } else { ("Learner", "Tutor") };
 
     let history_items: Vec<&ChatMessage> = history
         .iter()
@@ -3407,7 +3461,7 @@ fn build_external_prompt_parts(
     if !history_items.is_empty() {
         user_out.push_str("\n\n## Conversation History\n");
         for msg in history_items {
-            let role_label = if msg.role == "user" { "Learner" } else { "Tutor" };
+            let role_label = if msg.role == "user" { asker } else { answerer };
             user_out.push_str(role_label);
             user_out.push_str(": ");
             if msg.role == "user" {
@@ -3447,13 +3501,13 @@ fn build_external_prompt_parts(
         ));
     }
 
-    user_out.push_str("\n\n## Current Learner Message\n");
+    user_out.push_str(&format!("\n\n## Current {asker} Message\n"));
     user_out.push_str(user_body.trim());
     if !tier2_tail.trim().is_empty() {
         user_out.push('\n');
         user_out.push_str(tier2_tail);
     }
-    if outline.recent_explainers.len() > 12 {
+    if !plain && outline.recent_explainers.len() > 12 {
         user_out.push_str("\n- Additional library items (for direct organize_library actions):\n");
         for item in outline.recent_explainers.iter().skip(12) {
             push_explainer_outline_line(&mut user_out, item);
@@ -3772,32 +3826,41 @@ where
     };
     let locale = resolve_locale(profile.as_ref().map_or("", |p| p.language.as_str()));
     let skills = host.skill_registry();
-    let system_prompt = build_system_prompt_for_turn_with_registry(
-        &outline,
-        req.active_explainer.as_ref(),
-        profile.as_ref(),
-        &req.user_text,
-        &skills,
-    );
+    let plain = !protocol::product::has_mode("study");
+    let system_prompt = if plain {
+        plain_system_prompt()
+    } else {
+        build_system_prompt_for_turn_with_registry(
+            &outline,
+            req.active_explainer.as_ref(),
+            profile.as_ref(),
+            &req.user_text,
+            &skills,
+        )
+    };
     let external_images = extract_external_images(&req.attachments);
     let active_explainer_read = match req.active_explainer.as_ref() {
         Some(active) => host.get_explainer(&active.id).await.ok(),
         None => None,
     };
     let active_prior_stage = prior_stage_from_read(active_explainer_read.as_ref());
-    let guard_ctx = AnswerGuardContext::extract(
-        &req.user_text,
-        &req.history,
-        &req.attachments,
-        ExplainerKeyContext {
-            html: active_explainer_read.as_ref().map(|r| r.html.as_str()),
-            flashcards: active_explainer_read
-                .as_ref()
-                .map(|r| r.detail.flashcards.as_slice())
-                .unwrap_or(&[]),
-            active_misconceptions: &outline.active_misconceptions,
-        },
-    );
+    let guard_ctx = if plain {
+        AnswerGuardContext::default()
+    } else {
+        AnswerGuardContext::extract(
+            &req.user_text,
+            &req.history,
+            &req.attachments,
+            ExplainerKeyContext {
+                html: active_explainer_read.as_ref().map(|r| r.html.as_str()),
+                flashcards: active_explainer_read
+                    .as_ref()
+                    .map(|r| r.detail.flashcards.as_slice())
+                    .unwrap_or(&[]),
+                active_misconceptions: &outline.active_misconceptions,
+            },
+        )
+    };
     let mut arc = host.load_arc().await;
     if !req.user_text.trim().is_empty() {
         if let Some(arc_ref) = arc.as_mut() {
@@ -3821,13 +3884,14 @@ where
     ) + &builds_block(host).await;
     let (system_part, mut user_part) = build_external_prompt_parts(
         &system_prompt,
-        &tier2_tail,
+        if plain { "" } else { &tier2_tail },
         &outline,
         &req.history,
         &req.user_text,
         &req.attachments,
         host.external_mcp_tools(),
         host.builds().is_some(),
+        plain,
     );
     if let Some(cue) = guard_ctx.turn_ladder_cue() {
         user_part.push_str("\n\n");
@@ -3854,7 +3918,8 @@ where
             let filter = std::sync::Arc::new(std::sync::Mutex::new(
                 ExternalActionFilter::with_stage_id(attempt_stage_id)
                     .with_conversation(&conv_id)
-                    .with_prior_stage(active_prior_stage.clone()),
+                    .with_prior_stage(active_prior_stage.clone())
+                    .pass_through(plain),
             ));
             let filter_cb = std::sync::Arc::clone(&filter);
             let drafts = std::sync::Arc::new(std::sync::Mutex::new(crate::sketch::DraftTracker::new()));
@@ -4367,8 +4432,15 @@ mod tests {
     }
 
     async fn run(script: Vec<(&'static str, &'static str)>) -> (TurnOutput, Vec<String>) {
+        run_as(script, |engine| engine).await
+    }
+
+    async fn run_as(
+        script: Vec<(&'static str, &'static str)>,
+        shape: fn(TutorEngine) -> TutorEngine,
+    ) -> (TurnOutput, Vec<String>) {
         let (url, seen) = serve(script).await;
-        let engine = TutorEngine::new(InklingClient::new(InklingClientConfig::new(url, "", "m")));
+        let engine = shape(TutorEngine::new(InklingClient::new(InklingClientConfig::new(url, "", "m"))));
         let (tx, _rx) = mpsc::unbounded_channel();
         let out = engine
             .run_turn(
@@ -4388,6 +4460,19 @@ mod tests {
             .unwrap();
         let bodies = seen.lock().unwrap().clone();
         (out, bodies)
+    }
+
+    #[tokio::test]
+    async fn plain_chat_sends_no_tutor_persona_tools_or_learner_context() {
+        // Markup in the reply is the answer, whatever the tutor would have made of it.
+        let reply = "42. <stage>\n<didactum_tool>{}</didactum_tool> <|im_end|>";
+        let (out, bodies) = run_as(vec![(reply, "stop")], TutorEngine::plain_chat).await;
+        assert_eq!(out.content, reply);
+        let sent: Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert!(sent["tools"].as_array().is_none_or(Vec::is_empty), "{}", bodies[0]);
+        for leak in ["tutor", "[LEARNER PROFILE]", "quiz", "lesson"] {
+            assert!(!bodies[0].contains(leak), "{leak}: {}", bodies[0]);
+        }
     }
 
     #[tokio::test]

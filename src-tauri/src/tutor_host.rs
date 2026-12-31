@@ -938,6 +938,7 @@ impl BuildQueue for AppTutorHost {
 
 impl TutorHost for AppTutorHost {
     fn record_inference(&self, sample: InferenceSample) {
+        self.state.bench.observe(&self.state, &self.model, &sample);
         self.state
             .telemetry
             .record_inference(&self.model, self.thinking, &sample);

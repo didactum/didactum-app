@@ -63,7 +63,7 @@ impl std::fmt::Debug for DiscoveryCandidate {
 
 /// Whether `DIDACTUM_DISABLE_AUTODISCOVER` disables loopback port probing.
 pub(crate) fn autodiscover_disabled() -> bool {
-    std::env::var("DIDACTUM_DISABLE_AUTODISCOVER")
+    std::env::var(protocol::brand_env!("DISABLE_AUTODISCOVER"))
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
 }
@@ -333,14 +333,14 @@ fn dedup_keys(keys: Vec<String>) -> Vec<String> {
 /// `DIDACTUM_OMLX_URL` is what Didactum called its own through 1.6.0; the last two are the
 /// third-party oMLX server's.
 pub const SERVER_URL_VARS: [(&str, &str); 4] = [
-    ("DIDACTUM_LOCAL_ENGINE_URL", "configured endpoint"),
-    ("DIDACTUM_OMLX_URL", "configured endpoint"),
+    (protocol::brand_env!("LOCAL_ENGINE_URL"), "configured endpoint"),
+    (protocol::brand_env!("OMLX_URL"), "configured endpoint"),
     ("OMLX_BASE_URL", "environment (OMLX_BASE_URL)"),
     ("OMLX_URL", "environment (OMLX_URL)"),
 ];
 /// Variables that hold that server's key, named as in [`SERVER_URL_VARS`].
 pub const SERVER_KEY_VARS: [&str; 3] =
-    ["DIDACTUM_LOCAL_ENGINE_API_KEY", "DIDACTUM_OMLX_API_KEY", "OMLX_API_KEY"];
+    [protocol::brand_env!("LOCAL_ENGINE_API_KEY"), protocol::brand_env!("OMLX_API_KEY"), "OMLX_API_KEY"];
 
 /// Check the explicit environment overrides in [`SERVER_URL_VARS`].
 pub fn env_configured_server() -> Option<DiscoveredServer> {

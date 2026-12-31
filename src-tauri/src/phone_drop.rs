@@ -27,7 +27,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::state::{AppEvent, AppState};
 
-pub const EVENT_PHONE_DROP_ATTACHED: &str = "didactum:phone-drop-attached";
+pub const EVENT_PHONE_DROP_ATTACHED: &str = protocol::brand_msg!("phone-drop-attached");
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_CONNECTIONS: usize = 128;

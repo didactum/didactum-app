@@ -20,8 +20,8 @@ use crate::commands;
 use crate::control::{Level, Refusal, Verb};
 use crate::state::{AppEvent, AppState};
 
-pub const ENV_CONTROL_SOCK_REQUIREMENT: &str = "DIDACTUM_CONTROL_SOCK_REQUIREMENT";
-pub const ENV_CONTROL_SOCK_CDHASHES: &str = "DIDACTUM_CONTROL_SOCK_CDHASHES";
+pub const ENV_CONTROL_SOCK_REQUIREMENT: &str = protocol::brand_env!("CONTROL_SOCK_REQUIREMENT");
+pub const ENV_CONTROL_SOCK_CDHASHES: &str = protocol::brand_env!("CONTROL_SOCK_CDHASHES");
 pub const CONTROL_SOCK_NAME: &str = protocol::control::CONTROL_SOCK_NAME;
 
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -1091,7 +1091,7 @@ fn interpret_guard_value(g: &Value) -> Result<(), String> {
         return Err("that control belongs to the learner".to_string());
     }
     if g.get("external").and_then(Value::as_bool) == Some(true) {
-        return Err("links out of Didactum are the learner's".to_string());
+        return Err(concat!("links out of ", protocol::brand_display!(), " are the learner's").to_string());
     }
     Ok(())
 }

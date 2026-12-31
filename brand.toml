@@ -8,3 +8,22 @@ accent_color = "#F7D16C"
 surface_color = "#15251F"
 paper_color = "#F5F1E8"
 wood_color = "#6B4F37"
+# GitHub releases the app updates itself from; empty for none.
+update_repo = "didactum/didactum-app"
+# icon_dir = "icons"  # icon.svg and `tauri icon` output, next to this file
+
+# What the one codebase builds. Overlays point BRAND_TOML at their own copy of this file.
+[product]
+profile = "education"
+modes = ["study", "chat", "code"]
+default_mode = "study"
+license_enabled = false
+license_public_key_b64 = ""
+# The tag that opens a key, such as AB1. Empty takes any well-formed tag.
+license_prefix = ""
+api_base = ""
+# Anonymous diagnostics; empty sends none.
+telemetry_url = "https://didactum.org/api/telemetry/events"
+release_channel_base = ""
+tagline = "A teacher at the board, offline."
+gateway_port = 18420

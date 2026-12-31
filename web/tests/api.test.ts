@@ -40,15 +40,18 @@ describe('command transport', () => {
     });
   });
 
-  it('routes hot-boot notifyBootFailed through didactum_invoke under Tauri', async () => {
+  it('loads a hot bundle over the scheme of the page’s brand, and reports a bad one', async () => {
     const internalsInvoke = vi.fn(async () => ({ rolledBack: false }));
     const win: Record<string, unknown> = { __TAURI_INTERNALS__: { invoke: internalsInvoke } };
     vi.stubGlobal('window', win);
-    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 200 })));
+    vi.stubGlobal('document', { currentScript: { dataset: { hot: 'acme-hot' } } });
+    const fetched = vi.fn(async () => new Response('{}', { status: 200 }));
+    vi.stubGlobal('fetch', fetched);
 
     new Function(hotBootSource)();
     await expect(win.__DIDACTUM_HOT_READY__).resolves.toBe(false);
 
+    expect(fetched).toHaveBeenCalledWith('acme-hot://localhost/manifest.json', expect.anything());
     expect(internalsInvoke).toHaveBeenCalledWith('didactum_invoke', {
       cmd: 'app_hot_boot_failed',
       args: { reason: 'invalid_manifest' },

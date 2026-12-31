@@ -20,8 +20,8 @@ use tokio::time::timeout;
 
 use crate::peer_auth::{verify_peer_socket, PeerAuthError, PeerAuthPolicy, VerifiedPeer};
 
-pub const ENV_CONTROL_SOCK: &str = "DIDACTUM_CONTROL_SOCK";
-pub const ENV_DATA_DIR: &str = "DIDACTUM_DATA_DIR";
+pub const ENV_CONTROL_SOCK: &str = protocol::brand_env!("CONTROL_SOCK");
+pub const ENV_DATA_DIR: &str = protocol::brand_env!("DATA_DIR");
 pub const CONTROL_SOCK_FILENAME: &str = protocol::control::CONTROL_SOCK_NAME;
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);

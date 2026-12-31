@@ -85,6 +85,6 @@ pub(crate) async fn check_dade_contract(server: &Server) -> Result<()> {
         return Ok(());
     }
     Err(LocalEngineError::Unavailable(format!(
-        "this engine build cannot be managed by Didactum (model status answered HTTP {keyed} with the key, {keyless} without)"
+        "this engine build cannot be managed by the app (model status answered HTTP {keyed} with the key, {keyless} without)"
     )))
 }

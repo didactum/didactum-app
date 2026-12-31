@@ -19,12 +19,19 @@ use tutor::{
     TurnRequest, TutorEngine,
 };
 
+use crate::product_commands;
 use crate::state::{content_error_to_api, AppEvent, AppState};
 use crate::cli_sandbox::{CliChatError, CliProvider};
 use crate::updater;
 use crate::tutor_host::{load_learner_profile, store_learner_profile, AppTutorHost};
 
-const DEFAULT_CONVERSATION_TITLE: &str = "New Study Session";
+fn default_conversation_title() -> &'static str {
+    if protocol::product::has_mode("study") {
+        "New Study Session"
+    } else {
+        "New chat"
+    }
+}
 
 /// Lenient camelCase search query deserialization so optional booleans/fields default cleanly.
 #[derive(Debug, Default, Deserialize)]
@@ -93,6 +100,24 @@ pub async fn dispatch_command(
         "local_engine_import_local_model" => cmd_local_engine_import_local_model(state, args).await,
         "local_engine_set_offline_mode" => cmd_local_engine_set_offline_mode(state, args).await,
         "local_engine_set_active_model" => cmd_local_engine_set_active_model(state, args).await,
+
+        "agents_list" => product_commands::agents_list(state).await,
+        "agents_enroll" => {
+            let id = req_str(&args, "id")?.to_string();
+            product_commands::agents_enroll(state, id).await
+        }
+        "agents_disenroll" => {
+            let id = req_str(&args, "id")?.to_string();
+            product_commands::agents_disenroll(state, id).await
+        }
+        "agents_traffic" => product_commands::agents_traffic(state),
+        "hardware_bench" => product_commands::hardware_report(state).await,
+        "license_status" => product_commands::license_get(state).await,
+        "license_activate" => {
+            let key = req_str(&args, "key")?.to_string();
+            product_commands::license_activate(state, key).await
+        }
+        "license_remove" => product_commands::license_remove(state).await,
         "local_engine_set_api_key" => cmd_local_engine_set_api_key(state, args).await,
         "local_engine_check_update" => cmd_local_engine_check_update(state).await,
         "local_engine_update" => cmd_local_engine_update().await,
@@ -310,7 +335,7 @@ pub async fn dispatch_command(
             result
         }
         "share_app_via_airdrop" => Err(ApiError::unavailable(
-            "Sharing Didactum over AirDrop needs the Didactum app on a Mac.",
+            concat!("Sharing ", protocol::brand_display!(), " over AirDrop needs the ", protocol::brand_display!(), " app on a Mac."),
         )),
         "send_chat_message" => cmd_send_chat_message(state, args).await,
         "stop_chat_generation" => cmd_stop_chat_generation(state, args),
@@ -418,6 +443,8 @@ fn is_status_poll(cmd: &str) -> bool {
             | "app_hot_boot_ok"
             | "app_hot_boot_failed"
             | "kiosk_status"
+            | "agents_traffic"
+            | "license_status"
             | "profiles_list"
             | "get_study_stats"
             | "get_study_digest"
@@ -684,6 +711,8 @@ async fn cmd_update_settings(state: &Arc<AppState>, args: Value) -> Result<Value
             }
         })
         .await?;
+        // Turning reports on may be what a waiting benchmark needed.
+        state.bench.wake();
         if let Some(settings) = maybe_settings {
             return Ok(settings);
         }
@@ -747,7 +776,7 @@ async fn cmd_local_engine_install(state: &Arc<AppState>, args: Value) -> Result<
     }
     if DadeEngine.detect(&state.local_engine_dir).is_none() {
         return Err(local_engine::LocalEngineError::NotFound(
-            "This copy of Didactum is missing its engine. Reinstall Didactum.".into(),
+            concat!("This copy of ", protocol::brand_display!(), " is missing its engine. Reinstall ", protocol::brand_display!(), ".").into(),
         )
         .into());
     }
@@ -772,6 +801,8 @@ async fn cmd_local_engine_stop(state: &Arc<AppState>) -> Result<Value, ApiError>
 
 async fn cmd_local_engine_download_model(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let repo_id = req_str(&args, "repoId")?;
+    // Asked before gigabytes are fetched, not after.
+    product_commands::require_model(state, repo_id).await?;
     let sink = make_progress_sink(state);
     state.local_engine.download_model(repo_id, sink).await?;
 
@@ -870,12 +901,14 @@ async fn cmd_local_engine_set_offline_mode(state: &Arc<AppState>, args: Value) -
 
 async fn cmd_local_engine_set_active_model(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let model_id = req_str(&args, "modelId")?.to_string();
+    product_commands::require_model(state, &model_id).await?;
     let status = state.local_engine.use_model(&model_id).await?;
     off_state(state, move |s| {
         s.set_setting("active_model", &Value::String(model_id))
     })
     .await?;
     state.emit(AppEvent::LocalEngineStatus(status.clone()));
+    tokio::spawn(product_commands::refresh_agents(Arc::clone(state)));
     to_json(status)
 }
 
@@ -917,7 +950,7 @@ async fn cmd_local_engine_check_update(state: &Arc<AppState>) -> Result<Value, A
 }
 
 async fn cmd_local_engine_update() -> Result<Value, ApiError> {
-    Err(local_engine::LocalEngineError::Conflict("The engine updates with Didactum.".into()).into())
+    Err(local_engine::LocalEngineError::Conflict(concat!("The engine updates with ", protocol::brand_display!(), ".").into()).into())
 }
 
 /* ---------------- app updates ---------------- */
@@ -1468,6 +1501,7 @@ async fn cmd_set_inference_selection(state: &Arc<AppState>, args: Value) -> Resu
     let mut active_local_engine_model = None;
     if provider == crate::agy::PROVIDER_LOCAL_ENGINE {
         if let Some(model_id) = local_engine_model {
+            product_commands::require_model(state, model_id).await?;
             let status = state.local_engine.set_active_model(model_id).await?;
             active_local_engine_model = Some(model_id.to_string());
             state.emit(AppEvent::LocalEngineStatus(status));
@@ -1803,7 +1837,7 @@ pub async fn apply_staged_update(
             })
             .await;
             let error = ApiError::internal(format!(
-                "could not install the update ({e}); restart Didactum to continue"
+                "could not install the update ({e}); restart the app to continue"
             ));
             record_update_failure(state, source_kind, &error).await;
             return Err(error);
@@ -2190,7 +2224,7 @@ fn cast_display_name_for_profile(profile_name: &str) -> String {
     {
         crate::cast::default_cast_display_name()
     } else {
-        format!("Didactum {trimmed}")
+        format!("{} {trimmed}", protocol::brand::DISPLAY)
     }
 }
 
@@ -2307,11 +2341,11 @@ async fn cmd_profile_archive_merge(state: &Arc<AppState>, args: Value) -> Result
     let bytes = if let Some(data) = opt_str(&args, "data") {
         base64::engine::general_purpose::STANDARD
             .decode(data)
-            .map_err(|_| ApiError::bad_request("This is not a Didactum archive."))?
+            .map_err(|_| ApiError::bad_request(concat!("This is not a ", protocol::brand_display!(), " archive.")))?
     } else {
         let path = std::path::PathBuf::from(req_str(&args, "path")?);
         let received = state.airdrop.get(&path).ok_or_else(|| {
-            ApiError::new(ErrorCode::Forbidden, "Only files Didactum announced as received can be merged this way.")
+            ApiError::new(ErrorCode::Forbidden, concat!("Only files ", protocol::brand_display!(), " announced as received can be merged this way."))
         })?;
         let source = received.path;
         tokio::task::spawn_blocking(move || std::fs::read(&source))
@@ -2926,7 +2960,7 @@ async fn cmd_import_flashcard_deck(state: &Arc<AppState>, args: Value) -> Result
         let received = state.airdrop.get(&path).ok_or_else(|| {
             ApiError::new(
                 ErrorCode::Forbidden,
-                "Only files Didactum announced as received can be imported this way.",
+                concat!("Only files ", protocol::brand_display!(), " announced as received can be imported this way."),
             )
         })?;
         let source = received.path.clone();
@@ -3864,7 +3898,7 @@ fn cmd_list_conversations(state: &Arc<AppState>) -> Result<Value, ApiError> {
 }
 
 fn cmd_create_conversation(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
-    let title = opt_str(&args, "title").unwrap_or(DEFAULT_CONVERSATION_TITLE);
+    let title = opt_str(&args, "title").unwrap_or(default_conversation_title());
     let subject_id = opt_str(&args, "subjectId");
     let active_explainer_id = opt_str(&args, "activeExplainerId");
     let conv = state
@@ -4513,7 +4547,7 @@ async fn cmd_ingest_airdrop_file(state: &Arc<AppState>, args: Value) -> Result<V
         .await
         .map_err(|e| ApiError::internal(format!("AirDrop read task failed: {e}")))?
         .map_err(|message| {
-            if message.starts_with("Only files Didactum announced") {
+            if message.starts_with(concat!("Only files ", protocol::brand_display!(), " announced")) {
                 ApiError::new(ErrorCode::Forbidden, message)
             } else {
                 ApiError::bad_request(message)
@@ -4925,7 +4959,7 @@ fn cmd_phone_drop_stop(state: &Arc<AppState>) -> Result<Value, ApiError> {
 }
 
 /// The longest a turn waits for the local engine to come up or finish loading.
-const LOCAL_ENGINE_READY_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const LOCAL_ENGINE_READY_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Which surface asks for an engine: Chat fails loudly when its chosen CLI is missing, Sight
 /// falls back to a ready local engine and is never blocked by a cloud choice in Strict Offline Mode.
@@ -4975,11 +5009,12 @@ async fn resolve_local_engine_backend(state: &Arc<AppState>) -> Result<EngineBac
     }
     let base_url = state.local_engine.base_url().ok_or_else(|| {
         ApiError::unavailable(
-            "Didactum Engine is not running. Start it or configure DIDACTUM_LOCAL_ENGINE_URL before chatting.",
+            concat!(protocol::brand_display!(), " Engine is not running. Start it or configure DIDACTUM_LOCAL_ENGINE_URL before chatting."),
         )
     })?;
     let api_key = state.local_engine.api_key().unwrap_or_default();
     let model = resolve_active_model(state)?;
+    product_commands::require_model(state, &model).await?;
     Ok(EngineBackend::LocalEngine {
         base_url,
         api_key,
@@ -5588,7 +5623,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 .reply_saved(&link_state, &build_profile, &builds, message_id);
             let _ = db.attach_trail_to_message(conv_id, message_id);
             let new_title = if is_first_turn
-                && (original_title == DEFAULT_CONVERSATION_TITLE
+                && (original_title == default_conversation_title()
                     || original_title == "New Conversation")
             {
                 derive_conversation_title(&user_prompt_for_title)
@@ -6458,7 +6493,7 @@ async fn cmd_cast_build_deck(state: &Arc<AppState>, args: Value) -> Result<Value
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Turn the slides currently being cast into an interactive Didactum slideshow deck, quiz, and flashcards.");
+        .unwrap_or(concat!("Turn the slides currently being cast into an interactive ", protocol::brand_display!(), " slideshow deck, quiz, and flashcards."));
     let send_args = json!({
         "conversationId": conversation_id,
         "content": instruction,
@@ -6516,7 +6551,7 @@ async fn build_cast_sight_attachments(
 
 /* ---------------- helpers ---------------- */
 
-fn to_json<T: serde::Serialize>(val: T) -> Result<Value, ApiError> {
+pub(crate) fn to_json<T: serde::Serialize>(val: T) -> Result<Value, ApiError> {
     serde_json::to_value(val).map_err(|e| ApiError::internal(format!("serialization error: {e}")))
 }
 
