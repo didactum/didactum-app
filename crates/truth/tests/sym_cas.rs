@@ -107,7 +107,9 @@ fn operand_order_does_not_change_the_canonical_string() {
         }
         assert_eq!(p(&canonical).to_canonical_string(), canonical, "reads back as itself");
     }
-    assert_ne!(p("x - y").to_canonical_string(), p("y - x").to_canonical_string());
+    for (left, right) in [("x - y", "y - x"), ("a / b", "b / a"), ("(a - b) - c", "a - (b - c)")] {
+        assert_ne!(p(left).to_canonical_string(), p(right).to_canonical_string(), "{left}");
+    }
 }
 
 #[test]

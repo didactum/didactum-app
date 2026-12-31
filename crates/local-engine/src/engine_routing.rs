@@ -1,5 +1,6 @@
 //! Whether `dade-server` can serve a model, and proves it honours Didactum's server contract.
 
+use std::path::Path;
 use std::time::Duration;
 
 use ::http::Method;
@@ -49,14 +50,19 @@ impl LocalEngineSupervisor {
     pub(crate) fn dade_supports(&self, model: &str) -> bool {
         let models_dir = &self.config().models_dir;
         let leaf = model.rsplit('/').next().unwrap_or(model);
-        let dir = scan_models_dir(models_dir)
-            .into_iter()
-            .find(|m| {
-                m.id.eq_ignore_ascii_case(model)
-                    || m.relative.eq_ignore_ascii_case(model)
-                    || m.id.eq_ignore_ascii_case(leaf)
+        // Judge the folder the engine serves under this id: `org/name` itself, or for a bare
+        // name the first folder of that name in path order.
+        let local = scan_models_dir(models_dir);
+        let dir = local
+            .iter()
+            .find(|m| model.contains('/') && m.relative.eq_ignore_ascii_case(model))
+            .or_else(|| {
+                local
+                    .iter()
+                    .filter(|m| m.id.eq_ignore_ascii_case(leaf))
+                    .min_by_key(|m| Path::new(&m.relative))
             })
-            .map(|m| models_dir.join(m.relative));
+            .map(|m| m.path.clone());
         DadeEngine.supports_model(model, dir.as_deref())
     }
 }
