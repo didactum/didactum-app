@@ -216,7 +216,14 @@ function scanText(label, text, patterns, { wholeStart = false } = {}) {
     for (const pat of patterns) {
       const needle = pat.toLowerCase();
       let at = hay.indexOf(needle);
-      while (wholeStart && at > 0 && /[a-z0-9]/.test(hay[at - 1])) at = hay.indexOf(needle, at + 1);
+      while (
+        wholeStart &&
+        at !== -1 &&
+        ((at > 0 && (needle.startsWith('@') ? /[a-z0-9_@]/ : /[a-z0-9]/).test(hay[at - 1])) ||
+          (needle.endsWith('/') && !/[a-z0-9]/.test(line[at + needle.length] ?? '')))
+      ) {
+        at = hay.indexOf(needle, at + 1);
+      }
       if (at !== -1) {
         findings.push(`${label}:${i + 1} matched banned token '${pat}'`);
       }
