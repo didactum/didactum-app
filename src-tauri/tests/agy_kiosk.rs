@@ -322,7 +322,7 @@ echo '{{"event":"result","result":{{"status":"SUCCESS","response":"done","usage"
         let Ok(Ok(ev)) = timeout(Duration::from_secs(2), events.recv()).await else {
             break;
         };
-        if let AppEvent::TutorEvent(te) = ev {
+        if let AppEvent::TutorEvent(te, _) = ev {
             match te {
                 TutorStreamEvent::TextDelta { delta, .. } => streamed_text.push_str(&delta),
                 TutorStreamEvent::ExplainerUpdated { explainer_id, .. } => {
@@ -428,7 +428,7 @@ sleep 10
         let Ok(Ok(ev)) = timeout(Duration::from_secs(2), events.recv()).await else {
             break;
         };
-        if let AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) = ev {
+        if let AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }, _) = ev {
             saw_error = Some(message);
             break;
         }
@@ -505,7 +505,7 @@ echo '{{"event":"result","result":{{"status":"SUCCESS","response":"Resolved clea
         let Ok(Ok(ev)) = timeout(Duration::from_secs(2), events.recv()).await else {
             break;
         };
-        if let AppEvent::TutorEvent(TutorStreamEvent::Done { .. }) = ev {
+        if let AppEvent::TutorEvent(TutorStreamEvent::Done { .. }, _) = ev {
             saw_done = true;
             break;
         }
@@ -601,7 +601,7 @@ echo '{{"event":"result","result":{{"status":"SUCCESS","response":"Waves transfe
         let Ok(Ok(ev)) = timeout(Duration::from_secs(2), events.recv()).await else {
             break;
         };
-        if let AppEvent::TutorEvent(te) = ev {
+        if let AppEvent::TutorEvent(te, _) = ev {
             match te {
                 TutorStreamEvent::ThinkingDelta { delta, .. } => thinking.push_str(&delta),
                 TutorStreamEvent::TextDelta { delta, .. } => text.push_str(&delta),
@@ -678,7 +678,7 @@ exit 127
         let Ok(Ok(ev)) = timeout(Duration::from_secs(2), err_events.recv()).await else {
             break;
         };
-        if let AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) = ev {
+        if let AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }, _) = ev {
             saw_error = Some(message);
             break;
         }

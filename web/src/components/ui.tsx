@@ -104,6 +104,53 @@ export function Modal(props: { label: string; class: string; onClose: () => void
 
 /* ---- bits ---- */
 
+export interface Tab {
+  id: string;
+  label: string;
+}
+
+/** Tabs with the panel of the chosen one. Arrow keys move along them, Home and End to the ends. */
+export function Tabs(props: { label: string; tabs: Tab[]; at: string; onAt: (id: string) => void; children: ComponentChildren }) {
+  const { tabs, at } = props;
+  const list = useRef<HTMLDivElement>(null);
+  const move = (event: KeyboardEvent) => {
+    const from = tabs.findIndex((tab) => tab.id === at);
+    const onward = getComputedStyle(list.current!).direction === 'rtl' ? 'ArrowLeft' : 'ArrowRight';
+    const to =
+      event.key === 'Home' ? 0
+      : event.key === 'End' ? tabs.length - 1
+      : event.key === 'ArrowLeft' || event.key === 'ArrowRight' ? (from + (event.key === onward ? 1 : tabs.length - 1)) % tabs.length
+      : -1;
+    if (to < 0) return;
+    event.preventDefault();
+    props.onAt(tabs[to]!.id);
+    (list.current?.children[to] as HTMLElement | undefined)?.focus();
+  };
+  return (
+    <>
+      <div ref={list} class="segmented tabs" role="tablist" aria-label={props.label} onKeyDown={move}>
+        {tabs.map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            id={`tab-${tab.id}`}
+            aria-selected={tab.id === at}
+            aria-controls="tab-panel"
+            tabIndex={tab.id === at ? 0 : -1}
+            onClick={() => props.onAt(tab.id)}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+      <div key={at} class="tab-panel" role="tabpanel" id="tab-panel" aria-labelledby={`tab-${at}`}>
+        {props.children}
+      </div>
+    </>
+  );
+}
+
 export function IconButton(props: {
   icon: IconName;
   label: string;

@@ -538,6 +538,8 @@ export interface ModelCatalogItem {
   speedGrade?: number;
   /** Writes at `PRODUCT.fastBadgeTokS` or more on this Mac. */
   isFastBadge?: boolean;
+  /** Too small to put forward on a Mac with this much memory. */
+  tinyForHost?: boolean;
   /** This Mac has less memory than `minRamGb`. */
   shortOfRam: boolean;
   fitLabel: string;
@@ -687,6 +689,8 @@ export interface Settings {
   thinkingEnabled?: boolean;
   customInstructions?: string | null;
   keepAwake?: boolean;
+  /** The first steps were taken or skipped. An older app does not say. */
+  walkthroughCompleted?: boolean;
   engineProvider?: EngineProvider;
   agyModel?: string | null;
   agyEffort?: AgyEffort;
@@ -1043,6 +1047,8 @@ export interface CodingAgent {
   /** Unified diff of the change connecting makes (or made). */
   diff: string;
   problem: string | null;
+  /** The entry of the person's own that already points the agent at this model. */
+  via?: string | null;
   /** What is left to do in the agent itself. */
   nextStep?: string | null;
 }
@@ -1127,11 +1133,6 @@ export interface FolderTask {
   skipped: { path: string; reason: TaskRefusal }[];
   canUndo: boolean;
   error: string | null;
-}
-
-export interface FolderListing {
-  entries: { path: string; dir: boolean; size: number; modified: number }[];
-  truncated: boolean;
 }
 
 export interface HardwareReport {

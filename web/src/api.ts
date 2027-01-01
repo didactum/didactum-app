@@ -64,6 +64,8 @@ function toApiError(raw: unknown, fallback: string): ApiError {
 
 export async function call<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   if (isTauri()) {
+    // The reply comes as events: none may be sent before the page listens.
+    if (cmd === 'send_chat_message') await Promise.all(registering);
     try {
       return await invoke<T>('didactum_invoke', { cmd, args });
     } catch (error) {
@@ -319,6 +321,9 @@ interface SharedEventBus {
 
 let sharedEventBus: SharedEventBus | null = null;
 
+/** Event registrations the host has not confirmed: an event sent before then is lost. */
+const registering = new Set<Promise<unknown>>();
+
 /** Subscribes to the backend events. Returns the unsubscribe. */
 export function subscribeEvents(handlers: EventHandlers): () => void {
   const routes: [string, ((payload: any) => void) | undefined][] = [
@@ -355,10 +360,15 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
     const unlisteners: (() => void)[] = [];
     for (const [name, handler] of routes) {
       if (!handler) continue;
-      void listen(name, (event) => handler(event.payload)).then((unlisten) => {
-        if (closed) unlisten();
-        else unlisteners.push(unlisten);
-      });
+      const registered = listen(name, (event) => handler(event.payload)).then(
+        (unlisten) => {
+          if (closed) unlisten();
+          else unlisteners.push(unlisten);
+        },
+        (error) => console.error(`not listening for ${name}`, error),
+      );
+      registering.add(registered);
+      void registered.finally(() => registering.delete(registered));
     }
     return () => {
       closed = true;

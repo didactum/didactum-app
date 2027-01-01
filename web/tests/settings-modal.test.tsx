@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-// Guards the Settings drawer: three plain sections, a pick that takes effect at once whichever
-// tutor was answering, and every technical control inside Advanced / Developer.
+// Guards the Settings drawer: four tabs, a pick that takes effect at once whichever
+// tutor was answering, and every technical control inside Advanced.
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -217,23 +217,36 @@ const models = () => root.querySelector<HTMLElement>('.model-picker')!;
 const row = (id: string) => models().querySelector<HTMLButtonElement>(`[data-model="${id}"]`)!;
 const tier = (name: string) => root.querySelector<HTMLButtonElement>(`[data-tier="${name}"]`)!;
 
+const tab = async (name: string) => {
+  await act(() => void [...root.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) => b.textContent === name)!.click());
+  await flush(2);
+};
+
 describe('Settings', () => {
-  it('shows three plain sections and keeps every technical control in Advanced / Developer', async () => {
+  it('keeps every technical control in Advanced, and arrow keys move between the tabs', async () => {
     // The noisiest Mac there is: a server someone else runs, a custom one, and a beta channel.
     mockBackend({ status: externalStatus() });
     await mount({ status: externalStatus(), engines: { ...localEngines(), custom } });
+    const tabs = () => [...root.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+    const key = async (name: string) => {
+      await act(() => void document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true })));
+      await flush(2);
+    };
+    expect(tabs().map((b) => b.textContent)).toEqual(['Models', 'General', 'Appearance', 'Advanced']);
+    tabs()[0]!.focus();
 
-    expect([...root.querySelectorAll('h3')].map((h) => h.textContent)).toEqual(['Your Tutor', 'Appearance & Privacy', 'App Updates']);
-    const plain = mainViewTextExcludingDetails(root);
-    expect(plain).not.toMatch(PLUMBING);
-    for (const part of ['Offline Mode', 'Crash reports', 'Didactum 0.4.1 · Up to date']) expect(plain).toContain(part);
-
-    const advanced = root.querySelector<HTMLDetailsElement>('details.disclosure')!;
-    expect(advanced.open).toBe(false);
-    expect([...root.querySelectorAll('input:not([type="checkbox"])')].every((el) => advanced.contains(el))).toBe(true);
-    for (const part of ['Other Local / LAN Server', 'API key', 'Refresh', 'Endpoint: http://127.0.0.1:8000', 'Nightly', 'Update source', 'Copy MCP config']) {
-      expect(advanced.textContent).toContain(part);
+    for (const part of ['Choose', 'Offline Mode', 'Theme']) {
+      if (part !== 'Choose') expect(root.textContent).toContain(part);
+      expect(mainViewTextExcludingDetails(root)).not.toMatch(PLUMBING);
+      expect([...root.querySelectorAll('.tab-panel input:not([type="checkbox"])')]).toEqual([]);
+      await key('ArrowRight');
     }
+    expect(document.activeElement).toBe(tabs()[3]);
+    for (const part of ['Other Local / LAN Server', 'API key', 'Refresh', 'Endpoint: http://127.0.0.1:8000', 'Nightly', 'Update source', 'Copy MCP config']) {
+      expect(root.querySelector('[role="tabpanel"]')!.textContent).toContain(part);
+    }
+    await key('ArrowRight');
+    expect(tabs()[0]!.getAttribute('aria-selected')).toBe('true');
   });
 
   it('lists the five families with what is downloaded and how it fits', async () => {
@@ -322,7 +335,8 @@ describe('Settings', () => {
 
     await mount({ status: stoppedStatus });
 
-    const engineBtn = () => root.querySelector<HTMLButtonElement>('.disclosure .engine button:last-child')!;
+    await tab('Advanced');
+    const engineBtn = () => root.querySelector<HTMLButtonElement>('.engine button:last-child')!;
     expect(engineBtn().textContent?.trim()).toBe('Start Engine');
 
     // Start engine -> button turns into Cancel start.
@@ -367,6 +381,7 @@ describe('Settings', () => {
 
     await mount({ status: status });
 
+    await tab('General');
     const checkBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find(
       (b) => b.textContent?.trim() === 'Check',
     )!;

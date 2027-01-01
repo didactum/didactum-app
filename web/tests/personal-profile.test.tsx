@@ -73,6 +73,7 @@ describe('the personal profile', () => {
       act(() => void [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === name)!.click());
     await press('Retry full speed');
     expect(call).toHaveBeenCalledWith('local_engine_full_speed');
+    await press('Licence');
     await press('Lost your key? Email it to me');
     const address = root.querySelector<HTMLInputElement>('input[type="email"]')!;
     address.value = 'ada@example.test';
@@ -89,6 +90,7 @@ describe('the personal profile', () => {
     expect(call).toHaveBeenCalledWith('app_update_stage');
     await press('Deactivate this Mac');
     expect(call).toHaveBeenCalledWith('license_deactivate');
+    await press('Advanced');
     const reports = [...root.querySelectorAll('label')].find((l) => l.textContent!.includes('Share anonymous'))!.querySelector('input')!;
     expect(reports.checked).toBe(false);
     await act(() => void reports.click());

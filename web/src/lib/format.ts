@@ -1,4 +1,5 @@
 import { getLocale, type MessageKey, t, tn } from '../i18n';
+import type { TurnStatus } from './stream';
 import type { Difficulty, ExplainerKind, ExplainerSummary, ModelCatalogItem, ModelTier, LocalEngineStatus, SearchQuery } from '../types';
 
 export const EXPLAINER_KINDS: readonly ExplainerKind[] = [
@@ -75,6 +76,8 @@ export interface ModelGroup<T> {
   family: string;
   label: string;
   models: T[];
+  /** Shown closed: nothing most people should pick. */
+  folded?: boolean;
 }
 
 const FAMILIES = ['Gemma', 'Inkling', 'Mistral', 'Qwen', 'Muse Glimmer', 'DeepSeek'];
@@ -88,43 +91,53 @@ export function groupModelsByFamily<T extends { familyLabel: string }>(models: T
     .filter((group) => group.models.length > 0);
 }
 
-/** Host-first, speed-first model grouping: 100+ tok/s Fulcrum models & active server on top,
- *  followed by deeper fitting models, then models that exceed this Mac's memory. */
-export function groupModelsForHost(models: ModelCatalogItem[], activeId: string | null, fastLabel: string): ModelGroup<ModelCatalogItem>[] {
-  const isConnected = (m: ModelCatalogItem) => m.installed && !m.localPath;
+/** What a connected server has, as against a model in a folder on this Mac. */
+export const isServed = (m: Pick<ModelCatalogItem, 'installed' | 'localPath'>): boolean => m.installed && !m.localPath;
+
+/** Where the connected server runs: on this Mac, or the name of the computer it is on. */
+function serverLabel(baseUrl: string | null | undefined): string {
+  let host = '';
+  try {
+    host = new URL(baseUrl ?? '').hostname;
+  } catch {
+    // An older app does not say.
+  }
+  return !host ? t('model.connectedServer') : /^(localhost|127\.|\[::1\])/.test(host) ? t('model.serverHere') : t('model.serverAt', { host });
+}
+
+/** What suits this Mac first: fast models by what they can do, a connected server, deeper models,
+ *  those this Mac cannot hold, and last the tiny ones it has outgrown. */
+export function groupModelsForHost(
+  models: ModelCatalogItem[],
+  activeId: string | null,
+  fastLabel: string,
+  serverUrl?: string | null,
+): ModelGroup<ModelCatalogItem>[] {
   const speedOf = (m: ModelCatalogItem) => m.decodeTokS ?? -1;
-  const bySpeed = (a: ModelCatalogItem, b: ModelCatalogItem) =>
+  const proven = (m: ModelCatalogItem) => Number(m.id === activeId || Boolean(m.speedMeasured));
+  const byUse = (a: ModelCatalogItem, b: ModelCatalogItem) =>
+    proven(b) - proven(a) || (b.intelligenceGrade ?? 0) - (a.intelligenceGrade ?? 0) || speedOf(b) - speedOf(a);
+  const byFit = (a: ModelCatalogItem, b: ModelCatalogItem) =>
     Number(b.id === activeId) - Number(a.id === activeId) ||
-    Number(isConnected(b)) - Number(isConnected(a)) ||
-    speedOf(b) - speedOf(a) ||
     Number(Boolean(b.recommendedForHost)) - Number(Boolean(a.recommendedForHost)) ||
     Number(b.installed) - Number(a.installed) ||
+    speedOf(b) - speedOf(a) ||
     (b.intelligenceGrade ?? 0) - (a.intelligenceGrade ?? 0);
 
-  const fast: ModelCatalogItem[] = [];
-  const deeper: ModelCatalogItem[] = [];
-  const needsMore: ModelCatalogItem[] = [];
-  for (const m of models) {
-    if (m.shortOfRam && !m.installed) needsMore.push(m);
-    else if (m.isFastBadge || isConnected(m)) fast.push(m);
-    else deeper.push(m);
-  }
-  fast.sort(bySpeed);
-  deeper.sort(
-    (a, b) =>
-      Number(b.id === activeId) - Number(a.id === activeId) ||
-      Number(Boolean(b.recommendedForHost)) - Number(Boolean(a.recommendedForHost)) ||
-      Number(b.installed) - Number(a.installed) ||
-      speedOf(b) - speedOf(a) ||
-      (b.intelligenceGrade ?? 0) - (a.intelligenceGrade ?? 0),
-  );
-  needsMore.sort((a, b) => a.minRamGb - b.minRamGb || speedOf(b) - speedOf(a));
-
-  const groups: ModelGroup<ModelCatalogItem>[] = [];
-  if (fast.length) groups.push({ family: 'fast', label: t('model.fastGroup', { label: fastLabel }), models: fast });
-  if (deeper.length) groups.push({ family: 'deeper', label: t('model.deeperGroup'), models: deeper });
-  if (needsMore.length) groups.push({ family: 'needs', label: t('model.moreMemoryGroup'), models: needsMore });
-  return groups;
+  const groupOf = (m: ModelCatalogItem) =>
+    isServed(m) ? 'server' : m.shortOfRam && !m.installed ? 'needs' : m.tinyForHost ? 'tiny' : m.isFastBadge ? 'fast' : 'deeper';
+  const inGroup = (family: string, label: string, order: (a: ModelCatalogItem, b: ModelCatalogItem) => number) => ({
+    family,
+    label,
+    models: models.filter((m) => groupOf(m) === family).sort(order),
+  });
+  return [
+    inGroup('fast', t('model.fastGroup', { label: fastLabel }), byUse),
+    inGroup('server', serverLabel(serverUrl), byUse),
+    inGroup('deeper', t('model.deeperGroup'), byFit),
+    inGroup('needs', t('model.moreMemoryGroup'), (a, b) => a.minRamGb - b.minRamGb || speedOf(b) - speedOf(a)),
+    { ...inGroup('tiny', t('model.tinyGroup'), byFit), folded: true },
+  ].filter((group) => group.models.length > 0);
 }
 
 export const TIERS: ModelTier[] = ['fast', 'balanced', 'smart', 'genius'];
@@ -200,3 +213,7 @@ const INTERNAL = /\bline \d+|\bcolumn \d+|json|serde|panicked|tool error|\bexpec
 
 /** A backend error worth showing, or nothing. Plain advice such as "sign in" passes through. */
 export const learnerError = (error: string | null | undefined): string => (error && !INTERNAL.test(error) ? error : '');
+
+/** What a reply that shows nothing yet is waiting for. */
+export const turnLine = (status: TurnStatus, switching: boolean): string =>
+  t(status === 'retrying' ? 'chat.retrying' : status !== 'waiting_model' ? 'chat.thinking' : switching ? 'chat.switchingModel' : 'chat.startingModel');

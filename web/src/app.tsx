@@ -4,6 +4,7 @@ import { askedByClick, type Shortcut, type StageContext } from './channel';
 import { AirDropToast } from './components/AirDropToast';
 import { CastStage } from './components/CastStage';
 import { ChatPane } from './components/ChatPane';
+import { useWalkthrough } from './components/FirstRun';
 import { ConceptGraph, type GraphMemory } from './components/ConceptGraph';
 import { ControlPresence } from './components/ControlPresence';
 import { ExplainerStage, LiveStageView, type StageTarget } from './components/ExplainerStage';
@@ -796,11 +797,15 @@ function Studio(props: StudioProps) {
   }, [aiUp, cliActive, localModels, modelsEpoch]);
   const matched = (chosenTier && tierPick(localModels ?? [], chosenTier)) || hardwareModel(localModels);
   const lastUsed = findLocalModel(localModels ?? [], status?.activeModel);
-  const toWake = lastUsed?.installed ? lastUsed : matched?.installed ? matched : null;
+  const toWake = lastUsed?.installed ? lastUsed : matched?.installed ? matched : (localModels?.find((m) => m.installed) ?? null);
+  const tour = useWalkthrough();
+  /** Why the chosen tutor did not arrive, until it is tried again. */
+  const [setupError, setSetupError] = useState<string | null>(null);
   const setUpTutor = async (model: ModelCatalogItem) => {
     if (provisioning) return;
     expectCancel();
     setProvisioning(true);
+    setSetupError(null);
     setProgress(null);
     try {
       await provisionTutor({ model, installed: status?.installed === true, engines, onLocalEngine: setStatus, onEngines: setEngines });
@@ -813,8 +818,11 @@ function Studio(props: StudioProps) {
         setProgress(null);
         announceCancelled();
       } else {
+        setProgress(null);
+        setSetupError(errorText(reason));
         notify(errorText(reason), 'bad');
-        openSetup();
+        // A tutor that is here and will not start needs its settings; one that did not arrive is asked for again.
+        if (model.installed) openSetup();
       }
     } finally {
       setProvisioning(false);
@@ -825,17 +833,20 @@ function Studio(props: StudioProps) {
     failed: (reason) => notify(errorText(reason), 'bad'),
   });
   // A question asked while the engine is asleep wakes it, once: a failed start is the learner's to retry.
-  const wokenFor = useRef<unknown>(null);
+  // Asking anything ends the first steps, whichever way it was asked.
+  useEffect(() => void (chat.turn && tour.finish()), [chat.turn?.turnId]);
+  const wokenFor = useRef<string | null>(null);
+  const waiting = chat.queued?.turnId;
   const modelsChanged = () => {
     setLocalModels(null);
     setModelsEpoch((n) => n + 1);
     wokenFor.current = null;
   };
   useEffect(() => {
-    if (!chat.queued || wokenFor.current === chat.queued || aiUp || cliActive || status?.loading || !toWake) return;
-    wokenFor.current = chat.queued;
+    if (!waiting || wokenFor.current === waiting || aiUp || cliActive || status?.loading || provisioning || !toWake) return;
+    wokenFor.current = waiting;
     void setUpTutor(toWake);
-  }, [chat.queued, aiUp, cliActive, status?.loading, toWake]);
+  }, [waiting, aiUp, cliActive, status?.loading, provisioning, toWake]);
 
   const cliThink = cliThinking(engines);
   const thinkOnCli = (effort: AgyEffort) => {
@@ -883,6 +894,7 @@ function Studio(props: StudioProps) {
       const parsedSkin = parseSkin(settings.skin);
       if (parsedSkin) setSkin(parsedSkin);
       setThinking(settings.thinkingEnabled === true);
+      tour.begin(settings);
       // First boot lands in a lesson; setting up a tutor waits until the learner asks. A deleted starter is skipped.
       if (!settings.onboardingCompleted && !lock?.active) {
         call('update_settings', { onboardingCompleted: true }).catch(() => {});
@@ -1453,7 +1465,7 @@ function Studio(props: StudioProps) {
     setFocus(false);
     // Anything short of a click inside the explainer leaves the prompt waiting in the composer.
     const clicked = askedByClick(navigator.userActivation?.isActive, performance.now() - ownInput.current);
-    const busy = chat.turn?.status === 'streaming' || chat.turn?.status === 'stopping';
+    const busy = turnActive(chat.turn);
     const engineReady = customActive || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
     if (clicked && !busy && engineReady) {
       void chat.send(prompt, { activeExplainerId: source.id });
@@ -1586,7 +1598,7 @@ function Studio(props: StudioProps) {
 
   const sendOrPrefill = useCallback(
     (prompt: string, options?: { castDeckMode?: boolean; activeExplainerId?: string; diagnostic?: string }) => {
-      const busy = chat.turn?.status === 'streaming' || chat.turn?.status === 'stopping';
+      const busy = turnActive(chat.turn);
       const engineReady = customActive || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
       if (!busy && engineReady) {
         void chat.send(prompt, options);
@@ -2059,17 +2071,22 @@ function Studio(props: StudioProps) {
                       onCancel: () => void cancelDownload(matched.repoId, { paused: progress?.stage === 'paused' }),
                       cancelling: cancellingDownload,
                       onTuned: readLocalModels,
+                      onSkip: tour.pending && chat.messages.length === 0 ? tour.finish : undefined,
+                      error: setupError,
                     }
                   : undefined
               }
               onFirstReply={
-                firstReply && !locked
+                (firstReply || tour.replaying || (tour.pending && chat.conversations.length === 0)) && !locked
                   ? (text) => {
                       setFirstReply(false);
+                      tour.finish();
                       if (text) void chat.send(text);
                     }
                   : undefined
               }
+              tutorArrived={firstReply}
+              tourModel={lastUsed ?? matched ?? null}
               wake={
                 toWake && !cliActive
                   ? { busy: provisioning || status?.loading === true, run: () => void setUpTutor(toWake) }
@@ -2395,6 +2412,12 @@ function Studio(props: StudioProps) {
           onEngines={setEngines}
           onClearProgress={() => setProgress(null)}
           onModelsChanged={modelsChanged}
+          onReplay={() => {
+            setSetup(false);
+            tour.replay();
+            readLocalModels();
+            void chat.select(null);
+          }}
           onClose={() => setSetup(false)}
         />
       )}

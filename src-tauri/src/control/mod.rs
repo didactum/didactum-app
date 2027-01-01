@@ -338,7 +338,7 @@ impl ControlHub {
         handle.spawn(async move {
             loop {
                 match rx.recv().await {
-                    Ok(AppEvent::TutorEvent(ev)) => match ev {
+                    Ok(AppEvent::TutorEvent(ev, _)) => match ev {
                         TutorStreamEvent::ThinkingDelta { .. }
                         | TutorStreamEvent::TextDelta { .. }
                         | TutorStreamEvent::ToolStarted { .. }

@@ -1,11 +1,12 @@
 // Tasks: one folder, one thing to do in it, and every change shown before it is made.
 
+import type { ComponentChildren } from 'preact';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText, subscribeEvents } from '../api';
 import { type MessageKey, t, tn } from '../i18n';
 import { Markdown } from '../lib/markdown';
 import { OFFERS_VISUALS, producersFor, TASKS, useVisuals } from '../lib/visuals';
-import type { FolderListing, FolderTask, TaskChange, TaskKind, TaskRefusal, TaskStep } from '../types';
+import type { FolderTask, TaskChange, TaskKind, TaskRefusal, TaskStep } from '../types';
 import { Icon, type IconName } from './Icons';
 import { notify } from './ui';
 
@@ -98,74 +99,37 @@ function Change(props: { change: TaskChange; open: boolean; included: boolean; r
   );
 }
 
-/** What is in the folder now, and what a file says. */
-function Files({ task }: { task: FolderTask }) {
-  const [list, setList] = useState<FolderListing | null>(null);
-  const [open, setOpen] = useState<{ path: string; text: string } | null>(null);
-  const settled = task.status !== 'running';
-  useEffect(() => {
-    if (!settled) return;
-    let off = false;
-    void call<FolderListing>('tasks_list').then((next) => !off && setList(next), () => {});
-    setOpen(null);
-    return () => {
-      off = true;
-    };
-  }, [task.folder?.path, settled, task.status, task.canUndo]);
-  const read = async (path: string) => {
-    if (open?.path === path) return setOpen(null);
-    try {
-      const said = await call<{ text?: string; whole?: boolean; refused?: TaskRefusal }>('tasks_read', { path });
-      setOpen({ path, text: said.refused ? refusal(said.refused) : `${said.text ?? ''}${said.whole === false ? '\n⋯' : ''}` });
-    } catch (reason) {
-      fail(reason);
-    }
-  };
-  return (
-    <aside class="traffic" aria-label={task.folder!.name}>
-      <ul class="task-files">
-        {list?.entries.map((entry) => (
-          <li key={entry.path}>
-            {entry.dir ? (
-              <span dir="auto">
-                <Icon name="folder" size={14} /> {entry.path}
-              </span>
-            ) : (
-              <button type="button" aria-expanded={open?.path === entry.path} dir="auto" onClick={() => void read(entry.path)}>
-                <Icon name="file" size={14} /> {entry.path}
-              </button>
-            )}
-            {open?.path === entry.path && (
-              <pre class="agent-diff" dir="auto">
-                {open.text}
-              </pre>
-            )}
-          </li>
-        ))}
-        {list?.truncated && <li>⋯</li>}
-      </ul>
-    </aside>
-  );
-}
-
-export function TasksView({ needsModel, onGetModel }: { needsModel: boolean; onGetModel: () => void }) {
+export function TasksView({
+  header,
+  needsModel,
+  onGetModel,
+}: {
+  /** The model at work, as above a chat. */
+  header?: ComponentChildren;
+  needsModel: boolean;
+  onGetModel: () => void;
+}) {
   const [task, setTask] = useState<FolderTask | null>(null);
   const [kind, setKind] = useState<TaskKind>('summarize');
   const [words, setWords] = useState('');
   const [left, setLeft] = useState<ReadonlySet<number>>(new Set());
   const [busy, setBusy] = useState(false);
+  const [refused, setRefused] = useState<{ args: Record<string, unknown>; message: string } | null>(null);
   const [visuals, toggleVisuals] = useVisuals(TASKS);
 
   const told = useRef(0);
   const act = useCallback(async (cmd: string, args: Record<string, unknown> = {}) => {
     setBusy(true);
+    setRefused(null);
     const before = told.current;
     try {
       const next = await call<FolderTask | null>(cmd, args);
       // An event that came meanwhile is newer than the reply.
       if (next && told.current === before) setTask(next);
     } catch (reason) {
-      fail(reason);
+      // A task that never began says so where it was asked for, with the way to ask again.
+      if (cmd === 'tasks_run') setRefused({ args, message: errorText(reason) });
+      else fail(reason);
     }
     setBusy(false);
   }, []);
@@ -183,12 +147,15 @@ export function TasksView({ needsModel, onGetModel }: { needsModel: boolean; onG
   if (!task) return <section class="code" aria-busy="true" />;
   if (!task.folder)
     return (
-      <section class="tasks-empty" aria-label={t('mode.tasks')}>
-        <Icon name="folder" size={40} />
-        <h1>{t('tasks.title')}</h1>
-        <button type="button" class="button primary" disabled={busy} onClick={() => void act('tasks_pick_folder')}>
-          {t('tasks.choose')}
-        </button>
+      <section class="tasks" aria-label={t('mode.tasks')}>
+        {header}
+        <div class="tasks-empty">
+          <Icon name="folder" size={40} />
+          <h1>{t('tasks.title')}</h1>
+          <button type="button" class="button primary" disabled={busy} onClick={() => void act('tasks_pick_folder')}>
+            {t('tasks.choose')}
+          </button>
+        </div>
       </section>
     );
 
@@ -202,17 +169,32 @@ export function TasksView({ needsModel, onGetModel }: { needsModel: boolean; onG
   };
 
   return (
-    <section class="code tasks" aria-label={t('mode.tasks')}>
-      <div class="code-agents">
-        <header class="tasks-head">
-          <h1 class="ellipsis" dir="auto" title={task.folder.path}>
+    <section class="tasks" aria-label={t('mode.tasks')}>
+      <header class="tasks-head">
+        {header}
+        <button
+          type="button"
+          class="button small task-folder"
+          title={task.folder.path}
+          aria-label={`${task.folder.name} · ${t('tasks.change')}`}
+          disabled={busy || running}
+          onClick={() => void act('tasks_pick_folder')}
+        >
+          <Icon name="folder" size={14} />
+          <span class="ellipsis" dir="auto">
             {task.folder.name}
-          </h1>
-          <button type="button" class="button small ghost" disabled={busy || running} onClick={() => void act('tasks_pick_folder')}>
-            {t('tasks.change')}
-          </button>
-        </header>
-
+          </span>
+        </button>
+      </header>
+      <div class="tasks-body">
+        {refused && (
+          <p class="work-error" role="alert">
+            {refused.message}{' '}
+            <button type="button" class="button small" disabled={busy} onClick={() => void act('tasks_run', refused.args)}>
+              {t('common.tryAgain')}
+            </button>
+          </p>
+        )}
         {task.status === 'ready' ? (
           <form
             class="task-form"
@@ -267,7 +249,17 @@ export function TasksView({ needsModel, onGetModel }: { needsModel: boolean; onG
             <Steps steps={task.steps} />
             {task.error && (
               <p class="work-error" role="alert">
-                {task.error}
+                {task.error}{' '}
+                {task.kind && !running && (
+                  <button
+                    type="button"
+                    class="button small"
+                    disabled={busy || needsModel}
+                    onClick={() => void act('tasks_run', { kind: task.kind, instruction: task.instruction, producers: producersFor(TASKS) })}
+                  >
+                    {t('common.tryAgain')}
+                  </button>
+                )}
               </p>
             )}
             {task.answer && <Markdown text={task.answer} streaming={running} copyable={!running} />}
@@ -344,7 +336,6 @@ export function TasksView({ needsModel, onGetModel }: { needsModel: boolean; onG
           </div>
         )}
       </div>
-      <Files task={task} />
     </section>
   );
 }

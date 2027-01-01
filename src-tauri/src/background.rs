@@ -92,6 +92,7 @@ pub(crate) async fn complete(
     let mut config = InklingClientConfig::new(&endpoint.base_url, &endpoint.api_key, &endpoint.model)
         .with_thinking(false)
         .with_priority("background")
+        .unattended()
         .with_affinity_key(job.affinity_key);
     config.max_tokens = job.max_tokens;
     config.temperature = job.temperature;

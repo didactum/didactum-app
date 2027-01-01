@@ -288,6 +288,7 @@ mod tests {
 
     fn diff(format: Format, old: &str, new: &str) -> String {
         let provider = Provider {
+            engine_url: None,
             base_url: "http://127.0.0.1:18420".into(),
             model_id: MODEL.into(),
             context_tokens: 131_072,

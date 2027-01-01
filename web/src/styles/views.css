@@ -1261,10 +1261,23 @@ dialog::backdrop {
   display: grid;
 }
 
-.model-family h4 {
+.model-family > :is(h4, summary) {
   padding-bottom: 4px;
   color: var(--ink-muted);
   font-size: 12px;
+}
+
+.model-family > summary {
+  cursor: pointer;
+}
+
+.model-failed {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0;
+  padding-block-end: 6px;
 }
 
 .model-row {
@@ -1556,6 +1569,18 @@ dialog::backdrop {
   padding: 9px 12px;
   cursor: pointer;
   font-weight: 600;
+}
+
+.tab-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: stretch;
+  gap: 20px;
+  padding-block-start: 16px;
+}
+
+.tab-panel > .link {
+  justify-self: start;
 }
 
 .disclosure-body {

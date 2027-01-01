@@ -27,6 +27,8 @@ const ADVICE_RETRY: Duration = Duration::from_secs(30 * 60);
 const SETTING_SENT_VERSION: &str = "benchmark_sent_version";
 /// Tokens a second of this Mac's last replies, by published model. Never leaves it.
 const SETTING_OWN_SPEED: &str = "own_speed";
+/// The same of connected servers, by address and model. Never leaves this Mac either.
+const SETTING_SERVED_SPEED: &str = "served_speed";
 /// The median of so few replies follows a new engine within a day.
 const OWN_SPEEDS_KEPT: usize = 5;
 const POST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -83,9 +85,9 @@ impl Bench {
 
     /// Take the figures of a reply that came from the engine on this Mac.
     pub fn observe(&self, state: &AppState, model: &str, sample: &InferenceSample) {
-        // An engine elsewhere says nothing about this Mac.
+        // An engine elsewhere says nothing about this Mac, only about itself.
         let Some((_, pid)) = state.local_engine.process_ids() else {
-            return;
+            return remember_served(state, model, sample);
         };
         if state.resolve_active_model().is_none_or(|active| active != model) {
             return;
@@ -147,8 +149,43 @@ fn remember_speed(state: &AppState, measured: &Measured) {
     state.local_engine.update_pace(|pace| pace.own = own);
 }
 
-/// What this Mac measured in earlier sessions, for the grades on the model cards.
+/// Keep how fast the connected server wrote this reply.
+fn remember_served(state: &AppState, model: &str, sample: &InferenceSample) {
+    if !state.local_engine.is_external() || state.resolve_active_model().is_none_or(|active| active != model) {
+        return;
+    }
+    let (Some(address), Some(speed)) = (state.local_engine.base_url(), served_speed(sample)) else {
+        return;
+    };
+    let mut kept = state.machine_db.get_setting(SETTING_SERVED_SPEED).ok().flatten().unwrap_or_default();
+    let speeds = own_speeds(&mut kept, Some((&format!("{address} {model}"), speed)));
+    if let Err(error) = state.machine_db.set_setting(SETTING_SERVED_SPEED, &kept) {
+        tracing::info!(%error, "could not keep the server's speed");
+    }
+    state.local_engine.update_pace(|pace| pace.served = by_server(speeds));
+}
+
+/// What the server says of the reply's speed, when the reply was long enough to tell.
+fn served_speed(sample: &InferenceSample) -> Option<f64> {
+    let usage = sample.usage.as_ref()?;
+    (usage.completion_tokens? >= MIN_TOKENS).then_some(())?;
+    usage.generation_tokens_per_second.filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn by_server(speeds: Vec<(String, f64)>) -> Vec<(String, String, f64)> {
+    let split = |(key, speed): (String, f64)| {
+        let (address, model) = key.split_once(' ')?;
+        Some((address.to_string(), model.to_string(), speed))
+    };
+    speeds.into_iter().filter_map(split).collect()
+}
+
+/// What was measured in earlier sessions, for the grades on the model cards.
 pub fn recall_speeds(state: &AppState) {
+    if let Ok(Some(mut kept)) = state.machine_db.get_setting(SETTING_SERVED_SPEED) {
+        let served = by_server(own_speeds(&mut kept, None));
+        state.local_engine.update_pace(|pace| pace.served = served);
+    }
     if let Ok(Some(mut kept)) = state.machine_db.get_setting(SETTING_OWN_SPEED) {
         let own = own_speeds(&mut kept, None);
         state.local_engine.update_pace(|pace| pace.own = own);

@@ -288,6 +288,13 @@
   }
 }
 
+.work-message.queued {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink-muted);
+}
+
 .work-thinking {
   color: var(--ink-muted);
 }
@@ -351,7 +358,7 @@
   grid-template-rows: auto minmax(0, 1fr);
 }
 
-.workspace > .safe-mode ~ :is(.code, .studio, .work-chat, .work-settings) {
+.workspace > .safe-mode ~ :is(.code, .studio, .work-chat, .work-settings, .tasks) {
   grid-area: 2 / 1;
 }
 

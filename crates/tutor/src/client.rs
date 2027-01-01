@@ -73,12 +73,26 @@ pub struct StreamTimeouts {
 impl Default for StreamTimeouts {
     fn default() -> Self {
         Self {
-            first_byte: Duration::from_secs(90),
-            idle: Duration::from_secs(60),
-            // A tool call is buffered behind keepalives while it is written, so a long
-            // lesson needs minutes without a frame of output.
-            stall: Duration::from_secs(600),
+            // Past one keepalive.
+            first_byte: Duration::from_secs(15),
+            idle: Duration::from_secs(30),
+            stall: Duration::from_secs(90),
         }
+    }
+}
+
+impl StreamTimeouts {
+    /// For work nobody waits at the screen for. A tool call is buffered behind keepalives while
+    /// it is written, so a long lesson needs minutes without a frame of output.
+    pub fn unattended() -> Self {
+        Self { stall: Duration::from_secs(600), ..Self::default() }
+    }
+
+    /// For a server that sends no keepalives: loading a model and reading a long prompt are
+    /// silent there.
+    fn without_keepalives(self) -> Self {
+        let quiet = Duration::from_secs(90);
+        Self { first_byte: quiet, idle: quiet, stall: self.stall }
     }
 }
 
@@ -137,6 +151,13 @@ impl InklingClientConfig {
     /// Target a plain OpenAI-compatible server: no engine-only headers or body fields.
     pub fn generic_openai(mut self) -> Self {
         self.local_engine_extensions = false;
+        self.timeouts = self.timeouts.without_keepalives();
+        self
+    }
+
+    /// Nobody waits at the screen for this: see [`StreamTimeouts::unattended`].
+    pub fn unattended(mut self) -> Self {
+        self.timeouts.stall = StreamTimeouts::unattended().stall;
         self
     }
 

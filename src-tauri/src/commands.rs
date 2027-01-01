@@ -19,6 +19,7 @@ use tutor::{
     TurnRequest, TutorEngine,
 };
 
+use crate::chat_turn::TurnGuard;
 use crate::product_commands;
 use crate::state::{content_error_to_api, AppEvent, AppState};
 use crate::cli_sandbox::{CliChatError, CliProvider};
@@ -357,6 +358,7 @@ pub async fn dispatch_command(
         "send_chat_message" => cmd_send_chat_message(state, args).await,
         _ if cmd.starts_with("tasks_") => crate::tasks::command(state, cmd, args).await,
         "stop_chat_generation" => cmd_stop_chat_generation(state, args),
+        "chat_turn_active" => Ok(json!({ "active": state.has_active_turn(req_str(&args, "conversationId")?) })),
         "list_lesson_builds" => {
             off_state(state, move |s| {
                 to_json(s.builds.list(s, req_str(&args, "conversationId")?)?)
@@ -662,6 +664,7 @@ async fn cmd_update_settings(state: &Arc<AppState>, args: Value) -> Result<Value
         ("kioskAllowAirdrop", "kiosk_allow_airdrop"),
         ("thinkingEnabled", "thinking_enabled"),
         ("keepAwake", crate::state::SETTING_KEEP_AWAKE),
+        ("walkthroughCompleted", crate::state::SETTING_WALKTHROUGH_COMPLETED),
     ] {
         if let Some(val) = obj.get(key) {
             let flag = val
@@ -870,6 +873,7 @@ async fn cmd_local_engine_download_model(state: &Arc<AppState>, args: Value) -> 
             intelligence_grade: 0,
             speed_grade: 0,
             is_fast_badge: false,
+            tiny_for_host: false,
             short_of_ram: false,
             fit_label: "Installed".to_string(),
             fit: Default::default(),
@@ -5351,6 +5355,11 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let active_explainer_id = opt_str(&args, "activeExplainerId").map(str::to_string);
+    let turn_id: Arc<str> = opt_str(&args, "turnId")
+        .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string)
+        .into();
+    // Asking again: the question is already in the conversation.
+    let retry_of = opt_str(&args, "retryOf").map(str::to_string);
 
     if !continue_arc && content.trim().is_empty() && attachment_ids.is_empty() {
         return Err(ApiError::bad_request(
@@ -5394,7 +5403,11 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let effective_explainer_lookup = effective_explainer_id.clone();
     let conv_id_turn_trail = conv_id_turn.clone();
     let turn_setup = off_worker(move || {
-        let history = db_turn.list_messages(&conv_id_turn)?;
+        let mut history = db_turn.list_messages(&conv_id_turn)?;
+        // Only an unanswered question is asked again in its place; after a partial reply it is
+        // a new one.
+        let asked = history
+            .pop_if(|last| last.role == "user" && retry_of.as_deref() == Some(last.id.as_str()));
         let user_message = if continue_arc {
             let Some(raw) = db_turn.get_conversation_arc(&conv_id_turn)? else {
                 return Ok(None);
@@ -5438,14 +5451,17 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 );
                 let _ = db_turn.record_trail(&conv_id_turn, eid, None, TrailOrigin::Opened);
             }
-            Some(db_turn.append_message(AppendMessageInput {
-                conversation_id: conv_id_turn,
-                role: "user".to_string(),
-                content: content_turn,
-                reasoning: None,
-                tool_calls: Vec::new(),
-                attachment_ids,
-            })?)
+            Some(match asked {
+                Some(message) => message,
+                None => db_turn.append_message(AppendMessageInput {
+                    conversation_id: conv_id_turn,
+                    role: "user".to_string(),
+                    content: content_turn,
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    attachment_ids,
+                })?,
+            })
         };
         let trail = db_turn.list_trail(&conv_id_turn_trail).unwrap_or_default();
         let active_explainer = effective_explainer_lookup
@@ -5622,12 +5638,18 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let bg_state = Arc::clone(state);
     let bg_conv_id = conversation_id.clone();
     let user_prompt_for_title = content.clone();
+    let turn = Arc::new(TurnGuard::new(
+        Arc::clone(state),
+        conversation_id.clone(),
+        turn_id,
+        cancel.clone(),
+    ));
 
     tokio::spawn(async move {
         // From the first token read to the reply saved.
         let _awake = bg_state.power.hold();
         let (turn_tx, mut turn_rx) = tokio::sync::mpsc::unbounded_channel::<TutorStreamEvent>();
-        let fwd_state = Arc::clone(&bg_state);
+        let fwd_turn = Arc::clone(&turn);
         let db_fwd = db.clone();
         // Dropping it calls off the watch: the reply is showing something.
         let waiting = Arc::new(std::sync::Mutex::new(None::<crate::lesson_builds::ChatWait>));
@@ -5657,7 +5679,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 match ev {
                     TutorStreamEvent::Done { .. } => {}
                     TutorStreamEvent::Error { .. } => partial.error = Some(ev),
-                    _ => fwd_state.emit(AppEvent::TutorEvent(ev)),
+                    _ => fwd_turn.emit(ev),
                 }
             }
             partial
@@ -5823,30 +5845,24 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 .await;
                 match saved {
                     Ok(Ok(saved)) => {
-                        bg_state.emit(AppEvent::TutorEvent(TutorStreamEvent::Done {
+                        turn.emit(TutorStreamEvent::Done {
                             conversation_id: bg_conv_id.clone(),
                             message_id: saved.id,
-                        }));
+                        });
                     }
                     Ok(Err(err)) => {
                         bg_state
                             .telemetry
                             .record_error_async("db_error", serde_json::Map::new())
                             .await;
-                        bg_state.emit(AppEvent::TutorEvent(TutorStreamEvent::Error {
-                            conversation_id: bg_conv_id.clone(),
-                            message: format!("failed to persist assistant response: {err}"),
-                        }));
+                        turn.fail(format!("The reply could not be saved: {err}"));
                     }
                     Err(err) => {
                         bg_state
                             .telemetry
                             .record_error_async("db_error", serde_json::Map::new())
                             .await;
-                        bg_state.emit(AppEvent::TutorEvent(TutorStreamEvent::Error {
-                            conversation_id: bg_conv_id.clone(),
-                            message: format!("failed to persist assistant response: {err}"),
-                        }));
+                        turn.fail(format!("The reply could not be saved: {err}"));
                     }
                 }
             }
@@ -5896,15 +5912,9 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                             .await;
                     }
                 }
-                if let Some(event) = partial.error {
-                    bg_state.emit(AppEvent::TutorEvent(event));
-                }
+                turn.fail_with(&err, partial.error);
             }
         }
-
-        bg_state.finish_turn(&bg_conv_id, &cancel);
-        // A build held back for this turn may start now.
-        bg_state.builds.wake();
     });
 
     if continue_arc {
@@ -7918,8 +7928,9 @@ mod tests {
         assert!(blob_ticks >= 3, "export_explainer_html stalled Tokio ticks (ticks={blob_ticks})");
 
         let s = Arc::clone(&state);
+        // Enough of them to outlast three ticks: each takes only some 30 µs.
         let telemetry_ticks = measure_ticks(async move {
-            for _ in 0..100 {
+            for _ in 0..500 {
                 dispatch_command(
                     &s,
                     "telemetry_record_explainer",
@@ -7942,7 +7953,7 @@ mod tests {
         let eid = target_explainer.clone();
         let concurrent_ticks = measure_ticks(async move {
             let reads = tokio::spawn(async move {
-                for _ in 0..20 {
+                for _ in 0..100 {
                     dispatch_command(&s1, "get_explainer", json!({ "idOrSlug": eid }))
                         .await
                         .expect("get_explainer");
@@ -7952,7 +7963,7 @@ mod tests {
                 }
             });
             let writes = tokio::spawn(async move {
-                for i in 0..20 {
+                for i in 0..100 {
                     dispatch_command(
                         &s2,
                         "session_checkpoint_save",
@@ -7963,7 +7974,7 @@ mod tests {
                 }
             });
             let telemetry = tokio::spawn(async move {
-                for _ in 0..20 {
+                for _ in 0..100 {
                     dispatch_command(
                         &s3,
                         "telemetry_record_explainer",
@@ -8192,7 +8203,7 @@ mod tests {
                     saw_stage_rpc_ops = true;
                     saw_bet_gate |= bet_gate;
                 }
-                AppEvent::TutorEvent(TutorStreamEvent::StageOps { .. }) => {
+                AppEvent::TutorEvent(TutorStreamEvent::StageOps { .. }, _) => {
                     saw_tutor_stage_ops = true;
                 }
                 _ => {}

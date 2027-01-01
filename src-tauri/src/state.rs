@@ -96,7 +96,8 @@ pub struct LibraryChangedPayload {
 /// Unified event envelope broadcast to both Tauri windows and headless SSE subscribers.
 #[derive(Debug, Clone)]
 pub enum AppEvent {
-    TutorEvent(TutorStreamEvent),
+    /// An event of a reply, and the turn it belongs to: a late one must not end the next turn.
+    TutorEvent(TutorStreamEvent, Option<Arc<str>>),
     InstallProgress(InstallProgress),
     LibraryChanged(LibraryChangedPayload),
     /// One background lesson build changed or moved on.
@@ -174,7 +175,7 @@ pub enum AppEvent {
 impl AppEvent {
     pub fn name(&self) -> &'static str {
         match self {
-            Self::TutorEvent(_) => EVENT_TUTOR,
+            Self::TutorEvent(..) => EVENT_TUTOR,
             Self::InstallProgress(_) => EVENT_INSTALL_PROGRESS,
             Self::LibraryChanged(_) => EVENT_LIBRARY_CHANGED,
             Self::LessonBuild(_) => EVENT_LESSON_BUILD,
@@ -204,7 +205,13 @@ impl AppEvent {
 
     pub fn payload(&self) -> Value {
         match self {
-            Self::TutorEvent(ev) => serde_json::to_value(ev).unwrap_or_else(|_| json!({})),
+            Self::TutorEvent(ev, turn_id) => {
+                let mut value = serde_json::to_value(ev).unwrap_or_else(|_| json!({}));
+                if let Some(turn_id) = turn_id {
+                    value["turn_id"] = json!(&**turn_id);
+                }
+                value
+            }
             Self::InstallProgress(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
             Self::LibraryChanged(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
             Self::LessonBuild(v) => serde_json::to_value(v).unwrap_or_else(|_| json!({})),
@@ -384,6 +391,9 @@ pub struct AppSettings {
     pub custom_instructions: Option<String>,
     #[serde(default = "default_true")]
     pub keep_awake: bool,
+    /// The first steps were taken or skipped.
+    #[serde(default)]
+    pub walkthrough_completed: bool,
 }
 
 fn default_true() -> bool {
@@ -426,6 +436,7 @@ impl Default for AppSettings {
             custom_api_key_set: false,
             custom_instructions: None,
             keep_awake: true,
+            walkthrough_completed: false,
         }
     }
 }
@@ -450,6 +461,7 @@ pub const SETTING_CUSTOM_API_KEY: &str = "custom_api_key";
 /// What the person asked of every reply; each profile has its own.
 pub const SETTING_CUSTOM_INSTRUCTIONS: &str = "custom_instructions";
 pub const SETTING_KEEP_AWAKE: &str = "keep_awake";
+pub const SETTING_WALKTHROUGH_COMPLETED: &str = "walkthrough_completed";
 
 const ENGINE_DIR: &str = "local-engine";
 /// The engine folder of releases through 1.6.0.
@@ -1680,6 +1692,7 @@ impl AppState {
                 .unwrap_or(false),
             custom_instructions: self.custom_instructions()?,
             keep_awake: get_bool(SETTING_KEEP_AWAKE, defaults.keep_awake)?,
+            walkthrough_completed: get_bool(SETTING_WALKTHROUGH_COMPLETED, defaults.walkthrough_completed)?,
         })
     }
 

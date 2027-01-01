@@ -522,7 +522,7 @@ mark {
   color: var(--ink);
 }
 
-.segmented button[aria-pressed='true'] {
+.segmented button:is([aria-pressed='true'], [aria-selected='true']) {
   background: var(--card);
   color: var(--ink);
   box-shadow: var(--chip-shadow);

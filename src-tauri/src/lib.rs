@@ -17,6 +17,7 @@ mod license_account;
 mod license_server;
 pub mod steward;
 pub mod cast_webrtc;
+mod chat_turn;
 pub mod claude_cli;
 pub mod cli_sandbox;
 pub mod commands;

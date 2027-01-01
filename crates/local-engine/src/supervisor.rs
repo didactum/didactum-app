@@ -1629,6 +1629,16 @@ impl LocalEngineSupervisor {
         }
     }
 
+    /// Whether the server plans a switch itself: it makes the room, and refuses while the model
+    /// that is answering is still loaded. Older servers have no such route, and answer 404.
+    async fn plans_switches(server: &Server, model_id: &str) -> bool {
+        let path = format!("/v1/models/{}/plan", encode_segment(model_id));
+        matches!(
+            server.call_within(Method::GET, &path, None, Duration::from_secs(5)).await,
+            Ok((200, body)) if body.is_object()
+        )
+    }
+
     async fn best_effort_restore_previous(server: &Option<Server>, previously_loaded: &[String]) {
         let Some(server) = server else {
             return;
@@ -1765,16 +1775,22 @@ impl LocalEngineSupervisor {
                     others
                 };
 
-                // Swap out previously loaded models on the managed server before loading the new one.
-                if !external {
-                    for other in &to_unload {
-                        Self::best_effort_unload(&server, other).await;
-                    }
-                }
-
                 let resolved = Self::resolve_server_model_id(&server, model_id).await;
                 let mut listed = resolved.is_some();
                 let mut target_id = resolved.unwrap_or_else(|| model_id.to_string());
+
+                // Swap out previously loaded models on the managed server before loading the new
+                // one, unless it makes the room itself. What we never took out needs no putting back.
+                let mut unloaded: &[String] = &[];
+                if !external
+                    && !to_unload.is_empty()
+                    && !Self::plans_switches(&server, &target_id).await
+                {
+                    for other in &to_unload {
+                        Self::best_effort_unload(&server, other).await;
+                    }
+                    unloaded = &to_unload;
+                }
                 let first = {
                     let path = format!("/v1/models/{}/load", encode_segment(&target_id));
                     server
@@ -1834,6 +1850,7 @@ impl LocalEngineSupervisor {
                     for other in &to_unload {
                         Self::best_effort_unload(&active_server, other).await;
                     }
+                    unloaded = &to_unload;
                     let path = format!("/v1/models/{}/load", encode_segment(&target_id));
                     answer = active_server
                         .call_within(Method::POST, &path, None, MODEL_LOAD_TIMEOUT)
@@ -1867,7 +1884,7 @@ impl LocalEngineSupervisor {
                         if external {
                             return Err(self.missing_on_server(model_id));
                         }
-                        Self::best_effort_restore_previous(&self.server(), &to_unload).await;
+                        Self::best_effort_restore_previous(&self.server(), unloaded).await;
                         return Err(LocalEngineError::NotFound(format!(
                             "{} has no model named {model_id}",
                             self.serving_name()
@@ -1881,7 +1898,7 @@ impl LocalEngineSupervisor {
                         );
                         self.report(LocalEngineFault::Oom507);
                         if !external {
-                            Self::best_effort_restore_previous(&self.server(), &to_unload).await;
+                            Self::best_effort_restore_previous(&self.server(), unloaded).await;
                         }
                         return Err(LocalEngineError::Unavailable(friendly_oom_message(
                             model_id, detail,
@@ -1890,7 +1907,7 @@ impl LocalEngineSupervisor {
                     _ => {
                         self.report(LocalEngineFault::Http(status));
                         if !external {
-                            Self::best_effort_restore_previous(&self.server(), &to_unload).await;
+                            Self::best_effort_restore_previous(&self.server(), unloaded).await;
                         }
                         return Err(LocalEngineError::Unavailable(format!(
                             "could not load {model_id} (HTTP {status}): {detail}"

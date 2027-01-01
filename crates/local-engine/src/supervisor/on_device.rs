@@ -266,7 +266,10 @@ impl LocalEngineSupervisor {
 
     /// What this Mac's speed is judged by.
     pub fn pace(&self) -> Pace {
-        self.inner.pace.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        let mut pace = self.inner.pace.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let server = self.external_url();
+        pace.served.retain(|(at, ..)| Some(at) == server.as_ref());
+        pace
     }
 
     pub fn update_pace(&self, change: impl FnOnce(&mut Pace)) {
@@ -452,6 +455,7 @@ impl LocalEngineSupervisor {
                     intelligence_grade: crate::recommend::intelligence_of(paired.then(|| tiers::recommended_tier(ram_gb))),
                     speed_grade: 0,
                     is_fast_badge: false,
+                    tiny_for_host: false,
                     short_of_ram: false,
                     fit_label: label,
                     fit: ModelFit::Great,

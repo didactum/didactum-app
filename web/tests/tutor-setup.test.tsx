@@ -170,6 +170,7 @@ describe('one-tap setup', () => {
           activeExplainer={null}
           onOpenExplainer={() => {}}
           onFirstReply={onFirstReply}
+          tutorArrived
           thinking={false}
           onThinking={() => {}}
         />,

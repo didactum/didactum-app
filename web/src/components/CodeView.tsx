@@ -15,9 +15,11 @@ const LIVE_POLL_MS = 500;
 
 const fail = (reason: unknown) => notify(errorText(reason), 'bad');
 const canConnect = (agent: CodingAgent) => !agent.enrolled && agent.problem === null;
+/** On the local model, by our switch or by an entry of the person's own. */
+const isConnected = (agent: CodingAgent) => agent.enrolled || Boolean(agent.via);
 
 const stateLine = (agent: CodingAgent, model: string | null): string => {
-  if (!agent.enrolled) return t('code.found');
+  if (!agent.enrolled) return agent.via ? t('code.via', { name: agent.via }) : t('code.found');
   if (agent.effect === 'default') return t('code.usingModel', { model: model ?? '' });
   return agent.effect === 'model' ? t('code.addedModel') : t('code.addedTool', { brand: BRAND.DISPLAY });
 };
@@ -185,14 +187,14 @@ export function CodeView({ onGetModel }: { onGetModel: () => void }) {
   const found = list.agents.filter((a) => a.detected);
   const missing = list.agents.filter((a) => !a.detected);
   const connected = found.filter((a) => a.enrolled);
-  const open = found.filter(canConnect);
+  const open = found.filter((a) => canConnect(a) && !a.via);
 
   return (
     <section class="code" aria-label={t('code.title')}>
       <div class="code-agents">
         <header>
           <h1>{t('code.title')}</h1>
-          {found.length > 0 && <p>{t('code.connected', { n: connected.length, total: found.length })}</p>}
+          {found.length > 0 && <p>{t('code.connected', { n: found.filter(isConnected).length, total: found.length })}</p>}
         </header>
         {list.problem && <p class="code-problem">{list.problem}</p>}
         {!list.model && (

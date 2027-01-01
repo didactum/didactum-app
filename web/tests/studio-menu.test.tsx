@@ -1026,6 +1026,7 @@ describe('studio skin persistence and flash-guard', () => {
 
       await click(trigger());
       await click(action('settings'));
+      await click(button(/^Appearance$/, root.querySelector('dialog')!));
       await click(button(/^Minimalist$/, root.querySelector('dialog')!));
       expect(call).toHaveBeenCalledWith('update_settings', { skin: 'minimalist' });
       expect(document.documentElement.dataset.skin).toBe('minimalist');

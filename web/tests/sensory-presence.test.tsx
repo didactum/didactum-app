@@ -363,7 +363,7 @@ describe('SensoryPresence UI', () => {
       activeId: 'conv-1',
       messages: [],
       turn: {
-        status: 'streaming',
+        turnId: 't', status: 'streaming',
         text: '',
         thinking: '',
         tools: [

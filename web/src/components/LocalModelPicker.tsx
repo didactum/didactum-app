@@ -4,7 +4,7 @@ import { Fragment } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import { BRAND, PRODUCT } from '../brand.generated';
 import { t } from '../i18n';
-import { fitText, gigabytes, groupModelsByFamily, groupModelsForHost, managedExternally, modelMarks, servedModel } from '../lib/format';
+import { fitText, gigabytes, groupModelsByFamily, groupModelsForHost, isServed, managedExternally, modelMarks, servedModel } from '../lib/format';
 import type { InstallProgress, ModelCatalogItem, LocalEngineStatus } from '../types';
 import { Icon } from './Icons';
 import { ModelGrades } from './ModelGrades';
@@ -68,6 +68,8 @@ export function LocalModelPicker(props: {
     onCancel?: () => void;
     cancelling: boolean;
   } | null;
+  /** A model that did not arrive or start, said beneath its row until it is tried again. */
+  failure?: { targetId: string; message: string; onRetry: () => void } | null;
 }) {
   const { status, activeId } = props;
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -79,29 +81,41 @@ export function LocalModelPicker(props: {
   const external = managedExternally(status);
   const facts = (model: ModelCatalogItem) =>
     [
-      model.installed
-        ? !model.localPath && external
-          ? t('model.connectedServer')
-          : t('model.downloaded')
-        : t('model.notDownloaded', { size: gigabytes(model.sizeGb) }),
+      isServed(model) && external
+        ? [!props.hostFirst && t('model.connectedServer'), !model.decodeTokS && '—'].filter(Boolean).join(' · ')
+        : model.installed
+          ? t('model.downloaded')
+          : t('model.notDownloaded', { size: gigabytes(model.sizeGb) }),
       fitText(model, status?.hardware.totalRamGb),
       props.priceOf?.(model),
     ].filter(Boolean);
 
   const fastLabel = PRODUCT.fastBadgeLabel || BRAND.DISPLAY;
-  const groups = props.hostFirst ? groupModelsForHost(models, active?.id ?? null, fastLabel) : groupModelsByFamily(models);
+  const tiny = props.hostFirst ? [] : models.filter((m) => m.tinyForHost);
+  const groups = props.hostFirst
+    ? groupModelsForHost(models, active?.id ?? null, fastLabel, status?.baseUrl)
+    : [
+        ...groupModelsByFamily(models.filter((m) => !m.tinyForHost)),
+        ...(tiny.length ? [{ family: 'tiny', label: t('model.tinyGroup'), models: tiny, folded: true }] : []),
+      ];
 
   return (
     <div class="model-picker">
-      {groups.map((group) => (
-        <div key={group.family} class="model-family" role="group" aria-label={group.label}>
-          <h4>{group.label}</h4>
-          {group.models.map((model) => {
+      {groups.map((group) => {
+        const rows = group.models.map((model) => {
             const canDelete = Boolean(props.onDelete && model.installed && model.localPath);
             const confirming = canDelete && confirmDeleteId === model.id;
             const label = model.displayName || model.shortName;
             const downloadingHere = props.download && props.download.targetId === model.id;
-            const inlineDownload = downloadingHere ? (
+            const failed = props.failure?.targetId === model.id ? props.failure : null;
+            const inlineDownload = failed ? (
+              <p class="work-error model-failed" role="alert">
+                <span>{failed.message}</span>
+                <button type="button" class="button small" disabled={props.disabled} onClick={failed.onRetry}>
+                  {t('common.tryAgain')}
+                </button>
+              </p>
+            ) : downloadingHere ? (
               <div class="model-inline-download">
                 <TutorDownload
                   label={props.download!.label}
@@ -200,9 +214,19 @@ export function LocalModelPicker(props: {
                 {inlineDownload}
               </div>
             );
-          })}
-        </div>
-      ))}
+          });
+        return group.folded ? (
+          <details key={group.family} class="model-family" open={group.models.includes(active!)}>
+            <summary>{group.label}</summary>
+            {rows}
+          </details>
+        ) : (
+          <div key={group.family} class="model-family" role="group" aria-label={group.label}>
+            <h4>{group.label}</h4>
+            {rows}
+          </div>
+        );
+      })}
     </div>
   );
 }

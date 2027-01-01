@@ -502,12 +502,12 @@ async fn full_command_dispatcher_and_tutor_round_trip() {
         loop {
             match events_rx.recv().await.expect("broadcast event") {
                 AppEvent::LibraryChanged(_) => saw_library_changed = true,
-                AppEvent::TutorEvent(TutorStreamEvent::TextDelta { .. }) => saw_text_delta = true,
-                AppEvent::TutorEvent(TutorStreamEvent::Done { message_id, .. }) => {
+                AppEvent::TutorEvent(TutorStreamEvent::TextDelta { .. }, _) => saw_text_delta = true,
+                AppEvent::TutorEvent(TutorStreamEvent::Done { message_id, .. }, _) => {
                     done_message_id = Some(message_id);
                     break;
                 }
-                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) => {
+                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }, _) => {
                     panic!("unexpected tutor error: {message}");
                 }
                 _ => {}
@@ -1016,7 +1016,7 @@ async fn stop_chat_generation_cancels_inflight_turn() {
     // Wait for first streamed token before cancelling
     timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(AppEvent::TutorEvent(TutorStreamEvent::TextDelta { .. })) = rx.recv().await {
+            if let Ok(AppEvent::TutorEvent(TutorStreamEvent::TextDelta { .. }, _)) = rx.recv().await {
                 break;
             }
         }
@@ -1035,7 +1035,7 @@ async fn stop_chat_generation_cancels_inflight_turn() {
 
     timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. })) = rx.recv().await {
+            if let Ok(AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }, _)) = rx.recv().await {
                 assert!(message.to_ascii_lowercase().contains("cancel"), "{message}");
                 break;
             }
@@ -1092,7 +1092,7 @@ async fn a_failed_turn_keeps_the_partial_reply_and_finished_tool_calls() {
     .await;
     timeout(Duration::from_secs(10), async {
         loop {
-            if let Ok(AppEvent::TutorEvent(TutorStreamEvent::Error { .. })) = rx.recv().await {
+            if let Ok(AppEvent::TutorEvent(TutorStreamEvent::Error { .. }, _)) = rx.recv().await {
                 break;
             }
         }
@@ -1148,8 +1148,8 @@ async fn out_of_memory_unloads_the_other_model_and_answers() {
     timeout(Duration::from_secs(10), async {
         loop {
             match rx.recv().await {
-                Ok(AppEvent::TutorEvent(TutorStreamEvent::Done { .. })) => break,
-                Ok(AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. })) => panic!("{message}"),
+                Ok(AppEvent::TutorEvent(TutorStreamEvent::Done { .. }, _)) => break,
+                Ok(AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }, _)) => panic!("{message}"),
                 _ => {}
             }
         }
@@ -1384,7 +1384,7 @@ async fn airdrop_arrivals_are_announced_and_ingested_while_a_lesson_is_generatin
     .unwrap();
     timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(AppEvent::TutorEvent(TutorStreamEvent::TextDelta { .. })) = rx.recv().await {
+            if let Ok(AppEvent::TutorEvent(TutorStreamEvent::TextDelta { .. }, _)) = rx.recv().await {
                 break;
             }
         }
@@ -2932,17 +2932,17 @@ mod local_engine_lifecycle_matrix {
             let mut text = String::new();
             loop {
                 match rx.recv().await.expect("broadcast event") {
-                    AppEvent::TutorEvent(TutorStreamEvent::TextDelta { conversation_id, delta })
+                    AppEvent::TutorEvent(TutorStreamEvent::TextDelta { conversation_id, delta }, _)
                         if conversation_id == conv_id =>
                     {
                         text.push_str(&delta);
                     }
-                    AppEvent::TutorEvent(TutorStreamEvent::Done { conversation_id, .. })
+                    AppEvent::TutorEvent(TutorStreamEvent::Done { conversation_id, .. }, _)
                         if conversation_id == conv_id =>
                     {
                         return Ok(text);
                     }
-                    AppEvent::TutorEvent(TutorStreamEvent::Error { conversation_id, message })
+                    AppEvent::TutorEvent(TutorStreamEvent::Error { conversation_id, message }, _)
                         if conversation_id == conv_id =>
                     {
                         return Err(message);
@@ -3600,8 +3600,8 @@ async fn send_recovers_dropped_vision_cache_off_the_runtime_and_writes_it_back()
     timeout(Duration::from_secs(10), async {
         loop {
             match events_rx.recv().await.unwrap() {
-                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }) => break,
-                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) => {
+                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }, _) => break,
+                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }, _) => {
                     panic!("unexpected tutor error: {message}")
                 }
                 _ => {}
@@ -3696,8 +3696,8 @@ async fn text_only_endpoint_and_persisted_vision_sidecar_skip_blob_reprocessing(
     timeout(Duration::from_secs(10), async {
         loop {
             match events_rx.recv().await.unwrap() {
-                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }) => break,
-                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) => {
+                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }, _) => break,
+                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }, _) => {
                     panic!("unexpected tutor error: {message}")
                 }
                 _ => {}
@@ -3729,8 +3729,8 @@ async fn text_only_endpoint_and_persisted_vision_sidecar_skip_blob_reprocessing(
     timeout(Duration::from_secs(10), async {
         loop {
             match events_rx.recv().await.unwrap() {
-                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }) => break,
-                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) => {
+                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }, _) => break,
+                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }, _) => {
                     panic!("unexpected tutor error: {message}")
                 }
                 _ => {}

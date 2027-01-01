@@ -54,13 +54,15 @@ enum Kind {
     Cline,
     Cursor,
     Windsurf,
+    Antigravity,
+    Hermes,
 }
 
 struct Spec {
     kind: Kind,
     id: &'static str,
     name: &'static str,
-    /// Config files relative to home; the first that exists wins, else the first is created.
+    /// Config files relative to home; the one in use wins, else the first is created.
     paths: &'static [&'static str],
     format: Format,
     effect: Effect,
@@ -87,7 +89,7 @@ macro_rules! spec {
 }
 
 #[rustfmt::skip]
-const SPECS: [Spec; 11] = [
+const SPECS: [Spec; 13] = [
     spec!(Claude, "claude", "Claude Code", [".claude/settings.json"], Jsonc, Default, Some("claude"), [".claude"], None),
     spec!(Codex, "codex", "Codex", [".codex/config.toml"], Toml, Default, Some("codex"), [".codex"], None),
     spec!(Cursor, "cursor", "Cursor", [".cursor/mcp.json"], Jsonc, Tool, Some("cursor"), [".cursor"], Some("Cursor.app")),
@@ -99,6 +101,8 @@ const SPECS: [Spec; 11] = [
     spec!(Continue, "continue", "Continue", [".continue/config.yaml"], Yaml, Model, None, [".continue"], None),
     spec!(Omp, "omp", "omp", [".omp/agent/models.yml"], Yaml, Model, Some("omp"), [".omp/agent"], None),
     spec!(Windsurf, "windsurf", "Windsurf", [".codeium/windsurf/mcp_config.json"], Jsonc, Tool, Some("windsurf"), [".codeium/windsurf"], Some("Windsurf.app")),
+    spec!(Antigravity, "agy", "Antigravity (agy)", [".gemini/config/mcp_config.json"], Jsonc, Tool, Some("agy"), [".gemini/config", ".gemini/antigravity-cli"], None),
+    spec!(Hermes, "hermes", "Hermes", [".hermes/config.yaml"], Yaml, Model, Some("hermes"), [".hermes"], None),
 ];
 
 /// Where to look and where to keep backups. Tests point all of it at a temporary folder.
@@ -122,8 +126,11 @@ impl AgentEnv {
             .unwrap_or_default();
         bin_dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
         bin_dirs.extend(
-            [".local/bin", ".bun/bin", ".cargo/bin", ".npm-global/bin", ".volta/bin", "Library/pnpm"]
-                .map(|d| home.join(d)),
+            [
+                ".local/bin", ".opencode/bin", ".bun/bin", ".cargo/bin", ".npm-global/bin", ".volta/bin", "Library/pnpm",
+                ".deno/bin", ".asdf/shims", ".local/share/mise/shims", "bin",
+            ]
+            .map(|d| home.join(d)),
         );
         for entry in std::fs::read_dir(home.join(".nvm/versions/node")).into_iter().flatten().flatten() {
             bin_dirs.push(entry.path().join("bin"));
@@ -142,6 +149,8 @@ impl AgentEnv {
 pub struct Provider {
     /// `http://127.0.0.1:<port>`, without a path.
     pub base_url: String,
+    /// The model server behind it, which a person may have pointed an agent at by hand.
+    pub engine_url: Option<String>,
     pub model_id: String,
     /// How much the model reads at once.
     pub context_tokens: u32,
@@ -156,6 +165,8 @@ pub struct AgentStatus {
     pub effect: Effect,
     pub detected: bool,
     pub enrolled: bool,
+    /// Not by our switch, but an entry of the person's own points it here: that entry's name.
+    pub via: Option<String>,
     /// Shown to the user, with `~` for their home.
     pub config_path: String,
     pub backup_path: Option<String>,
@@ -303,12 +314,16 @@ fn settings(spec: &Spec, doc: &Value, provider: &Provider) -> Settings {
             ));
             out
         }
-        Kind::Cursor => vec![(path(&["mcpServers", slug]), json!({ "url": format!("{root}/mcp") }))],
+        Kind::Hermes => vec![(
+            path(&["providers", slug]),
+            json!({ "name": name, "api": v1, "api_key": "local", "transport": "chat_completions", "default_model": model }),
+        )],
+        Kind::Cursor | Kind::Antigravity => vec![(path(&["mcpServers", slug]), json!({ "url": format!("{root}/mcp") }))],
         Kind::Windsurf => vec![(path(&["mcpServers", slug]), json!({ "serverUrl": format!("{root}/mcp") }))],
     }
 }
 
-/// Whether the file already points this agent here.
+/// Whether our own entry in the file points this agent here.
 fn is_enrolled(spec: &Spec, doc: &Value, base_url: &str) -> bool {
     let root = base_url.trim_end_matches('/');
     let v1 = format!("{root}/v1");
@@ -327,9 +342,56 @@ fn is_enrolled(spec: &Spec, doc: &Value, base_url: &str) -> bool {
         Kind::Continue => at(&["models", &format!("name={name}"), "apiBase"]).is_some_and(|v| *v == v1),
         Kind::Aider => at(&["openai-api-base"]).is_some_and(|v| *v == v1),
         Kind::Cline => at(&["providers", "openai-compatible", "settings", "baseUrl"]).is_some_and(|v| *v == v1),
-        Kind::Cursor => at(&["mcpServers", slug, "url"]).is_some_and(|v| *v == format!("{root}/mcp")),
+        Kind::Hermes => at(&["providers", slug, "api"]).is_some_and(|v| *v == v1),
+        Kind::Cursor | Kind::Antigravity => at(&["mcpServers", slug, "url"]).is_some_and(|v| *v == format!("{root}/mcp")),
         Kind::Windsurf => at(&["mcpServers", slug, "serverUrl"]).is_some_and(|v| *v == format!("{root}/mcp")),
     }
+}
+
+/// The port of a `http://<this Mac>:<port>` address, whatever this Mac is called in it.
+fn loopback_port(url: &str) -> Option<u16> {
+    let url = tauri::Url::parse(url).ok()?;
+    let here = matches!(url.host_str()?, "localhost" | "[::1]") || url.host_str()?.starts_with("127.");
+    (here && matches!(url.path().trim_end_matches('/'), "" | "/v1" | "/mcp")).then(|| url.port_or_known_default())?
+}
+
+/// The entry of the person's own, under any name, that points this agent at one of `ports`.
+fn via(spec: &Spec, doc: &Value, ports: &[u16]) -> Option<String> {
+    let here = |value: &Value| value.as_str().and_then(loopback_port).is_some_and(|port| ports.contains(&port));
+    // The one place an agent keeps a single address has no name to show but the address.
+    let single = |steps: &[&str]| {
+        let value = formats::get(doc, &path(steps)).filter(|v| here(v))?;
+        Some(format!("localhost:{}", loopback_port(value.as_str()?)?))
+    };
+    let named = |parent: &[&str], address: &[&str]| {
+        let entries = formats::get(doc, &path(parent))?;
+        if let Some(list) = entries.as_array() {
+            return list.iter().find(|e| formats::get(e, &path(address)).is_some_and(here))?["name"].as_str().map(str::to_string);
+        }
+        let (name, _) = entries.as_object()?.iter().find(|(_, e)| formats::get(e, &path(address)).is_some_and(here))?;
+        Some(name.clone())
+    };
+    match spec.kind {
+        Kind::Pi | Kind::Omp => named(&["providers"], &["baseUrl"]),
+        Kind::Claude => single(&["env", "ANTHROPIC_BASE_URL"]),
+        Kind::Codex => named(&["model_providers"], &["base_url"]),
+        Kind::OpenCode => named(&["providers"], &["settings", "baseURL"]).or_else(|| named(&["provider"], &["options", "baseURL"])),
+        Kind::Zed => named(&["language_models", "openai_compatible"], &["api_url"]),
+        Kind::Continue => named(&["models"], &["apiBase"]),
+        Kind::Aider => single(&["openai-api-base"]),
+        Kind::Cline => named(&["providers"], &["settings", "baseUrl"]),
+        Kind::Hermes => named(&["providers"], &["api"]).or_else(|| named(&["providers"], &["base_url"])),
+        Kind::Cursor | Kind::Antigravity => named(&["mcpServers"], &["url"]),
+        Kind::Windsurf => named(&["mcpServers"], &["serverUrl"]),
+    }
+}
+
+/// [`via`] in any of the files the agent reads.
+fn via_any(env: &AgentEnv, spec: &Spec, ports: &[u16]) -> Option<String> {
+    spec.paths.iter().find_map(|p| {
+        let text = read_config(&env.home.join(p)).ok().flatten()?;
+        via(spec, &formats::parse(spec.format, &text).ok()?, ports)
+    })
 }
 
 fn enrolled_text(spec: &Spec, current: &str, provider: &Provider) -> Result<String, String> {
@@ -353,7 +415,7 @@ fn stripped_text(
 ) -> Result<String, String> {
     let doc = formats::parse(spec.format, current)?;
     let before = formats::parse(spec.format, original)?;
-    let provider = Provider { base_url: base_url.to_string(), model_id: String::new(), context_tokens: 0, vision: false };
+    let provider = Provider { base_url: base_url.to_string(), engine_url: None, model_id: String::new(), context_tokens: 0, vision: false };
     let gateway = base_url.trim_end_matches('/');
     let mut text = current.to_string();
     for (at, _) in settings(spec, &doc, &provider).iter().rev() {
@@ -405,12 +467,28 @@ fn spec(id: &str) -> Result<&'static Spec, ApiError> {
 }
 
 fn config_path(env: &AgentEnv, spec: &Spec) -> PathBuf {
-    spec.paths
-        .iter()
-        .map(|p| env.home.join(p))
-        // A link to nothing is still the person's file.
-        .find(|p| std::fs::symlink_metadata(p).is_ok())
-        .unwrap_or_else(|| env.home.join(spec.paths[0]))
+    // A link to nothing is still the person's file.
+    let here = spec.paths.iter().map(|p| env.home.join(p)).filter(|p| std::fs::symlink_metadata(p).is_ok());
+    let found: Vec<PathBuf> = here.collect();
+    if let [_, _, ..] = found.as_slice() {
+        // The file we wrote, else the one that says the most about models. The first wins a tie.
+        if let Some(record) = backup(env, spec, &found[0]).record().filter(|r| found.contains(&r.path)) {
+            return record.path;
+        }
+        let says = |path: &PathBuf| {
+            let doc = read_config(path).ok().flatten().and_then(|text| formats::parse(spec.format, &text).ok());
+            let has = |key: &str| doc.as_ref().is_some_and(|d| d[key].as_object().is_some_and(|m| !m.is_empty()));
+            match doc.as_ref().and_then(Value::as_object) {
+                Some(_) if has("provider") || has("providers") => 2,
+                Some(map) if !map.is_empty() => 1,
+                _ => 0,
+            }
+        };
+        if let Some(best) = found.iter().rev().max_by_key(|p| says(p)) {
+            return best.clone();
+        }
+    }
+    found.into_iter().next().unwrap_or_else(|| env.home.join(spec.paths[0]))
 }
 
 fn detected(env: &AgentEnv, spec: &Spec) -> bool {
@@ -591,6 +669,7 @@ fn status(env: &AgentEnv, spec: &Spec, provider: &Provider) -> AgentStatus {
         effect: spec.effect,
         detected: found,
         enrolled,
+        via: if enrolled || !found { None } else { via_any(env, spec, &ports(provider)) },
         config_path: shown(env, &config),
         backup_path: backup.orig.is_file().then(|| shown(env, &backup.orig)),
         diff,
@@ -606,7 +685,17 @@ pub fn detect_coding_agents(env: &AgentEnv, provider: &Provider) -> Vec<AgentSta
     SPECS.iter().map(|s| status(env, s, provider)).collect()
 }
 
-/// How many agents currently have our settings.
+fn ports(provider: &Provider) -> Vec<u16> {
+    [Some(&provider.base_url), provider.engine_url.as_ref()].into_iter().flatten().filter_map(|url| loopback_port(url)).collect()
+}
+
+/// Whether any agent asks this address, by our switch or by an entry of the person's own.
+pub fn in_use(env: &AgentEnv, base_url: &str) -> bool {
+    let port: Vec<u16> = loopback_port(base_url).into_iter().collect();
+    SPECS.iter().any(|s| via_any(env, s, &port).is_some())
+}
+
+/// The agents that currently have our settings.
 pub fn enrolled_ids(env: &AgentEnv, base_url: &str) -> Vec<String> {
     SPECS
         .iter()

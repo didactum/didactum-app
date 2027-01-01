@@ -2,7 +2,7 @@
 
 import type { ToolCallRecord } from '../types';
 
-export type TutorEvent = { conversationId: string } & (
+export type TutorEvent = { conversationId: string; /** Missing only from a host older than this page. */ turnId?: string } & (
   | { type: 'thinking_delta'; delta: string }
   | { type: 'text_delta'; delta: string }
   | { type: 'tool_started'; toolId: string; name: string; kind?: string }
@@ -11,6 +11,7 @@ export type TutorEvent = { conversationId: string } & (
   | { type: 'stage_ops'; delta: Record<string, unknown>; betGate?: boolean }
   | { type: 'explainer_updated'; explainerId: string; slug: string; version: number }
   | { type: 'library_changed' }
+  | { type: 'heartbeat' }
   | { type: 'done'; messageId: string }
   | { type: 'error'; message: string }
 );
@@ -86,7 +87,18 @@ export function unsavedWork(tools: { name: string; kind?: string; summary?: stri
   return found;
 }
 
-export type TurnStatus = 'streaming' | 'stopping' | 'done' | 'stopped' | 'error';
+/** `sending` and `waiting_model`: the host has not taken the turn yet. `retrying`: asked once more by itself. */
+export type TurnStatus =
+  | 'queued'
+  | 'sending'
+  | 'waiting_model'
+  | 'thinking'
+  | 'streaming'
+  | 'retrying'
+  | 'stopping'
+  | 'done'
+  | 'stopped'
+  | 'error';
 
 export interface LiveDraft {
   id: string;
@@ -98,6 +110,7 @@ export interface LiveDraft {
 }
 
 export interface LiveTurn {
+  turnId: string;
   thinking: string;
   text: string;
   tools: ToolActivity[];
@@ -109,7 +122,8 @@ export interface LiveTurn {
   error: string | null;
 }
 
-export const newTurn = (): LiveTurn => ({
+export const newTurn = (turnId = '', status: TurnStatus = 'streaming'): LiveTurn => ({
+  turnId,
   thinking: '',
   text: '',
   tools: [],
@@ -117,7 +131,7 @@ export const newTurn = (): LiveTurn => ({
   stageOps: [],
   betGateActive: false,
   betGateRevealed: false,
-  status: 'streaming',
+  status,
   error: null,
 });
 
@@ -149,15 +163,22 @@ export function splitBetHold(text: string): { first: string; rest: string } {
   return { first: text, rest: '' };
 }
 
-export const turnActive = (turn: LiveTurn | undefined): boolean =>
-  turn?.status === 'streaming' || turn?.status === 'stopping';
+const ENDED: readonly TurnStatus[] = ['done', 'stopped', 'error'];
+const BEFORE_OUTPUT: readonly TurnStatus[] = ['queued', 'sending', 'waiting_model', 'retrying'];
 
-export function reduceTurn(turn: LiveTurn, event: TutorEvent): LiveTurn {
+export const turnActive = (turn: Pick<LiveTurn, 'status'> | null | undefined): boolean => Boolean(turn) && !ENDED.includes(turn!.status);
+
+/** The first sign of work moves a waiting turn on. */
+const atWork = (turn: LiveTurn): LiveTurn => (BEFORE_OUTPUT.includes(turn.status) ? { ...turn, status: 'thinking' } : turn);
+
+export function reduceTurn(before: LiveTurn, event: TutorEvent): LiveTurn {
+  if (event.type === 'heartbeat') return before;
+  const turn = event.type === 'done' || event.type === 'error' ? before : atWork(before);
   switch (event.type) {
     case 'thinking_delta':
       return { ...turn, thinking: turn.thinking + event.delta };
     case 'text_delta':
-      return { ...turn, text: turn.text + event.delta };
+      return { ...turn, text: turn.text + event.delta, status: turn.status === 'thinking' ? 'streaming' : turn.status };
     case 'stage_ops':
       if (event.delta.refused === true) {
         return { ...turn, stageOps: [], betGateActive: false, text: '' };

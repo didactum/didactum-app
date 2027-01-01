@@ -224,16 +224,11 @@ describe('Tasks', () => {
   it('works on a picked folder and writes only what was agreed to', async () => {
     answers.tasks_state = () => task({ folder: null });
     answers.tasks_pick_folder = () => task({});
-    answers.tasks_list = () => ({ entries: [{ path: 'a.md', dir: false, size: 3, modified: 0 }], truncated: false });
-    answers.tasks_read = () => ({ text: 'what it says', whole: true });
     answers.tasks_run = () => task({ status: 'running', kind: 'transform', instruction: 'fix it', steps: [{ id: 'look', state: 'running', path: null, count: null }] });
     await open();
     expect([...root.querySelectorAll('.work-modes button')].map((b) => b.textContent)).toEqual(['Chat', 'Tasks', 'Code']);
     await press('Tasks');
     await press('Choose a folder');
-    await press('a.md');
-    expect(root.querySelector('.task-files pre')!.textContent).toBe('what it says');
-
     await press('Change files');
     expect(button('Start')!.disabled).toBe(true);
     await type(root.querySelector('.task-form textarea')!, 'fix it');
@@ -316,6 +311,91 @@ describe('a chat', () => {
   });
 });
 
+describe('a message on its way', () => {
+  const ask = async (text: string) => {
+    const box = root.querySelector('.work-composer textarea')!;
+    await type(box as HTMLTextAreaElement, text);
+    await act(() => void box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    await settle();
+  };
+  const log = () => root.querySelector('.work-log')!.textContent!;
+
+  it('shows at once while another reply runs, and a finished reply stays until the saved one is there', async () => {
+    let saved!: (list: unknown[]) => void;
+    await open();
+    await ask('first');
+    const { turnId } = call.mock.calls.find(([cmd]) => cmd === 'send_chat_message')![1]!;
+    await ask('second');
+    expect(log()).toContain('second');
+    await press('Cancel queued follow-up');
+    expect(log()).not.toContain('second');
+
+    answers.list_messages = () => new Promise((resolve) => (saved = resolve));
+    await tell('tutorEvent', { conversationId: 'c1', turnId, type: 'text_delta', delta: 'The answer.' });
+    await tell('tutorEvent', { conversationId: 'c1', turnId, type: 'done' });
+    expect(log()).toContain('The answer.');
+    await act(() => saved([{ id: 'a', conversationId: 'c1', role: 'assistant', content: 'The answer, saved.', attachments: [], toolCalls: [] }]));
+    await settle();
+    expect(log()).toContain('The answer, saved.');
+  });
+
+  it('wakes a sleeping engine with an installed model when none was last used', async () => {
+    answers.local_engine_status = () => ({ installed: true, running: false, activeModel: null, offlineMode: true, hardware: { totalRamGb: 48 } });
+    await open();
+    await ask('wake up');
+    expect(log()).toContain('wake up');
+    expect(call).toHaveBeenCalledWith('local_engine_set_active_model', { modelId: 'm' });
+  });
+});
+
+describe('the walkthrough', () => {
+  const settings = () => call.mock.calls.filter(([cmd]) => cmd === 'update_settings').map(([, args]) => args);
+
+  it('leads to a first message, is seen once, and can be shown again', async () => {
+    answers.get_settings = () => ({ walkthroughCompleted: false });
+    await open();
+    for (let i = 0; i < 2; i++) await press('Next');
+    await press('Plan three days in Lisbon');
+    expect(call).toHaveBeenCalledWith('send_chat_message', expect.objectContaining({ content: 'Plan three days in Lisbon' }));
+    expect(settings()).toEqual([{ walkthroughCompleted: true }]);
+
+    render(null, root);
+    answers.get_settings = () => ({ walkthroughCompleted: true });
+    await open();
+    expect(button('Next')).toBeUndefined();
+    await press('Settings');
+    await press('General');
+    await press('Replay walkthrough');
+    expect(button('Next')).toBeTruthy();
+    await press('Skip');
+    expect(button('Next')).toBeUndefined();
+    expect(settings().at(-1)).toEqual({ walkthroughCompleted: true });
+  });
+});
+
+describe('what did not work', () => {
+  it('a model that did not arrive, and a task that did not start, can each be tried again in place', async () => {
+    const other = { ...model, id: 'n', repoId: 'o/n', displayName: 'Other 9B', recommendedForHost: false, installed: false, localPath: null };
+    answers.local_engine_models = () => [{ ...model, installed: true, localPath: '/m' }, other];
+    answers.local_engine_download_model = () => Promise.reject(new Error('no route to the internet'));
+    await open();
+    await press('Settings');
+    await act(() => void root.querySelector<HTMLButtonElement>('[data-model="n"]')!.click());
+    await settle();
+    expect(root.querySelector('.model-failed')!.textContent).toContain('no route to the internet');
+    await press('Try again');
+    expect(call.mock.calls.filter(([cmd]) => cmd === 'local_engine_download_model')).toHaveLength(2);
+
+    answers.tasks_state = () => ({ folder: { name: 'F', path: '/f' }, status: 'ready', kind: null, instruction: '', steps: [], answer: '', changes: [], skipped: [], canUndo: false, error: null });
+    answers.tasks_run = () => Promise.reject(new Error('the folder is gone'));
+    await press('Tasks');
+    await press('Start');
+    expect(root.querySelector('.tasks [role="alert"]')!.textContent).toContain('the folder is gone');
+    await press('Try again');
+    expect(call.mock.calls.filter(([cmd]) => cmd === 'tasks_run')).toHaveLength(2);
+  });
+});
+
 describe('Settings', () => {
   const held = (account: Partial<NonNullable<LicenseStatus['account']>>): LicenseStatus =>
     ({
@@ -332,6 +412,7 @@ describe('Settings', () => {
     answers.license_unlink = () => held({ paidMonths: 7, monthsToOwn: 12, devices: macs.slice(0, 1) });
     await open();
     await press('Settings');
+    await press('Licence');
     const bar = root.querySelector('.ownership [role="progressbar"]')!;
     expect([bar.getAttribute('aria-valuenow'), bar.getAttribute('aria-valuetext')]).toEqual(['7', 'Month 7 of 12']);
     expect(button('Unlink Studio')).toBeUndefined();
@@ -370,6 +451,7 @@ describe('Settings', () => {
     await open();
     expect(root.querySelector('.work-active')!.textContent).not.toContain('0');
     await press('Settings');
+    await press('Licence');
     const accountText = root.querySelector('.account')!.textContent!;
     expect(accountText).not.toContain('1767225600');
     expect(accountText).toMatch(/Dec 31, 2025|Jan 1, 2026/);
@@ -382,6 +464,7 @@ describe('Settings', () => {
     });
     await open();
     await press('Settings');
+    await press('Licence');
     expect(button('Manage billing & devices ↗')).toBeTruthy();
     await press('Manage billing & devices ↗');
     expect(call).toHaveBeenCalledWith('license_portal');
@@ -390,6 +473,7 @@ describe('Settings', () => {
   it('saves the custom instructions and whether the Mac stays awake', async () => {
     await open();
     await press('Settings');
+    await press('General');
     const words = root.querySelector<HTMLTextAreaElement>('.instructions textarea')!;
     await type(words, 'Answer in French.');
     await act(() => void words.dispatchEvent(new Event('blur')));
