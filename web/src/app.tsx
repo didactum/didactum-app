@@ -2056,7 +2056,7 @@ function Studio(props: StudioProps) {
                       progress,
                       run: () => void setUpTutor(matched),
                       onPause: () => void pauseDownload((reason) => notify(errorText(reason), 'bad'), matched.repoId),
-                      onCancel: () => (progress?.stage === 'paused' ? setProgress(null) : void cancelDownload(matched.repoId)),
+                      onCancel: () => void cancelDownload(matched.repoId, { paused: progress?.stage === 'paused' }),
                       cancelling: cancellingDownload,
                       onTuned: readLocalModels,
                     }

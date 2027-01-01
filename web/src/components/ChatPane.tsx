@@ -1003,19 +1003,21 @@ export function ChatPane(props: ChatPaneProps) {
         }}
       >
         {empty ? (
-          <div class="chat-empty">
-            <h1>{t('chat.emptyTitle')}</h1>
-            <ul>
-              {startersFor({ explainer: activeExplainer !== null, cast: props.castActive === true, library: !props.libraryEmpty, mode: props.mode, hint: activeExplainer?.hint, due: props.dueCount, offline: !props.aiReady, lessons: props.offlineLessons }).map((starter) => (
-                <li key={starter.text ?? starter.key}>
-                  <button type="button" onClick={() => startWith(starter)}>
-                    <Icon name={starter.attach ? 'attach' : starter.review ? 'flashcards' : starter.syllabus ? 'library' : 'spark'} />
-                    <span>{starter.text ?? t(starter.key)}</span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </div>
+          !(props.aiReady && !chat.queued && props.onFirstReply) && (
+            <div class="chat-empty">
+              <h1>{t('chat.emptyTitle')}</h1>
+              <ul>
+                {startersFor({ explainer: activeExplainer !== null, cast: props.castActive === true, library: !props.libraryEmpty, mode: props.mode, hint: activeExplainer?.hint, due: props.dueCount, offline: !props.aiReady, lessons: props.offlineLessons }).map((starter) => (
+                  <li key={starter.text ?? starter.key}>
+                    <button type="button" onClick={() => startWith(starter)}>
+                      <Icon name={starter.attach ? 'attach' : starter.review ? 'flashcards' : starter.syllabus ? 'library' : 'spark'} />
+                      <span>{starter.text ?? t(starter.key)}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )
         ) : (
           <div class="thread">
             {chat.messages.map((m, i) => (

@@ -312,12 +312,14 @@ export function TasksView({ needsModel, onGetModel }: { needsModel: boolean; onG
                 </button>
               ) : (
                 <>
-                  {reviewing && (
+                  {reviewing && task.changes.some((c) => !c.refused && !c.applied) && (
                     <button type="button" class="button primary" disabled={busy || !chosen.length} onClick={() => void act('tasks_apply', { changes: chosen })}>
                       {tn('tasks.apply', chosen.length)}
                     </button>
                   )}
-                  {task.status === 'applied' && <strong>{t('tasks.applied')}</strong>}
+                  {task.status === 'applied' && (task.changes.length === 0 || task.changes.some((c) => c.applied)) && (
+                    <strong>{t('tasks.applied')}</strong>
+                  )}
                   {task.status === 'stopped' && <strong>{t('tasks.stopped')}</strong>}
                   {task.canUndo && (
                     <button type="button" class="button" disabled={busy} onClick={() => void act('tasks_undo')}>

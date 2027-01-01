@@ -10,47 +10,88 @@ import { notify } from './ui';
 const fail = (reason: unknown) => notify(errorText(reason), 'bad');
 
 const dayText = (date: string): string => {
-  const at = new Date(date);
-  return Number.isNaN(at.getTime()) ? date : new Intl.DateTimeFormat(getLocale(), { dateStyle: 'medium' }).format(at);
+  const text = date.trim();
+  const parsed = /^\d+$/.test(text) ? new Date(Number(text) * 1000) : new Date(text);
+  return Number.isNaN(parsed.getTime()) ? date : new Intl.DateTimeFormat(getLocale(), { dateStyle: 'medium' }).format(parsed);
 };
 
 function Account({ license, setLicense }: { license: LicenseStatus; setLicense: (next: LicenseStatus) => void }) {
   const [unlinking, setUnlinking] = useState<string | null>(null);
   const { account } = license;
-  if (!account) return null;
-  const { org, devices, monthsToOwn: total } = account;
-  const months = Math.min(account.paidMonths ?? 0, total ?? 0);
-  const ownership = total ? t('account.month', { n: months, total }) : '';
+  const org = account?.org ?? null;
+  const devices = account?.devices ?? [];
+  const total = account?.monthsToOwn ?? 0;
+  const months = Math.min(account?.paidMonths ?? 0, total);
+  const ownership = total > 0 ? t('account.month', { n: months, total }) : '';
+  const hasPortal = Boolean(account?.portalUrl || PRODUCT.portalUrl);
+  const isTeam = Boolean(org || (license.plan && /^(team|enterprise)$/i.test(license.plan)));
+  if (!account && !hasPortal) return null;
+  const seatLimit = org?.seatLimit ?? 0;
+  const seatsUsed = org?.seatsUsed ?? 0;
+  const seatsLabel = seatLimit > 0 ? t('account.seats', { used: seatsUsed, total: seatLimit }) : '';
+  const seatPercent = seatLimit > 0 ? Math.min(100, Math.max(0, Math.round((seatsUsed / seatLimit) * 100))) : 0;
   return (
     <>
-      {org ? (
-        <div class="account-team">
-          <strong dir="auto">{org.name}</strong>
-          {org.seatLimit !== null && <span>{t('account.seats', { used: org.seatsUsed ?? 0, total: org.seatLimit })}</span>}
-        </div>
-      ) : (
-        account.paidMonths !== null &&
-        total && (
-          <div class="ownership">
-            <span>{t('account.ownership')}</span>
-            <span>{ownership}</span>
-            <div
-              class="ownership-months"
-              role="progressbar"
-              aria-label={t('account.ownership')}
-              aria-valuemin={0}
-              aria-valuemax={total}
-              aria-valuenow={months}
-              aria-valuetext={ownership}
-            >
-              {Array.from({ length: Math.min(total, 60) }, (_, n) => (
-                <i key={n} class={n < months ? 'on' : undefined} />
-              ))}
-            </div>
+      {account &&
+        (org ? (
+          <div class="account-team">
+            <strong dir="auto">{org.name}</strong>
+            {seatLimit > 0 && (
+              <>
+                <span>{seatsLabel}</span>
+                {seatLimit <= 20 ? (
+                  <div
+                    class="ownership-months"
+                    role="progressbar"
+                    aria-label={org.name}
+                    aria-valuemin={0}
+                    aria-valuemax={seatLimit}
+                    aria-valuenow={Math.min(seatsUsed, seatLimit)}
+                    aria-valuetext={seatsLabel}
+                  >
+                    {Array.from({ length: seatLimit }, (_, n) => (
+                      <i key={n} class={n < seatsUsed ? 'on' : undefined} />
+                    ))}
+                  </div>
+                ) : (
+                  <div
+                    class="seat-meter"
+                    role="progressbar"
+                    aria-label={org.name}
+                    aria-valuemin={0}
+                    aria-valuemax={seatLimit}
+                    aria-valuenow={Math.min(seatsUsed, seatLimit)}
+                    aria-valuetext={seatsLabel}
+                  >
+                    <i style={{ width: `${seatPercent}%` }} />
+                  </div>
+                )}
+              </>
+            )}
           </div>
-        )
-      )}
-      {account.pausedUntil && <p>{t('account.paused', { date: dayText(account.pausedUntil) })}</p>}
+        ) : (
+          account.paidMonths !== null &&
+          total > 0 && (
+            <div class="ownership">
+              <span>{t('account.ownership')}</span>
+              <span>{ownership}</span>
+              <div
+                class="ownership-months"
+                role="progressbar"
+                aria-label={t('account.ownership')}
+                aria-valuemin={0}
+                aria-valuemax={total}
+                aria-valuenow={months}
+                aria-valuetext={ownership}
+              >
+                {Array.from({ length: Math.min(total, 60) }, (_, n) => (
+                  <i key={n} class={n < months ? 'on' : undefined} />
+                ))}
+              </div>
+            </div>
+          )
+        ))}
+      {account?.pausedUntil && <p>{t('account.paused', { date: dayText(account.pausedUntil) })}</p>}
       {devices.length > 0 && (
         <div class="account-macs">
           <h3>{t('account.macs')}</h3>
@@ -85,9 +126,9 @@ function Account({ license, setLicense }: { license: LicenseStatus; setLicense: 
           </ul>
         </div>
       )}
-      {(account.portalUrl || PRODUCT.portalUrl) && (
+      {hasPortal && (
         <button type="button" class="button small" onClick={() => void call('license_portal').catch(fail)}>
-          {t(org ? 'account.team' : 'account.billing')} ↗
+          {t(isTeam ? 'account.team' : 'account.billing')} ↗
         </button>
       )}
     </>

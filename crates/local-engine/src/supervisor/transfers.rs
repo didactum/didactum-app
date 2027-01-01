@@ -35,6 +35,15 @@ impl Transfers {
 
 /// Stop the downloads of `target`, or all of them. Returns whether there was one.
 pub(super) fn stop(shared: &SharedTransfers, target: Option<&str>, how: Stop) -> bool {
+    stop_and_snapshot(shared, target, how).0
+}
+
+/// Stop matching downloads and return `(signalled, active_repos, is_deleting)` under one lock.
+pub(super) fn stop_and_snapshot(
+    shared: &SharedTransfers,
+    target: Option<&str>,
+    how: Stop,
+) -> (bool, Vec<String>, bool) {
     let transfers = lock(shared);
     let mut signalled = false;
     for (repo, switch) in &transfers.active {
@@ -42,7 +51,9 @@ pub(super) fn stop(shared: &SharedTransfers, target: Option<&str>, how: Stop) ->
             signalled |= switch.send(how).is_ok();
         }
     }
-    signalled
+    let active = transfers.active.keys().cloned().collect();
+    let deleting = transfers.is_deleting(target);
+    (signalled, active, deleting)
 }
 
 /// One download per repository at a time, and none of a model being deleted.

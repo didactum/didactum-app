@@ -1,7 +1,6 @@
 // The system's folder picker. What it returns is the only way a folder reaches a task.
 
 #import <AppKit/AppKit.h>
-#include <limits.h>
 
 typedef void (*didactum_folder_cb)(const char *path_utf8, void *ctx);
 
@@ -15,7 +14,7 @@ void didactum_pick_folder(didactum_folder_cb cb, void *ctx) {
         panel.allowsMultipleSelection = NO;
         void (^done)(NSModalResponse) = ^(NSModalResponse response) {
             NSURL *url = response == NSModalResponseOK ? panel.URL : nil;
-            cb(url != nil && url.isFileURL ? url.path.fileSystemRepresentation : NULL, ctx);
+            cb(url != nil && url.isFileURL ? url.fileSystemRepresentation : NULL, ctx);
         };
         NSWindow *window = NSApp.mainWindow ?: NSApp.keyWindow;
         if (window != nil && window.attachedSheet == nil) {

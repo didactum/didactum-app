@@ -114,6 +114,18 @@ async fn a_file_edited_meanwhile_is_left_alone() {
 }
 
 #[tokio::test]
+async fn all_refused_changes_keep_status_in_review() {
+    let (state, _root, work) = app("<file path=\"a.md\">\none\n2\n</file>").await;
+    finished(&state, "transform").await;
+    std::fs::write(work.join("a.md"), "edited elsewhere\n").unwrap();
+    let view = state.tasks.apply(&[0]).unwrap();
+    assert_eq!(view.status, Status::Review);
+    assert!(!view.can_undo);
+    assert_eq!((view.changes[0].applied, view.changes[0].refused), (false, Some(Refused::Changed)));
+    assert_eq!(std::fs::read_to_string(work.join("a.md")).unwrap(), "edited elsewhere\n");
+}
+
+#[tokio::test]
 async fn a_file_that_was_not_read_in_full_is_never_replaced() {
     let (state, _root, work) = app("<file path=\"a.md\">\nshort\n</file>").await;
     std::fs::write(work.join("a.md"), "long line\n".repeat(folder::MAX_TEXT_BYTES / 8)).unwrap();

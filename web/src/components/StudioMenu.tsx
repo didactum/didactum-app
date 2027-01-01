@@ -283,10 +283,14 @@ function TutorPanel(props: {
           onPause={() => void pauseDownload((reason) => notify(errorText(reason), 'bad'), downloadingRepoId)}
           onResume={paused ?? undefined}
           onCancel={() => {
-            if (!paused) return void cancelDownload(downloadingRepoId);
-            setPaused(null);
-            setDownloading(null);
-            props.onClearProgress?.();
+            const wasPausedNow = paused !== null;
+            void cancelDownload(downloadingRepoId, { paused: wasPausedNow }).then((ok) => {
+              if (ok && wasPausedNow) {
+                setPaused(null);
+                setDownloading(null);
+                setDownloadingRepoId(null);
+              }
+            });
           }}
           cancelling={cancellingDownload}
         />

@@ -208,13 +208,59 @@ pub(crate) async fn direct(
 }
 
 /// Remove a cancelled download. A link is never followed: what it leads to is not ours.
-fn discard_staging(staging: &Path) {
+fn discard_staging(staging: &Path) -> bool {
     let real_dir = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
     if staging.parent().is_some_and(real_dir) && real_dir(staging) {
-        if let Err(error) = std::fs::remove_dir_all(staging) {
-            tracing::warn!(%error, "could not remove the cancelled download");
+        match std::fs::remove_dir_all(staging) {
+            Ok(()) => return true,
+            Err(error) => tracing::warn!(%error, "could not remove the cancelled download"),
         }
     }
+    false
+}
+
+/// Remove paused partial staging folder(s) under `models_dir/.downloads` matching `target`
+/// (or all inactive staging folders when `target` is `None`), skipping anything in `active`.
+pub(crate) fn discard_paused_staging(
+    models_dir: &Path,
+    target: Option<&str>,
+    active: &[String],
+) -> bool {
+    let downloads = models_dir.join(".downloads");
+    if !std::fs::symlink_metadata(&downloads).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(&downloads) else {
+        return false;
+    };
+    let matches_entry = |entry_name: &str, repo: &str| -> bool {
+        if let Ok((owner, name)) = split_repo_id(repo) {
+            if entry_name.eq_ignore_ascii_case(&format!("{owner}--{name}")) {
+                return true;
+            }
+        }
+        entry_name
+            .split_once("--")
+            .is_some_and(|(owner, name)| crate::cleanup::model_ids_match(&format!("{owner}/{name}"), repo))
+    };
+    let mut removed = false;
+    for entry in entries.flatten() {
+        let Some(entry_name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if active.iter().any(|repo| matches_entry(&entry_name, repo)) {
+            continue;
+        }
+        if target.is_none_or(|wanted| matches_entry(&entry_name, wanted))
+            && discard_staging(&entry.path())
+        {
+            removed = true;
+        }
+    }
+    if removed {
+        let _ = std::fs::remove_dir(&downloads);
+    }
+    removed
 }
 
 /// A server using `huggingface_hub` marks files it has not finished writing.

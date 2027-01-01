@@ -254,8 +254,8 @@ fn every_model_keeps_the_tier_order_and_floor_the_server_has() {
     let table: Vec<_> = CATALOG.iter().map(|e| (e.tier, e.display_name, e.min_ram_gb)).collect();
     use ModelTier::{Balanced, Fast, Genius, Smart};
     let want = [
-        (Fast, "Inkling 2 · Mini VQ2", 16),
-        (Fast, "Inkling 2 · Mini", 32),
+        (Fast, "Inkling 2 · Mini", 16),
+        (Fast, "Inkling 2 · Mini Plus", 32),
         (Fast, "Gemma 4 · E4B", 16),
         (Fast, "Qwen 3.5 · 4B", 8),
         (Fast, "Gemma 3 · 4B", 8),
@@ -282,13 +282,13 @@ fn every_model_keeps_the_tier_order_and_floor_the_server_has() {
 #[test]
 fn every_mac_resolves_the_four_tiers() {
     let empty = tempfile::tempdir().unwrap();
-    let (qwen4b, inkling) = (Some("Qwen 3.5 · 4B"), Some("Inkling 2 · Mini VQ2"));
+    let (qwen4b, inkling) = (Some("Qwen 3.5 · 4B"), Some("Inkling 2 · Mini"));
     let (qwen9b, gemma26) = (Some("Qwen 3.5 · 9B"), Some("Gemma 4 · 26B"));
     let (glimmer, qwen4) = (Some("Muse Glimmer 1.5 · 30B"), Some("Qwen 4 · 35B"));
     let mistral5 = Some("Mistral 5 · 95B");
     for (ram, want, recommended) in [
         (8, [qwen4b, None, None, None], qwen4b),
-        (16, [inkling, qwen9b, None, None], qwen9b),
+        (16, [qwen4b, qwen9b, None, None], qwen9b),
         (24, [inkling, qwen9b, None, None], qwen9b),
         (32, [inkling, gemma26, None, None], gemma26),
         (36, [inkling, gemma26, glimmer, None], glimmer),
@@ -319,25 +319,38 @@ fn advised(chip: &str, gpu_cores: u64, ram: u64, advice: Option<Advice>) -> [Opt
 
 #[test]
 fn a_mac_starts_with_the_smartest_model_that_keeps_up() {
-    let (gemma26, qwen4, mistral5) = ("Gemma 4 · 26B", "Qwen 4 · 35B", "Mistral 5 · 95B");
+    let (inkling, gemma26, qwen4, mistral5) = ("Inkling 2 · Mini", "Gemma 4 · 26B", "Qwen 4 · 35B", "Mistral 5 · 95B");
     for (chip, cores, ram, first, at_least, deepest) in [
         // Past 100 tokens a second.
         ("Apple M4 Max", 40, 64, mistral5, 100.0, mistral5),
         ("Apple M5 Pro", 20, 64, qwen4, 100.0, mistral5),
         ("Apple M5 Max", 40, 128, mistral5, 100.0, mistral5),
         ("Apple M4 Max", 32, 36, gemma26, 100.0, "Muse Glimmer 1.5 · 30B"),
+        ("Apple M4 Pro", 20, 24, inkling, 100.0, "Qwen 3.5 · 9B"),
+        ("Apple M5 Pro", 20, 24, inkling, 100.0, "Qwen 3.5 · 9B"),
+        ("Apple M4 Pro", 20, 32, inkling, 100.0, gemma26),
+        ("Apple M5 Pro", 20, 32, inkling, 100.0, gemma26),
         // Nothing worth its memory reaches 100, so 60 will do.
         ("Apple M5 Pro", 20, 36, "Muse Glimmer 1.5 · 30B", 60.0, "Muse Glimmer 1.5 · 30B"),
+        ("Apple M5", 10, 32, inkling, 60.0, gemma26),
         // Nor 60: memory decides, and never a model far below what the Mac can hold.
         ("Apple M4", 10, 16, "Qwen 3.5 · 9B", 0.0, "Qwen 3.5 · 9B"),
-        ("Apple M4 Pro", 20, 24, "Qwen 3.5 · 9B", 0.0, "Qwen 3.5 · 9B"),
-        ("Apple M5", 10, 32, gemma26, 0.0, gemma26),
     ] {
         let [recommended, smartest] = advised(chip, cores, ram, None);
         let (name, speed) = recommended.unwrap();
         assert_eq!(name, first, "{chip} {ram} GB");
         assert!(speed >= at_least, "{chip} {ram} GB: {speed}");
         assert_eq!(smartest.unwrap().0, deepest, "{chip} {ram} GB");
+    }
+
+    // 24 GB and 32 GB Pro Macs earn Speed 5/5 and the Fast Badge on Inkling 2 · Mini.
+    let empty = tempfile::tempdir().unwrap();
+    for ram in [24, 32] {
+        let gpu = GpuProfile { chip: "Apple M4 Pro".into(), gpu_cores: Some(20), probed_gb_s: None };
+        let catalog = model_catalog_with_pressure(&mac(ram), empty.path(), None, None, &Pace { gpu, advice: None, own: Vec::new() });
+        let rec = catalog.iter().find(|m| m.recommended_for_host).unwrap();
+        assert_eq!(rec.display_name, "Inkling 2 · Mini", "{ram} GB");
+        assert_eq!((rec.speed_grade, rec.is_fast_badge), (5, true), "{ram} GB");
     }
 }
 
@@ -377,11 +390,22 @@ fn a_16_gb_mac_deep_in_swap_starts_balanced_light_unless_it_has_the_model() {
         model_catalog_with_pressure(&mac(16), root.path(), Some(swap), Some(pressure), &Pace::default())
     };
     for catalog in [under(3802, "normal"), under(0, "critical")] {
+        // Neither Fast nor Balanced asks a swapping 16 GB Mac for a heavy download.
+        assert_eq!(picks(&catalog)[0], Some("Qwen 3.5 · 4B"));
         assert_eq!(picks(&catalog)[1], Some("Qwen 3.5 · 4B"));
         let big = catalog.iter().find(|m| m.display_name == "Qwen 3.5 · 9B").unwrap();
         assert_eq!(big.fit, ModelFit::Tight);
+        let inkling = catalog.iter().find(|m| m.display_name == "Inkling 2 · Mini").unwrap();
+        assert_eq!(inkling.fit, ModelFit::Tight);
     }
-    assert_eq!(picks(&under(100, "normal"))[1], Some("Qwen 3.5 · 9B"));
+    let normal = under(100, "normal");
+    assert_eq!(picks(&normal)[1], Some("Qwen 3.5 · 9B"));
+    // 9.0 GB Inkling matches 8.07 GB Gemma 3 12B as Tight on 16 GB, Great on 24 GB.
+    assert_eq!(normal.iter().find(|m| m.display_name == "Inkling 2 · Mini").unwrap().fit, ModelFit::Tight);
+    assert_eq!(
+        model_catalog(&mac(24), root.path()).iter().find(|m| m.display_name == "Inkling 2 · Mini").unwrap().fit,
+        ModelFit::Great
+    );
 
     // Swapping is what a loaded 6 GB model looks like: it is no reason to download another.
     let dir = root.path().join("mlx-community/Qwen3.5-9B-MLX-4bit");
@@ -407,7 +431,8 @@ fn a_tier_uses_what_is_on_disk_before_it_downloads() {
     // Neither the learner's own model nor one the engine refuses is ever chosen for them.
     install("My-Finetune", 3.0, r#"{"model_type":"llama"}"#);
     install("google/gemma-4-e2b", 3.0, r#"{"model_type":"gemma4"}"#);
-    assert_eq!(picks(&at(16))[0], Some("Inkling 2 · Mini VQ2"));
+    assert_eq!(picks(&at(16))[0], Some("Qwen 3.5 · 4B"));
+    assert_eq!(picks(&at(24))[0], Some("Inkling 2 · Mini"));
 
     // Lower-ranked and already here beats best and 15 GB away.
     install("mlx-community/gemma-3-12b-it-4bit", 8.07, r#"{"model_type":"gemma3"}"#);
@@ -433,10 +458,12 @@ fn the_catalog_speaks_plainly_and_covers_its_families() {
     let all = ["DeepSeek", "Gemma", "Inkling", "Mistral", "Muse Glimmer", "Qwen"];
     assert_eq!(families.into_iter().collect::<Vec<_>>(), all);
     for m in &catalog {
-        for jargon in ["bit", "Panel", "VLM", "Compact", "Capacity", "A3B", "A4B", "MLX", "(", "_"] {
+        for jargon in ["bit", "Panel", "VLM", "Compact", "Capacity", "A3B", "A4B", "MLX", "VQ", "FitQ", "(", "_"] {
             assert!(!m.display_name.contains(jargon), "{}", m.display_name);
         }
     }
+    assert_eq!(catalog.iter().find(|m| m.display_name == "Inkling 2 · Mini").unwrap().size_gb, 9.0);
+    assert_eq!(catalog.iter().find(|m| m.display_name == "Mistral 5 · 95B").unwrap().size_gb, 36.4);
     let fit = |name: &str| catalog.iter().find(|m| m.display_name == name).unwrap().fit;
     assert_eq!(fit("Qwen 3.5 · 9B"), ModelFit::Great);
     assert_eq!(fit("Qwen 3.5 · 27B"), ModelFit::Tight);

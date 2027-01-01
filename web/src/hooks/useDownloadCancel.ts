@@ -46,18 +46,21 @@ export async function pauseDownload(failed: (reason: unknown) => void, repoId?: 
 
 export function useDownloadCancel(on: { cancelled: () => void; failed: (reason: unknown) => void }) {
   const [cancelling, setCancelling] = useState(false);
-  const cancel = async (repoId?: string | null) => {
-    if (cancelling) return;
+  const cancel = async (repoId?: string | null, opts?: { paused?: boolean }): Promise<boolean> => {
+    if (cancelling) return false;
     expectCancel();
     setCancelling(true);
     try {
       const reply = await call<{ cancelled: boolean } | null>('local_engine_cancel_download', repoId ? { repoId } : {});
-      // Nothing was left to cancel: the download's own outcome tells the learner what happened.
-      if (reply?.cancelled !== true) return;
+      // Nothing was left to cancel: for an active download, its own outcome tells the learner
+      // what happened; for a paused download, there is no in-flight promise so clear its bar here.
+      if (reply?.cancelled !== true && !opts?.paused) return false;
       on.cancelled();
       announceCancelled();
+      return true;
     } catch (reason) {
       on.failed(reason);
+      return false;
     } finally {
       setCancelling(false);
     }

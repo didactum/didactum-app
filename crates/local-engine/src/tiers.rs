@@ -6,17 +6,17 @@
 use protocol::{HardwareProfile, ModelCatalogItem, ModelTier};
 
 use crate::catalog::{
-    catalog_entry, fits_comfortably, BRACKET_16, BRACKET_24, BRACKET_48, CATALOG, LIGHT_REPO_ID,
+    catalog_entry, fits_comfortably, BRACKET_16, BRACKET_36, BRACKET_64, CATALOG, LIGHT_REPO_ID,
 };
 use crate::hardware::TIER_UNSUPPORTED;
 use crate::recommend::{self, Pace};
 
-/// The tier a Mac with this much memory (GiB) is offered first.
+/// The tier a Mac with this much memory (GiB) is offered first, aligned with loadable tier floors.
 pub(crate) fn recommended_tier(total_ram_gb: f64) -> ModelTier {
     match total_ram_gb {
         ram if ram < BRACKET_16 => ModelTier::Fast,
-        ram if ram < BRACKET_24 => ModelTier::Balanced,
-        ram if ram < BRACKET_48 => ModelTier::Smart,
+        ram if ram < BRACKET_36 => ModelTier::Balanced,
+        ram if ram < BRACKET_64 => ModelTier::Smart,
         _ => ModelTier::Genius,
     }
 }
@@ -84,9 +84,10 @@ fn pick(
             )
         })
         .map(|(at, _)| at);
-    // A 6 GB download that then fails to load helps nobody: Balanced starts lighter.
-    let lighter =
-        constrained && tier == ModelTier::Balanced && best.is_some_and(|at| !items[at].installed);
+    // A 6+ GB download that then fails to load helps nobody: Fast and Balanced start lighter.
+    let lighter = constrained
+        && matches!(tier, ModelTier::Fast | ModelTier::Balanced)
+        && best.is_some_and(|at| !items[at].installed);
     if lighter {
         let light = items
             .iter()

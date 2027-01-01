@@ -122,6 +122,8 @@ mod native {
     extern "C" {
         fn CFStringCreateWithCString(allocator: CfRef, text: *const c_char, encoding: u32) -> CfRef;
         fn CFRelease(object: CfRef);
+        fn CFGetTypeID(object: CfRef) -> usize;
+        fn CFNumberGetTypeID() -> usize;
         fn CFArrayGetCount(array: CfRef) -> isize;
         fn CFArrayGetValueAtIndex(array: CfRef, index: isize) -> CfRef;
         fn CFDictionaryGetValue(dictionary: CfRef, key: CfRef) -> CfRef;
@@ -169,8 +171,12 @@ mod native {
 
     fn number(description: CfRef, key: &CStr) -> Option<i64> {
         let found = value(description, key)?;
+        // SAFETY: `found` is a live CFTypeRef; verify it is a CFNumber before reading its value.
+        if unsafe { CFGetTypeID(found) != CFNumberGetTypeID() } {
+            return None;
+        }
         let mut out = 0_i64;
-        // SAFETY: the capacities IOKit publishes are CFNumbers, and `out` holds 64 bits.
+        // SAFETY: `found` was verified to be a CFNumber, and `out` holds 64 bits.
         let read = unsafe { CFNumberGetValue(found, CF_NUMBER_SINT64, (&raw mut out).cast()) };
         (read != 0).then_some(out)
     }
@@ -216,8 +222,11 @@ mod native {
                     .find(|source| is(*source, c"Type", c"InternalBattery"))
                     .and_then(|source| {
                         let (now, full) = (number(source, c"Current Capacity")?, number(source, c"Max Capacity")?);
+                        if full <= 0 {
+                            return None;
+                        }
                         Some(Battery {
-                            percent: u8::try_from((now * 100).checked_div(full)?.clamp(0, 100)).ok()?,
+                            percent: u8::try_from(now.checked_mul(100)?.checked_div(full)?.clamp(0, 100)).ok()?,
                             plugged_in: is(source, c"Power Source State", c"AC Power"),
                         })
                     })

@@ -496,6 +496,60 @@ describe('Settings', () => {
     expect(onClearProgress).toHaveBeenCalled();
   });
 
+  it('cancelling a paused download invokes local_engine_cancel_download with the repo id', async () => {
+    let rejectDownload!: (reason: Error) => void;
+    const onClearProgress = vi.fn();
+    mockBackend();
+    const baseImpl = call.getMockImplementation()!;
+    call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'local_engine_download_model') {
+        return new Promise((_, reject) => {
+          rejectDownload = reject;
+        });
+      }
+      if (cmd === 'local_engine_pause_download') return { paused: true };
+      if (cmd === 'local_engine_cancel_download') return { cancelled: true };
+      return baseImpl(cmd, args);
+    });
+
+    await act(() => render(<Toasts />, toasts));
+    await mount({
+      onClearProgress,
+      progress: {
+        stage: 'downloading',
+        message: 'Downloading',
+        percent: 40,
+        bytesDone: 400,
+        bytesTotal: 1000,
+        done: false,
+        error: null,
+      },
+    });
+    await act(() => void row('Mistral-7B-Instruct-v0.3-4bit').click());
+    await flush(2);
+
+    const pauseBtn = root.querySelector<HTMLButtonElement>('[data-action="pause-download"]');
+    expect(pauseBtn).toBeTruthy();
+    await act(() => void pauseBtn!.click());
+    await flush(2);
+    await act(async () => {
+      const err = new Error('Download paused');
+      (err as Error & { code?: string }).code = 'cancelled';
+      rejectDownload(err);
+    });
+    await flush(8);
+
+    const resumeBtn = root.querySelector<HTMLButtonElement>('[data-action="resume-download"]');
+    expect(resumeBtn).toBeTruthy();
+    const cancelBtn = root.querySelector<HTMLButtonElement>('[data-action="cancel-download"]');
+    expect(cancelBtn).toBeTruthy();
+    await act(() => void cancelBtn!.click());
+    await flush(4);
+    expect(call).toHaveBeenCalledWith('local_engine_cancel_download', { repoId: 'mlx-community/Mistral-7B-Instruct-v0.3-4bit' });
+    expect(onClearProgress).toHaveBeenCalled();
+    expect(root.querySelector('[data-action="resume-download"]')).toBeNull();
+  });
+
   it('deletes one local model and cleans up all models via 2-step inline confirms', async () => {
     const localModels = catalog.map((m) =>
       m.id === 'Qwen3.5-9B-MLX-4bit'

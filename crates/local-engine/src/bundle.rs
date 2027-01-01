@@ -23,7 +23,18 @@ pub async fn run_bounded(program: &Path, args: &[&OsStr], limit: Duration) -> Re
 }
 
 /// [`run_bounded`], showing `watch` the process a few times a second while it runs.
-pub async fn run_watched(program: &Path, args: &[&OsStr], limit: Duration, mut watch: impl FnMut(u32)) -> Result<String> {
+pub async fn run_watched(program: &Path, args: &[&OsStr], limit: Duration, watch: impl FnMut(u32)) -> Result<String> {
+    run_watched_without_env(program, args, &[], limit, watch).await
+}
+
+/// [`run_watched`], stripping `remove_env` variables from the spawned child environment.
+pub async fn run_watched_without_env(
+    program: &Path,
+    args: &[&OsStr],
+    remove_env: &[&str],
+    limit: Duration,
+    mut watch: impl FnMut(u32),
+) -> Result<String> {
     let name = program.file_name().unwrap_or_default().to_string_lossy();
     let mut command = Command::new(program);
     command
@@ -32,6 +43,9 @@ pub async fn run_watched(program: &Path, args: &[&OsStr], limit: Duration, mut w
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    for key in remove_env {
+        command.env_remove(key);
+    }
     let running = async {
         let child = command.spawn()?;
         let pid = child.id();

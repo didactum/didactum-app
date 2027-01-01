@@ -56,13 +56,27 @@
   white-space: nowrap;
 }
 
+.fast-badge-icon {
+  display: inline-block;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  background-color: currentColor;
+  mask-position: center;
+  mask-size: contain;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  -webkit-mask-size: contain;
+  -webkit-mask-repeat: no-repeat;
+}
+
 .fast-badge-speed {
   font-variant-numeric: tabular-nums;
 }
 
 /* ---- life: only while something is going on ---- */
 
-.fast-badge[data-live] :is(svg, img) {
+.fast-badge[data-live] :is(svg, .fast-badge-icon) {
   animation: flex-pulse 2.4s cubic-bezier(0.3, 0, 0.2, 1) infinite;
 }
 
@@ -293,10 +307,25 @@
 }
 
 .account-team {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
   font-variant-numeric: tabular-nums;
+}
+
+.seat-meter {
+  grid-column: 1 / -1;
+  height: 8px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--line-strong);
+
+  i {
+    display: block;
+    height: 100%;
+    border-radius: 4px;
+    background: var(--accent);
+  }
 }
 
 .account-macs {
@@ -634,7 +663,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .fast-badge[data-live] :is(svg, img),
+  .fast-badge[data-live] :is(svg, .fast-badge-icon),
   .breathing,
   .first-tuning,
   .racing,

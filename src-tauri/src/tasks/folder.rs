@@ -6,8 +6,11 @@
 //! cannot lead outside.
 
 use std::collections::HashSet;
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -31,6 +34,185 @@ const DOCUMENTS: [&str; 3] = ["pdf", "docx", "pptx"];
 const NO_LINKS: i32 = libc::O_NOFOLLOW_ANY;
 #[cfg(not(target_os = "macos"))]
 const NO_LINKS: i32 = libc::O_NOFOLLOW;
+
+#[allow(unsafe_code)]
+mod unix_at {
+    use super::*;
+
+    fn c_name(name: &OsStr) -> Result<CString, Refused> {
+        let bytes = name.as_bytes();
+        if bytes.is_empty() || bytes.contains(&b'/') {
+            return Err(Refused::Outside);
+        }
+        CString::new(bytes).map_err(|_| Refused::Outside)
+    }
+
+    fn c_path(path: &Path) -> Result<CString, Refused> {
+        CString::new(path.as_os_str().as_bytes()).map_err(|_| Refused::Outside)
+    }
+
+    fn map_open_err(err: std::io::Error) -> Refused {
+        match err.raw_os_error() {
+            Some(libc::ENOENT) => Refused::Missing,
+            Some(libc::ELOOP) => Refused::Outside,
+            Some(libc::ENOTDIR) => Refused::Exists,
+            _ => Refused::Failed,
+        }
+    }
+
+    pub(super) fn open_dir(path: &Path) -> Result<OwnedFd, Refused> {
+        let c = c_path(path)?;
+        // SAFETY: `c` is a valid NUL-terminated path and `O_RDONLY | O_DIRECTORY` takes no mode arg.
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | NO_LINKS | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(map_open_err(std::io::Error::last_os_error()));
+        }
+        // SAFETY: `fd` was just returned by `open` and is owned exclusively here.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    pub(super) fn open_dir_at(parent: BorrowedFd<'_>, name: &OsStr) -> Result<OwnedFd, Refused> {
+        let c = c_name(name)?;
+        // SAFETY: `parent` is a live directory fd and `c` is a valid single-component C string.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | NO_LINKS | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(map_open_err(std::io::Error::last_os_error()));
+        }
+        // SAFETY: `fd` was just returned by `openat` and is owned exclusively here.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    pub(super) fn open_file_at(
+        parent: BorrowedFd<'_>,
+        name: &OsStr,
+        flags: i32,
+        mode: libc::c_uint,
+    ) -> std::io::Result<File> {
+        let c = c_name(name).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        // SAFETY: `parent` is a live directory fd, `c` is a valid C string, and `mode` is promoted to `c_uint`.
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), c.as_ptr(), flags | NO_LINKS | libc::O_CLOEXEC, mode) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just returned by `openat` and is owned exclusively by the `File`.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    pub(super) fn mkdir_at(parent: BorrowedFd<'_>, name: &OsStr) -> std::io::Result<()> {
+        let c = c_name(name).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        // SAFETY: `parent` is a live directory fd and `c` is a valid single-component C string.
+        let rc = unsafe { libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), 0o755) };
+        if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    }
+
+    pub(super) fn fstat_at(parent: BorrowedFd<'_>, name: &OsStr) -> std::io::Result<libc::stat> {
+        let c = c_name(name).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        // SAFETY: `libc::stat` is plain old data and initialized before `fstatat` writes to it.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `parent` is a live directory fd, `c` is NUL-terminated, and `stat` is valid writable memory.
+        let rc = unsafe { libc::fstatat(parent.as_raw_fd(), c.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) };
+        if rc == 0 { Ok(stat) } else { Err(std::io::Error::last_os_error()) }
+    }
+
+    pub(super) fn unlink_at(parent: BorrowedFd<'_>, name: &OsStr, dir: bool) -> std::io::Result<()> {
+        let c = c_name(name).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        let flags = if dir { libc::AT_REMOVEDIR } else { 0 };
+        // SAFETY: `parent` is a live directory fd and `c` is a valid single-component C string.
+        let rc = unsafe { libc::unlinkat(parent.as_raw_fd(), c.as_ptr(), flags) };
+        if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    }
+
+    pub(super) fn rename_at(
+        from_dir: BorrowedFd<'_>,
+        from: &OsStr,
+        to_dir: BorrowedFd<'_>,
+        to: &OsStr,
+        exclusive: bool,
+    ) -> std::io::Result<()> {
+        let c_from = c_name(from).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        let c_to = c_name(to).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        #[cfg(target_os = "macos")]
+        if exclusive {
+            // SAFETY: both fds are live directory fds and both names are valid C strings.
+            let rc = unsafe {
+                libc::renameatx_np(
+                    from_dir.as_raw_fd(),
+                    c_from.as_ptr(),
+                    to_dir.as_raw_fd(),
+                    c_to.as_ptr(),
+                    libc::RENAME_EXCL,
+                )
+            };
+            return if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
+        }
+        #[cfg(not(target_os = "macos"))]
+        if exclusive {
+            // SAFETY: both fds are live directory fds and both names are valid C strings.
+            let rc = unsafe {
+                libc::linkat(from_dir.as_raw_fd(), c_from.as_ptr(), to_dir.as_raw_fd(), c_to.as_ptr(), 0)
+            };
+            if rc == 0 {
+                let _ = unlink_at(from_dir, from, false);
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EPERM) && err.raw_os_error() != Some(libc::EISDIR) {
+                return Err(err);
+            }
+        }
+        // SAFETY: both fds are live directory fds and both names are valid C strings.
+        let rc = unsafe { libc::renameat(from_dir.as_raw_fd(), c_from.as_ptr(), to_dir.as_raw_fd(), c_to.as_ptr()) };
+        if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    }
+
+    pub(super) fn is_symlink(stat: &libc::stat) -> bool {
+        (stat.st_mode & libc::S_IFMT) == libc::S_IFLNK
+    }
+
+    pub(super) fn is_file(stat: &libc::stat) -> bool {
+        (stat.st_mode & libc::S_IFMT) == libc::S_IFREG
+    }
+}
+
+#[derive(Default)]
+struct MadeDirs {
+    /// `(parent_dir_fd, child_name)` for confined `unlinkat(..., AT_REMOVEDIR)` rollback.
+    created: Vec<(OwnedFd, OsString)>,
+    /// Full paths returned for later `remove_empty(&made)` during undo.
+    paths: Vec<PathBuf>,
+}
+
+impl MadeDirs {
+    fn rollback(&self) {
+        for (parent, name) in self.created.iter().rev() {
+            let _ = unix_at::unlink_at(parent.as_fd(), name, true);
+        }
+    }
+}
+
+fn digest_reader(file: &mut File) -> Result<Digest32, Refused> {
+    let mut hash = Sha256::new();
+    std::io::copy(file, &mut hash).map_err(|_| Refused::Unreadable)?;
+    Ok(hash.finalize().into())
+}
+
+fn split_components(spelled: &Path) -> Result<(Vec<OsString>, OsString), Refused> {
+    let mut parts: Vec<OsString> = spelled
+        .components()
+        .map(|c| match c {
+            Component::Normal(name) => Ok(name.to_os_string()),
+            _ => Err(Refused::Outside),
+        })
+        .collect::<Result<_, _>>()?;
+    let leaf = parts.pop().ok_or(Refused::Outside)?;
+    Ok((parts, leaf))
+}
 
 /// Why a path or a file was refused. The screen has the words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -132,35 +314,64 @@ impl Folder {
         Ok(out)
     }
 
-    /// Where a file or folder that exists really is.
-    fn existing(&self, relative: &str) -> Result<PathBuf, Refused> {
-        let real = self.root.join(Self::spelled(relative)?).canonicalize().map_err(|_| Refused::Missing)?;
-        if real.starts_with(&self.root) && real != self.root {
-            Ok(real)
-        } else {
-            Err(Refused::Outside)
-        }
-    }
-
-    /// Where something may be written: what exists of the way there is inside, and no link.
-    fn target(&self, relative: &str) -> Result<PathBuf, Refused> {
-        let target = self.root.join(Self::spelled(relative)?);
-        let mut at = target.as_path();
-        loop {
-            match at.symlink_metadata() {
-                Ok(meta) if meta.is_symlink() => return Err(Refused::Outside),
-                Ok(meta) if at != target && !meta.is_dir() => return Err(Refused::Exists),
-                Ok(_) => break,
-                Err(_) => at = at.parent().filter(|p| p.starts_with(&self.root)).ok_or(Refused::Outside)?,
+    /// Walk every path component top-down from `self.root`, rejecting any symlink at any depth
+    /// and any resolved component starting with `.` inside `self.root`.
+    fn check_path(&self, spelled: &Path, must_exist: bool) -> Result<PathBuf, Refused> {
+        let parts: Vec<_> = spelled.components().collect();
+        let mut cur = self.root.clone();
+        let mut existing = self.root.clone();
+        let mut missing = false;
+        for (idx, part) in parts.iter().enumerate() {
+            let is_last = idx + 1 == parts.len();
+            cur.push(part);
+            if missing {
+                continue;
+            }
+            match cur.symlink_metadata() {
+                Ok(meta) => {
+                    if meta.is_symlink() {
+                        return Err(Refused::Outside);
+                    }
+                    if !is_last && !meta.is_dir() {
+                        return Err(if must_exist { Refused::Missing } else { Refused::Exists });
+                    }
+                    existing = cur.clone();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if must_exist {
+                        return Err(Refused::Missing);
+                    }
+                    missing = true;
+                }
+                Err(_) => return Err(Refused::Outside),
             }
         }
-        let real = at.canonicalize().map_err(|_| Refused::Outside)?;
-        // Case aside, a path that leads elsewhere spells differently once resolved.
-        if real.starts_with(&self.root) {
-            Ok(target)
-        } else {
-            Err(Refused::Outside)
+        let real = existing
+            .canonicalize()
+            .map_err(|_| if must_exist { Refused::Missing } else { Refused::Outside })?;
+        let rel = real.strip_prefix(&self.root).map_err(|_| Refused::Outside)?;
+        if must_exist && rel.as_os_str().is_empty() {
+            return Err(Refused::Outside);
         }
+        if rel.components().any(|c| match c {
+            Component::Normal(name) => name.to_string_lossy().starts_with('.'),
+            _ => true,
+        }) {
+            return Err(Refused::Outside);
+        }
+        Ok(self.root.join(spelled))
+    }
+
+    /// Where a file or folder that exists is, guaranteed symlink-free and inside `self.root`.
+    fn existing(&self, relative: &str) -> Result<PathBuf, Refused> {
+        let spelled = Self::spelled(relative)?;
+        self.check_path(&spelled, true)
+    }
+
+    /// Where something may be written: every existing prefix top-down is inside, not hidden, and no link.
+    fn target(&self, relative: &str) -> Result<PathBuf, Refused> {
+        let spelled = Self::spelled(relative)?;
+        self.check_path(&spelled, false)
     }
 
     /// Whether a change may name this path at all.
@@ -169,7 +380,7 @@ impl Folder {
     }
 
     pub fn exists(&self, relative: &str) -> bool {
-        Self::spelled(relative).is_ok_and(|path| self.root.join(path).symlink_metadata().is_ok())
+        self.existing(relative).is_ok()
     }
 
     /// Everything in the folder but tools' folders, hidden files and links.
@@ -216,12 +427,16 @@ impl Folder {
     }
 
     fn open_file(&self, relative: &str) -> Result<(File, u64), Refused> {
+        // Open `self.root.join(spelled)` directly with `O_NOFOLLOW_ANY`, never `canonicalize()`'s output.
         let path = self.existing(relative)?;
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(NO_LINKS | libc::O_NONBLOCK)
-            .open(path)
-            .map_err(|_| Refused::Missing)?;
+            .open(&path)
+            .map_err(|err| match err.raw_os_error() {
+                Some(libc::ELOOP) => Refused::Outside,
+                _ => Refused::Missing,
+            })?;
         let meta = file.metadata().map_err(|_| Refused::Missing)?;
         if !meta.is_file() {
             return Err(Refused::Unreadable);
@@ -273,101 +488,230 @@ impl Folder {
         Ok(FileText { text: protocol::text::truncate_utf8(&text, MAX_TEXT_BYTES).to_string(), whole: None })
     }
 
-    /// The digest of a file's bytes, whatever its size.
-    pub fn digest_of(&self, relative: &str) -> Result<Digest32, Refused> {
-        let (mut file, _) = self.open_file(relative)?;
-        let mut hash = Sha256::new();
-        std::io::copy(&mut file, &mut hash).map_err(|_| Refused::Unreadable)?;
-        Ok(hash.finalize().into())
+    /// Walk existing parent directories using confined `O_DIRECTORY | NO_LINKS` directory fds.
+    fn open_parents(&self, spelled: &Path) -> Result<(OwnedFd, OsString), Refused> {
+        let (parents, leaf) = split_components(spelled)?;
+        let mut dir_fd = unix_at::open_dir(&self.root)?;
+        for part in &parents {
+            dir_fd = unix_at::open_dir_at(dir_fd.as_fd(), part)?;
+        }
+        Ok((dir_fd, leaf))
     }
 
-    /// Make the folders on the way to `target`; returns the ones that were not there, outermost
-    /// first.
-    fn make_parents(&self, target: &Path) -> Result<Vec<PathBuf>, Refused> {
-        let parent = target.parent().ok_or(Refused::Outside)?;
-        let mut missing: Vec<PathBuf> =
-            parent.ancestors().take_while(|dir| !dir.exists()).map(Path::to_path_buf).collect();
-        missing.reverse();
-        for dir in &missing {
-            std::fs::create_dir(dir).map_err(|_| Refused::Failed)?;
+    /// Make missing folders on the way to `spelled` via `mkdirat` on confined parent directory fds;
+    /// rolls back every directory created if any step fails.
+    fn make_parents(&self, spelled: &Path) -> Result<(OwnedFd, OsString, MadeDirs), Refused> {
+        let (parents, leaf) = split_components(spelled)?;
+        let mut dir_fd = unix_at::open_dir(&self.root)?;
+        let mut cur_path = self.root.clone();
+        let mut made = MadeDirs::default();
+        for part in &parents {
+            cur_path.push(part);
+            match unix_at::open_dir_at(dir_fd.as_fd(), part) {
+                Ok(next) => dir_fd = next,
+                Err(Refused::Missing) => {
+                    match unix_at::mkdir_at(dir_fd.as_fd(), part) {
+                        Ok(()) => {
+                            let parent_dup = match dir_fd.try_clone() {
+                                Ok(dup) => dup,
+                                Err(_) => {
+                                    let _ = unix_at::unlink_at(dir_fd.as_fd(), part, true);
+                                    made.rollback();
+                                    return Err(Refused::Failed);
+                                }
+                            };
+                            made.created.push((parent_dup, part.clone()));
+                            made.paths.push(cur_path.clone());
+                            match unix_at::open_dir_at(dir_fd.as_fd(), part) {
+                                Ok(next) => dir_fd = next,
+                                Err(err) => {
+                                    made.rollback();
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            match unix_at::open_dir_at(dir_fd.as_fd(), part) {
+                                Ok(next) => dir_fd = next,
+                                Err(err) => {
+                                    made.rollback();
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            made.rollback();
+                            return Err(Refused::Failed);
+                        }
+                    }
+                }
+                Err(err) => {
+                    made.rollback();
+                    return Err(err);
+                }
+            }
         }
-        // Made or found, the way must still be inside.
-        let real = parent.canonicalize().map_err(|_| Refused::Failed)?;
-        if real.starts_with(&self.root) {
-            Ok(missing)
-        } else {
-            Err(Refused::Outside)
-        }
+        Ok((dir_fd, leaf, made))
     }
 
     /// Write a file in one step: whole or not at all. `replaces` is the digest of what may be
     /// replaced; `None` only creates.
+    #[allow(clippy::unnecessary_cast)]
     pub fn write(&self, relative: &str, text: &[u8], replaces: Option<Digest32>) -> Result<Vec<PathBuf>, Refused> {
-        let target = self.target(relative)?;
-        let mode = match (target.symlink_metadata(), replaces) {
-            (Ok(_), None) => return Err(Refused::Exists),
-            (Err(_), Some(_)) => return Err(Refused::Changed),
-            (Ok(_), Some(expected)) if self.digest_of(relative)? != expected => return Err(Refused::Changed),
-            (Ok(meta), Some(_)) => Some(meta.permissions().mode()),
-            (Err(_), None) => None,
+        self.target(relative)?;
+        let spelled = Self::spelled(relative)?;
+        let (parent_fd, leaf, made) = if replaces.is_some() {
+            let (dir_fd, leaf) = self
+                .open_parents(&spelled)
+                .map_err(|err| if err == Refused::Missing { Refused::Changed } else { err })?;
+            (dir_fd, leaf, MadeDirs::default())
+        } else {
+            self.make_parents(&spelled)?
         };
-        let made = self.make_parents(&target)?;
-        let parent = target.parent().ok_or(Refused::Outside)?;
-        let part = parent.join(format!(".{}.part", uuid::Uuid::new_v4().simple()));
-        let written = (|| {
-            let mut file =
-                OpenOptions::new().write(true).create_new(true).custom_flags(NO_LINKS).mode(0o644).open(&part)?;
+
+        let mode = match (unix_at::fstat_at(parent_fd.as_fd(), &leaf), replaces) {
+            (Ok(st), _) if unix_at::is_symlink(&st) => {
+                made.rollback();
+                return Err(Refused::Outside);
+            }
+            (Ok(_), None) => {
+                made.rollback();
+                return Err(Refused::Exists);
+            }
+            (Ok(st), Some(_)) if !unix_at::is_file(&st) => {
+                made.rollback();
+                return Err(Refused::Unreadable);
+            }
+            (Ok(st), Some(expected)) => {
+                let mut existing = unix_at::open_file_at(
+                    parent_fd.as_fd(),
+                    &leaf,
+                    libc::O_RDONLY | libc::O_NONBLOCK,
+                    0,
+                )
+                .map_err(|err| match err.raw_os_error() {
+                    Some(libc::ELOOP) => Refused::Outside,
+                    Some(libc::ENOENT) => Refused::Changed,
+                    _ => Refused::Failed,
+                })?;
+                if digest_reader(&mut existing)? != expected {
+                    return Err(Refused::Changed);
+                }
+                Some((st.st_mode as u32) & 0o7777)
+            }
+            (Err(err), Some(_)) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Refused::Changed);
+            }
+            (Err(err), None) if err.kind() == std::io::ErrorKind::NotFound => None,
+            (Err(_), _) => {
+                made.rollback();
+                return Err(Refused::Failed);
+            }
+        };
+
+        let part = OsString::from(format!(".{}.part", uuid::Uuid::new_v4().simple()));
+        let written: std::io::Result<()> = (|| {
+            let mut file = unix_at::open_file_at(
+                parent_fd.as_fd(),
+                &part,
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+                0o644,
+            )?;
             file.write_all(text)?;
             if let Some(mode) = mode {
                 file.set_permissions(std::fs::Permissions::from_mode(mode))?;
             }
             file.sync_all()?;
-            if replaces.is_some() {
-                std::fs::rename(&part, &target)
-            } else {
-                // Unlike a rename, a link never replaces a file that appeared meanwhile.
-                std::fs::hard_link(&part, &target)?;
-                std::fs::remove_file(&part)
-            }
+            unix_at::rename_at(parent_fd.as_fd(), &part, parent_fd.as_fd(), &leaf, replaces.is_none())
         })();
-        if written.is_err() {
-            let _ = std::fs::remove_file(&part);
-            remove_empty(&made);
-            return Err(Refused::Failed);
+        if let Err(err) = written {
+            let _ = unix_at::unlink_at(parent_fd.as_fd(), &part, false);
+            made.rollback();
+            return Err(if err.kind() == std::io::ErrorKind::AlreadyExists {
+                Refused::Exists
+            } else {
+                Refused::Failed
+            });
         }
-        Ok(made)
+        Ok(made.paths)
     }
 
     /// Move a file or folder to a place where nothing is.
     pub fn rename(&self, from: &str, to: &str) -> Result<Vec<PathBuf>, Refused> {
-        // The entry itself moves, so its own last part must not be a link either.
-        let source = self.target(from)?;
-        if source.symlink_metadata().is_err() {
-            return Err(Refused::Missing);
-        }
-        let target = self.target(to)?;
-        if target.starts_with(&source) {
+        // The entry itself moves, so neither its ancestors nor its own last part may be a link.
+        self.target(from)?;
+        self.target(to)?;
+        let from_spelled = Self::spelled(from)?;
+        let to_spelled = Self::spelled(to)?;
+        if to_spelled.starts_with(&from_spelled) {
             return Err(Refused::Exists);
         }
-        // Changing only the case of a name finds the file itself.
-        let same = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
-        if target.symlink_metadata().is_ok() && !same(&source, &target) {
-            return Err(Refused::Exists);
+        let (from_dir, from_leaf) = self.open_parents(&from_spelled)?;
+        let from_stat = match unix_at::fstat_at(from_dir.as_fd(), &from_leaf) {
+            Ok(st) if unix_at::is_symlink(&st) => return Err(Refused::Outside),
+            Ok(st) => st,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(Refused::Missing),
+            Err(_) => return Err(Refused::Failed),
+        };
+        let (to_dir, to_leaf, made) = self.make_parents(&to_spelled)?;
+        let exclusive = match unix_at::fstat_at(to_dir.as_fd(), &to_leaf) {
+            Ok(to_stat) if unix_at::is_symlink(&to_stat) => {
+                made.rollback();
+                return Err(Refused::Outside);
+            }
+            Ok(to_stat) => {
+                // Changing only the case of a name on case-insensitive APFS finds the entry itself.
+                let same_entry = to_stat.st_dev == from_stat.st_dev
+                    && to_stat.st_ino == from_stat.st_ino
+                    && from_spelled
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&to_spelled.to_string_lossy());
+                if !same_entry {
+                    made.rollback();
+                    return Err(Refused::Exists);
+                }
+                false
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => {
+                made.rollback();
+                return Err(Refused::Failed);
+            }
+        };
+        if let Err(err) = unix_at::rename_at(from_dir.as_fd(), &from_leaf, to_dir.as_fd(), &to_leaf, exclusive) {
+            made.rollback();
+            return Err(if err.kind() == std::io::ErrorKind::AlreadyExists {
+                Refused::Exists
+            } else {
+                Refused::Failed
+            });
         }
-        let made = self.make_parents(&target)?;
-        if std::fs::rename(&source, &target).is_err() {
-            remove_empty(&made);
-            return Err(Refused::Failed);
-        }
-        Ok(made)
+        Ok(made.paths)
     }
 
     /// Take back a file this task created, if it is still what the task wrote.
     pub fn remove_own(&self, relative: &str, written: Digest32) -> Result<(), Refused> {
-        if self.digest_of(relative)? != written {
+        self.target(relative)?;
+        let spelled = Self::spelled(relative)?;
+        let (parent_fd, leaf) = self.open_parents(&spelled)?;
+        let stat = match unix_at::fstat_at(parent_fd.as_fd(), &leaf) {
+            Ok(st) if unix_at::is_symlink(&st) => return Err(Refused::Outside),
+            Ok(st) if !unix_at::is_file(&st) => return Err(Refused::Unreadable),
+            Ok(st) => st,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(Refused::Missing),
+            Err(_) => return Err(Refused::Failed),
+        };
+        let _ = stat;
+        let mut file = unix_at::open_file_at(parent_fd.as_fd(), &leaf, libc::O_RDONLY | libc::O_NONBLOCK, 0)
+            .map_err(|err| match err.raw_os_error() {
+                Some(libc::ELOOP) => Refused::Outside,
+                Some(libc::ENOENT) => Refused::Missing,
+                _ => Refused::Failed,
+            })?;
+        if digest_reader(&mut file)? != written {
             return Err(Refused::Changed);
         }
-        std::fs::remove_file(self.target(relative)?).map_err(|_| Refused::Failed)
+        unix_at::unlink_at(parent_fd.as_fd(), &leaf, false).map_err(|_| Refused::Failed)
     }
 
     /// Of `paths`, those that are files here, each once.
@@ -527,5 +871,58 @@ mod tests {
         assert!(folder.exists("B.md") && !folder.exists("deep/er/b.md"));
         // No half-written file is left behind by any of it.
         assert!(std::fs::read_dir(folder.path().join("notes")).unwrap().count() == 1);
+    }
+
+    #[test]
+    fn internal_symlinks_to_hidden_files_and_dirs_are_refused_everywhere() {
+        let (_root, folder, _) = place();
+        std::fs::create_dir_all(folder.path().join(".git/hooks")).unwrap();
+        std::fs::write(folder.path().join(".git/config"), "gitcfg").unwrap();
+        std::fs::write(folder.path().join(".env"), "API_KEY=secret").unwrap();
+        symlink(folder.path().join(".git"), folder.path().join("door")).unwrap();
+        symlink(folder.path().join(".env"), folder.path().join("env_link")).unwrap();
+        symlink(folder.path().join(".git"), folder.path().join("notes/sub_door")).unwrap();
+
+        let git_digest = digest(b"gitcfg");
+        let env_digest = digest(b"API_KEY=secret");
+
+        for path in [
+            "door/config",
+            "door/hooks/pre-commit",
+            "env_link",
+            "notes/sub_door/config",
+            "notes/sub_door/hooks/pre-commit",
+        ] {
+            assert_eq!(folder.read(path), Err(Refused::Outside), "read {path}");
+            assert_eq!(folder.may_write(path), Err(Refused::Outside), "may_write {path}");
+            assert!(!folder.exists(path), "exists {path}");
+            assert_eq!(folder.write(path, b"pwn", None), Err(Refused::Outside), "create {path}");
+            assert_eq!(folder.write(path, b"pwn", Some(git_digest)), Err(Refused::Outside), "replace {path}");
+            assert_eq!(folder.rename("notes/a.md", path), Err(Refused::Outside), "rename to {path}");
+            assert_eq!(folder.rename(path, "stolen.txt"), Err(Refused::Outside), "rename from {path}");
+            assert_eq!(folder.remove_own(path, git_digest), Err(Refused::Outside), "remove_own {path}");
+        }
+        assert_eq!(folder.remove_own("env_link", env_digest), Err(Refused::Outside));
+        assert_eq!(folder.rename("door", "moved_git"), Err(Refused::Outside));
+        assert_eq!(folder.rename("env_link", "moved_env"), Err(Refused::Outside));
+
+        // Hidden targets remain completely untouched.
+        assert_eq!(std::fs::read_to_string(folder.path().join(".git/config")).unwrap(), "gitcfg");
+        assert_eq!(std::fs::read_to_string(folder.path().join(".env")).unwrap(), "API_KEY=secret");
+        assert!(!folder.path().join(".git/hooks/pre-commit").exists());
+    }
+
+    #[test]
+    fn make_parents_rolls_back_orphaned_directories_on_failure() {
+        let (_root, folder, _) = place();
+        // Writing through an existing regular file leaves no orphaned parent dirs.
+        assert_eq!(folder.write("notes/a.md/child.txt", b"x", None), Err(Refused::Exists));
+        // Creating a file whose destination already exists via rename leaves no orphaned dirs.
+        assert_eq!(folder.rename("notes/missing.md", "orphan/sub/file.md"), Err(Refused::Missing));
+        assert!(!folder.path().join("orphan").exists());
+        // Direct make_parents rollback when an existing nested component is not a directory.
+        std::fs::create_dir_all(folder.path().join("new_dir")).unwrap();
+        std::fs::write(folder.path().join("new_dir/blocker"), "x").unwrap();
+        assert_eq!(folder.write("new_dir/blocker/leaf.txt", b"x", None), Err(Refused::Exists));
     }
 }

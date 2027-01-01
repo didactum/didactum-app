@@ -151,7 +151,13 @@ pub(crate) fn mark(
     for item in items.iter_mut() {
         pace.judge(item);
     }
-    let usual = recommended_tier(hw.total_ram_gb);
+    let floor = recommended_tier(hw.total_ram_gb);
+    let usual = picks
+        .iter()
+        .map(|(tier, _)| *tier)
+        .filter(|tier| (*tier as usize) <= (floor as usize))
+        .max_by_key(|tier| *tier as usize)
+        .unwrap_or(floor);
     let by_memory = picks.iter().find(|(tier, _)| *tier == usual).map(|(_, at)| *at);
     let least = ModelTier::ALL[(usual as usize).saturating_sub(1)] as usize;
     let good = |at: usize| {

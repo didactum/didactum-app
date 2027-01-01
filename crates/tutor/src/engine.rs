@@ -31,7 +31,7 @@ use crate::prompt::{
     push_explainer_outline_line,
 };
 use crate::tools::{
-    producer_kinds, producer_tool_definitions,
+    may_draw, producer_kinds, producer_tool_definitions,
     execute_load_skill_with_registry, foreground_tool_definitions, inspect_attachment, parse_get_explainer_args, parse_read_conversation_args, parse_search_conversations_args,
     parse_link_concepts_args, parse_log_mastery_args, parse_organize_library_args,
     parse_save_learner_profile_args, parse_search_library_args, parse_show_args,
@@ -197,8 +197,8 @@ impl TutorEngine {
         let skills = host.skill_registry();
         let style = host.chat_style();
         let plain_tools = producer_tool_definitions(&style.producers);
-        // Markup is the person's own text unless this chat may draw or make things.
-        let passes_markup = self.plain && style.producers.is_empty();
+        // `<stage>` markup is the person's own text unless this chat may draw.
+        let passes_markup = self.plain && !may_draw(&style.producers);
         let system_prompt = if self.plain {
             plain_system_prompt(&style)
         } else {
@@ -3955,7 +3955,7 @@ where
                 ExternalActionFilter::with_stage_id(attempt_stage_id)
                     .with_conversation(&conv_id)
                     .with_prior_stage(active_prior_stage.clone())
-                    .pass_through(plain && style.producers.is_empty()),
+                    .pass_through(plain && !may_draw(&style.producers)),
             ));
             let filter_cb = std::sync::Arc::clone(&filter);
             let drafts = std::sync::Arc::new(std::sync::Mutex::new(crate::sketch::DraftTracker::new()));
@@ -4589,6 +4589,12 @@ mod tests {
         let (out, sent, made) = plain_with(&[], "draw it", DRAWN).await;
         assert_eq!((out.content.as_str(), made.len()), (DRAWN, 0));
         assert!(sent["tools"].as_array().is_none_or(Vec::is_empty) && !sent.to_string().contains("mermaid\\nflowchart LR\\n  App"));
+
+        // Non-drawing producers (slides, notebooks) expose `make` without enabling `<stage>` interception.
+        let (out, sent, made) = plain_with(&["slides", "notebooks"], "draw it", DRAWN).await;
+        assert_eq!((out.content.as_str(), made.len()), (DRAWN, 0));
+        let kinds = &sent["tools"][0]["function"]["parameters"]["properties"]["kind"]["enum"];
+        assert_eq!(*kinds, json!(["slideshow", "notebook"]));
     }
 
     #[test]

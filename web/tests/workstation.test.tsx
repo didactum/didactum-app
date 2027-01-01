@@ -23,6 +23,7 @@ vi.mock('../src/brand.generated', async (original) => {
       optionalProducers: ['diagrams', 'slides'],
       fastBadgeTokS: 100,
       fastBadgeLabel: 'Rapid',
+      fastBadgeIcon: '/fast-icon.svg',
     },
   };
 });
@@ -109,6 +110,10 @@ describe('the first run', () => {
       'Speed: 5 of 5, About 118 tok/s on this Mac',
     ]);
     expect(card.querySelector('.fast-badge')!.textContent).toContain('Rapid');
+    expect(card.querySelector('.fast-badge img')).toBeNull();
+    const badgeIcon = card.querySelector<HTMLElement>('.fast-badge-icon')!;
+    expect(badgeIcon).toBeTruthy();
+    expect(badgeIcon.style.maskImage || badgeIcon.getAttribute('style')).toContain('/fast-icon.svg');
 
     let stop!: (reason: unknown) => void;
     let arrive!: (value: unknown) => void;
@@ -145,6 +150,68 @@ describe('the first run', () => {
     await press('Plan three days in Lisbon');
     expect(call).toHaveBeenCalledWith('send_chat_message', expect.objectContaining({ content: 'Plan three days in Lisbon' }));
     expect(root.querySelector('.first-reply')).toBeNull();
+  });
+
+  it('cancelling a paused download calls backend cancel_download to clean staging', async () => {
+    installed = false;
+    let stop!: (reason: unknown) => void;
+    answers.local_engine_download_model = () => new Promise((_, reject) => (stop = reject));
+    answers.local_engine_pause_download = () => ({ paused: true });
+    answers.local_engine_cancel_download = () => ({ cancelled: true });
+    await open();
+
+    await press('Download & Start');
+    await tell('installProgress', { stage: 'downloading', message: '', percent: 35, bytesDone: 3e9, bytesTotal: 9e9, done: false, error: null });
+    await press('Pause');
+    await tell('installProgress', { stage: 'paused', message: '', percent: null, bytesDone: null, bytesTotal: null, done: true, error: null });
+    await act(() => stop(Object.assign(new Error('paused'), { code: 'cancelled' })));
+    await settle();
+
+    expect(button('Resume')).toBeTruthy();
+    await press('Cancel');
+    expect(call).toHaveBeenCalledWith('local_engine_cancel_download', { repoId: 'o/m' });
+    expect(button('Resume')).toBeUndefined();
+    expect(root.querySelector('.install-progress')).toBeNull();
+  });
+
+  it('keeps FirstReply across view switches during download and via Choose another model', async () => {
+    installed = false;
+    let arrive!: (value: unknown) => void;
+    answers.local_engine_download_model = () => new Promise((resolve) => (arrive = resolve));
+    answers.local_engine_set_active_model = answers.local_engine_start = () => ({ installed: true, running: true, activeModel: 'o/m', offlineMode: true, hardware: { totalRamGb: 48 } });
+    answers.tasks_state = () => ({ folder: null, status: 'ready', kind: null, instruction: '', steps: [], answer: '', changes: [], skipped: [], canUndo: false, error: null });
+    await open();
+
+    // Switch away to Tasks while the first model downloads, then return to Chat.
+    await press('Download & Start');
+    await press('Tasks');
+    installed = true;
+    await act(() => arrive({ ...model, installed: true }));
+    await settle();
+    await press('Chat');
+    expect(root.querySelector('.first-reply')).toBeTruthy();
+    await press('Skip');
+    expect(root.querySelector('.first-reply')).toBeNull();
+
+    // Also works when picking an alternate model via "Choose another model".
+    render(null, root);
+    installed = false;
+    const alt = { ...model, id: 'alt', repoId: 'o/alt', displayName: 'Alt 12B', recommendedForHost: false };
+    answers.local_engine_models = () => [
+      { ...model, installed: false, localPath: null },
+      { ...alt, installed, localPath: installed ? '/alt' : null },
+    ];
+    answers.local_engine_status = () => ({ installed: true, running: installed, loadedModels: [], activeModel: installed ? 'o/alt' : null, offlineMode: true, hardware: { totalRamGb: 48 } });
+    answers.local_engine_download_model = () => new Promise((resolve) => (arrive = resolve));
+    await open();
+    await press('Choose another model');
+    const altRow = root.querySelector<HTMLButtonElement>('[data-model="alt"]')!;
+    await act(() => void altRow.click());
+    await settle();
+    installed = true;
+    await act(() => arrive({ ...alt, installed: true }));
+    await settle();
+    expect(root.querySelector('.first-reply')).toBeTruthy();
   });
 });
 
@@ -193,6 +260,23 @@ describe('Tasks', () => {
     expect(call).toHaveBeenCalledWith('tasks_apply', { changes: [0] });
     await press('Undo');
     expect(call).toHaveBeenCalledWith('tasks_undo', {});
+  });
+
+  it('does not show Done when all changes are refused during apply', async () => {
+    answers.tasks_state = () => task({ status: 'review', kind: 'transform', changes: [{ ...line, id: 0, action: 'edit', path: 'a.md', diff: [...line.diff] }] });
+    answers.tasks_apply = () =>
+      task({
+        status: 'review',
+        kind: 'transform',
+        changes: [{ ...line, id: 0, action: 'edit', path: 'a.md', diff: [...line.diff], refused: 'changed' }],
+      });
+    await open();
+    await press('Tasks');
+    await press('Apply 1 change');
+    expect(root.textContent).toContain('Changed since it was read');
+    expect(root.textContent).not.toContain('Done');
+    expect(button('Apply 0 changes')).toBeUndefined();
+    expect(button('New task')).toBeTruthy();
   });
 
   it('keeps what an event said over an older reply', async () => {
@@ -255,14 +339,49 @@ describe('Settings', () => {
     expect(call).toHaveBeenCalledWith('license_portal');
   });
 
-  it('shows a team, and leaves an invite for the person to take up', async () => {
+  it('shows a team, seat progress bar, and leaves an invite for the person to take up', async () => {
     answers.license_status = answers.license_refresh = () => held({ org: { name: 'Ada & Co', seatsUsed: 4, seatLimit: 10 } });
     await open();
     await tell('licenseInvite', { code: 'join-me', error: null });
     expect(root.querySelector('.account')!.textContent).toMatch(/Ada & Co.*4 \/ 10 seats/);
+    const seatBar = root.querySelector('.account-team [role="progressbar"]')!;
+    expect([seatBar.getAttribute('aria-valuenow'), seatBar.getAttribute('aria-valuemax'), seatBar.getAttribute('aria-valuetext')]).toEqual([
+      '4',
+      '10',
+      '4 / 10 seats',
+    ]);
     expect(button('Manage team & seats ↗')).toBeTruthy();
     expect(root.querySelector<HTMLInputElement>('input[aria-label="Licence key"]')!.value).toBe('join-me');
     expect(call.mock.calls.some(([cmd]) => cmd === 'license_activate')).toBe(false);
+  });
+
+  it('formats numeric Unix-second timestamps as human dates, keeps portal when account is null, and never leaks 0', async () => {
+    answers.license_status = answers.license_refresh = () =>
+      held({
+        paidMonths: 0,
+        monthsToOwn: 0,
+        pausedUntil: '1767225600',
+        devices: [{ id: 'd2', name: 'Travel', lastSeenAt: '1767225600', current: false }],
+      });
+    answers.local_engine_models = () => [{ ...model, installed: true, localPath: '/m', decodeTokS: 0, isFastBadge: false }];
+    await open();
+    expect(root.querySelector('.work-active')!.textContent).not.toContain('0');
+    await press('Settings');
+    const accountText = root.querySelector('.account')!.textContent!;
+    expect(accountText).not.toContain('1767225600');
+    expect(accountText).toMatch(/Dec 31, 2025|Jan 1, 2026/);
+    expect(root.querySelector('.ownership')).toBeNull();
+
+    // Portal button stays visible even when account is null if PRODUCT.portalUrl is set.
+    render(null, root);
+    answers.license_status = answers.license_refresh = () => ({
+      state: 'licensed', unlocked: true, plan: 'pro', expires: null, daysLeft: null, fallbackVersion: null, account: null,
+    });
+    await open();
+    await press('Settings');
+    expect(button('Manage billing & devices ↗')).toBeTruthy();
+    await press('Manage billing & devices ↗');
+    expect(call).toHaveBeenCalledWith('license_portal');
   });
 
   it('saves the custom instructions and whether the Mac stays awake', async () => {

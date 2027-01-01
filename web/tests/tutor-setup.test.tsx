@@ -157,4 +157,26 @@ describe('one-tap setup', () => {
     act(() => chips[0]!.click());
     expect(onThinking).toHaveBeenCalledWith(true);
   });
+
+  it('suppresses .chat-empty starter chips while FirstReply is showing', () => {
+    const onFirstReply = vi.fn();
+    const host = document.createElement('div');
+    act(() =>
+      render(
+        <ChatPane
+          chat={{ messages: [], attachments: [], draft: '' } as never}
+          aiReady
+          tutorName="Tutor"
+          activeExplainer={null}
+          onOpenExplainer={() => {}}
+          onFirstReply={onFirstReply}
+          thinking={false}
+          onThinking={() => {}}
+        />,
+        host,
+      ),
+    );
+    expect(host.querySelector('.first-reply')).not.toBeNull();
+    expect(host.querySelector('.chat-empty')).toBeNull();
+  });
 });

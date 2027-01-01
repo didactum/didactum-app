@@ -59,6 +59,44 @@ fn words(value: &Value) -> Option<String> {
     plain.then_some(text)
 }
 
+/// Unix epoch seconds formatted as UTC RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
+fn unix_to_rfc3339(secs: i64) -> Option<String> {
+    if !(0..=253_402_300_799).contains(&secs) {
+        return None;
+    }
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let (hour, minute, second) = (sod / 3_600, (sod % 3_600) / 60, sod % 60);
+    // Howard Hinnant's civil-from-days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    Some(format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"))
+}
+
+/// An RFC 3339 timestamp, whether the server sent an ISO string or Unix epoch seconds.
+fn timestamp(value: &Value) -> Option<String> {
+    match value {
+        Value::Number(number) => number.as_i64().and_then(unix_to_rfc3339),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                trimmed.parse::<i64>().ok().and_then(unix_to_rfc3339)
+            } else {
+                words(value)
+            }
+        }
+        _ => None,
+    }
+}
+
 fn count(value: &Value) -> Option<u32> {
     value.as_u64().and_then(|n| u32::try_from(n).ok())
 }
@@ -97,7 +135,7 @@ impl Account {
         FIELDS.iter().any(|field| answer.get(field).is_some()).then(|| Self {
             paid_months: count(&answer["paid_months_accumulated"]),
             months_to_own: count(&answer["perpetual_months_required"]).filter(|n| *n > 0),
-            paused_until: words(&answer["paused_until"]),
+            paused_until: timestamp(&answer["paused_until"]),
             org: words(&answer["org"]["name"]).map(|name| Org {
                 name,
                 seats_used: count(&answer["org"]["seats_used"]),
@@ -107,7 +145,7 @@ impl Account {
                 Some(Device {
                     id: words(&device["device_id"]).filter(|id| is_device_id(id))?,
                     name: words(&device["device_name"]),
-                    last_seen_at: words(&device["last_seen_at"]),
+                    last_seen_at: timestamp(&device["last_seen_at"]),
                     current: device["current"].as_bool().unwrap_or(false),
                 })
             }),
@@ -116,7 +154,7 @@ impl Account {
                     id: words(&addon["id"])?,
                     version_cap: words(&addon["version_cap"]),
                     seats: count(&addon["seats"]),
-                    expires_at: words(&addon["expires_at"]),
+                    expires_at: timestamp(&addon["expires_at"]),
                     status: words(&addon["status"]),
                 })
             }),
@@ -158,6 +196,27 @@ mod tests {
         assert_eq!((account.paid_months, account.months_to_own, account.devices.len()), (Some(7), Some(12), 1));
         assert_eq!(account.org.unwrap().seat_limit, Some(10));
         assert_eq!(account.portal_url.as_deref(), Some("https://example.test/account"));
+    }
+
+    #[test]
+    fn numeric_unix_second_timestamps_become_rfc3339() {
+        let account = Account::parse(&json!({
+            "paused_until": 1767225600,
+            "devices": [
+                { "device_id": "a1", "device_name": "Studio", "last_seen_at": 1709210096, "current": false },
+                { "device_id": "a2", "device_name": "Air", "last_seen_at": "1767225600", "current": false },
+                { "device_id": "a3", "device_name": "Mini", "last_seen_at": -5, "current": false },
+            ],
+            "addons": [
+                { "id": "pack", "expires_at": 1767225600, "status": "active" },
+            ],
+        }))
+        .unwrap();
+        assert_eq!(account.paused_until.as_deref(), Some("2026-01-01T00:00:00Z"));
+        assert_eq!(account.devices[0].last_seen_at.as_deref(), Some("2024-02-29T12:34:56Z"));
+        assert_eq!(account.devices[1].last_seen_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+        assert_eq!(account.devices[2].last_seen_at, None);
+        assert_eq!(account.addons[0].expires_at.as_deref(), Some("2026-01-01T00:00:00Z"));
     }
 
     #[test]

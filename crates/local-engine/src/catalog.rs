@@ -20,7 +20,7 @@ use crate::tiers;
 pub(crate) const BRACKET_16: f64 = 15.5;
 pub(crate) const BRACKET_24: f64 = 23.5;
 pub(crate) const BRACKET_36: f64 = 35.5;
-pub(crate) const BRACKET_48: f64 = 47.5;
+pub(crate) const BRACKET_64: f64 = 63.5;
 
 /// Swap usage threshold (MB) above which 16 GB compact Macs are likely to hit HTTP 507
 /// on 6+ GB models unless the learner closes other apps or picks the 3.1 GB model.
@@ -354,10 +354,10 @@ pub const CATALOG: [CatalogEntry; 20] = [
         tier: ModelTier::Fast,
         family: INKLING_FAMILY,
         repo_id: INKLING_VQ2_REPO_ID,
-        display_name: "Inkling 2 · Mini VQ2",
-        size_gb: 8.4,
+        display_name: "Inkling 2 · Mini",
+        size_gb: 9.0,
         min_ram_gb: 16,
-        comfort_ram_gb: 16,
+        comfort_ram_gb: 24,
         supports_vision: true,
         intelligence: 3,
     },
@@ -365,7 +365,7 @@ pub const CATALOG: [CatalogEntry; 20] = [
         tier: ModelTier::Fast,
         family: INKLING_FAMILY,
         repo_id: "lmstudio-community/Inkling-2-Mini-MLX-4bit",
-        display_name: "Inkling 2 · Mini",
+        display_name: "Inkling 2 · Mini Plus",
         size_gb: 17.27,
         min_ram_gb: 32,
         comfort_ram_gb: 32,
@@ -553,7 +553,7 @@ pub const CATALOG: [CatalogEntry; 20] = [
         family: MISTRAL_FAMILY,
         repo_id: MISTRAL_FITQ_REPO_ID,
         display_name: "Mistral 5 · 95B",
-        size_gb: 34.1,
+        size_gb: 36.4,
         min_ram_gb: 64,
         comfort_ram_gb: 64,
         supports_vision: true,

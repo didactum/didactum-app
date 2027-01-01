@@ -297,15 +297,23 @@ impl Tasks {
         }
         let folder = session.folder.clone().ok_or_else(|| ApiError::bad_request("choose a folder first"))?;
         let Session { view, changes, undo, .. } = &mut *session;
+        let (mut applied, mut refused) = (0usize, 0usize);
         for (id, change) in changes.iter().enumerate().filter(|(id, _)| accepted.contains(id)) {
             let done = make_change(&folder, change);
+            if done.is_ok() {
+                applied += 1;
+            } else {
+                refused += 1;
+            }
             if let Some(shown) = view.changes.get_mut(id) {
                 shown.applied = done.is_ok();
                 shown.refused = done.as_ref().err().copied();
             }
             undo.extend(done.ok());
         }
-        view.status = Status::Applied;
+        if !(applied == 0 && refused > 0) {
+            view.status = Status::Applied;
+        }
         view.can_undo = !undo.is_empty();
         Ok(view.clone())
     }
@@ -342,9 +350,15 @@ impl Tasks {
 fn make_change(folder: &Folder, change: &Change) -> Result<Undo, Refused> {
     match change {
         Change::Write { path, text, replaces } => {
-            // Read before it is replaced, and checked against what was shown while replacing.
+            // Read before it is replaced, and verify it still matches what was shown before writing.
             let before = match replaces {
-                Some(_) => Some(folder.read(path)?.text.into_bytes()),
+                Some(expected) => {
+                    let before_file = folder.read(path)?;
+                    if before_file.whole != Some(*expected) {
+                        return Err(Refused::Changed);
+                    }
+                    Some(before_file.text.into_bytes())
+                }
                 None => None,
             };
             let made = folder.write(path, text, *replaces)?;

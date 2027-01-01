@@ -351,7 +351,7 @@ export function LocalEngineSetupModal(props: {
 
       <div class="drawer-body">
         {/* Closing the drawer does not stop a transfer: show it when the drawer comes back. */}
-        {busy === null && progress && !progress.done && (
+        {busy === null && paused === null && progress && !progress.done && (
           <TutorDownload
             label={t('localEngine.transfer')}
             progress={progress}
@@ -398,10 +398,14 @@ export function LocalEngineSetupModal(props: {
                     onPause={() => void pauseDownload((reason) => setError(errorText(reason)), downloadingRepoId)}
                     onResume={paused ?? undefined}
                     onCancel={() => {
-                      if (!paused) return void cancelDownload(downloadingRepoId);
-                      setPaused(null);
-                      setDownloading(null);
-                      props.onClearProgress();
+                      const wasPausedNow = paused !== null;
+                      void cancelDownload(downloadingRepoId, { paused: wasPausedNow }).then((ok) => {
+                        if (ok && wasPausedNow) {
+                          setPaused(null);
+                          setDownloading(null);
+                          setDownloadingRepoId(null);
+                        }
+                      });
                     }}
                     cancelling={cancellingDownload}
                   />

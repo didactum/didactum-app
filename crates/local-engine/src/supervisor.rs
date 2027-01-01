@@ -1924,10 +1924,20 @@ impl LocalEngineSupervisor {
     }
 
     /// Signal an active download to abort (see [`model_ids_match`]), or all of them when
-    /// `repo_id` is `None`. Returns `true` if at least one was signalled.
+    /// `repo_id` is `None`. Also cleans up any matching paused partial staging directory under
+    /// `models/.downloads/` when no matching transfer is active. Returns `true` if at least one
+    /// active transfer was signalled or paused partial staging directory was removed.
     pub fn cancel_download(&self, repo_id: Option<&str>) -> bool {
         let target = repo_id.map(str::trim).filter(|s| !s.is_empty());
-        transfers::stop(&self.inner.transfers, target, Stop::Cancel)
+        let (signalled, active, deleting) =
+            transfers::stop_and_snapshot(&self.inner.transfers, target, Stop::Cancel);
+        let discarded = !deleting
+            && crate::download::discard_paused_staging(
+                &self.inner.config.models_dir,
+                target,
+                &active,
+            );
+        signalled || discarded
     }
 
     /// Like [`Self::cancel_download`], keeping what has arrived: the next

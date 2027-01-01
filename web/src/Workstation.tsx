@@ -46,7 +46,7 @@ type View = Mode | 'settings';
 const fail = (reason: unknown) => notify(errorText(reason), 'bad');
 
 /** Downloads, installs and switches models; shared by the empty chat and Settings. */
-function useModels() {
+function useModels(onFirstReady?: () => void) {
   const [status, setStatus] = useState<LocalEngineStatus | null>(null);
   const [models, setModels] = useState<ModelCatalogItem[] | null>(null);
   const [progress, setProgress] = useState<InstallProgress | null>(null);
@@ -54,6 +54,8 @@ function useModels() {
   /** What the running or paused download brings. */
   const [target, setTarget] = useState<ModelCatalogItem | null>(null);
   const [paused, setPaused] = useState(false);
+  const firstReadyRef = useRef(onFirstReady);
+  firstReadyRef.current = onFirstReady;
   const { cancelling, cancel } = useDownloadCancel({ cancelled: () => setProgress(null), failed: fail });
 
   /** What the server serves may be named differently from the model's own card. */
@@ -74,6 +76,7 @@ function useModels() {
   /** False if it did not get as far as answering. */
   const use = async (model: ModelCatalogItem): Promise<boolean> => {
     if (busy) return false;
+    const isFirstModel = !model.installed && !models?.some((m) => m.installed) && !status?.activeModel;
     expectCancel();
     setBusy(true);
     setTarget(model);
@@ -95,14 +98,18 @@ function useModels() {
     }
     await reload();
     setBusy(false);
+    if (ready && isFirstModel) firstReadyRef.current?.();
     return ready;
   };
   const pause = () => void pauseDownload(fail, target?.repoId);
   const drop = () => {
-    if (!paused) return void cancel(target?.repoId);
-    setPaused(false);
-    setProgress(null);
-    setTarget(null);
+    const wasPausedNow = paused;
+    void cancel(target?.repoId, { paused: wasPausedNow }).then((ok) => {
+      if (ok && wasPausedNow) {
+        setPaused(false);
+        setTarget(null);
+      }
+    });
   };
 
   const remove = async (model: ModelCatalogItem) => {
@@ -205,16 +212,28 @@ function ActiveModel({ models, thinking, writing }: { models: Models; thinking: 
         {t(state === 'loading' ? 'ai.loading' : state !== 'ready' ? 'work.stopped' : thinking ? 'chat.thinking' : 'ai.ready')}
       </span>
       {active?.isFastBadge && <FastBadge live={thinking || writing} bare />}
-      {active?.decodeTokS && (
-        <span class={writing ? 'throughput racing' : 'throughput'} title={speedLine(active)} dir="ltr">
-          {Math.round(active.decodeTokS)} tok/s
+      {(active?.decodeTokS ?? 0) > 0 && (
+        <span class={writing ? 'throughput racing' : 'throughput'} title={speedLine(active!)} dir="ltr">
+          {Math.round(active!.decodeTokS!)} tok/s
         </span>
       )}
     </div>
   );
 }
 
-function Chat({ chat, models, license }: { chat: ReturnType<typeof useChat>; models: Models; license: LicenseStatus | null }) {
+function Chat({
+  chat,
+  models,
+  license,
+  firstReply,
+  onFirstReply,
+}: {
+  chat: ReturnType<typeof useChat>;
+  models: Models;
+  license: LicenseStatus | null;
+  firstReply: boolean;
+  onFirstReply: (text: string | null) => void;
+}) {
   const files = useRef<HTMLInputElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const end = useRef<HTMLDivElement>(null);
@@ -232,17 +251,14 @@ function Chat({ chat, models, license }: { chat: ReturnType<typeof useChat>; mod
 
   /** The model to begin with, until the person would rather see them all. */
   const [all, setAll] = useState(false);
-  const [greeting, setGreeting] = useState(false);
   const first = needsModel && !all ? (models.target ?? hardwareModel(models.models)) : null;
-  const begin = async (model: ModelCatalogItem) => {
-    if (await models.use(model)) setGreeting(true);
-  };
 
   useEffect(() => input.current?.focus(), [chat.activeId, chat.focusRequest]);
   useEffect(() => end.current?.scrollIntoView?.({ block: 'end' }), [chat.messages.length, turn?.text]);
 
   const send = () => {
     if (running || needsModel || (!chat.draft.trim() && !chat.attachments.length)) return;
+    if (firstReply) onFirstReply(null);
     const text = chat.draft;
     chat.setDraft('');
     void chat.send(text, { fromComposer: true });
@@ -252,7 +268,7 @@ function Chat({ chat, models, license }: { chat: ReturnType<typeof useChat>; mod
     <section class="work-chat" data-made={made ? true : undefined} aria-label={t('work.chat')}>
       <ActiveModel models={models} thinking={running && !turn?.text} writing={running && Boolean(turn?.text)} />
       <div class="work-log">
-        {empty && !first && !greeting && <h1>{PRODUCT.tagline}</h1>}
+        {empty && !first && !firstReply && <h1>{PRODUCT.tagline}</h1>}
         {chat.messages.map((m) => (
           <article key={m.id} class={`work-message ${m.role}`} dir="auto">
             {m.role === 'user' ? <p>{m.content}</p> : <Markdown text={m.content} copyable />}
@@ -293,7 +309,7 @@ function Chat({ chat, models, license }: { chat: ReturnType<typeof useChat>; mod
               onOther={() => setAll(true)}
               busy={models.busy}
               progress={models.progress}
-              run={() => void begin(first)}
+              run={() => void models.use(first)}
               onPause={models.pause}
               onCancel={models.cancel}
               cancelling={models.cancelling}
@@ -303,13 +319,10 @@ function Chat({ chat, models, license }: { chat: ReturnType<typeof useChat>; mod
         ) : (
           needsModel && <ModelChoice models={models} license={license} />
         )}
-        {greeting && empty && !needsModel && (
+        {firstReply && empty && !needsModel && (
           <FirstReply
-            onPick={(text) => {
-              setGreeting(false);
-              void chat.send(text);
-            }}
-            onSkip={() => setGreeting(false)}
+            onPick={(text) => onFirstReply(text)}
+            onSkip={() => onFirstReply(null)}
           />
         )}
         <div ref={end} />
@@ -563,7 +576,9 @@ const MODES = (
 export function Workstation() {
   useLocale();
   const [view, setView] = useState<View>(MODES.find(([id]) => id === PRODUCT.defaultMode)?.[0] ?? 'chat');
-  const models = useModels();
+  /** The first model has just arrived, and nothing was asked yet. */
+  const [firstReply, setFirstReply] = useState(false);
+  const models = useModels(() => setFirstReply(true));
   const [license, setLicense] = useLicense();
   const [invite, setInvite] = useState<string | null>(null);
   const ready = models.status === null || aiStatus(models.status).state === 'ready';
@@ -678,7 +693,18 @@ export function Workstation() {
       </nav>
       <main class="workspace">
         <SafeMode status={models.status} busy={models.busy} onFullSpeed={() => void models.fullSpeed()} />
-        {view === 'chat' && <Chat chat={chat} models={models} license={license} />}
+        {view === 'chat' && (
+          <Chat
+            chat={chat}
+            models={models}
+            license={license}
+            firstReply={firstReply}
+            onFirstReply={(text) => {
+              setFirstReply(false);
+              if (text) void chat.send(text);
+            }}
+          />
+        )}
         {view === 'tasks' && <TasksView needsModel={modelMissing(models)} onGetModel={() => setView('settings')} />}
         {view === 'code' && <CodeView onGetModel={() => setView('settings')} />}
         {view === 'settings' && <Settings models={models} license={license} setLicense={setLicense} invite={invite} />}
