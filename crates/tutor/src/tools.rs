@@ -588,6 +588,11 @@ pub trait BuildQueue: Send + Sync {
 pub trait TutorHost: Send + Sync {
     fn list_library_outline(&self) -> BoxFuture<'_, Result<LibraryOutline, TutorError>>;
 
+    /// The person's custom instructions, and what this chat may make.
+    fn chat_style(&self) -> crate::prompt::ChatStyle {
+        crate::prompt::ChatStyle::default()
+    }
+
     /// Present when `make` can be handed to a background builder. Without it every `make` is
     /// written and saved inside the turn.
     fn builds(&self) -> Option<&dyn BuildQueue> {
@@ -1146,6 +1151,49 @@ pub fn foreground_tool_definitions() -> Vec<ToolDefinition> {
     ));
     defs.sort_by(|a, b| a.function.name.cmp(&b.function.name));
     defs
+}
+
+/// The `make` kinds a chat outside study mode may write with these producers on.
+pub(crate) fn producer_kinds(producers: &[String]) -> Vec<&'static str> {
+    [("slides", "slideshow"), ("notebooks", "notebook"), ("cheatsheets", "cheatsheet")]
+        .into_iter()
+        .filter(|(producer, _)| producers.iter().any(|p| p == producer))
+        .map(|(_, kind)| kind)
+        .collect()
+}
+
+/// Whether these producers let a chat draw: a diagram and a free canvas are both a `<stage>`.
+pub(crate) fn may_draw(producers: &[String]) -> bool {
+    producers.iter().any(|p| matches!(p.as_str(), "diagrams" | "stage"))
+}
+
+/// `make` for a chat outside study mode: only the kinds its producers allow, and none of the
+/// fields that belong to a course.
+pub(crate) fn producer_tool_definitions(producers: &[String]) -> Vec<ToolDefinition> {
+    let kinds = producer_kinds(producers);
+    if kinds.is_empty() {
+        return Vec::new();
+    }
+    let mut def = artifact_tool_def(TOOL_MAKE, "");
+    let bodies = [("slideshow", "slides"), ("notebook", "cells"), ("cheatsheet", "sections")];
+    let body: Vec<&str> = bodies.iter().filter(|(k, _)| kinds.contains(k)).map(|(_, f)| *f).collect();
+    let listed: Vec<String> = bodies
+        .iter()
+        .filter(|(k, _)| kinds.contains(k))
+        .map(|(k, f)| format!("{k} -> `{f}`"))
+        .collect();
+    def.function.description = format!(
+        "Make one document, or a new version of one (`update`). `kind` picks the body field: {}. The page is laid out for you and works offline.",
+        listed.join("; ")
+    );
+    if let Some(fields) = def.function.parameters["properties"].as_object_mut() {
+        fields.retain(|name, _| {
+            ["kind", "title", "update", "summary"].contains(&name.as_str()) || body.contains(&name.as_str())
+        });
+        fields["kind"]["enum"] = json!(kinds);
+        fields["summary"]["description"] = json!("One sentence: what is in it.");
+    }
+    vec![def]
 }
 
 /// Page chrome shared by the generated quiz and flashcard pages. Only `var(--dk-*)` colours,

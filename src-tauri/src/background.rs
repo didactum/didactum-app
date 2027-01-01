@@ -59,7 +59,7 @@ impl YieldSignal {
         let weak: Weak<AppState> = Arc::downgrade(state);
         Self {
             turns: state.turn_started.subscribe(),
-            busy: Box::new(move || weak.upgrade().is_some_and(|st| st.is_generating() || also(&st))),
+            busy: Box::new(move || weak.upgrade().is_some_and(|st| st.is_generating() || st.tasks.is_running() || also(&st))),
         }
     }
 

@@ -66,7 +66,7 @@ describe('one-tap setup', () => {
     expect(order).toEqual(['local_engine_install', 'local_engine_download_model', 'local_engine_set_active_model', 'local_engine_start']);
   });
 
-  it('the first-run card downloads the chosen tier in one click and shows one bar', () => {
+  it('the first-run card downloads the chosen tier in one click and shows one bar', async () => {
     const run = vi.fn();
     const onTier = vi.fn();
     const host = document.createElement('div');
@@ -85,7 +85,9 @@ describe('one-tap setup', () => {
       />
     );
     const button = (text: string) => [...host.querySelectorAll('button')].find((b) => b.textContent === text)!;
+    // This Mac is measured first.
     act(() => render(pane(false), host));
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
     const card = host.querySelector('.first-run')!;
     expect(card.textContent).toBe(
       'Download your private tutorRuns 100% offline on this Mac · Balanced (~6 GB)Download & StartChoose speed',

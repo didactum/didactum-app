@@ -286,8 +286,22 @@ pub async fn post_json(url: &str, body: serde_json::Value, limit: Duration) -> R
 
 /// [`post_json`] for a caller that needs the answer: the status, and the body when it is JSON.
 pub async fn post_for_json(url: &str, body: serde_json::Value, limit: Duration) -> Result<(u16, serde_json::Value)> {
+    ask_for_json(Method::POST, url, body, limit).await
+}
+
+/// [`post_for_json`] with `DELETE`.
+pub async fn delete_for_json(url: &str, body: serde_json::Value, limit: Duration) -> Result<(u16, serde_json::Value)> {
+    ask_for_json(Method::DELETE, url, body, limit).await
+}
+
+async fn ask_for_json(
+    method: Method,
+    url: &str,
+    body: serde_json::Value,
+    limit: Duration,
+) -> Result<(u16, serde_json::Value)> {
     let mut request = Request::get(url);
-    request.method = Method::POST;
+    request.method = method;
     request.json = Some(body);
     request.timeout = limit;
     let response = send(request).await?;

@@ -14,7 +14,7 @@ use crate::tools::{
     compile_slideshow_html, compile_test_html, normalize_slug, optional_str, optional_trimmed,
     optional_trimmed_alias, parse_create_flashcards_args, parse_create_quiz_args,
     parse_create_slideshow_args_tallied, parse_patch_explainer_args_tallied, parse_tags,
-    required_str, sanitize_model_html, CheatSection, CreateExplainerRequest,
+    may_draw, producer_kinds, producer_tool_definitions, required_str, sanitize_model_html, CheatSection, CreateExplainerRequest,
     CreateFlashcardsRequest, CreateQuizRequest, ExplainerReadResult, LinkConceptsRequest,
     NotebookCell, PatchExplainerRequest, SanitizerTally, SlideInput, TestQuestion, TutorHost,
     WriteCheckVerdict, MAX_SLIDES, TOOL_MAKE, TOOL_PLAN,
@@ -470,6 +470,66 @@ pub async fn execute_make(
     }
 
     outcome
+}
+
+/// A page written outside a chat, ready to be saved as a file of its own.
+#[derive(Debug, Clone)]
+pub struct CompiledPage {
+    pub title: String,
+    pub kind: ExplainerKind,
+    pub html: String,
+}
+
+/// What a folder task is told about the pages these producers let it write; empty for none.
+pub fn page_prompt(producers: &[String]) -> String {
+    let mut out = String::new();
+    if let [make] = producer_tool_definitions(producers).as_slice() {
+        let schema = serde_json::to_string(&make.function.parameters).unwrap_or_default();
+        out.push_str(&format!(
+            "\n\n<page path=\"Name.html\">\n{{\"kind\":\"...\",\"title\":\"...\", ...}}\n</page>\nA laid-out page that opens in any browser. The body is one JSON object of this schema:\n{schema}"
+        ));
+    }
+    if may_draw(producers) {
+        out.push_str(
+            "\n\n<page kind=\"stage\" path=\"Name.html\">\nscene \"title\"\n@mermaid\nflowchart LR\n  A --> B\n@end\n</page>\n\
+             A drawing. After `scene`, one block: `@mermaid` (flow, sequence, state, class and ER diagrams) or `@plot` (Vega-Lite JSON with inline `data.values`), closed by `@end`.",
+        );
+    }
+    out
+}
+
+/// Lay out a `<page>` of a folder task, if these producers allow its kind.
+pub fn compile_page(kind: Option<&str>, body: &str, producers: &[String], locale: Locale) -> Result<CompiledPage, String> {
+    if kind == Some("stage") {
+        if !may_draw(producers) {
+            return Err("drawings are off".into());
+        }
+        if let Some(finding) = crate::engine::verify_stage_truth(body).first() {
+            return Err(finding.message.clone());
+        }
+        let mut session = stage::Session::new("page");
+        session.feed(body);
+        session.finish();
+        if session.log().is_empty() {
+            return Err("the drawing is empty".into());
+        }
+        let title = crate::engine::stage_session_title(&session);
+        let html = stage::page::stage_html(&session, &title, locale.code, locale.dir());
+        return Ok(CompiledPage { title, kind: ExplainerKind::Board, html });
+    }
+    let args: Value = serde_json::from_str(body.trim())
+        .or_else(|_| serde_json::from_str(&crate::tools::repair_lesson_json(body.trim())))
+        .map_err(|e| format!("the page is not valid JSON: {e}"))?;
+    let asked = args["kind"].as_str().unwrap_or_default().trim();
+    if !producer_kinds(producers).contains(&asked) {
+        return Err(format!("`{asked}` pages are off"));
+    }
+    let (kind, request) = match asked {
+        "slideshow" => (ExplainerKind::Slideshow, parse_create_slideshow_args_tallied(&args, locale, &mut None)?.request),
+        "notebook" => (ExplainerKind::Notebook, parse_make_notebook_args(&args, locale, &mut None)?.0),
+        _ => (ExplainerKind::Cheatsheet, parse_make_cheatsheet_args(&args, locale, &mut None)?.0),
+    };
+    Ok(CompiledPage { title: request.title, kind, html: request.html })
 }
 
 fn rerouted_as_new_note(instead_of_title: &str) -> String {

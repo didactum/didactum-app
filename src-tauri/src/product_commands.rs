@@ -107,6 +107,7 @@ fn resolver(state: &Arc<AppState>) -> Resolver {
                 api_key: state.local_engine.api_key().unwrap_or_default(),
                 model,
                 known,
+                custom_instructions: state.custom_instructions().ok().flatten(),
             })
         }) as Pin<Box<dyn Future<Output = Result<Upstream, String>> + Send>>
     })
@@ -256,6 +257,22 @@ pub async fn license_recover(state: &Arc<AppState>, email: String) -> Result<Val
     crate::license_server::recover(state, &email).await
 }
 
+/// The licence after asking the server about it.
+pub async fn license_refresh(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    crate::license_server::refresh_now(state).await;
+    license_get(state).await
+}
+
+pub async fn license_unlink(state: &Arc<AppState>, device: String) -> Result<Value, ApiError> {
+    crate::license_server::unlink(state, &device).await?;
+    license_get(state).await
+}
+
+pub async fn license_portal(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    crate::license_server::open_portal(state).await?;
+    Ok(Value::Null)
+}
+
 /// Take this Mac off the licence.
 pub async fn license_deactivate(state: &Arc<AppState>) -> Result<Value, ApiError> {
     crate::license_server::deactivate(state).await?;
@@ -264,6 +281,10 @@ pub async fn license_deactivate(state: &Arc<AppState>) -> Result<Value, ApiError
 
 pub async fn hardware_report(state: &Arc<AppState>) -> Result<Value, ApiError> {
     crate::commands::to_json(crate::hardware_bench::probe(state).await?)
+}
+
+pub async fn hardware_tune(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    crate::commands::to_json(crate::hardware_bench::tune(state).await?)
 }
 
 #[cfg(test)]

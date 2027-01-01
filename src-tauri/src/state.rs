@@ -46,6 +46,8 @@ pub const EVENT_TUTOR: &str = protocol::brand_msg!("tutor-event");
 pub const EVENT_INSTALL_PROGRESS: &str = protocol::brand_msg!("install-progress");
 pub const EVENT_LIBRARY_CHANGED: &str = protocol::brand_msg!("library-changed");
 pub const EVENT_LESSON_BUILD: &str = protocol::brand_msg!("lesson-build");
+pub const EVENT_LICENSE_INVITE: &str = protocol::brand_msg!("license-invite");
+pub const EVENT_TASK: &str = protocol::brand_msg!("task");
 pub const EVENT_LOCAL_ENGINE_STATUS: &str = protocol::brand_msg!("local-engine-status");
 pub const EVENT_AIRDROP_RECEIVED: &str = protocol::brand_msg!("airdrop-received");
 pub const EVENT_AIRDROP_WARNING: &str = protocol::brand_msg!("airdrop-warning");
@@ -99,6 +101,13 @@ pub enum AppEvent {
     LibraryChanged(LibraryChangedPayload),
     /// One background lesson build changed or moved on.
     LessonBuild(protocol::types::LessonBuildView),
+    /// An invite link was opened. `code` waits for the person when a licence is already here.
+    LicenseInvite {
+        code: Option<String>,
+        error: Option<String>,
+    },
+    /// The folder task moved on.
+    Task(Box<crate::tasks::TaskView>),
     LocalEngineStatus(LocalEngineStatus),
     KioskStatus(KioskStatus),
     KioskUnlockRequested,
@@ -169,6 +178,8 @@ impl AppEvent {
             Self::InstallProgress(_) => EVENT_INSTALL_PROGRESS,
             Self::LibraryChanged(_) => EVENT_LIBRARY_CHANGED,
             Self::LessonBuild(_) => EVENT_LESSON_BUILD,
+            Self::LicenseInvite { .. } => EVENT_LICENSE_INVITE,
+            Self::Task(_) => EVENT_TASK,
             Self::LocalEngineStatus(_) => EVENT_LOCAL_ENGINE_STATUS,
             Self::KioskStatus(_) => EVENT_KIOSK_STATUS,
             Self::KioskUnlockRequested => EVENT_KIOSK_UNLOCK_REQUESTED,
@@ -197,6 +208,8 @@ impl AppEvent {
             Self::InstallProgress(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
             Self::LibraryChanged(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
             Self::LessonBuild(v) => serde_json::to_value(v).unwrap_or_else(|_| json!({})),
+            Self::LicenseInvite { code, error } => json!({ "code": code, "error": error }),
+            Self::Task(v) => serde_json::to_value(v).unwrap_or_else(|_| json!({})),
             Self::LocalEngineStatus(s) => serde_json::to_value(s).unwrap_or_else(|_| json!({})),
             Self::KioskStatus(s) => serde_json::to_value(s).unwrap_or_else(|_| json!({})),
             Self::KioskUnlockRequested => json!({}),
@@ -366,6 +379,11 @@ pub struct AppSettings {
     /// A key is stored for the endpoint. The key itself never leaves the backend.
     #[serde(default)]
     pub custom_api_key_set: bool,
+    /// What the person asked of every reply, as the system prompt carries it.
+    #[serde(default)]
+    pub custom_instructions: Option<String>,
+    #[serde(default = "default_true")]
+    pub keep_awake: bool,
 }
 
 fn default_true() -> bool {
@@ -406,6 +424,8 @@ impl Default for AppSettings {
             custom_endpoint_url: None,
             custom_model: None,
             custom_api_key_set: false,
+            custom_instructions: None,
+            keep_awake: true,
         }
     }
 }
@@ -426,6 +446,10 @@ pub const LEGACY_SETTING_ENGINE_API_KEY: &str = "omlx_api_key";
 pub const SETTING_CUSTOM_URL: &str = "custom_endpoint_url";
 pub const SETTING_CUSTOM_MODEL: &str = "custom_model";
 pub const SETTING_CUSTOM_API_KEY: &str = "custom_api_key";
+
+/// What the person asked of every reply; each profile has its own.
+pub const SETTING_CUSTOM_INSTRUCTIONS: &str = "custom_instructions";
+pub const SETTING_KEEP_AWAKE: &str = "keep_awake";
 
 const ENGINE_DIR: &str = "local-engine";
 /// The engine folder of releases through 1.6.0.
@@ -666,6 +690,9 @@ pub struct AppState {
     /// Held while a coding agent is connected, updated or restored.
     pub agents_lock: tokio::sync::Mutex<()>,
     pub bench: crate::hardware_bench::Bench,
+    pub tasks: crate::tasks::Tasks,
+    /// Keeps the Mac from sleeping under a download, a reply or a task.
+    pub power: Arc<crate::power::KeepAwake>,
     pub event_tx: broadcast::Sender<AppEvent>,
     pub active_turns: Mutex<HashMap<String, CancelToken>>,
     pub active_continuation_turns: Mutex<HashMap<String, CancelToken>>,
@@ -950,6 +977,9 @@ impl AppState {
             event_tx.clone(),
         ));
 
+        let keep_awake = machine_db.get_setting(SETTING_KEEP_AWAKE)?.and_then(|v| v.as_bool());
+        let power = crate::power::KeepAwake::new(keep_awake.unwrap_or(true));
+
         Ok(Self {
             data_dir: config.data_dir,
             local_engine_dir,
@@ -971,9 +1001,11 @@ impl AppState {
             hot_updates,
             updater,
             telemetry,
-            gateway: crate::gateway::Gateway::new(protocol::product::GATEWAY_PORT),
             agents_lock: tokio::sync::Mutex::new(()),
             bench: crate::hardware_bench::Bench::default(),
+            tasks: crate::tasks::Tasks::default(),
+            gateway: crate::gateway::Gateway::new(protocol::product::GATEWAY_PORT).keeping_awake(Arc::clone(&power)),
+            power,
             event_tx,
             active_turns: Mutex::new(HashMap::new()),
             active_continuation_turns: Mutex::new(HashMap::new()),
@@ -1039,10 +1071,10 @@ impl AppState {
             .is_empty()
     }
 
-    /// Whether a reply or a background build is running: nothing that restarts the model or
+    /// Whether a reply, a folder task or a background build is running: nothing that restarts the model or
     /// the app should start now.
     pub fn is_busy(&self) -> bool {
-        self.is_generating() || self.builds.running_count() > 0
+        self.is_generating() || self.tasks.is_running() || self.builds.running_count() > 0
     }
 
     pub fn has_active_turn(&self, conversation_id: &str) -> bool {
@@ -1465,6 +1497,8 @@ impl AppState {
     ) -> Result<(ProfileSummary, ProfileSwitchCleanup), ApiError> {
         // Switch, create, delete and restore all pass here.
         self.control.end_for_profile_switch();
+        // The folder was opened by the one who leaves.
+        self.tasks.close();
         self.active_continuation_turns
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1644,7 +1678,14 @@ impl AppState {
                 .get_setting(SETTING_CUSTOM_API_KEY)?
                 .and_then(|v| v.as_str().map(|k| !k.trim().is_empty()))
                 .unwrap_or(false),
+            custom_instructions: self.custom_instructions()?,
+            keep_awake: get_bool(SETTING_KEEP_AWAKE, defaults.keep_awake)?,
         })
+    }
+
+    pub fn custom_instructions(&self) -> Result<Option<String>, ApiError> {
+        let stored = self.get_setting(SETTING_CUSTOM_INSTRUCTIONS)?;
+        Ok(stored.as_ref().and_then(Value::as_str).and_then(tutor::clean_custom_instructions))
     }
 
     pub fn register_showing_token(&self, explainer_id: &str, token: String) {
@@ -1953,6 +1994,8 @@ mod settings_tests {
             super::EVENT_INSTALL_PROGRESS,
             super::EVENT_LIBRARY_CHANGED,
             super::EVENT_LESSON_BUILD,
+            super::EVENT_LICENSE_INVITE,
+            super::EVENT_TASK,
             super::EVENT_LOCAL_ENGINE_STATUS,
             super::EVENT_AIRDROP_RECEIVED,
             super::EVENT_AIRDROP_WARNING,

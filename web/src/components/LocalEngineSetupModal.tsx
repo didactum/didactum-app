@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText, refreshAgyModels } from '../api';
 import { switchUpdateChannel } from '../hooks/useAppUpdate';
-import { announceCancelled, expectCancel, useDownloadCancel } from '../hooks/useDownloadCancel';
+import { announceCancelled, expectCancel, pauseDownload, useDownloadCancel, wasPaused } from '../hooks/useDownloadCancel';
 import { t, tn } from '../i18n';
 import {
   activateLocalModel,
@@ -42,6 +42,7 @@ import { Icon } from './Icons';
 import { findLocalModel, folderId, LocalModelPicker, runnable } from './LocalModelPicker';
 import { hasTiers, ProviderSwitch, TierPicker, TutorDownload } from './TierPicker';
 import { IconButton, Modal, notify } from './ui';
+import { CustomInstructions } from './CustomInstructions';
 
 const CHANNELS = [
   ['stable', 'localEngine.channelStable'],
@@ -107,6 +108,8 @@ export function LocalEngineSetupModal(props: {
   const [apiKey, setApiKey] = useState('');
   const [apiKeySet, setApiKeySet] = useState(false);
   const [diagnostics, setDiagnostics] = useState(true);
+  const [instructions, setInstructions] = useState<string | null>(null);
+  const [awake, setAwake] = useState(true);
   const [kioskLocked, setKioskLocked] = useState(false);
   const cancellingRef = useRef(false);
   const activeOpRef = useRef(0);
@@ -147,6 +150,8 @@ export function LocalEngineSetupModal(props: {
       setUpdateSource(s.updateUrl ?? '');
       setApiKeySet(Boolean(s.localEngineApiKeySet));
       setDiagnostics(s.telemetryEnabled ?? true);
+      setInstructions(s.customInstructions ?? '');
+      setAwake(s.keepAwake ?? true);
     }, () => {});
     call<AppUpdateStatus>('app_update_status').then((st) => {
       if (mountedRef.current) setAppUpdate(st);
@@ -171,6 +176,8 @@ export function LocalEngineSetupModal(props: {
       if (mountedRef.current) {
         if (key === 'start' && cancellingRef.current) {
           // User cancelled engine start.
+        } else if (key === 'model' && isCancelledError(reason) && wasPaused()) {
+          // Its bar stays, with the way to go on.
         } else if (key === 'model' && isCancelledError(reason)) {
           props.onClearProgress();
           announceCancelled();
@@ -197,6 +204,8 @@ export function LocalEngineSetupModal(props: {
     void command('stop', 'local_engine_stop');
   };
 
+  /** Goes on with the paused download. */
+  const [paused, setPaused] = useState<(() => void) | null>(null);
   const { cancelling: cancellingDownload, cancel: cancelDownload } = useDownloadCancel({
     cancelled: props.onClearProgress,
     failed: (reason) => (mountedRef.current ? setError(errorText(reason)) : notify(errorText(reason), 'bad')),
@@ -212,8 +221,10 @@ export function LocalEngineSetupModal(props: {
   };
 
   const choose = (model: ModelCatalogItem, download: string) => {
+    setPaused(null);
+    expectCancel();
+    setDownloading(null);
     if (!model.installed) {
-      expectCancel();
       setDownloading(download);
       setDownloadingRepoId(model.repoId);
     }
@@ -227,7 +238,10 @@ export function LocalEngineSetupModal(props: {
         onEngines: props.onEngines,
       });
     void run('model', () => (model.installed ? activate() : changesModels(activate))).finally(() => {
-      if (mountedRef.current) {
+      if (!mountedRef.current) return;
+      if (wasPaused()) {
+        setPaused(() => () => choose(model, download));
+      } else {
         setDownloading(null);
         setDownloadingRepoId(null);
       }
@@ -380,7 +394,15 @@ export function LocalEngineSetupModal(props: {
                   <TutorDownload
                     label={downloading}
                     progress={progress}
-                    onCancel={() => void cancelDownload(downloadingRepoId)}
+                    paused={paused !== null}
+                    onPause={() => void pauseDownload((reason) => setError(errorText(reason)), downloadingRepoId)}
+                    onResume={paused ?? undefined}
+                    onCancel={() => {
+                      if (!paused) return void cancelDownload(downloadingRepoId);
+                      setPaused(null);
+                      setDownloading(null);
+                      props.onClearProgress();
+                    }}
                     cancelling={cancellingDownload}
                   />
                 )}
@@ -451,6 +473,12 @@ export function LocalEngineSetupModal(props: {
             ))}
         </section>
 
+        {instructions !== null && !kioskLocked && (
+          <section>
+            <CustomInstructions saved={instructions} />
+          </section>
+        )}
+
         <section>
           <h3>{t('localEngine.look')}</h3>
           <div class="toggle">
@@ -484,6 +512,22 @@ export function LocalEngineSetupModal(props: {
               checked={status?.offlineMode ?? true}
               disabled={busy !== null || kioskLocked}
               onChange={(e) => void setOffline(e.currentTarget.checked)}
+            />
+          </label>
+          <label class="toggle">
+            <strong>{t('prefs.awake')}</strong>
+            <input
+              type="checkbox"
+              role="switch"
+              checked={awake}
+              disabled={busy !== null || kioskLocked}
+              onChange={(e) => {
+                const on = e.currentTarget.checked;
+                void run('awake', async () => {
+                  await call('update_settings', { keepAwake: on });
+                  setAwake(on);
+                });
+              }}
             />
           </label>
           <label class="toggle">

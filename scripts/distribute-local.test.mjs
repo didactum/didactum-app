@@ -127,6 +127,21 @@ test('a live bundle is never offered to a binary without its engine commands', (
   assert.ok(['1.6.1-nightly.5', 'v1.6.1', '1.10.0', '2.0.0'].every(meetsIpcFloor));
 });
 
+test('only a brand that sells licences opens its own links', () => {
+  const tracked = readFileSync(new URL('../src-tauri/Info.plist', import.meta.url), 'utf8');
+  const brand = { slug: 'acme', display: 'Acme', reverse_dns: 'test.acme' };
+  const schemes = (product) => {
+    const file = join(mkdtempSync(join(tmpdir(), 'plist-')), 'Info.plist');
+    writeFileSync(file, infoPlistOverlay({ brand, product }, tracked));
+    const plist = JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', file], { encoding: 'utf8' }));
+    return plist.CFBundleURLTypes?.flatMap((type) => type.CFBundleURLSchemes);
+  };
+  for (const modes of [['study', 'chat'], ['chat', 'tasks']]) {
+    assert.equal(schemes({ modes, licenseEnabled: false }), undefined);
+    assert.deepEqual(schemes({ modes, licenseEnabled: true }), ['acme']);
+  }
+});
+
 test('the bundle of a brand without study mode names neither Didactum nor its subject', () => {
   const brand = { slug: 'acme', display: 'Acme', reverse_dns: 'test.acme' };
   const config = { brand, product: productConfig({ profile: 'personal' }) };

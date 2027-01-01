@@ -23,7 +23,7 @@ use crate::catalog::{family_label, model_family, model_short_name, scan_models_d
 use crate::discover::{
     self, discover_external_server, probe_candidates, DiscoveredServer, DiscoveryCandidate,
 };
-use crate::download::{self, download_in_progress, AdminOutcome};
+use crate::download::{self, download_in_progress, AdminOutcome, Stop};
 use crate::engine::{
     DadeEngine, DetectedBinary, EngineKind, HealthProbe, LaunchConfig, LocalEngine,
 };
@@ -35,7 +35,7 @@ use crate::http::{self, Server};
 pub use crate::http::RetryPolicy;
 use crate::panel::{self, PANEL_MODEL};
 use crate::process::ManagedProcess;
-use crate::progress::{emit, emit_cancelled, emit_error, ProgressSink};
+use crate::progress::{emit, emit_error, emit_stopped, ProgressSink};
 use crate::recommend::Pace;
 
 mod on_device;
@@ -1916,7 +1916,8 @@ impl LocalEngineSupervisor {
         let result = self.fetch_model(repo_id, &progress).await;
         match &result {
             Ok(()) => emit(&progress, "done", format!("{repo_id} is ready"), None),
-            Err(LocalEngineError::Cancelled(msg)) => emit_cancelled(&progress, msg.clone()),
+            Err(LocalEngineError::Cancelled(msg)) => emit_stopped(&progress, "cancelled", msg.clone()),
+            Err(LocalEngineError::Paused(msg)) => emit_stopped(&progress, "paused", msg.clone()),
             Err(error) => emit_error(&progress, error),
         }
         result
@@ -1926,7 +1927,14 @@ impl LocalEngineSupervisor {
     /// `repo_id` is `None`. Returns `true` if at least one was signalled.
     pub fn cancel_download(&self, repo_id: Option<&str>) -> bool {
         let target = repo_id.map(str::trim).filter(|s| !s.is_empty());
-        transfers::cancel(&self.inner.transfers, target)
+        transfers::stop(&self.inner.transfers, target, Stop::Cancel)
+    }
+
+    /// Like [`Self::cancel_download`], keeping what has arrived: the next
+    /// [`Self::download_model`] goes on from there.
+    pub fn pause_download(&self, repo_id: Option<&str>) -> bool {
+        let target = repo_id.map(str::trim).filter(|s| !s.is_empty());
+        transfers::stop(&self.inner.transfers, target, Stop::Pause)
     }
 
     /// Remove a single locally installed model from disk. Refuses while a matching download is

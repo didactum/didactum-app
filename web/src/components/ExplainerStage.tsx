@@ -162,7 +162,7 @@ function primaryJump(detail: ExplainerDetail): ExplainerLink | undefined {
   return order.map((relation) => detail.links.find((l) => l.relation === relation)).find(Boolean);
 }
 
-const SANDBOX = 'allow-scripts allow-forms allow-modals allow-downloads';
+export const SANDBOX = 'allow-scripts allow-forms allow-modals allow-downloads';
 
 const newStudySessionId = () =>
   typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -286,23 +286,13 @@ function isBetCommitContext(stage?: string): boolean {
 
 const REVEAL_DONE = '[STAGE] reveal=done';
 
-/**
- * Lightweight live `<didactum-stage>` surface shown while `<stage>` tokens stream before a
- * saved `explainers/<id>/v<n>/index.html` opens in the sandboxed iframe.
- * Dynamically loads sibling `stage.ts` + `stage.css` assets with zero main-bundle bloat.
- */
-export function LiveStageView(props: {
+/** The board itself: every op, drawn as it arrives. */
+export function StageSurface(props: {
   deltas: Record<string, unknown>[];
   sourceKey?: string;
-  focus: boolean;
-  onToggleFocus: () => void;
-  onClose: () => void;
   onBetCommit?: (context?: StageContext) => void;
   /** Everything the gate held back is now on the board. */
   onRevealDone?: () => void;
-  title?: string;
-  /** The lesson opened underneath this board, when there is one. */
-  pinned?: { title: string; onOpen: () => void };
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const stageElRef = useRef<(HTMLElement & { applyDelta: (d: Record<string, unknown>) => void; destroy?: () => void; haptics?: { setPulseSink?: (cb: (kind: string) => void) => void } }) | null>(null);
@@ -365,6 +355,27 @@ export function LiveStageView(props: {
     }
   }, [props.deltas]);
 
+  return <div class="board-surface" ref={containerRef} data-stage-live="true" />;
+}
+
+/**
+ * Lightweight live `<didactum-stage>` surface shown while `<stage>` tokens stream before a
+ * saved `explainers/<id>/v<n>/index.html` opens in the sandboxed iframe.
+ * Dynamically loads sibling `stage.ts` + `stage.css` assets with zero main-bundle bloat.
+ */
+export function LiveStageView(props: {
+  deltas: Record<string, unknown>[];
+  sourceKey?: string;
+  focus: boolean;
+  onToggleFocus: () => void;
+  onClose: () => void;
+  onBetCommit?: (context?: StageContext) => void;
+  /** Everything the gate held back is now on the board. */
+  onRevealDone?: () => void;
+  title?: string;
+  /** The lesson opened underneath this board, when there is one. */
+  pinned?: { title: string; onOpen: () => void };
+}) {
   return (
     <section class="stage" aria-label={t('stage.label')}>
       <header class="stage-head">
@@ -390,7 +401,7 @@ export function LiveStageView(props: {
       </header>
       <div class="board">
         <div class="board-viewport">
-          <div class="board-surface" ref={containerRef} data-stage-live="true" />
+          <StageSurface deltas={props.deltas} sourceKey={props.sourceKey} onBetCommit={props.onBetCommit} onRevealDone={props.onRevealDone} />
         </div>
       </div>
     </section>

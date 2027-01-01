@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use local_engine::catalog::CATALOG;
+use local_engine::catalog::{CATALOG, MISTRAL_FITQ_REPO_ID};
 use local_engine::engine::LocalEngine;
 use local_engine::hardware::GpuProfile;
 use local_engine::{
@@ -22,8 +22,8 @@ fn every_ram_bracket_recommends_exactly_one_model() {
         (32, vec!["mlx-community/gemma-4-26b-a4b-it-4bit"]),
         (36, vec!["mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit"]),
         (48, vec!["mlx-community/Qwen4-35B-A3B-oQ4e-mtp"]),
-        (64, vec!["mlx-community/Qwen4-35B-A3B-oQ4e-mtp"]),
-        (128, vec!["mistralai/NemoChonk-Nano-95B-A7B-Preview"]),
+        (64, vec![MISTRAL_FITQ_REPO_ID]),
+        (128, vec![MISTRAL_FITQ_REPO_ID]),
     ] {
         let hw = classify_hardware("arm64", "26.1", ram * GIB, Some(0), 500 * GIB);
         let catalog = model_catalog(&hw, empty.path());
@@ -71,7 +71,7 @@ fn every_ram_bracket_recommends_exactly_one_model() {
         assert_eq!(qwen4.family, "qwen4");
         assert_eq!(qwen4.size_gb, 35.22);
         assert_eq!(qwen4.min_ram_gb, 48);
-        assert_eq!(qwen4.recommended_for_host, (48..128).contains(&ram));
+        assert_eq!(qwen4.recommended_for_host, (48..64).contains(&ram));
     }
 
     // A wired limit below the share caps the budget.
@@ -254,6 +254,7 @@ fn every_model_keeps_the_tier_order_and_floor_the_server_has() {
     let table: Vec<_> = CATALOG.iter().map(|e| (e.tier, e.display_name, e.min_ram_gb)).collect();
     use ModelTier::{Balanced, Fast, Genius, Smart};
     let want = [
+        (Fast, "Inkling 2 · Mini VQ2", 16),
         (Fast, "Inkling 2 · Mini", 32),
         (Fast, "Gemma 4 · E4B", 16),
         (Fast, "Qwen 3.5 · 4B", 8),
@@ -272,7 +273,8 @@ fn every_model_keeps_the_tier_order_and_floor_the_server_has() {
         (Smart, "Gemma 4 · 31B", 32),
         // No build of it fits a Mac.
         (Genius, "DeepSeek V4.1 · Flash", 768),
-        (Genius, "Mistral 5 · 95B", 128),
+        (Genius, "Mistral 5 · 95B", 64),
+        (Genius, "Mistral 5 · 95B Preview", 128),
     ];
     assert_eq!(table, want);
 }
@@ -280,18 +282,18 @@ fn every_model_keeps_the_tier_order_and_floor_the_server_has() {
 #[test]
 fn every_mac_resolves_the_four_tiers() {
     let empty = tempfile::tempdir().unwrap();
-    let (qwen4b, inkling) = (Some("Qwen 3.5 · 4B"), Some("Inkling 2 · Mini"));
+    let (qwen4b, inkling) = (Some("Qwen 3.5 · 4B"), Some("Inkling 2 · Mini VQ2"));
     let (qwen9b, gemma26) = (Some("Qwen 3.5 · 9B"), Some("Gemma 4 · 26B"));
     let (glimmer, qwen4) = (Some("Muse Glimmer 1.5 · 30B"), Some("Qwen 4 · 35B"));
     let mistral5 = Some("Mistral 5 · 95B");
     for (ram, want, recommended) in [
         (8, [qwen4b, None, None, None], qwen4b),
-        (16, [qwen4b, qwen9b, None, None], qwen9b),
-        (24, [qwen4b, qwen9b, None, None], qwen9b),
+        (16, [inkling, qwen9b, None, None], qwen9b),
+        (24, [inkling, qwen9b, None, None], qwen9b),
         (32, [inkling, gemma26, None, None], gemma26),
         (36, [inkling, gemma26, glimmer, None], glimmer),
         (48, [inkling, gemma26, qwen4, None], qwen4),
-        (96, [inkling, gemma26, qwen4, None], qwen4),
+        (64, [inkling, gemma26, qwen4, mistral5], mistral5),
         (128, [inkling, gemma26, qwen4, mistral5], mistral5),
     ] {
         let catalog = model_catalog(&mac(ram), empty.path());
@@ -305,7 +307,7 @@ fn every_mac_resolves_the_four_tiers() {
 fn advised(chip: &str, gpu_cores: u64, ram: u64, advice: Option<Advice>) -> [Option<(String, f64)>; 2] {
     let empty = tempfile::tempdir().unwrap();
     let gpu = GpuProfile { chip: chip.into(), gpu_cores: Some(gpu_cores), probed_gb_s: None };
-    let catalog = model_catalog_with_pressure(&mac(ram), empty.path(), None, None, &Pace { gpu, advice });
+    let catalog = model_catalog_with_pressure(&mac(ram), empty.path(), None, None, &Pace { gpu, advice, own: Vec::new() });
     let named = |wanted: fn(&ModelCatalogItem) -> bool| {
         let mut marked = catalog.iter().filter(|m| wanted(m));
         let first = marked.next().map(|m| (m.display_name.clone(), m.decode_tok_s.unwrap()));
@@ -317,12 +319,12 @@ fn advised(chip: &str, gpu_cores: u64, ram: u64, advice: Option<Advice>) -> [Opt
 
 #[test]
 fn a_mac_starts_with_the_smartest_model_that_keeps_up() {
-    let (gemma26, qwen4) = ("Gemma 4 · 26B", "Qwen 4 · 35B");
+    let (gemma26, qwen4, mistral5) = ("Gemma 4 · 26B", "Qwen 4 · 35B", "Mistral 5 · 95B");
     for (chip, cores, ram, first, at_least, deepest) in [
         // Past 100 tokens a second.
-        ("Apple M4 Max", 40, 64, qwen4, 100.0, qwen4),
-        ("Apple M5 Pro", 20, 64, qwen4, 100.0, qwen4),
-        ("Apple M5 Max", 40, 128, qwen4, 100.0, "Mistral 5 · 95B"),
+        ("Apple M4 Max", 40, 64, mistral5, 100.0, mistral5),
+        ("Apple M5 Pro", 20, 64, qwen4, 100.0, mistral5),
+        ("Apple M5 Max", 40, 128, mistral5, 100.0, mistral5),
         ("Apple M4 Max", 32, 36, gemma26, 100.0, "Muse Glimmer 1.5 · 30B"),
         // Nothing worth its memory reaches 100, so 60 will do.
         ("Apple M5 Pro", 20, 36, "Muse Glimmer 1.5 · 30B", 60.0, "Muse Glimmer 1.5 · 30B"),
@@ -362,7 +364,7 @@ fn a_servers_advice_is_taken_only_where_it_fits_this_mac() {
         "someone/else",
     ] {
         let (name, speed) = answer("m", repo);
-        assert_eq!(name, "Qwen 4 · 35B", "{repo}");
+        assert_eq!(name, "Mistral 5 · 95B", "{repo}");
         assert!(speed < 300.0, "a speed the server only worked out is not shown: {speed}");
     }
     assert_eq!(Advice::parse(&serde_json::json!({ "error": "down" })), None);
@@ -405,7 +407,7 @@ fn a_tier_uses_what_is_on_disk_before_it_downloads() {
     // Neither the learner's own model nor one the engine refuses is ever chosen for them.
     install("My-Finetune", 3.0, r#"{"model_type":"llama"}"#);
     install("google/gemma-4-e2b", 3.0, r#"{"model_type":"gemma4"}"#);
-    assert_eq!(picks(&at(16))[0], Some("Qwen 3.5 · 4B"));
+    assert_eq!(picks(&at(16))[0], Some("Inkling 2 · Mini VQ2"));
 
     // Lower-ranked and already here beats best and 15 GB away.
     install("mlx-community/gemma-3-12b-it-4bit", 8.07, r#"{"model_type":"gemma3"}"#);
@@ -449,11 +451,45 @@ fn a_native_mistral_release_is_a_complete_model() {
     std::fs::write(dir.join("consolidated-00001-of-00001.safetensors"), b"weights").unwrap();
     let installed = || {
         let catalog = model_catalog(&mac(64), root.path());
-        catalog.iter().any(|m| m.installed && m.display_name == "Mistral 5 · 95B")
+        catalog.iter().any(|m| m.installed && m.display_name == "Mistral 5 · 95B Preview")
     };
     std::fs::write(dir.join("params.json"), r#"{"dim":3072}"#).unwrap();
     assert!(!installed(), "some other params.json");
     let params = r#"{"hybrid_layer_pattern":"M-M*E","gdp":{},"vision_encoder":{}}"#;
     std::fs::write(dir.join("params.json"), params).unwrap();
     assert!(installed());
+}
+
+/// The grades a model card shows come from the speed on this Mac: what it did itself, else what
+/// the server saw on its like, else what its memory allows.
+#[test]
+fn a_card_grades_the_speed_of_this_very_mac() {
+    let empty = tempfile::tempdir().unwrap();
+    let repo = "mlx-community/Qwen4-35B-A3B-oQ4e-mtp";
+    let advice = Advice::parse(&serde_json::json!({ "models": [
+        { "model_slug": "q", "hf_repo": repo, "decode_tok_s": 71.0, "basis": "measured", "source": "fleet" },
+    ]}));
+    let card = |chip: &str, advice: Option<Advice>, own: &[(&str, f64)]| {
+        let gpu = GpuProfile { chip: chip.into(), gpu_cores: Some(40), probed_gb_s: None };
+        let own = own.iter().map(|(repo, speed)| (repo.to_string(), *speed)).collect();
+        let pace = Pace { gpu, advice, own };
+        let catalog = model_catalog_with_pressure(&mac(64), empty.path(), None, None, &pace);
+        catalog.into_iter().find(|m| m.repo_id == repo).unwrap()
+    };
+
+    let worked_out = card("Apple M4 Max", None, &[]);
+    assert!(!worked_out.speed_measured && worked_out.decode_tok_s == worked_out.estimated_decode_tok_s);
+    assert_eq!((worked_out.speed_grade, worked_out.is_fast_badge), (5, true));
+
+    let seen_on_its_like = card("Apple M4 Max", advice.clone(), &[]);
+    assert_eq!((seen_on_its_like.decode_tok_s, seen_on_its_like.speed_grade), (Some(71.0), 4));
+    let own = card("Apple M4 Max", advice, &[(repo, 22.0)]);
+    assert!(own.speed_measured && !own.is_fast_badge);
+    assert_eq!((own.decode_tok_s, own.speed_grade), (Some(22.0), 2));
+    assert_eq!(own.estimated_decode_tok_s, worked_out.estimated_decode_tok_s);
+
+    // No badge and no grade for a chip nobody knows.
+    let unknown = card("Mystery", None, &[]);
+    assert_eq!((unknown.decode_tok_s, unknown.speed_grade, unknown.is_fast_badge), (None, 0, false));
+    assert!(CATALOG.iter().all(|e| (1..=5).contains(&e.intelligence)));
 }

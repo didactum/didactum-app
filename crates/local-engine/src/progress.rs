@@ -41,9 +41,9 @@ pub(crate) fn emit_error(sink: &ProgressSink, error: &LocalEngineError) {
     });
 }
 
-pub(crate) fn emit_cancelled(sink: &ProgressSink, message: impl Into<String>) {
+pub(crate) fn emit_stopped(sink: &ProgressSink, stage: &str, message: impl Into<String>) {
     sink(InstallProgress {
-        stage: "cancelled".to_string(),
+        stage: stage.to_string(),
         message: message.into(),
         percent: None,
         bytes_done: None,
@@ -53,7 +53,7 @@ pub(crate) fn emit_cancelled(sink: &ProgressSink, message: impl Into<String>) {
     });
 }
 
-/// Byte-progress callback that reports at most once per percent.
+/// Byte-progress callback that reports at most a thousand times.
 pub(crate) fn byte_progress(
     sink: ProgressSink,
     stage: &'static str,
@@ -62,7 +62,7 @@ pub(crate) fn byte_progress(
 ) -> impl Fn(u64) + Send + Sync {
     let last = AtomicU64::new(u64::MAX);
     move |done| {
-        let step = done.saturating_mul(100) / total.max(1);
+        let step = done.saturating_mul(1000) / total.max(1);
         if last.swap(step, Ordering::Relaxed) != step {
             emit(&sink, stage, message.clone(), Some((done, total)));
         }

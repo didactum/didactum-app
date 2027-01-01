@@ -45,7 +45,7 @@ export const BRAND = {
   SLUG,
   STORAGE_KEY_PREFIX,
 } as const;
-export type AppMode = 'study' | 'chat' | 'code';
+export type AppMode = 'study' | 'chat' | 'tasks' | 'code';
 export interface ProductConfig {
   profile: 'education' | 'personal';
   modes: readonly AppMode[];
@@ -58,6 +58,12 @@ export interface ProductConfig {
   releaseChannelBase: string;
   tagline: string;
   gatewayPort: number;
+  systemPrompt: string;
+  optionalProducers: readonly ('diagrams' | 'slides' | 'cheatsheets' | 'notebooks' | 'stage')[];
+  portalUrl: string;
+  fastBadgeTokS: number;
+  fastBadgeLabel: string;
+  fastBadgeIcon: string;
 }
 export const PRODUCT: ProductConfig = {
   "profile": "education",
@@ -74,5 +80,11 @@ export const PRODUCT: ProductConfig = {
   "apiBase": "",
   "releaseChannelBase": "",
   "tagline": "A teacher at the board, offline.",
-  "gatewayPort": 18420
+  "gatewayPort": 18420,
+  "systemPrompt": "",
+  "optionalProducers": [],
+  "portalUrl": "",
+  "fastBadgeTokS": 100,
+  "fastBadgeLabel": "Fast",
+  "fastBadgeIcon": ""
 };

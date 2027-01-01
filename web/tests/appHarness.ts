@@ -214,6 +214,11 @@ export const settle = () =>
     for (let i = 0; i < 8; i++) await Promise.resolve();
   });
 
+/** Any one backend event, to everything that listens. */
+export function emit<K extends keyof EventHandlers>(name: K, payload: Parameters<NonNullable<EventHandlers[K]>>[0]): void {
+  for (const sub of [...subscribers]) (sub[name] as ((p: typeof payload) => void) | undefined)?.(payload);
+}
+
 export async function emitTutor(event: unknown): Promise<void> {
   await act(async () => {
     for (const sub of [...subscribers]) sub.tutorEvent?.(event);

@@ -4,6 +4,7 @@ import { t } from '../i18n';
 import { call, errorText } from '../api';
 import { notify } from '../components/ui';
 import { stageFocusFor } from '../lib/stageFocus';
+import { adoptVisuals, producersFor } from '../lib/visuals';
 import { attachmentProblem, mimeTypeOf, toBase64 } from '../lib/files';
 import { type LiveTurn, newTurn, normalizeTutorEvent, reduceTurn, type TutorEvent, turnActive } from '../lib/stream';
 import type { SourcePage } from '../lib/stageFocus';
@@ -304,6 +305,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
     creating.current ??= call<Conversation>('create_conversation').then(
       (conversation) => {
         activeRef.current = conversation.id;
+        adoptVisuals(conversation.id);
         setActiveId(conversation.id);
         setConversations((all) => [conversation, ...all]);
         setMessages((all) => ({ ...all, [conversation.id]: [] }));
@@ -474,6 +476,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
         return { ...all, [id]: [...list, optimistic] };
       });
       const stageFocus = stageFocusFor(options.activeExplainerId);
+      const producers = producersFor(id);
       closedTurns.current.delete(id);
       setHeldBetMessages((all) => {
         if (!(id in all)) return all;
@@ -499,6 +502,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
           ...(options.sourcePage ? { sourcePage: options.sourcePage } : {}),
           ...(options.ink ? { ink: options.ink } : {}),
           ...(options.serviceGuided ? { serviceGuided: true } : {}),
+          ...(producers.length ? { producers } : {}),
         });
         setMessages((all) => ({
           ...all,

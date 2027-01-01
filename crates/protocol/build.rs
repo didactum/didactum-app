@@ -62,6 +62,10 @@ fn is_license_prefix(value: &str) -> bool {
     })
 }
 
+/// What a build without study mode may offer to make in a chat. Mirrors `PRODUCERS` in
+/// `scripts/brand-config.mjs`.
+const PRODUCERS: [&str; 5] = ["diagrams", "slides", "cheatsheets", "notebooks", "stage"];
+
 /// `pub mod product`: the `[product]` table as constants.
 fn product_module(cfg: &BTreeMap<String, String>) -> String {
     let get = |key: &str| cfg.get(&format!("product.{key}")).map(String::as_str);
@@ -86,8 +90,8 @@ fn product_module(cfg: &BTreeMap<String, String>) -> String {
     );
     assert!(
         modes.iter().any(|m| m == "chat")
-            && modes.iter().all(|m| ["study", "chat", "code"].contains(&m.as_str())),
-        "product.modes must include chat and name only study, chat, code"
+            && modes.iter().all(|m| ["study", "chat", "tasks", "code"].contains(&m.as_str())),
+        "product.modes must include chat and name only study, chat, tasks, code"
     );
     let default_mode = text("default_mode", preset_default);
     assert!(
@@ -114,6 +118,22 @@ fn product_module(cfg: &BTreeMap<String, String>) -> String {
         .parse()
         .expect("product.gateway_port must be a port number");
     assert!(port >= 1024, "product.gateway_port must be 1024..65535");
+    let producers = get("optional_producers").map_or_else(Vec::new, string_list);
+    assert!(
+        producers.iter().all(|p| PRODUCERS.contains(&p.as_str())),
+        "product.optional_producers must name only {}",
+        PRODUCERS.join(", ")
+    );
+    let fast_badge_tok_s: u32 = get("fast_badge_tok_s")
+        .unwrap_or("100")
+        .parse()
+        .expect("product.fast_badge_tok_s must be a whole number");
+    assert!(fast_badge_tok_s > 0, "product.fast_badge_tok_s must be above 0");
+    let fast_badge_label = text("fast_badge_label", "Fast");
+    assert!(
+        (1..=24).contains(&fast_badge_label.chars().count()),
+        "product.fast_badge_label must be 1..=24 characters"
+    );
 
     let mut out = String::from("pub mod product {\n");
     for (name, value) in [
@@ -125,6 +145,9 @@ fn product_module(cfg: &BTreeMap<String, String>) -> String {
         ("RELEASE_CHANNEL_BASE", url("release_channel_base")),
         ("TAGLINE", text("tagline", preset_tagline)),
         ("TELEMETRY_URL", url("telemetry_url")),
+        ("SYSTEM_PROMPT", text("system_prompt", "").trim().to_string()),
+        ("PORTAL_URL", url("portal_url")),
+        ("FAST_BADGE_LABEL", fast_badge_label),
     ] {
         out.push_str(&format!(
             "    pub const {name}: &str = \"{}\";\n",
@@ -138,6 +161,12 @@ fn product_module(cfg: &BTreeMap<String, String>) -> String {
     ));
     out.push_str(&format!("    pub const LICENSE_ENABLED: bool = {license_enabled};\n"));
     out.push_str(&format!("    pub const GATEWAY_PORT: u16 = {port};\n"));
+    let quoted: Vec<String> = producers.iter().map(|p| format!("\"{p}\"")).collect();
+    out.push_str(&format!(
+        "    pub const OPTIONAL_PRODUCERS: &[&str] = &[{}];\n",
+        quoted.join(", ")
+    ));
+    out.push_str(&format!("    pub const FAST_BADGE_TOK_S: u32 = {fast_badge_tok_s};\n"));
     out.push_str("    pub fn has_mode(mode: &str) -> bool {\n        MODES.contains(&mode)\n    }\n");
     out.push_str("}\n");
     out

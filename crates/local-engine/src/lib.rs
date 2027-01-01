@@ -38,7 +38,7 @@ pub use engine::{DadeEngine, DetectedBinary, EngineKind};
 pub use engine_update::{EngineRelease, MAX_ENGINE_ARCHIVE_BYTES};
 pub use error::{LocalEngineError, Result};
 pub use hardware::{classify_hardware, memory_pressure, probe_hardware, swap_used_mb};
-pub use http::{post_for_json, post_json, PostOutcome};
+pub use http::{delete_for_json, post_for_json, post_json, PostOutcome};
 pub use panel::sync_dual_panel;
 pub use progress::ProgressSink;
 pub use recommend::{Advice, Pace};

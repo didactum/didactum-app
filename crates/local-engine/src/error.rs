@@ -11,6 +11,9 @@ pub enum LocalEngineError {
     Conflict(String),
     #[error("{0}")]
     Cancelled(String),
+    /// A download told to stop for now; what it fetched is kept.
+    #[error("{0}")]
+    Paused(String),
     #[error("{0}")]
     Unavailable(String),
     /// A server answered 403.
@@ -43,7 +46,7 @@ impl From<LocalEngineError> for ApiError {
             LocalEngineError::InvalidInput(_) => ErrorCode::BadRequest,
             LocalEngineError::NotFound(_) => ErrorCode::NotFound,
             LocalEngineError::Conflict(_) => ErrorCode::Conflict,
-            LocalEngineError::Cancelled(_) => ErrorCode::Cancelled,
+            LocalEngineError::Cancelled(_) | LocalEngineError::Paused(_) => ErrorCode::Cancelled,
             LocalEngineError::Unavailable(_) => ErrorCode::Unavailable,
             LocalEngineError::Forbidden(_) => ErrorCode::Forbidden,
             LocalEngineError::Integrity(_) | LocalEngineError::Io { .. } | LocalEngineError::Internal(_) => {

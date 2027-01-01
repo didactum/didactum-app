@@ -57,6 +57,14 @@ fn main() {
             .flag("-Wextra")
             .compile("didactum_macos_dock");
 
+        println!("cargo:rerun-if-changed=native/macos_folder.m");
+        cc::Build::new()
+            .file("native/macos_folder.m")
+            .flag("-fobjc-arc")
+            .flag("-Wall")
+            .flag("-Wextra")
+            .compile("didactum_macos_folder");
+
         println!("cargo:rerun-if-changed=native/macos_haptics.m");
         cc::Build::new()
             .file("native/macos_haptics.m")

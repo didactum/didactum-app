@@ -11,7 +11,9 @@ pub mod cast_sight;
 mod device_id;
 pub mod gateway;
 pub mod hardware_bench;
+pub mod power;
 pub mod license;
+mod license_account;
 mod license_server;
 pub mod steward;
 pub mod cast_webrtc;
@@ -30,6 +32,7 @@ pub mod phone_drop;
 mod product_commands;
 pub mod profiles;
 pub mod state;
+pub mod tasks;
 pub mod telemetry;
 pub mod tutor_host;
 pub mod updater;
@@ -240,6 +243,16 @@ static SERVICE_APP_HANDLE: OnceLock<Mutex<Option<tauri::AppHandle>>> = OnceLock:
 #[cfg(target_os = "macos")]
 static PENDING_SERVICE_CAPTURES: OnceLock<Mutex<Vec<airdrop::ServiceSelectionInput>>> =
     OnceLock::new();
+
+/// The app's state, waited for while the app is still starting.
+#[cfg(target_os = "macos")]
+async fn app_state(handle: &tauri::AppHandle) -> Option<Arc<AppState>> {
+    if let Some(state) = handle.try_state::<Arc<AppState>>() {
+        return Some(state.inner().clone());
+    }
+    // Cloned out first: the guard must not be held across the wait.
+    handle.try_state::<AppStateGate>()?.wait().await.ok()
+}
 
 #[cfg(target_os = "macos")]
 fn focus_main_window(handle: &tauri::AppHandle) {
@@ -647,6 +660,8 @@ async fn finish_desktop_setup(
     // or once nobody has touched the Mac for a while.
     tauri::async_runtime::spawn(commands::stage_updates_in_background(Arc::clone(&state)));
     tauri::async_runtime::spawn(product_commands::resume_agent_gateway(Arc::clone(&state)));
+    hardware_bench::recall_speeds(&state);
+    tauri::async_runtime::spawn(Arc::clone(&state.power).watch_battery());
     tauri::async_runtime::spawn(hardware_bench::submit_in_background(Arc::clone(&state)));
     tauri::async_runtime::spawn(hardware_bench::follow_advice(Arc::clone(&state)));
     tauri::async_runtime::spawn(license_server::refresh_in_background(Arc::clone(&state)));
@@ -878,18 +893,20 @@ pub fn run() {
         // "Open with Didactum" and files dropped on the Dock icon join the AirDrop queue.
         #[cfg(target_os = "macos")]
         RunEvent::Opened { urls } => {
+            if let Some(invite) = urls.iter().find_map(license_server::invite) {
+                focus_main_window(app_handle);
+                let handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(state) = app_state(&handle).await {
+                        license_server::follow_invite(&state, invite).await;
+                    }
+                });
+            }
             let paths: Vec<PathBuf> = urls.iter().filter_map(|url| url.to_file_path().ok()).collect();
             if !paths.is_empty() {
                 let handle = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
-                    let state = if let Some(state) = handle.try_state::<Arc<AppState>>() {
-                        state.inner().clone()
-                    } else if let Some(gate) = handle.try_state::<AppStateGate>() {
-                        let Ok(state) = gate.wait().await else {
-                            return;
-                        };
-                        state
-                    } else {
+                    let Some(state) = app_state(&handle).await else {
                         return;
                     };
                     for path in paths {

@@ -21,6 +21,8 @@ use protocol::{ApiError, ErrorCode, ModelTier};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::license_account::{self, Account};
+
 pub const TRIAL_DAYS: i64 = 14;
 /// Coding agents the free tier keeps connected.
 pub const FREE_AGENTS: usize = 1;
@@ -85,6 +87,8 @@ pub struct LicenseStatus {
     pub days_left: Option<i64>,
     pub expires: Option<String>,
     pub fallback_version: Option<String>,
+    /// What the server last said about the account.
+    pub account: Option<Account>,
 }
 
 impl LicenseStatus {
@@ -96,6 +100,7 @@ impl LicenseStatus {
             days_left: None,
             expires: None,
             fallback_version: None,
+            account: None,
         }
     }
 
@@ -240,7 +245,8 @@ pub fn status_at(db: &db::DidactumDb, gate: Gate, now: i64, version: &str) -> Re
         }
     };
     let token = stored(db)?;
-    Ok(evaluate(gate, token.as_deref(), started, now, version))
+    let account = if token.is_some() { license_account::stored(db)? } else { None };
+    Ok(LicenseStatus { account, ..evaluate(gate, token.as_deref(), started, now, version) })
 }
 
 pub fn status(db: &db::DidactumDb) -> Result<LicenseStatus, ApiError> {
@@ -305,6 +311,7 @@ pub(crate) fn renew(db: &db::DidactumDb, gate: Gate, held: &str, fresh: &str) ->
 
 pub fn remove(db: &db::DidactumDb) -> Result<(), ApiError> {
     db.set_setting(SETTING_PENDING_ENROLL, &Value::Null)?;
+    license_account::keep(db, None)?;
     Ok(db.set_setting(SETTING_KEY, &Value::Null)?)
 }
 

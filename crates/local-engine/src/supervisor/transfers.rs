@@ -6,12 +6,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::watch;
 
 use crate::cleanup::model_ids_match;
+use crate::download::Stop;
 use crate::error::{LocalEngineError, Result};
 
 #[derive(Default)]
 pub(super) struct Transfers {
-    /// Running downloads by lowercase repository id, each with its cancel switch.
-    active: HashMap<String, watch::Sender<bool>>,
+    /// Running downloads by lowercase repository id, each with its stop switch.
+    active: HashMap<String, watch::Sender<Stop>>,
     /// Running deletions; `None` is every model.
     deleting: Vec<Option<String>>,
 }
@@ -32,13 +33,13 @@ impl Transfers {
     }
 }
 
-/// Signal the downloads of `target`, or all of them. Returns whether there was one.
-pub(super) fn cancel(shared: &SharedTransfers, target: Option<&str>) -> bool {
+/// Stop the downloads of `target`, or all of them. Returns whether there was one.
+pub(super) fn stop(shared: &SharedTransfers, target: Option<&str>, how: Stop) -> bool {
     let transfers = lock(shared);
     let mut signalled = false;
     for (repo, switch) in &transfers.active {
         if target.is_none_or(|target| model_ids_match(repo, target)) {
-            signalled |= switch.send(true).is_ok();
+            signalled |= switch.send(how).is_ok();
         }
     }
     signalled
@@ -48,7 +49,7 @@ pub(super) fn cancel(shared: &SharedTransfers, target: Option<&str>) -> bool {
 pub(super) struct Claim {
     transfers: SharedTransfers,
     repo_id: String,
-    cancel_rx: watch::Receiver<bool>,
+    cancel_rx: watch::Receiver<Stop>,
 }
 
 impl Claim {
@@ -65,7 +66,7 @@ impl Claim {
                 "{repo_id} is being removed; try again in a moment"
             )));
         }
-        let (tx, cancel_rx) = watch::channel(false);
+        let (tx, cancel_rx) = watch::channel(Stop::No);
         transfers.active.insert(repo_id.clone(), tx);
         drop(transfers);
         Ok(Self {
@@ -75,7 +76,7 @@ impl Claim {
         })
     }
 
-    pub(super) fn subscribe(&self) -> watch::Receiver<bool> {
+    pub(super) fn subscribe(&self) -> watch::Receiver<Stop> {
         self.cancel_rx.clone()
     }
 }
@@ -151,10 +152,10 @@ mod tests {
         assert!(conflicts(Claim::new(&shared, "ORG/foo")));
         let other = Claim::new(&shared, "other-org/Foo").expect("another owner's model is free");
         assert!(DeleteHold::new(&shared, None).is_err(), "a download blocks a clean-up");
-        assert!(!cancel(&shared, Some("third-org/Foo")));
-        assert!(!*other.subscribe().borrow());
-        assert!(cancel(&shared, Some("Foo")));
-        assert!(*other.subscribe().borrow());
+        assert!(!stop(&shared, Some("third-org/Foo"), Stop::Cancel));
+        assert_eq!(*other.subscribe().borrow(), Stop::No);
+        assert!(stop(&shared, Some("Foo"), Stop::Cancel));
+        assert_eq!(*other.subscribe().borrow(), Stop::Cancel);
         drop((one, other));
 
         assert!(Claim::new(&shared, "org/Foo").is_ok(), "both release on drop");

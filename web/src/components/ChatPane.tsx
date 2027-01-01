@@ -29,7 +29,7 @@ import type {
 import { hasIcon, Icon } from './Icons';
 import { LessonCard } from './LessonCard';
 import { setPendingSourceInk, takePendingSourceInk, useSourceFocus, useStageFocus } from '../lib/stageFocus';
-import { type FirstRun, FirstRunCard } from './TierPicker';
+import { FirstReply, type FirstRun, FirstRunCard } from './FirstRun';
 import { notify } from './ui';
 
 interface Starter {
@@ -498,6 +498,8 @@ export interface ChatPaneProps {
   onSetupAi?: () => void;
   /** No tutor is on this Mac yet: one tap downloads and starts the chosen tier. */
   firstRun?: FirstRun;
+  /** The tutor has just been set up: put this question to it, or none (null). */
+  onFirstReply?: (text: string | null) => void;
   /** A tutor is on this Mac and not running. */
   wake?: { busy: boolean; run: () => void };
   /** The tutor reasons before it answers. */
@@ -1108,6 +1110,9 @@ export function ChatPane(props: ChatPaneProps) {
             </button>
           </div>
         ))}
+        {props.aiReady && empty && !chat.queued && props.onFirstReply && (
+          <FirstReply onPick={(text) => props.onFirstReply?.(text)} onSkip={() => props.onFirstReply?.(null)} />
+        )}
         {!props.aiReady &&
           (props.firstRun && props.onSetupAi && !props.agyOfflineBlocked ? (
             <FirstRunCard {...props.firstRun} />

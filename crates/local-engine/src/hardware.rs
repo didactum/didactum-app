@@ -183,11 +183,24 @@ impl GpuProfile {
 /// The longest the engine's probe may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// GB/s from `dade-server --probe-hw`: two seconds of GPU work on made-up weights that reads no
-/// model and writes nothing. `None` for an engine without the probe, or a Mac short of memory.
-pub async fn probe_bandwidth(binary: &Path) -> Option<f64> {
-    let printed = crate::bundle::run_bounded(binary, &["--probe-hw".as_ref()], PROBE_TIMEOUT).await;
-    parse_probe(&printed.inspect_err(|error| tracing::info!(%error, "no hardware probe")).ok()?)
+/// What the engine's probe found.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Probed {
+    pub gb_s: f64,
+    /// What it wrote to disk meanwhile, by the system's own count.
+    pub ssd_writes_bytes: Option<u64>,
+}
+
+/// `dade-server --probe-hw`: two seconds of GPU work on made-up weights that reads no model and
+/// writes nothing. `None` for an engine without the probe, or a Mac short of memory.
+pub async fn probe_bandwidth(binary: &Path) -> Option<Probed> {
+    let mut ssd_writes_bytes = None;
+    let printed = crate::bundle::run_watched(binary, &["--probe-hw".as_ref()], PROBE_TIMEOUT, |pid| {
+        ssd_writes_bytes = disk_bytes_written(pid).or(ssd_writes_bytes);
+    })
+    .await;
+    let gb_s = parse_probe(&printed.inspect_err(|error| tracing::info!(%error, "no hardware probe")).ok()?)?;
+    Some(Probed { gb_s, ssd_writes_bytes })
 }
 
 fn parse_probe(printed: &str) -> Option<f64> {
@@ -390,6 +403,18 @@ mod telemetry_fact_tests {
             [1, 2, 4, 0].map(memory_pressure_label),
             [Some("normal"), Some("warn"), Some("critical"), None]
         );
+    }
+
+    /// "0 B written" is a promise on screen: it must be this process's own count, taken while it ran.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_probe_counts_what_the_engine_writes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = dir.path().join("engine");
+        std::fs::write(&engine, "#!/bin/sh\nsleep 0.5\necho '{\"cells\":[{\"exact_gb_s\":64.7}]}'\n").unwrap();
+        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(probe_bandwidth(&engine).await, Some(Probed { gb_s: 64.7, ssd_writes_bytes: Some(0) }));
     }
 
     #[test]

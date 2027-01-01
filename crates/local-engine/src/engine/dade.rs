@@ -64,7 +64,10 @@ impl LocalEngine for DadeEngine {
             Some(panel) => spec.arg(panel),
             None => spec.arg(&cfg.models_dir).arg("--no-load"),
         };
-        spec.env("DADE_BINARY_ARCHIVE_MAX_MB", "256");
+        // Capture and validation slow the engine down and can write what it computes to disk.
+        spec.env_remove("MTL_CAPTURE_ENABLED")
+            .env_remove("MTL_DEBUG_LAYER")
+            .env_remove("MTL_SHADER_VALIDATION");
         if cfg.safe_mode {
             spec.arg("--no-dflash").env("DADE_NO_METAL4_NAX", "1");
         }

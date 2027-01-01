@@ -7,7 +7,7 @@ import type { ComponentChildren } from 'preact';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { useAppUpdate } from '../hooks/useAppUpdate';
-import { announceCancelled, expectCancel, useDownloadCancel } from '../hooks/useDownloadCancel';
+import { announceCancelled, expectCancel, pauseDownload, useDownloadCancel, wasPaused } from '../hooks/useDownloadCancel';
 import { LANGUAGES, type Locale, type MessageKey, t, useLocale } from '../i18n';
 import {
   activateLocalModel,
@@ -176,6 +176,8 @@ function TutorPanel(props: {
     }
   };
 
+  /** Goes on with the paused download. */
+  const [paused, setPaused] = useState<(() => void) | null>(null);
   const { cancelling: cancellingDownload, cancel: cancelDownload } = useDownloadCancel({
     cancelled: () => props.onClearProgress?.(),
     failed: (reason) => notify(errorText(reason), 'bad'),
@@ -184,8 +186,10 @@ function TutorPanel(props: {
   const chooseLocalModel = async (picked: ModelCatalogItem, download: string) => {
     if (busy) return;
     setBusy(true);
+    setPaused(null);
+    expectCancel();
+    setDownloading(null);
     if (!picked.installed) {
-      expectCancel();
       setDownloading(download);
       setDownloadingRepoId(picked.repoId);
     }
@@ -208,7 +212,9 @@ function TutorPanel(props: {
       // Moving between a connected server and this Mac changes what each row offers.
       await loadModels();
     } catch (error) {
-      if (isCancelledError(error)) {
+      if (isCancelledError(error) && wasPaused()) {
+        setPaused(() => () => void chooseLocalModel(picked, download));
+      } else if (isCancelledError(error)) {
         props.onClearProgress?.();
         announceCancelled();
       } else {
@@ -216,8 +222,10 @@ function TutorPanel(props: {
       }
     } finally {
       if (mountedRef.current) {
-        setDownloading(null);
-        setDownloadingRepoId(null);
+        if (!wasPaused()) {
+          setDownloading(null);
+          setDownloadingRepoId(null);
+        }
         setBusy(false);
       }
     }
@@ -271,7 +279,15 @@ function TutorPanel(props: {
         <TutorDownload
           label={downloading}
           progress={props.progress}
-          onCancel={() => void cancelDownload(downloadingRepoId)}
+          paused={paused !== null}
+          onPause={() => void pauseDownload((reason) => notify(errorText(reason), 'bad'), downloadingRepoId)}
+          onResume={paused ?? undefined}
+          onCancel={() => {
+            if (!paused) return void cancelDownload(downloadingRepoId);
+            setPaused(null);
+            setDownloading(null);
+            props.onClearProgress?.();
+          }}
           cancelling={cancellingDownload}
         />
       )}

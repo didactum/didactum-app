@@ -531,6 +531,13 @@ export interface ModelCatalogItem {
   deepestForHost?: boolean;
   /** Tokens a second it should write on this Mac, when that can be told. */
   decodeTokS?: number | null;
+  /** `decodeTokS` comes from replies on this Mac or Macs like it, not from a calculation. */
+  speedMeasured?: boolean;
+  /** 1 to 5; 0 or absent where nothing says. */
+  intelligenceGrade?: number;
+  speedGrade?: number;
+  /** Writes at `PRODUCT.fastBadgeTokS` or more on this Mac. */
+  isFastBadge?: boolean;
   /** This Mac has less memory than `minRamGb`. */
   shortOfRam: boolean;
   fitLabel: string;
@@ -678,6 +685,8 @@ export interface Settings {
   telemetryEnabled?: boolean;
   kioskAllowAirdrop?: boolean;
   thinkingEnabled?: boolean;
+  customInstructions?: string | null;
+  keepAwake?: boolean;
   engineProvider?: EngineProvider;
   agyModel?: string | null;
   agyEffort?: AgyEffort;
@@ -1070,6 +1079,59 @@ export interface LicenseStatus {
   daysLeft: number | null;
   expires: string | null;
   fallbackVersion: string | null;
+  account?: LicenseAccount | null;
+}
+
+/** What the licence server last said about the account. */
+export interface LicenseAccount {
+  paidMonths: number | null;
+  monthsToOwn: number | null;
+  pausedUntil: string | null;
+  org: { name: string; seatsUsed: number | null; seatLimit: number | null } | null;
+  devices: { id: string; name: string | null; lastSeenAt: string | null; current: boolean }[];
+  addons: { id: string; versionCap: string | null; seats: number | null; expiresAt: string | null; status: string | null }[];
+  portalUrl: string | null;
+}
+
+export type TaskKind = 'summarize' | 'organize' | 'draft' | 'transform';
+export type TaskRefusal = 'outside' | 'missing' | 'exists' | 'unreadable' | 'unread' | 'changed' | 'cutOff' | 'broken' | 'failed';
+
+export interface TaskStep {
+  id: 'look' | 'choose' | 'read' | 'write' | 'check';
+  state: 'running' | 'done' | 'failed';
+  path: string | null;
+  count: number | null;
+}
+
+export interface TaskChange {
+  id: number;
+  action: 'create' | 'edit' | 'move' | 'page';
+  path: string;
+  from: string | null;
+  added: number;
+  removed: number;
+  diff: { sign: '+' | '-' | ' ' | '@'; text: string }[];
+  applied: boolean;
+  refused: TaskRefusal | null;
+}
+
+/** One task in one folder, as the backend holds it. */
+export interface FolderTask {
+  folder: { name: string; path: string } | null;
+  status: 'ready' | 'running' | 'review' | 'answered' | 'applied' | 'stopped' | 'failed';
+  kind: TaskKind | null;
+  instruction: string;
+  steps: TaskStep[];
+  answer: string;
+  changes: TaskChange[];
+  skipped: { path: string; reason: TaskRefusal }[];
+  canUndo: boolean;
+  error: string | null;
+}
+
+export interface FolderListing {
+  entries: { path: string; dir: boolean; size: number; modified: number }[];
+  truncated: boolean;
 }
 
 export interface HardwareReport {
@@ -1083,4 +1145,6 @@ export interface HardwareReport {
   recommendedModels: string[];
   /** How the local model did on its last real reply. */
   measured: { activeModel: string; decodeTokS: number; promptTokS: number; ttftMs: number; ssdWritesBytes: number } | null;
+  /** What the engine wrote to disk while this Mac was measured. */
+  probeWritesBytes?: number | null;
 }

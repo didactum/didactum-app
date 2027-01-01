@@ -95,6 +95,7 @@ pub async fn dispatch_command(
         "local_engine_stop" => cmd_local_engine_stop(state).await,
         "local_engine_download_model" => cmd_local_engine_download_model(state, args).await,
         "local_engine_cancel_download" => cmd_local_engine_cancel_download(state, args),
+        "local_engine_pause_download" => cmd_local_engine_pause_download(state, args),
         "local_engine_delete_model" => cmd_local_engine_delete_model(state, args).await,
         "local_engine_delete_all_models" => cmd_local_engine_delete_all_models(state).await,
         "local_engine_import_local_model" => cmd_local_engine_import_local_model(state, args).await,
@@ -112,6 +113,7 @@ pub async fn dispatch_command(
         }
         "agents_traffic" => product_commands::agents_traffic(state),
         "hardware_bench" => product_commands::hardware_report(state).await,
+        "hardware_tune" => product_commands::hardware_tune(state).await,
         "license_status" => product_commands::license_get(state).await,
         "license_activate" => {
             let key = req_str(&args, "key")?.to_string();
@@ -122,6 +124,12 @@ pub async fn dispatch_command(
             product_commands::license_recover(state, email).await
         }
         "license_deactivate" => product_commands::license_deactivate(state).await,
+        "license_refresh" => product_commands::license_refresh(state).await,
+        "license_unlink" => {
+            let device = req_str(&args, "deviceId")?.to_string();
+            product_commands::license_unlink(state, device).await
+        }
+        "license_portal" => product_commands::license_portal(state).await,
         "local_engine_full_speed" => {
             let status = state.local_engine.retry_full_speed().await?;
             state.emit(AppEvent::LocalEngineStatus(status.clone()));
@@ -347,6 +355,7 @@ pub async fn dispatch_command(
             concat!("Sharing ", protocol::brand_display!(), " over AirDrop needs the ", protocol::brand_display!(), " app on a Mac."),
         )),
         "send_chat_message" => cmd_send_chat_message(state, args).await,
+        _ if cmd.starts_with("tasks_") => crate::tasks::command(state, cmd, args).await,
         "stop_chat_generation" => cmd_stop_chat_generation(state, args),
         "list_lesson_builds" => {
             off_state(state, move |s| {
@@ -652,6 +661,7 @@ async fn cmd_update_settings(state: &Arc<AppState>, args: Value) -> Result<Value
         ("telemetryEnabled", "telemetry_enabled"),
         ("kioskAllowAirdrop", "kiosk_allow_airdrop"),
         ("thinkingEnabled", "thinking_enabled"),
+        ("keepAwake", crate::state::SETTING_KEEP_AWAKE),
     ] {
         if let Some(val) = obj.get(key) {
             let flag = val
@@ -663,6 +673,17 @@ async fn cmd_update_settings(state: &Arc<AppState>, args: Value) -> Result<Value
             }
         }
     }
+
+    let custom_instructions = match obj.get("customInstructions") {
+        None => None,
+        Some(Value::Null) => Some(Value::Null),
+        Some(text) => {
+            let text = text
+                .as_str()
+                .ok_or_else(|| ApiError::bad_request("customInstructions must be a string or null"))?;
+            Some(tutor::clean_custom_instructions(text).map_or(Value::Null, Value::String))
+        }
+    };
 
     let update_url = obj.get("updateUrl").cloned();
     let onboarding_completed = match obj.get("onboardingCompleted") {
@@ -693,6 +714,7 @@ async fn cmd_update_settings(state: &Arc<AppState>, args: Value) -> Result<Value
 
     let needs_post_offline_writes = active_model.is_some()
         || !bool_settings.is_empty()
+        || custom_instructions.is_some()
         || update_url.is_some()
         || onboarding_completed.is_some();
 
@@ -706,6 +728,12 @@ async fn cmd_update_settings(state: &Arc<AppState>, args: Value) -> Result<Value
                 if column == "kiosk_allow_airdrop" {
                     s.kiosk.set_allow_airdrop(flag);
                 }
+                if column == crate::state::SETTING_KEEP_AWAKE {
+                    s.power.set_enabled(flag);
+                }
+            }
+            if let Some(text) = custom_instructions {
+                s.set_setting(crate::state::SETTING_CUSTOM_INSTRUCTIONS, &text)?;
             }
             if let Some(url_val) = update_url {
                 store_update_source(s, &url_val)?;
@@ -813,7 +841,9 @@ async fn cmd_local_engine_download_model(state: &Arc<AppState>, args: Value) -> 
     // Asked before gigabytes are fetched, not after.
     product_commands::require_model(state, repo_id).await?;
     let sink = make_progress_sink(state);
+    let awake = state.power.hold();
     state.local_engine.download_model(repo_id, sink).await?;
+    drop(awake);
 
     let status = state.local_engine.status();
     let catalog = local_engine::model_catalog(&status.hardware, &state.models_dir);
@@ -835,6 +865,11 @@ async fn cmd_local_engine_download_model(state: &Arc<AppState>, args: Value) -> 
             recommended_for_host: false,
             deepest_for_host: false,
             decode_tok_s: None,
+            estimated_decode_tok_s: None,
+            speed_measured: false,
+            intelligence_grade: 0,
+            speed_grade: 0,
+            is_fast_badge: false,
             short_of_ram: false,
             fit_label: "Installed".to_string(),
             fit: Default::default(),
@@ -852,6 +887,10 @@ fn cmd_local_engine_cancel_download(state: &Arc<AppState>, args: Value) -> Resul
     let repo_id = opt_str(&args, "repoId");
     let cancelled = state.local_engine.cancel_download(repo_id);
     Ok(json!({ "cancelled": cancelled }))
+}
+
+fn cmd_local_engine_pause_download(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    Ok(json!({ "paused": state.local_engine.pause_download(opt_str(&args, "repoId")) }))
 }
 
 async fn cmd_local_engine_delete_model(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
@@ -3106,6 +3145,43 @@ fn explainer_source(state: &Arc<AppState>, explainer_id: &str, version: i64) -> 
     Ok(String::from_utf8_lossy(&blob.bytes).into_owned())
 }
 
+/// A page a folder task wrote, as one file that opens in any browser.
+pub(crate) fn standalone_page(state: &Arc<AppState>, page: &tutor::CompiledPage) -> String {
+    let now = protocol::clock::now_millis();
+    let detail = protocol::ExplainerDetail {
+        summary: protocol::ExplainerSummary {
+            id: uuid::Uuid::new_v4().to_string(),
+            slug: "page".into(),
+            title: page.title.clone(),
+            kind: page.kind,
+            difficulty: protocol::Difficulty::Introductory,
+            summary: String::new(),
+            subject_id: None,
+            subject_name: None,
+            subject_color: None,
+            topic_id: None,
+            topic_name: None,
+            tags: Vec::new(),
+            pinned: false,
+            mastery_score: 0.0,
+            current_version: 1,
+            due_cards: 0,
+            created_at: now,
+            updated_at: now,
+            last_studied_at: None,
+        },
+        state: json!({}),
+        state_revision: 0,
+        store: json!({}),
+        versions: Vec::new(),
+        links: Vec::new(),
+        flashcards: Vec::new(),
+        recent_quizzes: Vec::new(),
+        origin_chat: None,
+    };
+    standalone_html(state, &detail, &page.html)
+}
+
 fn standalone_html(state: &Arc<AppState>, detail: &protocol::ExplainerDetail, raw_html: &str) -> String {
     let runtime_override = state.runtime_override();
     let kit_css_bytes = content::active_kit_css(runtime_override.as_ref());
@@ -5047,6 +5123,12 @@ pub(crate) fn local_engine_recovery(state: &Arc<AppState>, model: String) -> tut
 }
 
 async fn resolve_local_engine_backend(state: &Arc<AppState>) -> Result<EngineBackend, ApiError> {
+    let (base_url, api_key, model) = local_endpoint(state).await?;
+    Ok(EngineBackend::LocalEngine { base_url, api_key, model })
+}
+
+/// The running local engine: its address, its key and the model it serves.
+pub(crate) async fn local_endpoint(state: &Arc<AppState>) -> Result<(String, String, String), ApiError> {
     // Starting, reloading or just crashed: the turn waits instead of failing.
     if !state.local_engine.is_serving() {
         state.local_engine.await_ready(LOCAL_ENGINE_READY_WAIT).await;
@@ -5059,11 +5141,21 @@ async fn resolve_local_engine_backend(state: &Arc<AppState>) -> Result<EngineBac
     let api_key = state.local_engine.api_key().unwrap_or_default();
     let model = resolve_active_model(state)?;
     product_commands::require_model(state, &model).await?;
-    Ok(EngineBackend::LocalEngine {
-        base_url,
-        api_key,
-        model,
-    })
+    Ok((base_url, api_key, model))
+}
+
+/// The model a folder task runs on: the server the person set up, else the local engine. Never a
+/// cloud account, whatever Chat uses.
+pub(crate) async fn task_endpoint(state: &Arc<AppState>) -> Result<(String, String, String), ApiError> {
+    let settings = state.get_settings()?;
+    if settings.engine_provider == crate::agy::PROVIDER_CUSTOM {
+        if let EngineBackend::Custom { base_url, api_key, model } =
+            resolve_engine_backend(state, &settings, EngineSurface::Chat).await?
+        {
+            return Ok((base_url, api_key, model));
+        }
+    }
+    local_endpoint(state).await
 }
 
 /// The one provider resolver: Strict Offline Mode blocks cloud CLIs before anything spawns and the
@@ -5224,6 +5316,16 @@ fn external_mcp_tools_for_provider(
         CliProvider::Claude if mcp_binary_resolved => didactum_mcp::tools::IN_APP_TOOL_NAMES,
         _ => &[],
     }
+}
+
+/// What the person turned on for this message, of what this build offers outside study mode.
+pub(crate) fn asked_producers(args: &Value) -> Vec<String> {
+    let asked: Vec<&str> = args["producers"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    protocol::product::OPTIONAL_PRODUCERS
+        .iter()
+        .filter(|offered| asked.contains(offered))
+        .map(|producer| (*producer).to_string())
+        .collect()
 }
 
 async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
@@ -5500,6 +5602,10 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         );
         turn_user_text = format!("{guided_note}\n\n{turn_user_text}");
     }
+    let style = tutor::ChatStyle {
+        custom_instructions: state.custom_instructions()?,
+        producers: asked_producers(&args),
+    };
     let turn_started_ms = protocol::clock::now_millis();
     let turn_attachment_ids: Vec<String> = user_attachments.iter().map(|a| a.id.clone()).collect();
     let cancel = CancelToken::new();
@@ -5518,6 +5624,8 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let user_prompt_for_title = content.clone();
 
     tokio::spawn(async move {
+        // From the first token read to the reply saved.
+        let _awake = bg_state.power.hold();
         let (turn_tx, mut turn_rx) = tokio::sync::mpsc::unbounded_channel::<TutorStreamEvent>();
         let fwd_state = Arc::clone(&bg_state);
         let db_fwd = db.clone();
@@ -5574,6 +5682,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 model,
             } => {
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
+                    .with_style(style)
                     .for_conversation(bg_conv_id.clone())
                     .for_model(model.clone(), thinking_enabled)
                     .with_sources(source_refs)
@@ -5595,6 +5704,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 model,
             } => {
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
+                    .with_style(style)
                     .for_conversation(bg_conv_id.clone())
                     .for_model(model.clone(), thinking_enabled)
                     .with_sources(source_refs)
@@ -5617,6 +5727,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 let mcp_resolved = crate::claude_cli::resolve_didactum_mcp_binary().is_some();
                 let external_mcp_tools = external_mcp_tools_for_provider(provider, mcp_resolved);
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
+                    .with_style(style)
                     .for_conversation(bg_conv_id.clone())
                     .for_model(host_model, effort != "low")
                     .with_sources(source_refs)

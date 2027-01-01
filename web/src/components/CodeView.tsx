@@ -79,6 +79,7 @@ function Traffic({ traffic, gatewayUrl }: { traffic: AgentTraffic | null; gatewa
   const number = new Intl.NumberFormat(getLocale());
   const time = new Intl.DateTimeFormat(getLocale(), { timeStyle: 'medium' });
   const speed = traffic?.requests.find((r) => r.tokS !== null)?.tokS;
+  const writing = traffic?.requests.some((r) => r.live) === true;
   const address = `${gatewayUrl}/v1`;
   return (
     <aside class="traffic" aria-label={t('code.traffic')}>
@@ -112,7 +113,7 @@ function Traffic({ traffic, gatewayUrl }: { traffic: AgentTraffic | null; gatewa
         {speed != null && (
           <div>
             <dt>{t('code.speed')}</dt>
-            <dd data-testid="speed">{number.format(Math.round(speed))}</dd>
+            <dd data-testid="speed" class={writing ? 'racing' : undefined}>{number.format(Math.round(speed))}</dd>
           </div>
         )}
       </dl>

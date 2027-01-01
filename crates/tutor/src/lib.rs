@@ -31,7 +31,7 @@ pub use build::{
     MAX_BUILDER_TURNS, STEER_PREFIX,
 };
 pub use capabilities::{RecentFormat, Richness, MAX_RECENT_FORMATS};
-pub use make::{execute_make, execute_plan, ToolOutcome, TurnMade};
+pub use make::{compile_page, execute_make, execute_plan, page_prompt, CompiledPage, ToolOutcome, TurnMade};
 pub use client::{
     canonicalize_json, canonicalize_schema_preserving_properties, http_status_of,
     to_canonical_json_string, AssistantToolCall, CancelToken, ChatCompletionMessage,
@@ -63,7 +63,8 @@ pub use media::{
 };
 pub use prompt::{
     build_system_prompt, build_system_prompt_for_turn, build_system_prompt_for_turn_with_registry,
-    build_system_prompt_with_profile, build_tier2_context_tail, DIDACTUM_STATIC_SYSTEM_PROMPT,
+    build_system_prompt_with_profile, build_tier2_context_tail, clean_custom_instructions,
+    custom_instructions_block, ChatStyle, DIDACTUM_STATIC_SYSTEM_PROMPT, MAX_CUSTOM_INSTRUCTIONS_CHARS,
 };
 pub use sanitizer::{
     normalize_and_validate_study_kit, replace_slide, sanitize_explainer_html, sanitize_fragment,
