@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText, subscribeEvents } from './api';
 import { BRAND, PRODUCT } from './brand.generated';
 import { CodeView } from './components/CodeView';
-import { FirstReply, FirstRunCard } from './components/FirstRun';
+import { FirstReply, FirstRunCard, Highlights } from './components/FirstRun';
 import { BrandMark, Icon, type IconName } from './components/Icons';
 import { LessonCard } from './components/LessonCard';
 import { License } from './components/License';
@@ -14,7 +14,6 @@ import { type Made, MadePane } from './components/MadePane';
 import { FastBadge, speedLine } from './components/ModelGrades';
 import { SafeMode } from './components/SafeMode';
 import { TasksView } from './components/TasksView';
-import { TutorDownload } from './components/TierPicker';
 import { notify, Toasts } from './components/ui';
 import { CustomInstructions } from './components/CustomInstructions';
 import { useAppUpdate, switchUpdateChannel } from './hooks/useAppUpdate';
@@ -148,39 +147,36 @@ const modelMissing = ({ models, status }: Models) => models !== null && !models.
 
 const priceOf = (model: ModelCatalogItem) => t(model.tier === 'smart' || model.tier === 'genius' ? 'work.paid' : 'work.noCost');
 
-function ModelDownload({ models }: { models: Models }) {
-  const { target, progress, paused } = models;
-  if (!target || !(models.busy || paused)) return null;
-  const arriving = progress !== null && (paused || !progress.done);
-  return (
-    <TutorDownload
-      label={arriving ? t('localEngine.downloadingModel', { name: target.displayName }) : t('ai.loading')}
-      progress={arriving ? progress : null}
-      paused={paused}
-      onPause={models.pause}
-      onResume={() => void models.use(target)}
-      onCancel={arriving ? models.cancel : undefined}
-      cancelling={models.cancelling}
-    />
-  );
-}
-
 function ModelChoice({ models, license }: { models: Models; license: LicenseStatus | null }) {
-  const { status } = models;
+  const { status, target, progress, paused } = models;
+  const arriving = progress !== null && (paused || !progress.done);
+  const inline =
+    target && (models.busy || paused)
+      ? {
+          targetId: target.id,
+          label: arriving ? t('localEngine.downloadingModel', { name: target.displayName }) : t('ai.loading'),
+          progress: arriving ? progress : null,
+          paused,
+          onPause: models.pause,
+          onResume: () => void models.use(target),
+          onCancel: arriving ? models.cancel : undefined,
+          cancelling: models.cancelling,
+        }
+      : null;
+  const showPrice = PRODUCT.licenseEnabled && (!license || license.state === 'free' || license.state === 'trial');
   return (
-    <>
-      <LocalModelPicker
-        models={models.models ?? []}
-        status={status}
-        activeId={status?.activeModel ?? null}
-        disabled={models.busy}
-        onPick={(model) => void models.use(model)}
-        onDelete={(model) => void models.remove(model)}
-        priceOf={license?.state === 'free' ? priceOf : undefined}
-        figures
-      />
-      <ModelDownload models={models} />
-    </>
+    <LocalModelPicker
+      models={models.models ?? []}
+      status={status}
+      activeId={status?.activeModel ?? null}
+      disabled={models.busy}
+      onPick={(model) => void models.use(model)}
+      onDelete={(model) => void models.remove(model)}
+      priceOf={showPrice ? priceOf : undefined}
+      download={inline}
+      figures
+      hostFirst
+    />
   );
 }
 
@@ -244,10 +240,27 @@ function Chat({
   const [visuals, toggleVisuals] = useVisuals(chat.activeId);
   const builds = useLessonBuilds(chat.activeId);
   const [page, setPage] = useState<string | null>(null);
-  useEffect(() => setPage(null), [chat.activeId]);
-  // A drawing opens itself; a page waits to be asked for.
+  const autoOpened = useRef<string | null>(null);
+  useEffect(() => {
+    setPage(null);
+    autoOpened.current = null;
+  }, [chat.activeId]);
+  // Auto-open newly built artifacts (`make` slideshows, cheatsheets, notebooks) beside the chat.
+  useEffect(() => {
+    const latest = [...chat.messages].reverse().find((m) => m.role === 'assistant');
+    const created = latest?.toolCalls
+      ?.map((tool) => (tool.build ? builds.byId[tool.build]?.explainerId : tool.ok ? tool.explainerId : null))
+      .filter((id): id is string => Boolean(id))
+      .at(-1);
+    if (created && created !== autoOpened.current) {
+      autoOpened.current = created;
+      setPage(created);
+    }
+  }, [chat.messages, builds.byId]);
   const drawing = chat.liveStageOps?.length ? { ops: chat.liveStageOps, source: chat.liveStageSource ?? '' } : null;
   const made: Made | null = page ? { page } : drawing;
+  const [welcomeDismissed, setWelcomeDismissed] = useState(false);
+  const showWelcome = empty && !needsModel && (firstReply || (chat.conversations.length === 0 && !welcomeDismissed));
 
   /** The model to begin with, until the person would rather see them all. */
   const [all, setAll] = useState(false);
@@ -268,7 +281,7 @@ function Chat({
     <section class="work-chat" data-made={made ? true : undefined} aria-label={t('work.chat')}>
       <ActiveModel models={models} thinking={running && !turn?.text} writing={running && Boolean(turn?.text)} />
       <div class="work-log">
-        {empty && !first && !firstReply && <h1>{PRODUCT.tagline}</h1>}
+        {empty && !first && !showWelcome && <h1>{PRODUCT.tagline}</h1>}
         {chat.messages.map((m) => (
           <article key={m.id} class={`work-message ${m.role}`} dir="auto">
             {m.role === 'user' ? <p>{m.content}</p> : <Markdown text={m.content} copyable />}
@@ -319,11 +332,21 @@ function Chat({
         ) : (
           needsModel && <ModelChoice models={models} license={license} />
         )}
-        {firstReply && empty && !needsModel && (
-          <FirstReply
-            onPick={(text) => onFirstReply(text)}
-            onSkip={() => onFirstReply(null)}
-          />
+        {showWelcome && (
+          <div class="work-welcome">
+            <h1>{PRODUCT.tagline}</h1>
+            <Highlights />
+            <FirstReply
+              onPick={(text) => {
+                setWelcomeDismissed(true);
+                onFirstReply(text);
+              }}
+              onSkip={() => {
+                setWelcomeDismissed(true);
+                onFirstReply(null);
+              }}
+            />
+          </div>
         )}
         <div ref={end} />
       </div>
@@ -360,8 +383,16 @@ function Chat({
           }}
         />
         {OFFERS_VISUALS && (
-          <button type="button" class="icon-button visuals" aria-label={t('work.visuals')} title={t('work.visuals')} aria-pressed={visuals} onClick={toggleVisuals}>
-            <Icon name="board" />
+          <button
+            type="button"
+            class="button small visuals"
+            aria-label={t('work.visuals')}
+            title={t('work.visuals')}
+            aria-pressed={visuals}
+            onClick={toggleVisuals}
+          >
+            <Icon name="board" size={14} />
+            <span>{t('work.visuals')}</span>
           </button>
         )}
         <textarea
@@ -683,6 +714,24 @@ export function Workstation() {
           {update && (
             <button type="button" class="button small" disabled={applying} onClick={() => void restart()}>
               {t('update.restart')}
+            </button>
+          )}
+          {PRODUCT.licenseEnabled && license && license.state !== 'always_unlocked' && (
+            <button
+              type="button"
+              class="rail-item rail-plan"
+              onClick={() => setView('settings')}
+            >
+              <span>
+                {license.state === 'trial'
+                  ? t('work.trialShort', { n: license.daysLeft ?? 0 })
+                  : license.state === 'licensed'
+                    ? t('work.licensed')
+                    : license.state === 'owned'
+                      ? t('work.owned', { version: license.fallbackVersion ?? '' })
+                      : t('work.freePlan')}
+              </span>
+              {(license.state === 'free' || license.state === 'trial') && <small>{t('work.upgrade')}</small>}
             </button>
           )}
           <button type="button" class="rail-item" aria-current={view === 'settings' ? 'page' : undefined} onClick={() => setView('settings')}>

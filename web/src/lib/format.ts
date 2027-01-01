@@ -88,6 +88,45 @@ export function groupModelsByFamily<T extends { familyLabel: string }>(models: T
     .filter((group) => group.models.length > 0);
 }
 
+/** Host-first, speed-first model grouping: 100+ tok/s Fulcrum models & active server on top,
+ *  followed by deeper fitting models, then models that exceed this Mac's memory. */
+export function groupModelsForHost(models: ModelCatalogItem[], activeId: string | null, fastLabel: string): ModelGroup<ModelCatalogItem>[] {
+  const isConnected = (m: ModelCatalogItem) => m.installed && !m.localPath;
+  const speedOf = (m: ModelCatalogItem) => m.decodeTokS ?? -1;
+  const bySpeed = (a: ModelCatalogItem, b: ModelCatalogItem) =>
+    Number(b.id === activeId) - Number(a.id === activeId) ||
+    Number(isConnected(b)) - Number(isConnected(a)) ||
+    speedOf(b) - speedOf(a) ||
+    Number(Boolean(b.recommendedForHost)) - Number(Boolean(a.recommendedForHost)) ||
+    Number(b.installed) - Number(a.installed) ||
+    (b.intelligenceGrade ?? 0) - (a.intelligenceGrade ?? 0);
+
+  const fast: ModelCatalogItem[] = [];
+  const deeper: ModelCatalogItem[] = [];
+  const needsMore: ModelCatalogItem[] = [];
+  for (const m of models) {
+    if (m.shortOfRam && !m.installed) needsMore.push(m);
+    else if (m.isFastBadge || isConnected(m)) fast.push(m);
+    else deeper.push(m);
+  }
+  fast.sort(bySpeed);
+  deeper.sort(
+    (a, b) =>
+      Number(b.id === activeId) - Number(a.id === activeId) ||
+      Number(Boolean(b.recommendedForHost)) - Number(Boolean(a.recommendedForHost)) ||
+      Number(b.installed) - Number(a.installed) ||
+      speedOf(b) - speedOf(a) ||
+      (b.intelligenceGrade ?? 0) - (a.intelligenceGrade ?? 0),
+  );
+  needsMore.sort((a, b) => a.minRamGb - b.minRamGb || speedOf(b) - speedOf(a));
+
+  const groups: ModelGroup<ModelCatalogItem>[] = [];
+  if (fast.length) groups.push({ family: 'fast', label: t('model.fastGroup', { label: fastLabel }), models: fast });
+  if (deeper.length) groups.push({ family: 'deeper', label: t('model.deeperGroup'), models: deeper });
+  if (needsMore.length) groups.push({ family: 'needs', label: t('model.moreMemoryGroup'), models: needsMore });
+  return groups;
+}
+
 export const TIERS: ModelTier[] = ['fast', 'balanced', 'smart', 'genius'];
 
 export const tierLabel = (tier: ModelTier): string => t(`tier.${tier}`);

@@ -262,6 +262,8 @@ fn every_model_keeps_the_tier_order_and_floor_the_server_has() {
         (Fast, "Mistral · 7B", 8),
         (Fast, "Gemma 4 · E2B", 8),
         (Fast, "Qwen 3.5 · 2B", 8),
+        (Fast, "Gemma 3 · 1B", 8),
+        (Fast, "Qwen 3.5 · 0.8B", 8),
         (Balanced, "Gemma 4 · 26B", 32),
         (Balanced, "Qwen 3.5 · 27B", 32),
         (Balanced, "Qwen 3.5 · 9B", 16),

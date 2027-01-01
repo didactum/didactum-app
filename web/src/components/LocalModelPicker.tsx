@@ -2,11 +2,13 @@
 
 import { Fragment } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
+import { BRAND, PRODUCT } from '../brand.generated';
 import { t } from '../i18n';
-import { fitText, gigabytes, groupModelsByFamily, modelMarks, servedModel } from '../lib/format';
-import type { ModelCatalogItem, LocalEngineStatus } from '../types';
+import { fitText, gigabytes, groupModelsByFamily, groupModelsForHost, managedExternally, modelMarks, servedModel } from '../lib/format';
+import type { InstallProgress, ModelCatalogItem, LocalEngineStatus } from '../types';
 import { Icon } from './Icons';
 import { ModelGrades } from './ModelGrades';
+import { TutorDownload } from './TierPicker';
 
 /** An older app still lists models its engine cannot run. */
 export const runnable = (models: ModelCatalogItem[]): ModelCatalogItem[] =>
@@ -53,6 +55,19 @@ export function LocalModelPicker(props: {
   priceOf?: (model: ModelCatalogItem) => string;
   /** Say how fast the marked models are, for people who read such figures. */
   figures?: boolean;
+  /** Group host-first, fastest qualifying models on top. */
+  hostFirst?: boolean;
+  /** Active/paused download rendered inline directly below the clicked model row. */
+  download?: {
+    targetId: string;
+    label: string;
+    progress: InstallProgress | null;
+    paused: boolean;
+    onPause: () => void;
+    onResume: () => void;
+    onCancel?: () => void;
+    cancelling: boolean;
+  } | null;
 }) {
   const { status, activeId } = props;
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -61,25 +76,47 @@ export function LocalModelPicker(props: {
   useEffect(() => setConfirmDeleteId(null), [props.models, props.disabled, deletable, activeId, props.confirmReset]);
   const models = [...unlisted(props.models, status), ...props.models];
   const active = findLocalModel(models, activeId);
+  const external = managedExternally(status);
   const facts = (model: ModelCatalogItem) =>
     [
-      model.installed ? t('model.downloaded') : t('model.notDownloaded', { size: gigabytes(model.sizeGb) }),
+      model.installed
+        ? !model.localPath && external
+          ? t('model.connectedServer')
+          : t('model.downloaded')
+        : t('model.notDownloaded', { size: gigabytes(model.sizeGb) }),
       fitText(model, status?.hardware.totalRamGb),
       props.priceOf?.(model),
     ].filter(Boolean);
 
+  const fastLabel = PRODUCT.fastBadgeLabel || BRAND.DISPLAY;
+  const groups = props.hostFirst ? groupModelsForHost(models, active?.id ?? null, fastLabel) : groupModelsByFamily(models);
+
   return (
     <div class="model-picker">
-      {groupModelsByFamily(models).map((group) => (
+      {groups.map((group) => (
         <div key={group.family} class="model-family" role="group" aria-label={group.label}>
           <h4>{group.label}</h4>
           {group.models.map((model) => {
             const canDelete = Boolean(props.onDelete && model.installed && model.localPath);
             const confirming = canDelete && confirmDeleteId === model.id;
             const label = model.displayName || model.shortName;
+            const downloadingHere = props.download && props.download.targetId === model.id;
+            const inlineDownload = downloadingHere ? (
+              <div class="model-inline-download">
+                <TutorDownload
+                  label={props.download!.label}
+                  progress={props.download!.progress}
+                  paused={props.download!.paused}
+                  onPause={props.download!.onPause}
+                  onResume={props.download!.onResume}
+                  onCancel={props.download!.onCancel}
+                  cancelling={props.download!.cancelling}
+                />
+              </div>
+            ) : null;
             const rowButton = (
               <button
-                key={canDelete ? undefined : model.id}
+                key={canDelete || inlineDownload ? undefined : model.id}
                 type="button"
                 class="model-row"
                 data-model={model.id}
@@ -104,52 +141,63 @@ export function LocalModelPicker(props: {
                 {model === active && <Icon name="check" size={14} />}
               </button>
             );
-            if (!canDelete) return rowButton;
+            if (!canDelete) {
+              if (!inlineDownload) return rowButton;
+              return (
+                <div key={model.id} class="model-row-wrap">
+                  {rowButton}
+                  {inlineDownload}
+                </div>
+              );
+            }
             return (
-              <div key={model.id} class="model-item">
-                {rowButton}
-                {confirming ? (
-                  <span class="model-delete-confirm">
+              <div key={model.id} class="model-row-wrap">
+                <div class="model-item">
+                  {rowButton}
+                  {confirming ? (
+                    <span class="model-delete-confirm">
+                      <button
+                        type="button"
+                        class="button small danger"
+                        data-action="confirm-delete-model"
+                        data-delete-model={model.id}
+                        disabled={props.disabled || props.deletingId === model.id}
+                        onClick={() => {
+                          setConfirmDeleteId(null);
+                          props.onDelete?.(model);
+                        }}
+                      >
+                        {t('model.removeConfirm')}
+                      </button>
+                      <button
+                        type="button"
+                        class="button small ghost"
+                        data-action="cancel-delete-model"
+                        disabled={props.disabled}
+                        onClick={() => setConfirmDeleteId(null)}
+                      >
+                        {t('common.cancel')}
+                      </button>
+                    </span>
+                  ) : (
                     <button
                       type="button"
-                      class="button small danger"
-                      data-action="confirm-delete-model"
+                      class="model-delete-btn"
+                      data-action="delete-model"
                       data-delete-model={model.id}
+                      aria-label={t('model.removeLabel', { name: label })}
+                      title={t('model.removeLabel', { name: label })}
                       disabled={props.disabled || props.deletingId === model.id}
                       onClick={() => {
-                        setConfirmDeleteId(null);
-                        props.onDelete?.(model);
+                        props.onConfirmDelete?.();
+                        setConfirmDeleteId(model.id);
                       }}
                     >
-                      {t('model.removeConfirm')}
+                      <Icon name="trash" size={14} />
                     </button>
-                    <button
-                      type="button"
-                      class="button small ghost"
-                      data-action="cancel-delete-model"
-                      disabled={props.disabled}
-                      onClick={() => setConfirmDeleteId(null)}
-                    >
-                      {t('common.cancel')}
-                    </button>
-                  </span>
-                ) : (
-                  <button
-                    type="button"
-                    class="model-delete-btn"
-                    data-action="delete-model"
-                    data-delete-model={model.id}
-                    aria-label={t('model.removeLabel', { name: label })}
-                    title={t('model.removeLabel', { name: label })}
-                    disabled={props.disabled || props.deletingId === model.id}
-                    onClick={() => {
-                      props.onConfirmDelete?.();
-                      setConfirmDeleteId(model.id);
-                    }}
-                  >
-                    <Icon name="trash" size={14} />
-                  </button>
-                )}
+                  )}
+                </div>
+                {inlineDownload}
               </div>
             );
           })}

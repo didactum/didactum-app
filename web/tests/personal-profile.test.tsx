@@ -47,7 +47,7 @@ describe('the personal profile', () => {
     await settle();
 
     const nav = [...root.querySelectorAll<HTMLButtonElement>('.work-modes button, .rail-foot .rail-item')];
-    expect(nav.map((b) => b.textContent)).toEqual(['Chat', 'Code', 'Settings']);
+    expect(nav.map((b) => b.textContent)).toEqual(['Chat', 'Code', 'Free planUpgrade', 'Settings']);
     expect(root.textContent).toContain('Acme');
     // The server names the model with its owner; the list does not.
     expect(root.querySelector<HTMLSelectElement>('.work-active select')!.value).toBe('fast');

@@ -224,9 +224,20 @@ export function License(props: {
         </form>
       )}
       {PRODUCT.apiBase && !license.plan && email === null && (
-        <button type="button" class="button small ghost" onClick={() => setEmail('')}>
-          {t('work.lostKey')}
-        </button>
+        <div class="work-row">
+          {PRODUCT.portalUrl && (
+            <button
+              type="button"
+              class="button small primary"
+              onClick={() => void call('license_portal').catch(fail)}
+            >
+              {t('work.upgrade')} ↗
+            </button>
+          )}
+          <button type="button" class="button small ghost" onClick={() => setEmail('')}>
+            {t('work.lostKey')}
+          </button>
+        </div>
       )}
     </section>
   );

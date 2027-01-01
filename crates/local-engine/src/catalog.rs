@@ -349,7 +349,7 @@ pub struct CatalogEntry {
 /// recommendations a brand's server gives. Repository ids and sizes were checked against
 /// huggingface.co on 2026-12-31. `dade-server` does not load the dense Gemma 4 sizes or
 /// Qwen 3.5 35B: those are offered only where a connected server has them.
-pub const CATALOG: [CatalogEntry; 20] = [
+pub const CATALOG: [CatalogEntry; 22] = [
     CatalogEntry {
         tier: ModelTier::Fast,
         family: INKLING_FAMILY,
@@ -433,6 +433,28 @@ pub const CATALOG: [CatalogEntry; 20] = [
         repo_id: "mlx-community/Qwen3.5-2B-MLX-4bit",
         display_name: "Qwen 3.5 · 2B",
         size_gb: 1.75,
+        min_ram_gb: 8,
+        comfort_ram_gb: 8,
+        supports_vision: true,
+        intelligence: 1,
+    },
+    CatalogEntry {
+        tier: ModelTier::Fast,
+        family: GEMMA3_FAMILY,
+        repo_id: "mlx-community/gemma-3-1b-it-4bit",
+        display_name: "Gemma 3 · 1B",
+        size_gb: 0.77,
+        min_ram_gb: 8,
+        comfort_ram_gb: 8,
+        supports_vision: false,
+        intelligence: 1,
+    },
+    CatalogEntry {
+        tier: ModelTier::Fast,
+        family: QWEN_FAMILY,
+        repo_id: "mlx-community/Qwen3.5-0.8B-MLX-4bit",
+        display_name: "Qwen 3.5 · 0.8B",
+        size_gb: 0.65,
         min_ram_gb: 8,
         comfort_ram_gb: 8,
         supports_vision: true,

@@ -238,7 +238,7 @@ describe('Tasks', () => {
     expect(button('Start')!.disabled).toBe(true);
     await type(root.querySelector('.task-form textarea')!, 'fix it');
     await press('Start');
-    expect(call).toHaveBeenCalledWith('tasks_run', { kind: 'transform', instruction: 'fix it', producers: [] });
+    expect(call).toHaveBeenCalledWith('tasks_run', { kind: 'transform', instruction: 'fix it', producers: ['diagrams', 'slides'] });
     expect(root.querySelector('.task-steps [data-state="running"]')!.textContent).toBe('Look through the folder');
 
     await tell('task', task({
@@ -295,7 +295,7 @@ describe('Tasks', () => {
 });
 
 describe('a chat', () => {
-  it('draws only where it was turned on', async () => {
+  it('draws by default and lets a chat opt out cleanly', async () => {
     const sent = () => call.mock.calls.filter(([cmd]) => cmd === 'send_chat_message').map(([, args]) => args.producers);
     const say = async () => {
       await type(root.querySelector('.work-composer textarea')!, 'hello');
@@ -303,13 +303,16 @@ describe('a chat', () => {
       await tell('tutorEvent', { conversationId: call.mock.lastCall![1]?.conversationId ?? 'c1', type: 'done' });
     };
     await open();
-    expect(button('Visuals')!.getAttribute('aria-pressed')).toBe('false');
-    await press('Visuals');
+    expect(button('Visuals')!.getAttribute('aria-pressed')).toBe('true');
     await say();
     expect(sent()).toEqual([['diagrams', 'slides']]);
+    await press('Visuals');
+    expect(button('Visuals')!.getAttribute('aria-pressed')).toBe('false');
+    await say();
+    expect(sent()).toEqual([['diagrams', 'slides'], undefined]);
     answers.create_conversation = () => ({ id: 'c2', title: 'Another' });
     await press('New Chat');
-    expect(button('Visuals')!.getAttribute('aria-pressed')).toBe('false');
+    expect(button('Visuals')!.getAttribute('aria-pressed')).toBe('true');
   });
 });
 

@@ -363,11 +363,18 @@ pub fn plain_system_prompt(style: &ChatStyle) -> String {
         ),
         own => own.to_string(),
     };
-    if !producer_kinds(&style.producers).is_empty() {
-        prompt.push_str(
-            "\n\nMAKING FILES\nWhen a document is asked for, write it with `make`, then say in one line what is in it. \
-             One new document per reply. If `make` returns ok:false, fix the call and try once more.",
-        );
+    let kinds = producer_kinds(&style.producers);
+    if !kinds.is_empty() {
+        prompt.push_str(&format!(
+            "\n\nMAKING ARTIFACTS\nYou have the `make` tool with kinds: {}. \
+             Whenever the user asks for a slideshow, presentation, slide deck, cheatsheet, or notebook, \
+             ALWAYS call `make` directly (use kind `slideshow` for presentations/slideshows) — \
+             never write a plain-text slide outline and never say you cannot create or export slides or files. \
+             The interactive artifact opens automatically beside the chat. \
+             After calling `make`, summarize in one concise line what you built. \
+             One new artifact per reply. If `make` returns ok:false, fix the call and try once more.",
+            kinds.join(", ")
+        ));
     }
     if may_draw(&style.producers) {
         prompt.push_str(&PLAIN_DRAWING.replace("waits for learner", "waits for an answer"));

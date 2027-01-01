@@ -482,9 +482,42 @@
   padding: 10px 12px;
 }
 
+.visuals {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
 .visuals[aria-pressed='true'] {
   color: var(--accent);
   background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.rail-plan {
+  justify-content: space-between;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+
+  small {
+    color: var(--accent);
+    font-weight: 600;
+  }
+}
+
+.work-welcome {
+  display: grid;
+  gap: 16px;
+}
+
+.model-row-wrap {
+  display: grid;
+  gap: 6px;
+}
+
+.model-inline-download {
+  padding-inline: 4px;
 }
 
 .task-ask {
