@@ -117,16 +117,18 @@ jobs:
           node scripts/build-assets.mjs --runtime-only
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-test
       - uses: taiki-e/install-action@nextest
       - name: Tests
         run: |
           # One test thread per core, each with its own library: macOS's default of 256 open files is too few.
           ulimit -n 10240 2>/dev/null || true
-          cargo nextest run --cargo-profile ci --profile ci --workspace --no-fail-fast --locked --partition hash:${{ matrix.shard }}/2
+          cargo nextest run --profile ci --workspace --no-fail-fast --locked --partition hash:${{ matrix.shard }}/2
       # nextest runs neither of these, so one shard does.
       - name: Native control selftest
         if: matrix.shard == 1
-        run: cargo test --workspace --profile ci --test control_native --locked
+        run: cargo test --workspace --test control_native --locked
       - name: Doc tests
         if: matrix.shard == 1
-        run: cargo test --doc --workspace --profile ci --locked
+        run: cargo test --doc --workspace --locked
