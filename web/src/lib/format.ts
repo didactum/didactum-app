@@ -1,4 +1,4 @@
-import { getLocale, t, tn } from '../i18n';
+import { getLocale, type MessageKey, t, tn } from '../i18n';
 import type { Difficulty, ExplainerKind, ExplainerSummary, ModelCatalogItem, ModelTier, LocalEngineStatus, SearchQuery } from '../types';
 
 export const EXPLAINER_KINDS: readonly ExplainerKind[] = [
@@ -77,9 +77,9 @@ export interface ModelGroup<T> {
   models: T[];
 }
 
-const FAMILIES = ['Gemma', 'Inkling', 'Mistral', 'Qwen', 'Muse Glimmer'];
+const FAMILIES = ['Gemma', 'Inkling', 'Mistral', 'Qwen', 'Muse Glimmer', 'DeepSeek'];
 
-/** Models grouped into the five families, then whatever else is on this Mac. */
+/** Models grouped into their families, then whatever else is on this Mac. */
 export function groupModelsByFamily<T extends { familyLabel: string }>(models: T[]): ModelGroup<T>[] {
   // An older app labels releases apart (`Gemma 4`, `Qwen4`).
   const familyOf = (model: T) => FAMILIES.find((name) => model.familyLabel.startsWith(name)) ?? '';
@@ -105,6 +105,17 @@ export function fitText(model: ModelCatalogItem, hostGb: number | undefined): st
   if (model.shortOfRam || model.fit === 'needs') return t('model.needs', { size: gigabytes(model.minRamGb) });
   if (model.fit === 'tight') return hostGb ? t('model.tight', { size: gigabytes(Math.round(hostGb)) }) : '';
   return model.fit ? t('model.great') : '';
+}
+
+/** Why a model stands out on this Mac: `Recommended · 100+ tok/s`, `Deepest · 0 B SSD`. */
+export function modelMarks(model: ModelCatalogItem, figures: boolean): string[] {
+  const speed = [100, 60].find((least) => (model.decodeTokS ?? 0) >= least);
+  const mark = (on: boolean | undefined, name: MessageKey, figure: string) =>
+    on ? [[t(name), figures && figure].filter(Boolean).join(' · ')] : [];
+  return [
+    ...mark(model.recommendedForHost, 'model.recommended', speed ? `${speed}+ tok/s` : ''),
+    ...mark(model.deepestForHost, 'model.deepest', '0 B SSD'),
+  ];
 }
 
 /** `6.77` -> `6.8 GB`, in the reader's own number format. */

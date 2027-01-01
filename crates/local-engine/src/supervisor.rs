@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use tokio::time::timeout_at;
 
 use ::http::Method;
+use protocol::brand::MARK;
 use protocol::constants::local_engine_defaults;
 use protocol::{HardwareProfile, LocalEngineStatus};
 use rand::RngCore;
@@ -27,6 +28,7 @@ use crate::engine::{
     DadeEngine, DetectedBinary, EngineKind, HealthProbe, LaunchConfig, LocalEngine,
 };
 use crate::engine_routing::check_dade_contract;
+use crate::engine_update;
 use crate::error::{LocalEngineError, Result};
 use crate::hardware::{free_disk_bytes, probe_hardware};
 use crate::http::{self, Server};
@@ -34,6 +36,7 @@ pub use crate::http::RetryPolicy;
 use crate::panel::{self, PANEL_MODEL};
 use crate::process::ManagedProcess;
 use crate::progress::{emit, emit_cancelled, emit_error, ProgressSink};
+use crate::recommend::Pace;
 
 mod on_device;
 mod transfers;
@@ -50,7 +53,11 @@ pub enum LocalEngineFault {
         exit_code: Option<i32>,
         signal: Option<i32>,
         uptime_s: Option<u64>,
+        /// It was running in safe mode.
+        safe_mode: bool,
     },
+    /// The graphics chip stopped answering the managed server, which was then stopped.
+    GpuHang { uptime_s: Option<u64>, safe_mode: bool },
     StartupTimeout,
     /// HTTP 507 loading a model: not enough memory.
     Oom507,
@@ -65,6 +72,11 @@ pub enum LocalEngineFault {
     /// self-healing stopped until the window frees up or the user starts it.
     HealCircuitOpen { restarts: u32 },
 }
+
+/// The shell that runs the engine reports a signal's death as this plus the signal.
+const SIGNAL_EXIT_BASE: i32 = 128;
+/// Two crashes this close together, and the engine is not restarted as it was.
+const CRASH_PAIR_WINDOW: Duration = Duration::from_secs(60);
 
 pub type FaultObserver = Arc<dyn Fn(LocalEngineFault) + Send + Sync>;
 
@@ -351,6 +363,8 @@ const KEY_PREFIX: &str = "didactum-";
 const KEY_REJECTED: &str = "The on-device engine rejected the API key";
 /// What to do about it when the server is someone else's.
 pub const SERVER_KEY_REJECTED: &str = "The connected server rejected the API key. Enter the key it expects in Settings \u{2192} On-Device AI \u{2192} API key.";
+/// How long the self-heal loop waits for `/health`.
+const WATCHDOG_DEADLINE: Duration = Duration::from_secs(3);
 /// The longest one health refresh may take, every step included.
 const PROBE_DEADLINE: Duration = Duration::from_secs(8);
 /// Longest a startup probe stands in for new ones when no warm-up ends the window first.
@@ -449,6 +463,10 @@ struct State {
     model_epoch: u64,
     /// When the managed server was spawned, for the uptime of a crash.
     launched_at: Option<Instant>,
+    /// When the managed server last went down by itself.
+    last_crash: Option<Instant>,
+    /// The version the managed server last reported.
+    engine_version: Option<String>,
     /// `start` brought a managed server up at least once, so a crash may be healed.
     ever_started: bool,
     /// The user stopped the server: the self-heal loop leaves it alone until `start`.
@@ -472,10 +490,21 @@ impl State {
     }
 }
 
+/// The model a restart loads again, unless the learner has moved on meanwhile.
+pub(crate) struct ReloadMark {
+    pub(crate) generation: u64,
+    model_epoch: u64,
+    model: Option<String>,
+}
+
 struct Inner {
     config: LocalEngineConfig,
     hardware: HardwareProfile,
     state: Mutex<State>,
+    /// What this Mac's speed is judged by.
+    pace: Mutex<Pace>,
+    /// Launch without the engine's fastest paths.
+    safe_mode: AtomicBool,
     /// The configured external server is set aside.
     config_detached: AtomicBool,
     /// Set when startup has just looked for a running server; see [`STARTUP_WINDOW`].
@@ -552,6 +581,8 @@ impl LocalEngineSupervisor {
                 config,
                 hardware,
                 state: Mutex::new(state),
+                pace: Mutex::default(),
+                safe_mode: AtomicBool::new(false),
                 config_detached: AtomicBool::new(false),
                 startup_probed: Mutex::new(None),
                 lifecycle: tokio::sync::Mutex::new(()),
@@ -678,35 +709,39 @@ impl LocalEngineSupervisor {
     fn note_fault(&self, fault: LocalEngineFault) {
         let ring = &self.inner.log_ring;
         let name = self.fault_name();
-        let note = match fault {
-            LocalEngineFault::CrashExit { exit_code, signal, uptime_s } => {
+        let what = match fault {
+            LocalEngineFault::CrashExit { exit_code, signal, uptime_s, .. } => {
                 ring.push(&read_log_tail(&self.log_path(), LOG_RING_LINES).join("\n"));
                 let fmt = |v: Option<String>| v.unwrap_or_else(|| "-".into());
                 format!(
-                    "[didactum] {name} exited: code={} signal={} uptime_s={}",
+                    "{name} exited: code={} signal={} uptime_s={}",
                     fmt(exit_code.map(|v| v.to_string())),
                     fmt(signal.map(|v| v.to_string())),
                     fmt(uptime_s.map(|v| v.to_string())),
                 )
             }
+            LocalEngineFault::GpuHang { .. } => {
+                ring.push(&read_log_tail(&self.log_path(), LOG_RING_LINES).join("\n"));
+                format!("{name} stopped: the GPU no longer answered")
+            }
             LocalEngineFault::StartupTimeout => {
                 ring.push(&read_log_tail(&self.log_path(), LOG_RING_LINES).join("\n"));
-                format!("[didactum] {name} did not answer within {} s", self.startup_timeout.as_secs())
+                format!("{name} did not answer within {} s", self.startup_timeout.as_secs())
             }
             LocalEngineFault::Oom507 => {
                 ring.push(&read_log_tail(&self.log_path(), LOG_RING_LINES).join("\n"));
-                format!("[didactum] {name}: HTTP 507, not enough memory to load the model")
+                format!("{name}: HTTP 507, not enough memory to load the model")
             }
-            LocalEngineFault::Auth401 => format!("[didactum] {name} rejected the API key (HTTP 401)"),
-            LocalEngineFault::Http(status) => format!("[didactum] {name} answered HTTP {status}"),
+            LocalEngineFault::Auth401 => format!("{name} rejected the API key (HTTP 401)"),
+            LocalEngineFault::Http(status) => format!("{name} answered HTTP {status}"),
             LocalEngineFault::SelfHealed { attempt } => {
-                format!("[didactum] {name} restarted after a crash (automatic restart {attempt})")
+                format!("{name} restarted after a crash (automatic restart {attempt})")
             }
             LocalEngineFault::HealCircuitOpen { restarts } => format!(
-                "[didactum] {name} crashed again after {restarts} automatic restarts; not restarting it for now"
+                "{name} crashed again after {restarts} automatic restarts; not restarting it for now"
             ),
         };
-        ring.push(&note);
+        ring.push(&format!("{MARK} {what}"));
     }
 
     /// The engine a fault is about: the connected server, else the one last launched.
@@ -730,12 +765,75 @@ impl LocalEngineSupervisor {
         }
     }
 
-    fn crash(status: &ExitStatus, launched_at: Option<Instant>) -> LocalEngineFault {
-        LocalEngineFault::CrashExit {
-            exit_code: status.code(),
-            signal: status.signal(),
-            uptime_s: launched_at.map(|t| t.elapsed().as_secs()),
+    /// What the exit of a managed server was. A crash soon after another changes how it runs next.
+    fn crashed(&self, status: &ExitStatus, launched_at: Option<Instant>) -> LocalEngineFault {
+        let safe_mode = self.safe_mode();
+        if !status.success() {
+            self.note_crash();
         }
+        let exit_code = status.code();
+        let shell_signal = exit_code.map(|code| code - SIGNAL_EXIT_BASE).filter(|n| (1..32).contains(n));
+        LocalEngineFault::CrashExit {
+            exit_code,
+            signal: status.signal().or(shell_signal),
+            uptime_s: launched_at.map(|t| t.elapsed().as_secs()),
+            safe_mode,
+        }
+    }
+
+    /// On the second crash within a minute, give up an engine update, else the fastest paths.
+    fn note_crash(&self) {
+        let now = Instant::now();
+        let last = self.state().last_crash.replace(now);
+        if last.is_none_or(|at| now.duration_since(at) > CRASH_PAIR_WINDOW) {
+            return;
+        }
+        if engine_update::roll_back(&self.inner.config.base_dir) {
+            self.state().last_crash = None;
+        } else if !self.inner.safe_mode.swap(true, AtomicOrdering::SeqCst) {
+            tracing::warn!("the engine crashed twice within a minute; it restarts in safe mode");
+        }
+    }
+
+    /// Whether the managed server runs without its fastest paths, because it kept crashing.
+    pub fn safe_mode(&self) -> bool {
+        self.inner.safe_mode.load(AtomicOrdering::SeqCst)
+    }
+
+    /// Leave safe mode, restarting a server that is up.
+    pub async fn retry_full_speed(&self) -> Result<LocalEngineStatus> {
+        if self.inner.safe_mode.swap(false, AtomicOrdering::SeqCst) {
+            self.state().last_crash = None;
+            *self.inner.heal.lock().unwrap_or_else(PoisonError::into_inner) = HealTracker::default();
+            let mark = self.reload_mark();
+            if self.restart_managed().await? {
+                self.reload_marked(mark).await;
+            }
+        }
+        Ok(self.status())
+    }
+
+    /// The version the managed server last reported.
+    pub fn engine_version(&self) -> Option<String> {
+        self.state().engine_version.clone()
+    }
+
+    /// Keep every other start, restart and turn waiting.
+    pub(crate) async fn hold_server(&self) -> (tokio::sync::MutexGuard<'_, ()>, tokio::sync::MutexGuard<'_, ()>) {
+        (self.inner.recovery.lock().await, self.inner.lifecycle.lock().await)
+    }
+
+    pub(crate) fn reload_mark(&self) -> ReloadMark {
+        let state = self.state();
+        ReloadMark {
+            generation: state.generation,
+            model_epoch: state.model_epoch,
+            model: state.active_model.clone(),
+        }
+    }
+
+    pub(crate) async fn reload_marked(&self, mark: ReloadMark) {
+        self.reload_model(mark.generation, mark.model_epoch, mark.model).await;
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -828,7 +926,7 @@ impl LocalEngineSupervisor {
         self.state().user_api_key.is_some()
     }
 
-    fn server(&self) -> Option<Server> {
+    pub(crate) fn server(&self) -> Option<Server> {
         Some(Server {
             base_url: self.current_url()?,
             api_key: self.api_key(),
@@ -888,6 +986,7 @@ impl LocalEngineSupervisor {
             loaded_models: state.loaded_models.clone(),
             hardware,
             last_error,
+            safe_mode: !external && self.safe_mode(),
         }
     }
 
@@ -898,11 +997,12 @@ impl LocalEngineSupervisor {
             return;
         };
         let key = state.api_key.clone();
-        let fault = Self::crash(&status, state.launched_at.take());
+        let launched_at = state.launched_at.take();
         state.process = None;
         state.clear_server();
         state.last_error = Some(self.exit_report(&status.to_string(), key.as_deref()));
         drop(state);
+        let fault = self.crashed(&status, launched_at);
         self.report(fault);
     }
 
@@ -993,7 +1093,7 @@ impl LocalEngineSupervisor {
 
     /// Spawn and wait for the port. A server that will not serve is stopped. The caller
     /// holds the lifecycle lock.
-    async fn launch(&self, generation: u64) -> Result<()> {
+    pub(crate) async fn launch(&self, generation: u64) -> Result<()> {
         let model = self.state().active_model.clone();
         let Some(binary) = self.engine_for(model.as_deref()) else {
             return Err(match self.dade_binary() {
@@ -1047,6 +1147,7 @@ impl LocalEngineSupervisor {
                 models_dir: config.models_dir.clone(),
                 api_key: Some(key.clone()),
                 panel_dir,
+                safe_mode: self.safe_mode(),
             })
             .command();
 
@@ -1066,7 +1167,7 @@ impl LocalEngineSupervisor {
                 state.last_error = None;
                 self.inner
                     .log_ring
-                    .push(&format!("[didactum] {name} launched on port {port}"));
+                    .push(&format!("{MARK} {name} launched on port {port}"));
                 None
             }
         };
@@ -1095,7 +1196,8 @@ impl LocalEngineSupervisor {
                     state.process = None;
                     state.clear_server();
                     drop(state);
-                    self.report(Self::crash(status, launched_at));
+                    let fault = self.crashed(status, launched_at);
+                    self.report(fault);
                 }
                 exit
             };
@@ -1125,6 +1227,56 @@ impl LocalEngineSupervisor {
         }
     }
 
+    /// A server whose GPU work never returns answers `/health` and nothing else. Stopped here, it
+    /// is restarted as a crashed one is.
+    async fn stop_hung(&self, generation: u64) {
+        let (process, launched_at) = {
+            let mut state = self.state();
+            if state.generation != generation {
+                return;
+            }
+            let launched_at = state.launched_at.take();
+            state.clear_server();
+            state.last_error = Some("The graphics chip stopped answering, so the engine was restarted.".into());
+            (state.process.take(), launched_at)
+        };
+        let Some(process) = process else {
+            return;
+        };
+        let safe_mode = self.safe_mode();
+        self.note_crash();
+        self.report(LocalEngineFault::GpuHang {
+            uptime_s: launched_at.map(|t| t.elapsed().as_secs()),
+            safe_mode,
+        });
+        if let Err(error) = self.shut_down(process).await {
+            tracing::warn!(%error, "could not stop the hung engine");
+        }
+    }
+
+    /// Stop a managed server that says its GPU hung, so that healing restarts it. A server that is
+    /// starting, loading or being replaced is left to whoever is doing that.
+    async fn stop_if_hung(&self) {
+        let watched = {
+            let state = self.state();
+            state.process.as_ref().filter(|_| !state.loading).map(|p| (state.generation, p.pids()))
+        };
+        let (Some((generation, pids)), Some(server)) = (watched, self.server()) else {
+            return;
+        };
+        let deadline = tokio::time::Instant::now() + WATCHDOG_DEADLINE;
+        if !matches!(probe(&server, deadline).await.0, HealthProbe::Ready { gpu_stalled: true, .. }) {
+            return;
+        }
+        let Ok(_lifecycle) = self.inner.lifecycle.try_lock() else {
+            return;
+        };
+        // The answer is about this process, not one started since.
+        if self.process_ids() == Some(pids) {
+            self.stop_hung(generation).await;
+        }
+    }
+
     /// Record a health result, and the loaded models when it is up.
     async fn apply(
         &self,
@@ -1138,6 +1290,9 @@ impl LocalEngineSupervisor {
             _ => Some(get_by(server, "/v1/models/status", deadline).await),
         };
         let external = self.external_url().is_some();
+        if !external && matches!(health, HealthProbe::Ready { gpu_stalled: true, .. }) {
+            return self.stop_hung(generation).await;
+        }
         let deleted = self.deleted_under_engine();
         let present = |mut ids: Vec<String>| {
             ids.retain(|id| external || !deleted(id));
@@ -1174,10 +1329,12 @@ impl LocalEngineSupervisor {
             HealthProbe::Ready {
                 default_model,
                 version,
+                ..
             } => {
                 health_default_model = default_model.filter(|m| external || !deleted(m));
-                if external && version.is_some() {
-                    state.external_version = version;
+                match external {
+                    true => state.external_version = version.or(state.external_version.take()),
+                    false => state.engine_version = version.or(state.engine_version.take()),
                 }
                 state.ready = true;
                 state.loading = false;
@@ -1376,7 +1533,7 @@ impl LocalEngineSupervisor {
         result
     }
 
-    async fn terminate(&self) -> Result<()> {
+    pub(crate) async fn terminate(&self) -> Result<()> {
         let process = {
             let mut state = self.state();
             state.clear_server();
@@ -2054,11 +2211,14 @@ impl LocalEngineSupervisor {
         }
     }
 
-    /// Restart a managed server that crashed, or re-attach a configured external one that
+    /// Restart a managed server that crashed or whose GPU hung, or re-attach a configured external one that
     /// came back. Never touches a server the user stopped, never downloads, and in Strict
     /// Offline Mode contacts nothing but loopback. Restarts go through the circuit breaker
     /// of [`HealPolicy`]; each one, and each opening of the circuit, is reported as a fault.
     pub async fn heal_if_crashed(&self) -> HealOutcome {
+        if !self.is_external() {
+            self.stop_if_hung().await;
+        }
         self.heal_if_crashed_inner(false).await
     }
 
@@ -2433,18 +2593,23 @@ impl LocalEngineSupervisor {
                 HealthProbe::Ready {
                     default_model,
                     version,
+                    gpu_stalled,
                 } => {
                     // Records that loading is over, and the models a turn chooses from.
                     let stale = {
                         let state = self.state();
-                        state.loading || state.loaded_models.is_empty()
+                        gpu_stalled || state.loading || state.loaded_models.is_empty()
                     };
                     if stale {
                         let health = HealthProbe::Ready {
                             default_model,
                             version,
+                            gpu_stalled,
                         };
                         self.apply(generation, &server, health, limit).await;
+                    }
+                    if gpu_stalled && !self.is_external() {
+                        continue;
                     }
                     return true;
                 }
@@ -2504,11 +2669,20 @@ impl LocalEngineSupervisor {
         }
     }
 
-    /// Every `interval`, notice a managed server that died and heal it (see
-    /// [`Self::heal_if_crashed`]), until `cancel` completes. The loop borrows this
-    /// supervisor, so a spawned loop keeps the server's owner alive until cancelled.
-    pub async fn run_self_heal_loop(&self, interval: Duration, cancel: impl Future<Output = ()>) {
+    /// Every `interval`, notice a managed server that died or hung and heal it (see
+    /// [`Self::heal_if_crashed`]), until `cancel` completes. `changed` hears the status whenever
+    /// the server went down, came back, or entered or left safe mode, a turn's own restart
+    /// included. The loop borrows this supervisor, so a spawned loop keeps the server's owner
+    /// alive until cancelled.
+    pub async fn run_self_heal_loop(
+        &self,
+        interval: Duration,
+        changed: impl Fn(LocalEngineStatus),
+        cancel: impl Future<Output = ()>,
+    ) {
         tokio::pin!(cancel);
+        let seen = |status: &LocalEngineStatus| (status.running, status.safe_mode);
+        let mut last = seen(&self.status());
         loop {
             tokio::select! {
                 biased;
@@ -2520,13 +2694,19 @@ impl LocalEngineSupervisor {
                 () = &mut cancel => return,
                 outcome = self.heal_if_crashed() => outcome,
             };
-            match outcome {
+            match &outcome {
                 HealOutcome::Healed { attempt } => {
                     tracing::info!(attempt, "the engine is back after a crash");
                 }
                 HealOutcome::Reattached => tracing::info!("the external server is back"),
                 HealOutcome::Failed(_) => tracing::debug!("engine self-heal did not succeed"),
                 _ => {}
+            }
+            let status = self.status();
+            let restarted = matches!(outcome, HealOutcome::Healed { .. } | HealOutcome::Reattached);
+            if restarted || seen(&status) != last {
+                last = seen(&status);
+                changed(status);
             }
         }
     }

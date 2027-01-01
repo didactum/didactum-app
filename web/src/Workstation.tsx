@@ -7,6 +7,7 @@ import { BRAND, PRODUCT } from './brand.generated';
 import { CodeView } from './components/CodeView';
 import { BrandMark, Icon, type IconName } from './components/Icons';
 import { findLocalModel, folderId, LocalModelPicker } from './components/LocalModelPicker';
+import { SafeMode } from './components/SafeMode';
 import { notify, Toasts } from './components/ui';
 import { useAppUpdate, switchUpdateChannel } from './hooks/useAppUpdate';
 import { useChat } from './hooks/useChat';
@@ -85,7 +86,13 @@ function useModels() {
     setBusy(false);
   };
 
-  return { status, models, active, progress, busy, cancelling, cancel, use, remove };
+  const fullSpeed = async () => {
+    setBusy(true);
+    await call<LocalEngineStatus>('local_engine_full_speed').then(setStatus, fail);
+    setBusy(false);
+  };
+
+  return { status, models, active, progress, busy, cancelling, cancel, use, remove, fullSpeed };
 }
 
 /** The plan this Mac is on, for the settings and for what each model costs. */
@@ -111,6 +118,7 @@ function ModelChoice({ models, license }: { models: Models; license: LicenseStat
         onPick={(model) => void models.use(model)}
         onDelete={(model) => void models.remove(model)}
         priceOf={license?.state === 'free' ? priceOf : undefined}
+        figures
       />
       {models.busy && (
         <p class="work-progress" role="status">
@@ -264,6 +272,8 @@ function Chat({ chat, models, license }: { chat: ReturnType<typeof useChat>; mod
 
 function License({ license, setLicense }: { license: LicenseStatus | null; setLicense: (next: LicenseStatus) => void }) {
   const [key, setKey] = useState('');
+  /** Set while asking for a lost key: the address to send it to. */
+  const [email, setEmail] = useState<string | null>(null);
   if (!license || license.state === 'always_unlocked') return null;
 
   const line =
@@ -279,26 +289,63 @@ function License({ license, setLicense }: { license: LicenseStatus | null; setLi
     <section>
       <h2>{t('work.license')}</h2>
       <p>{line}</p>
-      <form
-        class="work-row"
-        onSubmit={(event) => {
-          event.preventDefault();
-          call<LicenseStatus>('license_activate', { key }).then((next) => {
-            setLicense(next);
-            setKey('');
-          }, fail);
-        }}
-      >
-        <input aria-label={t('work.licenseKey')} placeholder={t('work.licenseKey')} value={key} onInput={(e) => setKey(e.currentTarget.value)} />
-        <button type="submit" class="button small" disabled={!key.trim()}>
-          {t('work.activate')}
-        </button>
-        {license.plan && (
-          <button type="button" class="button small ghost" onClick={() => call<LicenseStatus>('license_remove').then(setLicense, fail)}>
-            {t('work.removeKey')}
+      {email !== null ? (
+        <form
+          class="work-row"
+          onSubmit={(event) => {
+            event.preventDefault();
+            call('license_recover', { email }).then(() => {
+              setEmail(null);
+              notify(t('work.keySent'));
+            }, fail);
+          }}
+        >
+          <input
+            type="email"
+            required
+            autoFocus
+            autocomplete="email"
+            aria-label={t('work.licenseEmail')}
+            placeholder={t('work.licenseEmail')}
+            value={email}
+            onInput={(e) => setEmail(e.currentTarget.value)}
+          />
+          <button type="submit" class="button small" disabled={!email.trim()}>
+            {t('work.sendKey')}
           </button>
-        )}
-      </form>
+          <button type="button" class="button small ghost" onClick={() => setEmail(null)}>
+            {t('common.cancel')}
+          </button>
+        </form>
+      ) : (
+        <form
+          class="work-row"
+          onSubmit={(event) => {
+            event.preventDefault();
+            call<LicenseStatus>('license_activate', { key }).then((next) => {
+              setLicense(next);
+              setKey('');
+              // It may open a newer release, which then announces itself.
+              call('app_update_stage').catch(() => {});
+            }, fail);
+          }}
+        >
+          <input aria-label={t('work.licenseKey')} placeholder={t('work.licenseKey')} value={key} onInput={(e) => setKey(e.currentTarget.value)} />
+          <button type="submit" class="button small" disabled={!key.trim()}>
+            {t('work.activate')}
+          </button>
+          {license.plan && (
+            <button type="button" class="button small ghost" onClick={() => call<LicenseStatus>('license_deactivate').then(setLicense, fail)}>
+              {t('work.deactivate')}
+            </button>
+          )}
+        </form>
+      )}
+      {PRODUCT.apiBase && !license.plan && email === null && (
+        <button type="button" class="button small ghost" onClick={() => setEmail('')}>
+          {t('work.lostKey')}
+        </button>
+      )}
     </section>
   );
 }
@@ -381,23 +428,6 @@ function Settings(props: { models: Models; license: LicenseStatus | null; setLic
             ))}
           </select>
         </label>
-        <label>
-          {t('work.channel')}
-          <select
-            value={app?.channel ?? 'stable'}
-            onChange={(e) => {
-              const next = e.currentTarget.value as UpdateChannel;
-              if (app) setApp({ ...app, channel: next });
-              switchUpdateChannel(next).then(setApp, fail);
-            }}
-          >
-            {CHANNELS.map(([id, key]) => (
-              <option key={id} value={id}>
-                {t(key)}
-              </option>
-            ))}
-          </select>
-        </label>
         <label class="work-check">
           <input
             type="checkbox"
@@ -441,6 +471,26 @@ function Settings(props: { models: Models; license: LicenseStatus | null; setLic
             </button>
           </div>
         )}
+        <details>
+          <summary>{t('work.advanced')}</summary>
+          <label>
+            {t('work.channel')}
+            <select
+              value={app?.channel ?? 'stable'}
+              onChange={(e) => {
+                const next = e.currentTarget.value as UpdateChannel;
+                if (app) setApp({ ...app, channel: next });
+                switchUpdateChannel(next).then(setApp, fail);
+              }}
+            >
+              {CHANNELS.map(([id, key]) => (
+                <option key={id} value={id}>
+                  {t(key)}
+                </option>
+              ))}
+            </select>
+          </label>
+        </details>
       </section>
     </div>
   );
@@ -550,6 +600,7 @@ export function Workstation() {
         )}
       </nav>
       <main class="workspace">
+        <SafeMode status={models.status} busy={models.busy} onFullSpeed={() => void models.fullSpeed()} />
         {view === 'chat' && <Chat chat={chat} models={models} license={license} />}
         {view === 'code' && <CodeView onGetModel={() => setView('settings')} />}
         {view === 'settings' && <Settings models={models} license={license} setLicense={setLicense} />}

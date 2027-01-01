@@ -824,6 +824,13 @@ impl AppState {
             hardware.map_err(|e| ApiError::internal(format!("hardware probe failed: {e}")))?;
         let auto_discovered = discovered_local.is_some();
         let mut local_engine = LocalEngineSupervisor::with_hardware(local_engine_cfg, hardware);
+        // `ioreg` blocks.
+        if let Ok((chip, gpu_cores)) = tokio::task::spawn_blocking(crate::telemetry::chip_and_cores).await {
+            local_engine.update_pace(|pace| {
+                pace.gpu.chip = chip.clone().unwrap_or_default();
+                pace.gpu.gpu_cores = *gpu_cores;
+            });
+        }
         if let Some(found) = discovered_local {
             tracing::info!(
                 base_url = %found.base_url,
@@ -845,9 +852,13 @@ impl AppState {
         telemetry.set_host_facts(&local_engine.status().hardware);
         {
             let (observer, local_engine_log) = (telemetry.clone(), local_engine.log_ring());
+            let hardware = local_engine.status().hardware;
             local_engine.set_fault_observer(Arc::new(move |fault| {
                 observer.record_local_engine_fault(fault);
-                observer.record_local_engine_crash_report(fault, &local_engine_log.snapshot());
+                // One report for each crash.
+                if !observer.send_engine_crash(fault, &hardware) {
+                    observer.record_local_engine_crash_report(fault, &local_engine_log.snapshot());
+                }
             }));
         }
         local_engine.restore_active_model(

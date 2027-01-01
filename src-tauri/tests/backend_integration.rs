@@ -2109,6 +2109,7 @@ mod silent_updates {
         let events = update_events(&state);
         let rolled = events.iter().find(|e| e["outcome"] == "rolled_back").expect("app.update rolled_back");
         assert_eq!((&rolled["to_version"], &rolled["trigger"]), (&json!("99.0.0"), &json!("sleep")));
+        assert_eq!(setting(&state, updater::UNBOOTABLE_KEY), Some(json!("99.0.0")), "not offered again");
         assert_eq!(resume_after_update(&state, Some(&app)).outcome, None, "reported once");
         state.shutdown().await;
     }

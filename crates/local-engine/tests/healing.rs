@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{recorder, script};
+use local_engine::bundle::CodeSign;
 use local_engine::supervisor::{HealOutcome, HealPolicy, RetryPolicy};
-use local_engine::{LocalEngineConfig, LocalEngineError, LocalEngineFault, LocalEngineSupervisor};
+use local_engine::{EngineRelease, LocalEngineConfig, LocalEngineError, LocalEngineFault, LocalEngineSupervisor};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -250,6 +251,54 @@ async fn corrupt_bytes_are_discarded_and_fetched_again_from_byte_zero() {
 }
 
 #[tokio::test]
+async fn a_rate_limited_download_waits_resumes_and_still_checks_every_shard() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Scripted::start().await;
+    let half = Reply::CutShort { body: WEIGHTS.to_vec(), send: 8 };
+    // The file that is resumed is not the one that was cut short.
+    let mut other = WEIGHTS.to_vec();
+    other[9] ^= 1;
+    repository(
+        &server,
+        [half, Reply::Status(429, "Retry-After: 1\r\n"), Reply::Status(529, ""), Reply::Body(other), Reply::Body(WEIGHTS.to_vec())],
+    );
+    let supervisor = downloader(root.path(), &server).with_retry_policies(FAST_FILES, FAST_METADATA);
+
+    let started = Instant::now();
+    let (progress, _) = recorder();
+    supervisor.download_model("org/model", progress).await.unwrap();
+
+    let model = root.path().join("models/org/model");
+    assert_eq!(std::fs::read(model.join("model.safetensors")).unwrap(), WEIGHTS);
+    let resumed = format!("{WEIGHTS_PATH} bytes=8-");
+    assert_eq!(
+        server.requests_for(WEIGHTS_PATH),
+        [WEIGHTS_PATH, &resumed, &resumed, &resumed, WEIGHTS_PATH],
+        "resumed until the digest failed, then fetched whole"
+    );
+    assert!(started.elapsed() >= Duration::from_secs(1), "the 429's Retry-After was honoured");
+}
+
+#[tokio::test]
+async fn a_partial_file_the_server_cannot_continue_is_fetched_whole() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Scripted::start().await;
+    repository(
+        &server,
+        [
+            Reply::CutShort { body: WEIGHTS.to_vec(), send: 8 },
+            Reply::Status(416, ""),
+            Reply::Body(WEIGHTS.to_vec()),
+        ],
+    );
+    let supervisor = downloader(root.path(), &server).with_retry_policies(FAST_FILES, FAST_METADATA);
+    let (progress, _) = recorder();
+    supervisor.download_model("org/model", progress).await.unwrap();
+    let resumed = format!("{WEIGHTS_PATH} bytes=8-");
+    assert_eq!(server.requests_for(WEIGHTS_PATH), [WEIGHTS_PATH, &resumed, WEIGHTS_PATH]);
+}
+
+#[tokio::test]
 async fn a_404_fails_at_once_without_retrying() {
     let root = tempfile::tempdir().unwrap();
     let server = Scripted::start().await;
@@ -279,6 +328,9 @@ expiry.daemon = True
 expiry.start()
 
 argv = sys.argv[1:]
+if argv == ["--version"]:
+    print("dade-server @VERSION@")
+    sys.exit(0)
 flags = {a: b for a, b in zip(argv, argv[1:]) if a.startswith("--")}
 if "--model-dir" not in flags or "--no-ssd-cache" not in argv:
     sys.exit("unknown command line: %r" % argv)
@@ -306,7 +358,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/v1/models/status" and self.headers.get("Authorization") != "Bearer " + key:
             return self.reply(401, {})
         if self.path == "/health":
-            self.reply(200, {"status": "healthy"})
+            stalled = os.path.exists(os.path.join(base, "gpu-stalled")) and "--no-dflash" not in argv
+            self.reply(200, {"status": "healthy", "version": "@VERSION@", "gpu_stalled": stalled})
         elif self.path == "/v1/models/status":
             self.reply(200, {"models": [{"id": "qwen3-tiny", "loaded": True}]})
         else:
@@ -324,7 +377,7 @@ Server((host, port), Handler).serve_forever()
 /// Restarts at once, so the circuit breaker is what the test observes.
 fn managed(root: &Path) -> LocalEngineSupervisor {
     let binary = root.join("mock-dade");
-    script(&binary, MOCK_DADE);
+    script(&binary, &MOCK_DADE.replace("@VERSION@", "0.2.3"));
     let mut config = LocalEngineConfig::new(root.join("base"), root.join("models"));
     config.port = 0;
     config.binary_override = Some(binary);
@@ -482,9 +535,12 @@ async fn the_heal_loop_restarts_a_crash_but_never_a_server_the_user_stopped() {
     supervisor.start().await.unwrap();
     let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
     let healer = supervisor.clone();
+    let heard: Arc<Mutex<Vec<(bool, bool)>>> = Arc::default();
+    let hears = heard.clone();
     let looping = tokio::spawn(async move {
+        let changed = |s: protocol::LocalEngineStatus| hears.lock().unwrap().push((s.running, s.safe_mode));
         healer
-            .run_self_heal_loop(Duration::from_millis(50), async {
+            .run_self_heal_loop(Duration::from_millis(50), changed, async {
                 let _ = cancelled.await;
             })
             .await;
@@ -497,6 +553,15 @@ async fn the_heal_loop_restarts_a_crash_but_never_a_server_the_user_stopped() {
     })
     .await;
 
+    // Nobody asks for its health here: the loop itself finds the GPU that no longer answers.
+    let hung = engine_pid(&supervisor);
+    std::fs::write(root.path().join("base/gpu-stalled"), "").unwrap();
+    until("the loop replaces the hung engine", || {
+        supervisor.process_ids().is_some_and(|(_, pid)| pid != hung) && supervisor.status().running
+    })
+    .await;
+    until("the app hears of safe mode", || heard.lock().unwrap().contains(&(true, true))).await;
+
     supervisor.stop().await.unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(supervisor.process_ids().is_none(), "a stopped server stays stopped");
@@ -508,6 +573,117 @@ async fn the_heal_loop_restarts_a_crash_but_never_a_server_the_user_stopped() {
         .await
         .expect("the loop ends when cancelled")
         .unwrap();
+}
+
+#[tokio::test]
+async fn two_crashes_in_a_minute_restart_it_in_safe_mode_until_the_learner_asks() {
+    let root = tempfile::tempdir().unwrap();
+    let supervisor = managed(root.path());
+    let faults = record_faults(&supervisor);
+    supervisor.start().await.unwrap();
+    assert_eq!(supervisor.engine_version().as_deref(), Some("0.2.3"));
+
+    crash(&supervisor).await;
+    supervisor.heal_if_crashed().await;
+    assert!(!supervisor.status().safe_mode, "one crash is no pattern");
+    // A GPU that never answers again counts as a crash: the engine itself lives on.
+    std::fs::write(root.path().join("base/gpu-stalled"), "").unwrap();
+    let hung = engine_pid(&supervisor);
+    supervisor.refresh_health().await;
+    assert!(matches!(supervisor.heal_if_crashed().await, HealOutcome::Healed { .. }));
+    assert_ne!(engine_pid(&supervisor), hung);
+    assert!(supervisor.refresh_health().await.running, "without its fastest paths it does not hang");
+    assert!(supervisor.status().safe_mode);
+
+    let seen = faults.lock().unwrap().clone();
+    let killed = |f: &LocalEngineFault| matches!(f, LocalEngineFault::CrashExit { signal: Some(9), safe_mode: false, .. });
+    assert!(seen.iter().any(killed), "{seen:?}");
+    assert!(seen.iter().any(|f| matches!(f, LocalEngineFault::GpuHang { safe_mode: false, .. })), "{seen:?}");
+
+    std::fs::remove_file(root.path().join("base/gpu-stalled")).unwrap();
+    let careful = engine_pid(&supervisor);
+    let status = supervisor.retry_full_speed().await.unwrap();
+    assert!(status.running && !status.safe_mode);
+    assert_ne!(engine_pid(&supervisor), careful, "restarted at full speed");
+}
+
+/// A supervisor whose engine sits where the app's own would, so an update can replace it.
+fn updatable(root: &Path) -> LocalEngineSupervisor {
+    let bin = root.join("base/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    script(&bin.join("dade-server"), &engine_script(root, "0.2.3"));
+    let mut config = LocalEngineConfig::new(root.join("base"), root.join("models"));
+    config.port = 0;
+    LocalEngineSupervisor::new(config).with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
+}
+
+fn engine_script(root: &Path, version: &str) -> String {
+    let base = r#"os.path.join(os.path.dirname(os.path.abspath(__file__)), "base")"#;
+    MOCK_DADE.replace("@VERSION@", version).replace(base, &format!("{:?}", root.join("base")))
+}
+
+/// Stage an engine archive as the updater does once it has verified it.
+async fn stage(supervisor: &LocalEngineSupervisor, root: &Path, body: &str, version: &str) -> EngineRelease {
+    let folder = tempfile::tempdir_in(root).unwrap();
+    script(&folder.path().join("dade-server"), body);
+    let archive = root.join("engine.tar.gz");
+    let packed = std::process::Command::new("/usr/bin/tar")
+        .arg("-czf").arg(&archive).arg("-C").arg(folder.path()).arg("dade-server")
+        .status()
+        .unwrap();
+    assert!(packed.success());
+    let release = EngineRelease { version: version.into(), sha256: format!("{version:0>64}") };
+    assert!(supervisor.wants_engine(&release).await);
+    let signed = CodeSign { tool: "/usr/bin/true".into(), team_id: None };
+    supervisor.stage_engine(&archive, &release, &signed).await.unwrap();
+    release
+}
+
+#[tokio::test]
+async fn an_engine_update_is_swapped_in_and_one_that_fails_is_taken_out_for_good() {
+    let root = tempfile::tempdir().unwrap();
+    let supervisor = updatable(root.path());
+    supervisor.restore_active_model(Some("qwen3-learner".into()));
+    assert!(supervisor.ensure_started().await.unwrap());
+    let version = |s: &LocalEngineSupervisor| s.engine_version();
+    let older = EngineRelease { version: "0.2.2".into(), sha256: "a".repeat(64) };
+    assert!(!supervisor.wants_engine(&older).await);
+
+    let good = stage(&supervisor, root.path(), &engine_script(root.path(), "0.3.0"), "0.3.0").await;
+    let serving = engine_pid(&supervisor);
+    assert!(!supervisor.swap_engine(|| true).await.unwrap(), "a turn has just begun");
+    assert_eq!(engine_pid(&supervisor), serving);
+    assert!(supervisor.swap_engine(|| false).await.unwrap());
+    assert_eq!(version(&supervisor).as_deref(), Some("0.3.0"));
+    assert!(!supervisor.engine_staged() && !supervisor.wants_engine(&good).await);
+    assert_eq!(loads(root.path()).lines().count(), 2, "the learner's model is loaded again");
+
+    // Reports its version, then dies: the one before it is back and answering.
+    let broken = "#!/bin/sh\n[ \"$1\" = --version ] && echo dade-server 0.4.0 && exit 0\nexit 3\n";
+    let bad = stage(&supervisor, root.path(), broken, "0.4.0").await;
+    assert!(supervisor.swap_engine(|| false).await.is_err());
+    assert!(supervisor.status().running);
+    assert_eq!(version(&supervisor).as_deref(), Some("0.3.0"));
+    assert!(!supervisor.wants_engine(&bad).await, "never fetched again");
+
+    // A swap that never happened says nothing against either engine.
+    let folder = root.path().join("base/engine");
+    let mode = |mode| std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    let next = stage(&supervisor, root.path(), &engine_script(root.path(), "0.5.0"), "0.5.0").await;
+    mode(0o555);
+    let stuck = supervisor.swap_engine(|| false).await;
+    mode(0o755);
+    assert!(stuck.is_err());
+    assert_eq!(version(&supervisor).as_deref(), Some("0.3.0"));
+    assert!(supervisor.status().running && supervisor.wants_engine(&next).await);
+
+    // One that starts well and then keeps crashing is taken out too, before safe mode is tried.
+    for _ in 0..2 {
+        crash(&supervisor).await;
+        supervisor.await_ready(Duration::from_secs(20)).await;
+    }
+    assert_eq!(version(&supervisor).as_deref(), Some("0.2.3"), "the app's own engine");
+    assert!(!supervisor.status().safe_mode && !supervisor.wants_engine(&good).await);
 }
 
 #[tokio::test]
@@ -722,6 +898,9 @@ expiry.daemon = True
 expiry.start()
 
 argv = sys.argv[1:]
+if argv == ["--version"]:
+    print("dade-server @VERSION@")
+    sys.exit(0)
 flags = {a: b for a, b in zip(argv, argv[1:]) if a.startswith("--")}
 if "--model-dir" not in flags or "--no-ssd-cache" not in argv:
     sys.exit("unknown command line: %r" % argv)
@@ -751,7 +930,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/v1/models/status" and self.headers.get("Authorization") != "Bearer " + key:
             return self.reply(401, {})
         if self.path == "/health":
-            self.reply(200, {"status": "healthy"})
+            stalled = os.path.exists(os.path.join(base, "gpu-stalled")) and "--no-dflash" not in argv
+            self.reply(200, {"status": "healthy", "version": "@VERSION@", "gpu_stalled": stalled})
         elif self.path == "/v1/models/status":
             self.reply(200, {"models": [{"id": "qwen3-slow", "loaded": True}]})
         else:

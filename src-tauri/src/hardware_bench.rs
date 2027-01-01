@@ -2,21 +2,28 @@
 //!
 //! The figures come from the replies the person asked for, never from a test run of our own.
 //! They stay on the Mac unless the brand names an `api_base` *and* the person turned reports
-//! on; then one measurement is sent for each app version. No identifiers, no paths, nothing
-//! typed, and a model only by its published name.
+//! on; then one measurement is sent for each app version. No serial number, no paths, nothing
+//! typed, a model only by its published name, and the Mac by a random name of its own.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use local_engine::Advice;
 use protocol::{ApiError, HardwareProfile};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 use tutor::InferenceSample;
 
+use crate::device_id::{self, device_id};
 use crate::state::AppState;
 use crate::telemetry::Consent;
 
+/// How long the brand's server may take to recommend a model.
+const ADVICE_TIMEOUT: Duration = Duration::from_secs(5);
+const ADVICE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+const ADVICE_RETRY: Duration = Duration::from_secs(30 * 60);
 const SETTING_SENT_VERSION: &str = "benchmark_sent_version";
 const POST_TIMEOUT: Duration = Duration::from_secs(10);
 /// A shorter reply says little about speed.
@@ -44,6 +51,8 @@ pub struct HardwareReport {
     pub arch: String,
     pub macos_version: String,
     pub ram_gb: u32,
+    /// GB/s a model gets from this Mac's memory while it writes.
+    pub dram_bw_gbs: Option<f64>,
     pub tier: String,
     /// Display names of the local models that suit this Mac.
     pub recommended_models: Vec<String>,
@@ -86,7 +95,7 @@ impl Bench {
         let Some((_, before)) = before else {
             return;
         };
-        let version = state.local_engine.status().local_engine_version;
+        let version = state.local_engine.engine_version();
         if let Some(measured) = measure(model, version, sample, counter.saturating_sub(before)) {
             *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(measured);
             self.wake();
@@ -119,18 +128,26 @@ pub async fn probe(state: &Arc<AppState>) -> Result<HardwareReport, ApiError> {
     let state = Arc::clone(state);
     tokio::task::spawn_blocking(move || {
         let hardware = state.local_engine.status().hardware;
-        let recommended = local_engine::model_catalog(&hardware, &state.models_dir)
+        let recommended = state
+            .local_engine
+            .catalog()
             .into_iter()
             .filter(|m| m.recommended_for_host)
             .map(|m| m.display_name)
             .collect();
-        report(&hardware, recommended, state.bench.last())
+        let dram_bw_gbs = state.local_engine.pace().gpu.dram_bw_gbs();
+        report(&hardware, dram_bw_gbs, recommended, state.bench.last())
     })
     .await
     .map_err(|e| ApiError::internal(format!("hardware probe failed: {e}")))
 }
 
-fn report(hardware: &HardwareProfile, recommended_models: Vec<String>, measured: Option<Measured>) -> HardwareReport {
+fn report(
+    hardware: &HardwareProfile,
+    dram_bw_gbs: Option<f64>,
+    recommended_models: Vec<String>,
+    measured: Option<Measured>,
+) -> HardwareReport {
     let (chip, gpu_cores) = crate::telemetry::chip_and_cores();
     HardwareReport {
         chip: chip.clone().unwrap_or_default(),
@@ -138,36 +155,86 @@ fn report(hardware: &HardwareProfile, recommended_models: Vec<String>, measured:
         arch: hardware.arch.clone(),
         macos_version: hardware.macos_version.clone(),
         ram_gb: hardware.total_ram_gb.round() as u32,
+        dram_bw_gbs,
         tier: hardware.tier.clone(),
         recommended_models,
         measured,
     }
 }
 
-/// Where to send the report and what, or `None` when it must stay here or holds no measurement.
-fn submission(api_base: &str, consent: Consent, sent: Option<&str>, report: &HardwareReport) -> Option<(String, Value)> {
+/// Where to send the report and what, or `None` when it must stay here or is not whole: a run
+/// with a figure missing stands for no kind of Mac.
+fn submission(
+    api_base: &str,
+    consent: Consent,
+    sent: Option<&str>,
+    device_id: &str,
+    report: &HardwareReport,
+) -> Option<(String, Value)> {
     let base = api_base.trim_end_matches('/');
-    let version = env!("CARGO_PKG_VERSION");
-    if base.is_empty() || !consent.enabled || consent.offline_mode || sent == Some(version) {
+    if base.is_empty() || !consent.may_send() || sent == Some(env!("CARGO_PKG_VERSION")) {
         return None;
     }
     let measured = report.measured.as_ref()?;
     let body = json!({
+        "deviceId": device_id,
         "chip": report.chip,
-        "gpuCores": report.gpu_cores,
-        "arch": report.arch,
-        "macosVersion": report.macos_version,
+        "gpuCores": report.gpu_cores?,
         "ramGb": report.ram_gb,
-        "tier": report.tier,
-        "appVersion": version,
-        "engineVersion": measured.engine_version,
+        "macosVersion": report.macos_version,
+        "engineVersion": measured.engine_version.as_ref()?,
+        "dramBwGbs": report.dram_bw_gbs?,
         "activeModel": measured.active_model,
-        "decodeTokS": measured.decode_tok_s,
         "promptTokS": measured.prompt_tok_s,
+        "decodeTokS": measured.decode_tok_s,
         "ttftMs": measured.ttft_ms,
         "ssdWritesBytes": measured.ssd_writes_bytes,
     });
-    Some((format!("{base}/v1/benchmarks"), body))
+    Some((format!("{base}/v1/benchmarks/submit"), body))
+}
+
+/// Ask the engine once how fast this Mac's memory is, if the engine here is the app's own.
+pub async fn probe_bandwidth(state: &AppState) {
+    let Some(binary) = state.local_engine.status().binary_path else {
+        return;
+    };
+    let probed_gb_s = local_engine::hardware::probe_bandwidth(Path::new(&binary)).await;
+    if probed_gb_s.is_some() {
+        state.local_engine.update_pace(|pace| pace.gpu.probed_gb_s = probed_gb_s);
+    }
+}
+
+/// Where the brand's server recommends models for this Mac.
+fn advice_url(api_base: &str, offline: bool, chip: &str, gpu_cores: Option<u64>, ram_gb: u32) -> Option<String> {
+    let base = api_base.trim_end_matches('/');
+    let chip = local_engine::hardware::chip_slug(chip);
+    if base.is_empty() || offline || chip.is_empty() {
+        return None;
+    }
+    let cores = gpu_cores.map(|n| format!("&gpu_cores={n}")).unwrap_or_default();
+    Some(format!("{base}/v1/recommendations?chip={chip}{cores}&ram_gb={ram_gb}"))
+}
+
+/// Keep the server's advice at hand. Without it the Mac's own calculation stands.
+pub async fn follow_advice(state: Arc<AppState>) {
+    if protocol::product::API_BASE.is_empty() {
+        return;
+    }
+    loop {
+        let offline = Consent::read(&state.machine_db).offline_mode;
+        let gpu = state.local_engine.pace().gpu;
+        let ram_gb = state.local_engine.status().hardware.total_ram_gb.round() as u32;
+        let mut advice = None;
+        if let Some(url) = advice_url(protocol::product::API_BASE, offline, &gpu.chip, gpu.gpu_cores, ram_gb) {
+            let asked = tokio::time::timeout(ADVICE_TIMEOUT, local_engine::remote::fetch_json(&url, false)).await;
+            advice = asked.ok().and_then(Result::ok).and_then(|answer| Advice::parse(&answer));
+        }
+        let wait = if advice.is_some() { ADVICE_EVERY } else { ADVICE_RETRY };
+        if advice.is_some() {
+            state.local_engine.update_pace(|pace| pace.advice = advice);
+        }
+        tokio::time::sleep(wait).await;
+    }
 }
 
 /// Send one measurement for this version, once there is one and the person has turned reports
@@ -184,7 +251,10 @@ pub async fn submit_in_background(state: Arc<AppState>) {
         let sent = state.machine_db.get_setting(SETTING_SENT_VERSION).ok().flatten();
         let consent = Consent::read(&state.machine_db);
         let sent = sent.as_ref().and_then(Value::as_str);
-        let Some((url, body)) = submission(protocol::product::API_BASE, consent, sent, &report) else {
+        let Ok(device) = device_id(&state.machine_db, device_id::BENCHMARK) else {
+            continue;
+        };
+        let Some((url, body)) = submission(protocol::product::API_BASE, consent, sent, &device, &report) else {
             continue;
         };
         match local_engine::post_json(&url, body, POST_TIMEOUT).await {
@@ -220,35 +290,42 @@ mod tests {
 
     #[test]
     fn nothing_is_sent_without_a_server_consent_and_a_real_measurement() {
-        let measured = measure("Qwen3.5-9B-MLX-4bit", None, &sample(200), 0);
+        let measured = measure("Qwen3.5-9B-MLX-4bit", Some("0.2.3".into()), &sample(200), 0);
         assert_eq!(measured.as_ref().map(|m| m.active_model.as_str()), Some("mlx-community/Qwen3.5-9B-MLX-4bit"));
         // A short reply measures nothing, and a person's own folder name is never sent.
         assert_eq!(measure("Qwen3.5-9B-MLX-4bit", None, &sample(4), 0), None);
         assert_eq!(measure("my-private-model", None, &sample(200), 0), None);
 
         let hardware = local_engine::classify_hardware("arm64", "27.0", 32 << 30, None, 0);
-        let report = report(&hardware, vec!["A model".into()], measured);
+        let report = HardwareReport {
+            chip: "Apple M4 Pro".into(),
+            gpu_cores: Some(20),
+            ..report(&hardware, Some(218.4), vec!["A model".into()], measured)
+        };
         let yes = Consent { enabled: true, offline_mode: false };
         let base = "https://api.example.test/";
-        let (url, body) = submission(base, yes, None, &report).unwrap();
-        assert_eq!(url, "https://api.example.test/v1/benchmarks");
-        assert_eq!((&body["decodeTokS"], &body["ssdWritesBytes"]), (&json!(61.5), &json!(0)));
+        let (url, body) = submission(base, yes, None, "a1b2", &report).unwrap();
+        assert_eq!(url, "https://api.example.test/v1/benchmarks/submit");
         // Exactly these facts leave the Mac.
-        let mut keys: Vec<&String> = body.as_object().unwrap().keys().collect();
-        keys.sort();
         assert_eq!(
-            keys,
-            [
-                "activeModel", "appVersion", "arch", "chip", "decodeTokS", "engineVersion", "gpuCores", "macosVersion",
-                "promptTokS", "ramGb", "ssdWritesBytes", "tier", "ttftMs"
-            ]
+            body,
+            json!({
+                "deviceId": "a1b2", "chip": "Apple M4 Pro", "gpuCores": 20, "ramGb": 32, "macosVersion": "27.0",
+                "engineVersion": "0.2.3", "dramBwGbs": 218.4, "activeModel": "mlx-community/Qwen3.5-9B-MLX-4bit",
+                "promptTokS": 900.0, "decodeTokS": 61.5, "ttftMs": 180, "ssdWritesBytes": 0
+            })
         );
 
-        assert!(submission("", yes, None, &report).is_none());
+        assert!(submission("", yes, None, "a1b2", &report).is_none());
         for no in [Consent { enabled: false, ..yes }, Consent { offline_mode: true, ..yes }] {
-            assert!(submission(base, no, None, &report).is_none());
+            assert!(submission(base, no, None, "a1b2", &report).is_none());
         }
-        assert!(submission(base, yes, Some(env!("CARGO_PKG_VERSION")), &report).is_none());
-        assert!(submission(base, yes, None, &HardwareReport { measured: None, ..report }).is_none());
+        assert!(submission(base, yes, Some(env!("CARGO_PKG_VERSION")), "a1b2", &report).is_none());
+        assert!(submission(base, yes, None, "a1b2", &HardwareReport { measured: None, ..report }).is_none());
+
+        let advice = |base, offline| advice_url(base, offline, "Apple M4 Pro", Some(20), 48);
+        let asked = "https://api.example.test/v1/recommendations?chip=m4-pro&gpu_cores=20&ram_gb=48";
+        assert_eq!(advice(base, false).as_deref(), Some(asked));
+        assert!(advice(base, true).is_none() && advice("", false).is_none());
     }
 }

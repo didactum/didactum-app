@@ -1,8 +1,9 @@
 // Every model this Mac can choose from, by family. Picking one puts it to work.
 
+import { Fragment } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import { t } from '../i18n';
-import { fitText, gigabytes, groupModelsByFamily, servedModel } from '../lib/format';
+import { fitText, gigabytes, groupModelsByFamily, modelMarks, servedModel } from '../lib/format';
 import type { ModelCatalogItem, LocalEngineStatus } from '../types';
 import { Icon } from './Icons';
 
@@ -49,6 +50,8 @@ export function LocalModelPicker(props: {
   deletingId?: string | null;
   /** What a model costs on this plan, where that differs between models. */
   priceOf?: (model: ModelCatalogItem) => string;
+  /** Say how fast the marked models are, for people who read such figures. */
+  figures?: boolean;
 }) {
   const { status, activeId } = props;
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -87,7 +90,15 @@ export function LocalModelPicker(props: {
                 }}
               >
                 <strong>{label}</strong>
-                <small>{facts(model).join(' · ')}</small>
+                <small>
+                  {modelMarks(model, props.figures === true).map((mark) => (
+                    <Fragment key={mark}>
+                      <b>{mark}</b>
+                      {' · '}
+                    </Fragment>
+                  ))}
+                  {facts(model).join(' · ')}
+                </small>
                 {model === active && <Icon name="check" size={14} />}
               </button>
             );

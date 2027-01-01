@@ -50,6 +50,7 @@ const DIST_DIR = join(ROOT, 'dist');
 export const APP_NAME = `${APP}.app`;
 export const ARCHIVE_NAME = `${APP_NAME}.tar.gz`;
 const HOT_BUNDLE_NAME = 'hot-bundle.tar.gz';
+const ENGINE_ARCHIVE_NAME = 'dade-server.tar.gz';
 export const DMG_NAME = `${APP}-Installer.dmg`;
 const INSTALL_SCRIPT_NAME = 'install.sh';
 const DMG_INSTALL_COMMAND = `Install ${APP}.command`;
@@ -93,6 +94,8 @@ Options:
                           keyId comes from ${envName('RELEASE_KEY_ID')} (default ${DEFAULT_KEY_ID})
   --hot-only              Publish only a new ${HOT_BUNDLE_NAME}; the native archive and DMG stay
                           those of the previous manifest in the output folder
+  --engine                Also publish DADE_SERVER_BIN as ${ENGINE_ARCHIVE_NAME}, which installed
+                          apps swap in between two replies; with --hot-only nothing else changes
   --skip-build            Reuse existing target/release/bundle/macos/${APP_NAME}
   --sign-adhoc            Bottom-up ad-hoc codesign (default: true; disable with --no-sign-adhoc)
   --developer-id <id>     Sign with a Developer ID identity (hardened runtime + timestamp)
@@ -125,6 +128,7 @@ export function parseArgs(argv) {
     seq: null,
     signKey: null,
     hotOnly: false,
+    engine: false,
     help: false,
   };
 
@@ -178,6 +182,8 @@ export function parseArgs(argv) {
       opts.signKey = key;
     } else if (arg === '--hot-only') {
       opts.hotOnly = true;
+    } else if (arg === '--engine') {
+      opts.engine = true;
     } else if (arg === '--serve') {
       opts.serve = true;
     } else if (arg === '--airdrop') {
@@ -275,6 +281,11 @@ function collectSignTargets(contentsDir) {
   return targets;
 }
 
+const codesignArgs = (target, developerId) =>
+  developerId
+    ? ['--force', '--options', 'runtime', '--timestamp', '--sign', developerId, target]
+    : ['--force', '--sign', '-', target];
+
 function signAppBundle(appPath, developerId) {
   console.log(`[distribute] Signing ${appPath} (${developerId ? `Developer ID: ${developerId}` : 'ad-hoc bottom-up'})...`);
   try {
@@ -283,16 +294,11 @@ function signAppBundle(appPath, developerId) {
     // Non-fatal if no xattrs exist.
   }
 
-  const signArgs = (target) =>
-    developerId
-      ? ['--force', '--options', 'runtime', '--timestamp', '--sign', developerId, target]
-      : ['--force', '--sign', '-', target];
-
   const nested = collectSignTargets(join(appPath, 'Contents'));
   for (const target of nested) {
-    run('codesign', signArgs(target));
+    run('codesign', codesignArgs(target, developerId));
   }
-  run('codesign', signArgs(appPath));
+  run('codesign', codesignArgs(appPath, developerId));
   run('codesign', ['--verify', '--deep', '--strict', '--verbose=2', appPath]);
 }
 
@@ -544,6 +550,40 @@ function buildAppIfNeeded(opts) {
     signAppBundle(appPath, opts.developerId);
   }
   return appPath;
+}
+
+/** `dade-server` and its `lib/`, signed, in the archive an installed app swaps in by itself. */
+export function packageEngine(outDir, { developerId = null, signAdhoc = true } = {}, env = process.env) {
+  const stage = mkdtempSync(join(tmpdir(), 'engine-'));
+  try {
+    const macosDir = join(stage, 'Contents', 'MacOS');
+    mkdirSync(macosDir, { recursive: true });
+    const server = vendorDadeServer(macosDir, env);
+    if (['lib', 'Frameworks'].some((dir) => existsSync(join(stage, 'Contents', dir)))) {
+      throw new Error('dade-server must find its libraries in lib/ beside it to be published on its own.');
+    }
+    stripAndCheckReleaseBinaries(stage);
+    if (developerId || signAdhoc) {
+      for (const path of filesUnder(macosDir).filter(isMachOBinary)) run('codesign', codesignArgs(path, developerId));
+    }
+    const said = execFileSync(server, ['--version'], { encoding: 'utf8' });
+    const engineVersion = /\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/.exec(said)?.[0];
+    if (!engineVersion) throw new Error(`dade-server --version names no version: ${said.trim()}`);
+    const archive = join(outDir, ENGINE_ARCHIVE_NAME);
+    rmSync(archive, { force: true });
+    // `-h`: what the app bundle links to is packed as the file itself.
+    run('tar', ['-czhf', archive, '-C', macosDir, ...readdirSync(macosDir)], {
+      env: { ...process.env, COPYFILE_DISABLE: '1' },
+    });
+    return {
+      engineVersion,
+      engineUrl: ENGINE_ARCHIVE_NAME,
+      engineSha256: sha256File(archive),
+      engineSize: statSync(archive).size,
+    };
+  } finally {
+    rmSync(stage, { recursive: true, force: true });
+  }
 }
 
 function sha256File(filePath) {
@@ -1159,10 +1199,13 @@ function produceDist(appPath, opts) {
     minNativeVersion,
   });
   let native;
+  let engine = {};
   let dmgPath = join(outDir, DMG_NAME);
   if (previous) {
     const { sha256, size, url, dmgUrl, dmgSha256 } = previous;
     native = { sha256, size, url, dmgUrl, dmgSha256, nativeVersion: previousNative };
+    const { engineVersion, engineUrl, engineSha256, engineSize } = previous;
+    if (engineUrl) engine = { engineVersion, engineUrl, engineSha256, engineSize };
   } else {
     console.log(`[distribute] Creating ${dmgPath}...`);
     dmgPath = packageDmg(appPath, outDir);
@@ -1186,6 +1229,11 @@ function produceDist(appPath, opts) {
     };
   }
 
+  if (opts.engine) {
+    console.log(`[distribute] Creating ${join(outDir, ENGINE_ARCHIVE_NAME)}...`);
+    engine = packageEngine(outDir, opts);
+  }
+
   let manifest = {
     ...(channel ? { schemaVersion: 2, channel, seq: opts.seq ?? Math.floor(Date.now() / 1000) } : {}),
     version,
@@ -1194,6 +1242,7 @@ function produceDist(appPath, opts) {
     hotUrl: HOT_BUNDLE_NAME,
     hotSha256,
     hotSize,
+    ...engine,
     minNativeVersion,
     minMacos: '14.0',
     notes: opts.notes,

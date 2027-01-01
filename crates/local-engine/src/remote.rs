@@ -9,16 +9,32 @@ use crate::http::{self, Request};
 
 /// GET `url` and parse the body as JSON. Redirects are followed; HTTPS never downgrades.
 pub async fn fetch_json(url: &str, allow_lan_http: bool) -> Result<serde_json::Value> {
+    fetch_json_as(url, None, allow_lan_http).await
+}
+
+/// [`fetch_json`] as the holder of `bearer`, which no redirect takes to another host.
+pub async fn fetch_json_as(url: &str, bearer: Option<&str>, allow_lan_http: bool) -> Result<serde_json::Value> {
     let mut request = Request::get(url);
+    request.bearer = bearer;
     request.allow_remote_http = allow_lan_http;
     let response = http::send(request).await?;
-    if !response.status.is_success() {
-        return Err(LocalEngineError::Unavailable(format!(
-            "{url} answered HTTP {}",
-            response.status.as_u16()
-        )));
+    let status = response.status;
+    if !status.is_success() {
+        let why = format!("{url} answered HTTP {}", status.as_u16());
+        if status != ::http::StatusCode::FORBIDDEN {
+            return Err(LocalEngineError::Unavailable(why));
+        }
+        let said = response.json().await.ok().as_ref().and_then(refusal);
+        return Err(LocalEngineError::Forbidden(said.unwrap_or(why)));
     }
     response.json().await
+}
+
+/// What a server says went wrong, when it says so in words for a person.
+pub fn refusal(answer: &serde_json::Value) -> Option<String> {
+    let said = answer["error"]["message"].as_str()?.trim();
+    let plain = !said.is_empty() && said.chars().count() <= 400 && !said.chars().any(char::is_control);
+    plain.then(|| said.to_string())
 }
 
 /// Download `url` to `destination`, resuming a `.part` file, and refuse it unless the
@@ -73,6 +89,8 @@ mod tests {
                 let (status, body) = match path {
                     "/ok.json" => ("200 OK", payload.as_slice()),
                     "/down.json" => ("503 Service Unavailable", b"".as_slice()),
+                    "/closed.json" => ("403 Forbidden", br#"{"error":{"message":"Members only."}}"#.as_slice()),
+                    "/closed.html" => ("403 Forbidden", b"<h1>No</h1>".as_slice()),
                     "/bad.json" => {
                         bad_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         ("200 OK", payload.as_slice())
@@ -100,6 +118,11 @@ mod tests {
             matches!(http_err, LocalEngineError::Unavailable(ref msg) if msg.contains("HTTP 503")),
             "{http_err:?}"
         );
+
+        for (path, said) in [("closed.json", "Members only."), ("closed.html", "HTTP 403")] {
+            let refused = fetch_json(&format!("http://{addr}/{path}"), false).await.unwrap_err();
+            assert!(matches!(refused, LocalEngineError::Forbidden(ref why) if why.ends_with(said)), "{refused:?}");
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let bad_dest = dir.path().join("bad.json");

@@ -6,11 +6,13 @@ use super::{
     executable, health_fields, DetectedBinary, HealthProbe, LaunchConfig, LaunchSpec, LocalEngine,
 };
 use crate::catalog::{is_qwen_3_5, native_mistral, NATIVE_MISTRAL_TYPE};
+use crate::engine_update::updated_engine;
 
 const DADE_SERVER: &str = "dade-server";
 
 /// The `config.json` `model_type`s `dade-server`'s loader takes.
-const MODEL_TYPES: [&str; 20] = [
+const MODEL_TYPES: [&str; 21] = [
+    "inkling2_loop",
     "qwen2",
     "qwen3",
     "qwen3_5",
@@ -63,6 +65,9 @@ impl LocalEngine for DadeEngine {
             None => spec.arg(&cfg.models_dir).arg("--no-load"),
         };
         spec.env("DADE_BINARY_ARCHIVE_MAX_MB", "256");
+        if cfg.safe_mode {
+            spec.arg("--no-dflash").env("DADE_NO_METAL4_NAX", "1");
+        }
         match &cfg.api_key {
             Some(key) => spec.env("DADE_API_KEY", key),
             None => spec.env_remove("DADE_API_KEY"),
@@ -112,8 +117,18 @@ fn declared_type(dir: &Path) -> Option<(String, bool)> {
         .as_str()
         .or_else(|| text["model_type"].as_str())?
         .to_ascii_lowercase();
-    let loadable = !kind.starts_with("gemma4") || loadable_gemma4(text);
+    let loadable = match &*kind {
+        "inkling2_loop" => loadable_inkling(dir),
+        gemma if gemma.starts_with("gemma4") => loadable_gemma4(text),
+        _ => true,
+    };
     Some((kind, loadable))
+}
+
+/// `dade` knows the published tensor names. The oQ builds rename them (`model.embed.weight`).
+fn loadable_inkling(dir: &Path) -> bool {
+    let index = read_json(&dir.join("model.safetensors.index.json"));
+    index.is_none_or(|index| index["weight_map"].get("model.embed.weight").is_none())
 }
 
 /// `dade`'s `Gemma4Config::parse` guards: only the routed-expert layout loads.
@@ -139,9 +154,16 @@ fn supports_name(model_id: &str) -> bool {
         // Only the routed-expert size loads.
         return name.contains("26b") || name.contains("a4b");
     }
+    if name.contains("inkling2") {
+        return !lower.split(['-', '_']).any(|part| part.starts_with("oq"));
+    }
     // `Qwen3-5` and `Qwen35` are 3.5 too, which only the hyphenated name can tell from a size.
     if is_qwen_3_5(&lower) {
-        return true;
+        // Its sizes with experts (`35B-A3B`) are an architecture of their own.
+        return !lower.split(['-', '_']).any(|part| {
+            let active = part.strip_prefix('a').and_then(|rest| rest.strip_suffix('b'));
+            active.is_some_and(|n| n.parse::<f64>().is_ok())
+        });
     }
     // Any other point or underscore release (`qwen3_8`) is a different architecture.
     let point_release = name.match_indices("qwen3").any(|(at, m)| {
@@ -186,6 +208,7 @@ fn detect_in(
     let at = |dir: Option<PathBuf>, source| found(dir?.join(DADE_SERVER), source);
     explicit
         .and_then(|path| found(path, "dade-override"))
+        .or_else(|| found(updated_engine(base_dir)?, "dade-updated"))
         .or_else(|| at(exe_dir.map(Path::to_path_buf), "dade-vendored"))
         .or_else(|| at(Some(base_dir.join("bin")), "dade-managed"))
         .or_else(|| at(home.map(|h| h.join(".local/bin")), "dade-user"))

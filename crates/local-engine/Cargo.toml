@@ -25,6 +25,7 @@ rand.workspace = true
 hex.workspace = true
 tracing.workspace = true
 dirs.workspace = true
+flate2.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

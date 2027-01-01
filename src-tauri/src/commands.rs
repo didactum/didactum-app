@@ -117,7 +117,16 @@ pub async fn dispatch_command(
             let key = req_str(&args, "key")?.to_string();
             product_commands::license_activate(state, key).await
         }
-        "license_remove" => product_commands::license_remove(state).await,
+        "license_recover" => {
+            let email = req_str(&args, "email")?.to_string();
+            product_commands::license_recover(state, email).await
+        }
+        "license_deactivate" => product_commands::license_deactivate(state).await,
+        "local_engine_full_speed" => {
+            let status = state.local_engine.retry_full_speed().await?;
+            state.emit(AppEvent::LocalEngineStatus(status.clone()));
+            to_json(status)
+        }
         "local_engine_set_api_key" => cmd_local_engine_set_api_key(state, args).await,
         "local_engine_check_update" => cmd_local_engine_check_update(state).await,
         "local_engine_update" => cmd_local_engine_update().await,
@@ -824,6 +833,8 @@ async fn cmd_local_engine_download_model(state: &Arc<AppState>, args: Value) -> 
             min_ram_gb: 16,
             supports_vision: true,
             recommended_for_host: false,
+            deepest_for_host: false,
+            decode_tok_s: None,
             short_of_ram: false,
             fit_label: "Installed".to_string(),
             fit: Default::default(),
@@ -1976,6 +1987,11 @@ pub fn resume_after_update(state: &Arc<AppState>, app: Option<&Path>) -> ResumeR
             );
             let lines: Vec<String> = trigger.map(|t| format!("trigger: {t}")).into_iter().collect();
             state.telemetry.record_diagnostic("updater_failure", "updater_error", &summary, &lines, None);
+            if let Some(version) = pending_to.as_deref() {
+                if let Err(error) = state.updater.channels().did_not_boot(version) {
+                    tracing::warn!(%error, "could not record the build that did not boot");
+                }
+            }
         }
         report.outcome = Some(outcome);
     }
@@ -2154,9 +2170,36 @@ pub async fn stage_updates_in_background(state: Arc<AppState>) {
                 tracing::info!(error = %error, "background update check");
             }
         }
+        if let Err(error) = stage_engine_update(&state).await {
+            tracing::info!(error = %error, "background engine update");
+        }
         let jitter = u64::from(uuid::Uuid::new_v4().as_u128() as u16) % (20 * 60);
         tokio::time::sleep(std::time::Duration::from_secs(4 * 60 * 60 + jitter)).await;
     }
+}
+
+/// Fetch the engine the last manifest offers, unless a whole new app is about to bring its own.
+async fn stage_engine_update(state: &Arc<AppState>) -> Result<(), ApiError> {
+    if state.updater.ready().is_some() {
+        return Ok(());
+    }
+    let (_, offline) = off_state(state, update_inputs).await?;
+    state.updater.stage_engine(&state.local_engine, offline).await
+}
+
+/// Put a staged engine to work between two replies. One that fails is taken out again by itself.
+async fn swap_engine_when_free(state: &Arc<AppState>) {
+    let busy = || state.is_busy() || state.gateway.in_flight() > 0;
+    // Asked again once every start is held back: a turn may begin in between.
+    if !state.local_engine.engine_staged() || busy() {
+        return;
+    }
+    match state.local_engine.swap_engine(busy).await {
+        Ok(true) => tracing::info!(version = ?state.local_engine.engine_version(), "the engine was updated"),
+        Ok(false) => return,
+        Err(error) => tracing::warn!(%error, "the engine update was taken back"),
+    }
+    state.emit(AppEvent::LocalEngineStatus(state.local_engine.status()));
 }
 
 /// Swaps a staged build in when nobody is using the Mac: as it goes to sleep, or after
@@ -2173,6 +2216,7 @@ where
             () = state.sleep_notify.notified() => true,
             () = tokio::time::sleep(std::time::Duration::from_secs(30)) => false,
         };
+        swap_engine_when_free(&state).await;
         let Some(trigger) = updater::silent_trigger(
             state.updater.has_ready(),
             state.is_busy(),

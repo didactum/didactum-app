@@ -1298,6 +1298,11 @@ dialog::backdrop {
   font-variant-numeric: tabular-nums;
 }
 
+.model-row small b {
+  color: var(--ink);
+  font-weight: 600;
+}
+
 .model-row .icon {
   grid-area: 1 / 2 / span 2;
   color: var(--good);
