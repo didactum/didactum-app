@@ -27,11 +27,15 @@ const ADVICE_RETRY: Duration = Duration::from_secs(30 * 60);
 const SETTING_SENT_VERSION: &str = "benchmark_sent_version";
 /// Tokens a second of this Mac's last replies, by published model. Never leaves it.
 const SETTING_OWN_SPEED: &str = "own_speed";
+/// The same of connected servers, by address and model. Never leaves this Mac either.
+const SETTING_SERVED_SPEED: &str = "served_speed";
 /// The median of so few replies follows a new engine within a day.
 const OWN_SPEEDS_KEPT: usize = 5;
 const POST_TIMEOUT: Duration = Duration::from_secs(10);
 /// A shorter reply says little about speed.
 const MIN_TOKENS: u64 = 32;
+/// Nor does one that arrived in less time than this, all at once.
+const MIN_SPAN_MS: u64 = 50;
 
 /// One reply of the local model, measured.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -83,9 +87,9 @@ impl Bench {
 
     /// Take the figures of a reply that came from the engine on this Mac.
     pub fn observe(&self, state: &AppState, model: &str, sample: &InferenceSample) {
-        // An engine elsewhere says nothing about this Mac.
+        // An engine elsewhere says nothing about this Mac, only about itself.
         let Some((_, pid)) = state.local_engine.process_ids() else {
-            return;
+            return remember_served(state, model, sample);
         };
         if state.resolve_active_model().is_none_or(|active| active != model) {
             return;
@@ -147,8 +151,50 @@ fn remember_speed(state: &AppState, measured: &Measured) {
     state.local_engine.update_pace(|pace| pace.own = own);
 }
 
-/// What this Mac measured in earlier sessions, for the grades on the model cards.
+/// Keep how fast the connected server wrote this reply.
+fn remember_served(state: &AppState, model: &str, sample: &InferenceSample) {
+    if !state.local_engine.is_external() || state.resolve_active_model().is_none_or(|active| active != model) {
+        return;
+    }
+    let (Some(address), Some(speed)) = (state.local_engine.base_url(), served_speed(sample)) else {
+        return;
+    };
+    let mut kept = state.machine_db.get_setting(SETTING_SERVED_SPEED).ok().flatten().unwrap_or_default();
+    let speeds = own_speeds(&mut kept, Some((&format!("{address} {model}"), speed)));
+    if let Err(error) = state.machine_db.set_setting(SETTING_SERVED_SPEED, &kept) {
+        tracing::info!(%error, "could not keep the server's speed");
+    }
+    state.local_engine.update_pace(|pace| pace.served = by_server(speeds));
+}
+
+/// The reply's speed, when it was long enough to tell: what the server says of it, else its
+/// tokens over the time they took to arrive. Few servers but our own say.
+fn served_speed(sample: &InferenceSample) -> Option<f64> {
+    let usage = sample.usage.as_ref()?;
+    let tokens = usage.completion_tokens.filter(|n| *n >= MIN_TOKENS)?;
+    usage.generation_tokens_per_second.filter(|v| v.is_finite() && *v > 0.0).or_else(|| {
+        let timing = &sample.timing;
+        // The first token starts the clock. A reply that came in one piece took the whole wait.
+        let written = timing.ttft_ms.map(|first| timing.total_ms.saturating_sub(first)).filter(|ms| *ms > MIN_SPAN_MS);
+        let (tokens, ms) = written.map_or((tokens, timing.total_ms), |ms| (tokens - 1, ms));
+        (ms > MIN_SPAN_MS).then_some(tokens as f64 * 1000.0 / ms as f64)
+    })
+}
+
+fn by_server(speeds: Vec<(String, f64)>) -> Vec<(String, String, f64)> {
+    let split = |(key, speed): (String, f64)| {
+        let (address, model) = key.split_once(' ')?;
+        Some((address.to_string(), model.to_string(), speed))
+    };
+    speeds.into_iter().filter_map(split).collect()
+}
+
+/// What was measured in earlier sessions, for the grades on the model cards.
 pub fn recall_speeds(state: &AppState) {
+    if let Ok(Some(mut kept)) = state.machine_db.get_setting(SETTING_SERVED_SPEED) {
+        let served = by_server(own_speeds(&mut kept, None));
+        state.local_engine.update_pace(|pace| pace.served = served);
+    }
     if let Ok(Some(mut kept)) = state.machine_db.get_setting(SETTING_OWN_SPEED) {
         let own = own_speeds(&mut kept, None);
         state.local_engine.update_pace(|pace| pace.own = own);
@@ -359,6 +405,67 @@ mod tests {
         // The first has gone, and one slow reply does not decide.
         assert_eq!(own_speeds(&mut kept, Some(("org/b", 9.5))), [("org/a".into(), 61.0), ("org/b".into(), 9.5)]);
         assert!(own_speeds(&mut json!("damaged"), None).is_empty());
+    }
+
+    /// A reply of a server that counts its tokens and does not say how fast it wrote them.
+    fn untimed(tokens: u64, ttft_ms: Option<u64>, total_ms: u64) -> InferenceSample {
+        let mut sample = sample(tokens);
+        sample.usage.as_mut().unwrap().generation_tokens_per_second = None;
+        sample.timing.ttft_ms = ttft_ms;
+        sample.timing.total_ms = total_ms;
+        sample
+    }
+
+    #[test]
+    fn a_server_that_does_not_say_its_speed_is_timed() {
+        // Its own figure wins over the clock.
+        let mut told = sample(200);
+        told.timing.total_ms = 100_000;
+        assert_eq!(served_speed(&told), Some(61.5));
+        // 200 tokens after the first, in 4 s.
+        assert_eq!(served_speed(&untimed(201, Some(1_000), 5_000)), Some(50.0));
+        // No first token seen, or everything at once: over the whole wait.
+        assert_eq!(served_speed(&untimed(200, None, 5_000)), Some(40.0));
+        assert_eq!(served_speed(&untimed(200, Some(4_990), 5_000)), Some(40.0));
+        // Too short, or no time at all.
+        assert_eq!(served_speed(&untimed(4, Some(1_000), 5_000)), None);
+        assert_eq!(served_speed(&untimed(200, Some(0), 0)), None);
+        assert_eq!(served_speed(&InferenceSample::default()), None);
+    }
+
+    #[tokio::test]
+    async fn a_connected_servers_speed_is_kept_as_its_own_and_recalled() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:9";
+        let open = || async {
+            let config = crate::state::AppStateConfig {
+                data_dir: dir.path().to_path_buf(),
+                extra_app_origins: Vec::new(),
+                // Discard port: no model server.
+                external_server_url: Some(url.into()),
+                external_server_api_key: None,
+                local_engine_binary_override: None,
+            };
+            AppState::init(config).await.unwrap()
+        };
+        let state = open().await;
+        let args = json!({ "activeModel": "qwen3:8b" });
+        let state = Arc::new(state);
+        crate::commands::dispatch_command(&state, "update_settings", args).await.unwrap();
+        state.bench.observe(&state, "another", &untimed(201, Some(1_000), 5_000));
+        assert!(state.local_engine.pace().served.is_empty(), "a model that is not the one at work");
+        state.bench.observe(&state, "qwen3:8b", &untimed(201, Some(1_000), 5_000));
+        let served = [(url.to_string(), "qwen3:8b".to_string(), 50.0)];
+        assert_eq!(state.local_engine.pace().served, served);
+        assert!(state.local_engine.pace().own.is_empty(), "nothing is said of this Mac");
+        state.shutdown().await;
+        drop(state);
+
+        let state = open().await;
+        assert!(state.local_engine.pace().served.is_empty());
+        recall_speeds(&state);
+        assert_eq!(state.local_engine.pace().served, served);
+        state.shutdown().await;
     }
 
     #[test]

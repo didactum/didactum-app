@@ -11,7 +11,7 @@ use tutor::CancelToken;
 use super::YieldSignal;
 use crate::cast::CastSnapshot;
 use crate::cast_sight::{analyze_via_local_engine, CastRecap, SightAnalysisRequest, SightAnalyzeError, SightFeedback, SightVerdict};
-use crate::state::{AppState, AppStateConfig};
+use crate::state::{ActiveTurn, AppState, AppStateConfig};
 
 #[derive(Debug, PartialEq)]
 enum Seen {
@@ -147,7 +147,7 @@ async fn a_tutor_turn_drops_every_background_call_and_the_recap_is_retried() {
 
     let call = tokio::spawn(sight(&state, &url));
     assert_eq!(next(&mut seen).await, Seen::Asked);
-    state.register_turn("chat", &turn);
+    state.register_turn("chat", ActiveTurn::new("t", turn.clone()));
     let out = tokio::time::timeout(prompt, call).await.expect("sight yields").unwrap();
     assert!(matches!(out, Err(SightAnalyzeError::Cancelled)), "{out:?}");
     assert_eq!(next(&mut seen).await, Seen::Dropped);
@@ -156,14 +156,14 @@ async fn a_tutor_turn_drops_every_background_call_and_the_recap_is_retried() {
     let steward = Arc::clone(&state);
     let call = tokio::spawn(async move { crate::steward::model_cards(&steward, "Motion", &["velocity".into()], "text").await });
     assert_eq!(next(&mut seen).await, Seen::Asked);
-    state.register_turn("chat", &turn);
+    state.register_turn("chat", ActiveTurn::new("t", turn.clone()));
     assert!(tokio::time::timeout(prompt, call).await.expect("steward yields").unwrap().is_empty());
     assert_eq!(next(&mut seen).await, Seen::Dropped);
     state.finish_turn("chat", &turn);
 
     crate::cast_lesson::save_recap(&state, &recap()).expect("save recap");
     assert_eq!(next(&mut seen).await, Seen::Asked);
-    state.register_turn("chat", &turn);
+    state.register_turn("chat", ActiveTurn::new("t", turn.clone()));
     assert_eq!(next(&mut seen).await, Seen::Dropped);
     *script.lock().unwrap() = Some(r#"{"summary":"Parabolas.","cards":[{"front":"Vertex?","back":"Origin"}]}"#.into());
     tokio::time::sleep(Duration::from_millis(400)).await;

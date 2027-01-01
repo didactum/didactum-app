@@ -78,6 +78,8 @@ fn pick(
         .filter(|(_, m)| catalog_entry(&m.repo_id).is_some() || !m.family_label.is_empty())
         .min_by_key(|(_, m)| {
             (
+                // Only when there is nothing else, even when it is already here.
+                recommend::tiny_for(hw.total_ram_gb, m),
                 !m.installed,
                 !fits_comfortably(hw, m),
                 rank(m).unwrap_or(usize::MAX),

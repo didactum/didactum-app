@@ -119,119 +119,109 @@ describe('streaming deltas', () => {
   });
 });
 
-describe('1-slot follow-up queue', () => {
-  const startStreaming = async () => {
-    chat.handleEvent(delta('text_delta', 'Streaming answer'));
+describe('messages sent while a reply is running', () => {
+  const sent = () => call.mock.calls.filter(([cmd]) => cmd === 'send_chat_message').map(([, args]) => args as Record<string, string>);
+  const say = (text: string) => act(() => chat.send(text, { fromComposer: true }));
+  const end = (id = 'c1') => act(() => void chat.handleEvent({ type: 'done', conversation_id: id, message_id: 'm' }));
+  const waiting = () => chat.queue.map((item) => item.text);
+  const startStreaming = async (id = 'c1') => {
+    chat.handleEvent({ type: 'text_delta', conversation_id: id, delta: 'Streaming answer' });
     await nextFrame();
     expect(chat.turn?.status).toBe('streaming');
   };
 
-  it('queues (replacing previous), supports cancel, and auto-dispatches on done or stopped', async () => {
-    call.mockImplementation(async (cmd: string) => {
-      if (cmd === 'send_chat_message') {
-        return {
-          userMessage: {
-            id: 'u-queued',
-            conversationId: 'c1',
-            role: 'user',
-            content: 'final follow-up',
-            reasoning: null,
-            toolCalls: [],
-            attachments: [],
-            createdAt: 1,
-          },
-        };
-      }
-      if (cmd === 'stop_chat_generation') return { stopped: false };
-      return [];
-    });
-
+  it('wait in order, go out one reply at a time, and can be taken back', async () => {
+    call.mockImplementation(async (cmd: string) => (cmd === 'stop_chat_generation' ? { stopped: false } : []));
     await startStreaming();
-    await act(async () => {
-      chat.setDraft('first follow-up');
-      await chat.send('first follow-up', { fromComposer: true });
-    });
-    expect(chat.queued?.text).toBe('first follow-up');
-    expect(chat.draft).toBe('');
-    expect(call).not.toHaveBeenCalledWith('send_chat_message', expect.anything());
+    for (const text of ['one', 'mistake', 'two', 'three']) await say(text);
+    expect(waiting()).toEqual(['one', 'mistake', 'two', 'three']);
+    await act(() => chat.cancelQueued(chat.queue[1]!.turnId));
+    expect(sent()).toEqual([]);
 
-    // Replacing the 1-slot queue keeps only the newest follow-up.
-    await act(async () => {
-      await chat.send('replaced follow-up', { fromComposer: true });
-    });
-    expect(chat.queued?.text).toBe('replaced follow-up');
-
-    // Cancelling drops the queued prompt.
-    await act(() => chat.cancelQueued());
-    expect(chat.queued).toBeNull();
-
-    // Queue a prompt and finish with `done` -> auto-dispatches immediately on c1.
-    await act(async () => {
-      await chat.send('final follow-up', { activeExplainerId: 'e1', fromComposer: true });
-    });
-    expect(chat.queued?.text).toBe('final follow-up');
-
-    await act(() => void chat.handleEvent({ type: 'done', conversation_id: 'c1', message_id: 'm1' }));
-    expect(chat.queued).toBeNull();
-    expect(call).toHaveBeenCalledWith(
-      'send_chat_message',
-      expect.objectContaining({ conversationId: 'c1', content: 'final follow-up', activeExplainerId: 'e1' }),
-    );
-
-    // Stopping a streaming turn also auto-dispatches a queued follow-up.
-    call.mockClear();
-    await act(async () => {
-      await chat.send('after stop', { fromComposer: true });
-    });
-    expect(chat.queued?.text).toBe('after stop');
+    await end();
+    expect(sent().map((args) => args.content)).toEqual(['one']);
+    expect(waiting()).toEqual(['two', 'three']);
+    await end();
+    expect(sent().map((args) => args.content)).toEqual(['one', 'two']);
+    // Stopping a reply moves on to the next message too.
     await act(() => chat.stop());
-    expect(chat.queued).toBeNull();
-    expect(call).toHaveBeenCalledWith(
-      'send_chat_message',
-      expect.objectContaining({ conversationId: 'c1', content: 'after stop' }),
-    );
+    expect(sent().map((args) => args.content)).toEqual(['one', 'two', 'three']);
+    expect(waiting()).toEqual([]);
   });
 
-  it('never auto-dispatches queued follow-up on error, conversation switch, or delete', async () => {
+  it('stay with their own chat, wait out an error, and go with a deleted chat', async () => {
     await startStreaming();
-    await act(async () => {
-      await chat.send('do not send on error', { fromComposer: true });
-    });
+    await say('after the error');
     await act(() => void chat.handleEvent({ type: 'error', conversation_id: 'c1', message: 'model crashed' }));
-    expect(chat.queued).toBeNull();
-    expect(call).not.toHaveBeenCalledWith('send_chat_message', expect.anything());
+    expect(waiting()).toEqual(['after the error']);
 
-    // Conversation switch clears queued follow-up.
-    await act(async () => {
-      await chat.select('c2');
-    });
-    chat.handleEvent({ type: 'text_delta', conversation_id: 'c2', delta: 'hi' });
-    await nextFrame();
-    await act(async () => {
-      await chat.send('do not leak across chats', { fromComposer: true });
-    });
-    expect(chat.queued?.text).toBe('do not leak across chats');
-    await act(async () => {
-      await chat.select('c1');
-    });
-    expect(chat.queued).toBeNull();
-    await act(() => void chat.handleEvent({ type: 'done', conversation_id: 'c2', message_id: 'm2' }));
-    expect(call).not.toHaveBeenCalledWith('send_chat_message', expect.anything());
+    await act(() => chat.select('c2'));
+    expect(waiting()).toEqual([]);
+    await startStreaming('c2');
+    await say('for the second chat');
+    await act(() => chat.remove('c2'));
+    await act(() => chat.select('c1'));
+    expect(waiting()).toEqual(['after the error']);
+    expect(sent()).toEqual([]);
+  });
 
-    // Deleting a conversation clears queued follow-up.
-    await act(async () => {
-      await chat.select('c3');
-    });
-    chat.handleEvent({ type: 'text_delta', conversation_id: 'c3', delta: 'hi' });
+  it('are not ended by late news of the turn before', async () => {
+    await say('first');
+    const [first] = sent();
+    chat.handleEvent({ type: 'text_delta', conversation_id: 'c1', turn_id: first!.turnId, delta: 'An answer' });
+    await say('second');
+    await act(() => void chat.handleEvent({ type: 'done', conversation_id: 'c1', turn_id: first!.turnId, message_id: 'm' }));
+    const second = sent()[1]!;
+    expect(second.turnId).not.toBe(first!.turnId);
+
+    for (const late of [
+      { type: 'text_delta', delta: 'stale' },
+      { type: 'done', message_id: 'm' },
+      { type: 'error', message: 'stale' },
+    ]) {
+      await act(() => void chat.handleEvent({ ...late, conversation_id: 'c1', turn_id: first!.turnId }));
+    }
+    expect(chat.turn).toMatchObject({ turnId: second.turnId, status: 'thinking', text: '', error: null });
+  });
+});
+
+describe('a model that says nothing', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('is asked once more, then the turn ends in an error that can be retried', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const file = { id: 'a1', filename: 'notes.pdf' } as never;
+    const asked = () => call.mock.calls.filter(([cmd]) => cmd === 'send_chat_message').map(([, args]) => args);
+    call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) =>
+      cmd === 'send_chat_message'
+        ? { userMessage: { id: 'u1', conversationId: 'c1', role: 'user', content: args!.content, reasoning: null, toolCalls: [], attachments: [file], createdAt: 1 } }
+        : [],
+    );
+    const pass = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+
+    await act(() => chat.send('hello?', { attach: [file] }));
+    await pass(15_100);
+    expect(chat.turn?.status).toBe('retrying');
+    expect(asked()).toHaveLength(2);
+    // The same question, not a second one.
+    expect(asked()[1]).toMatchObject({ content: 'hello?', retryOf: 'u1', attachmentIds: ['a1'] });
+    expect(asked()[1]!.turnId).not.toBe(asked()[0]!.turnId);
+
+    await pass(15_100);
+    expect(asked()).toHaveLength(2);
+    expect(chat.turn).toMatchObject({ status: 'error', error: expect.stringMatching(/.+/) });
+
+    await act(() => chat.retry());
+    expect(asked()[2]).toMatchObject({ content: 'hello?', attachmentIds: ['a1'] });
+    expect(chat.messages.filter((m) => m.role === 'user')).toHaveLength(1);
+
+    // Cut off partway: what was written stays.
+    chat.handleEvent({ type: 'text_delta', conversation_id: 'c1', turn_id: asked()[2]!.turnId, delta: 'Half an ans' });
     await nextFrame();
-    await act(async () => {
-      await chat.send('do not send on delete', { fromComposer: true });
-    });
-    await act(async () => {
-      await chat.remove('c3');
-    });
-    expect(chat.queued).toBeNull();
-    expect(call).not.toHaveBeenCalledWith('send_chat_message', expect.anything());
+    await pass(20_100);
+    expect(chat.turn).toMatchObject({ status: 'error', text: 'Half an ans' });
   });
 });
 

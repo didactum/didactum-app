@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText, refreshAgyModels } from '../api';
 import { switchUpdateChannel } from '../hooks/useAppUpdate';
 import { announceCancelled, expectCancel, pauseDownload, useDownloadCancel, wasPaused } from '../hooks/useDownloadCancel';
-import { t, tn } from '../i18n';
+import { type MessageKey, t, tn } from '../i18n';
 import {
   activateLocalModel,
   activeCli,
@@ -41,7 +41,7 @@ import { CustomServerPicker } from './CustomServerPicker';
 import { Icon } from './Icons';
 import { findLocalModel, folderId, LocalModelPicker, runnable } from './LocalModelPicker';
 import { hasTiers, ProviderSwitch, TierPicker, TutorDownload } from './TierPicker';
-import { IconButton, Modal, notify } from './ui';
+import { IconButton, Modal, notify, Tabs } from './ui';
 import { CustomInstructions } from './CustomInstructions';
 
 const CHANNELS = [
@@ -49,6 +49,13 @@ const CHANNELS = [
   ['beta', 'localEngine.channelBeta'],
   ['nightly', 'localEngine.channelNightly'],
 ] as const;
+
+const TABS: [string, MessageKey][] = [
+  ['models', 'settings.models'],
+  ['general', 'settings.general'],
+  ['appearance', 'settings.appearance'],
+  ['advanced', 'work.advanced'],
+];
 
 const THEMES = [
   ['light', 'localEngine.lightShort'],
@@ -89,9 +96,12 @@ export function LocalEngineSetupModal(props: {
   onClearProgress: () => void;
   /** The models on this Mac may have changed. */
   onModelsChanged?: () => void;
+  /** Show the first steps again. */
+  onReplay?: () => void;
   onClose: () => void;
 }) {
   const { status, progress } = props;
+  const [tab, setTab] = useState('models');
   const [models, setModels] = useState<ModelCatalogItem[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   /** What the running download is for, as the learner chose it. */
@@ -102,6 +112,8 @@ export function LocalEngineSetupModal(props: {
   /** Bumped to take back a row's open remove confirm. */
   const [rowConfirmReset, setRowConfirmReset] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  /** The model that did not arrive or start, until it is tried again. */
+  const [failure, setFailure] = useState<{ targetId: string; message: string; onRetry: () => void } | null>(null);
   const [path, setPath] = useState('');
   const [appUpdate, setAppUpdate] = useState<AppUpdateStatus | null>(null);
   const [updateSource, setUpdateSource] = useState('');
@@ -164,7 +176,7 @@ export function LocalEngineSetupModal(props: {
     };
   }, []);
 
-  const run = async (key: string, work: () => Promise<unknown>) => {
+  const run = async (key: string, work: () => Promise<unknown>, failed?: (message: string) => void) => {
     const op = ++activeOpRef.current;
     if (key === 'start') cancellingRef.current = false;
     setBusy(key);
@@ -173,6 +185,7 @@ export function LocalEngineSetupModal(props: {
     try {
       await work();
     } catch (reason) {
+      if (key === 'model' && !isCancelledError(reason)) failed?.(errorText(reason));
       if (mountedRef.current) {
         if (key === 'start' && cancellingRef.current) {
           // User cancelled engine start.
@@ -222,6 +235,7 @@ export function LocalEngineSetupModal(props: {
 
   const choose = (model: ModelCatalogItem, download: string) => {
     setPaused(null);
+    setFailure(null);
     expectCancel();
     setDownloading(null);
     if (!model.installed) {
@@ -237,7 +251,11 @@ export function LocalEngineSetupModal(props: {
         onLocalEngine: props.onStatus,
         onEngines: props.onEngines,
       });
-    void run('model', () => (model.installed ? activate() : changesModels(activate))).finally(() => {
+    void run(
+      'model',
+      () => (model.installed ? activate() : changesModels(activate)),
+      (message) => mountedRef.current && setFailure({ targetId: model.id, message, onRetry: () => choose(model, download) }),
+    ).finally(() => {
       if (!mountedRef.current) return;
       if (wasPaused()) {
         setPaused(() => () => choose(model, download));
@@ -366,443 +384,454 @@ export function LocalEngineSetupModal(props: {
           </p>
         )}
 
-        <section>
-          <h3>{t('localEngine.tutor')}</h3>
-          {!effectiveOffline && (
-            <ProviderSwitch
-              engines={props.engines ?? null}
-              offline={false}
-              busy={busy !== null}
-              onPick={(provider) => void select({ provider })}
-            />
+        <Tabs label={t('localEngine.settings')} tabs={TABS.map(([id, key]) => ({ id, label: t(key) }))} at={tab} onAt={setTab}>
+          {tab === 'models' && (
+            <section>
+              {!effectiveOffline && (
+                <ProviderSwitch
+                  engines={props.engines ?? null}
+                  offline={false}
+                  busy={busy !== null}
+                  onPick={(provider) => void select({ provider })}
+                />
+              )}
+              {hardware && !hardware.isAppleSilicon && <p class="notice bad">{t('localEngine.needsAppleSilicon')}</p>}
+              {localShown &&
+                (models === null ? (
+                  <p class="rail-hint">{t('localEngine.readingCatalog')}</p>
+                ) : (
+                  <>
+                    {hasTiers(models) && (
+                      <TierPicker
+                        models={models}
+                        selected={tierOf(findLocalModel(models, activeId))}
+                        disabled={busy !== null}
+                        onPick={(tier, model) => choose(model, t('tier.downloading', { tier: tierLabel(tier) }))}
+                      />
+                    )}
+                    {downloading && (
+                      <TutorDownload
+                        label={downloading}
+                        progress={progress}
+                        paused={paused !== null}
+                        onPause={() => void pauseDownload((reason) => setError(errorText(reason)), downloadingRepoId)}
+                        onResume={paused ?? undefined}
+                        onCancel={() => {
+                          const wasPausedNow = paused !== null;
+                          void cancelDownload(downloadingRepoId, { paused: wasPausedNow }).then((ok) => {
+                            if (ok && wasPausedNow) {
+                              setPaused(null);
+                              setDownloading(null);
+                              setDownloadingRepoId(null);
+                            }
+                          });
+                        }}
+                        cancelling={cancellingDownload}
+                      />
+                    )}
+                    <details
+                      class="model-disclosure"
+                      onToggle={(e) => {
+                        if (e.currentTarget.open) return;
+                        setConfirmDeleteAll(false);
+                        setRowConfirmReset((n) => n + 1);
+                      }}
+                    >
+                      <summary>{t('model.choose')}</summary>
+                      <LocalModelPicker
+                        models={models}
+                        status={status}
+                        activeId={activeId}
+                        disabled={busy !== null}
+                        onPick={(model) => choose(model, t('localEngine.downloadingModel', { name: model.displayName }))}
+                        onDelete={canManageModels ? deleteModel : undefined}
+                        onConfirmDelete={() => setConfirmDeleteAll(false)}
+                        confirmReset={rowConfirmReset}
+                        deletingId={deletingModelId}
+                        failure={failure}
+                      />
+                      {canManageModels && localInstalled.length > 0 && (
+                        <div class="model-storage-footer" data-testid="model-storage-footer">
+                          <span class="model-storage-size">
+                            {t('model.storageUsed', { size: gigabytes(totalLocalGb) })}
+                          </span>
+                          {confirmDeleteAll ? (
+                            <span class="model-delete-confirm">
+                              <button
+                                type="button"
+                                class="button small danger"
+                                data-action="confirm-delete-all-models"
+                                disabled={busy !== null}
+                                onClick={deleteAllModels}
+                              >
+                                {t('model.deleteAllConfirm')}
+                              </button>
+                              <button
+                                type="button"
+                                class="button small ghost"
+                                data-action="cancel-delete-all-models"
+                                disabled={busy !== null}
+                                onClick={() => setConfirmDeleteAll(false)}
+                              >
+                                {t('common.cancel')}
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              class="button small ghost"
+                              data-action="delete-all-models"
+                              disabled={busy !== null}
+                              onClick={() => {
+                                setConfirmDeleteAll(true);
+                                setRowConfirmReset((n) => n + 1);
+                              }}
+                            >
+                              {t('model.cleanUpAll')}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </details>
+                  </>
+                ))}
+            </section>
           )}
-          {hardware && !hardware.isAppleSilicon && <p class="notice bad">{t('localEngine.needsAppleSilicon')}</p>}
-          {localShown &&
-            (models === null ? (
-              <p class="rail-hint">{t('localEngine.readingCatalog')}</p>
-            ) : (
-              <>
-                {hasTiers(models) && (
-                  <TierPicker
-                    models={models}
-                    selected={tierOf(findLocalModel(models, activeId))}
-                    disabled={busy !== null}
-                    onPick={(tier, model) => choose(model, t('tier.downloading', { tier: tierLabel(tier) }))}
+          {tab === 'general' && (
+            <>
+              <section>
+                <label class="toggle">
+                  <span>
+                    <strong>{t('localEngine.strict')}</strong>
+                    <small>{t('localEngine.strictBody')}</small>
+                  </span>
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    checked={status?.offlineMode ?? true}
+                    disabled={busy !== null || kioskLocked}
+                    onChange={(e) => void setOffline(e.currentTarget.checked)}
                   />
-                )}
-                {downloading && (
-                  <TutorDownload
-                    label={downloading}
-                    progress={progress}
-                    paused={paused !== null}
-                    onPause={() => void pauseDownload((reason) => setError(errorText(reason)), downloadingRepoId)}
-                    onResume={paused ?? undefined}
-                    onCancel={() => {
-                      const wasPausedNow = paused !== null;
-                      void cancelDownload(downloadingRepoId, { paused: wasPausedNow }).then((ok) => {
-                        if (ok && wasPausedNow) {
-                          setPaused(null);
-                          setDownloading(null);
-                          setDownloadingRepoId(null);
-                        }
+                </label>
+                <label class="toggle">
+                  <strong>{t('prefs.awake')}</strong>
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    checked={awake}
+                    disabled={busy !== null || kioskLocked}
+                    onChange={(e) => {
+                      const on = e.currentTarget.checked;
+                      void run('awake', async () => {
+                        await call('update_settings', { keepAwake: on });
+                        setAwake(on);
                       });
                     }}
-                    cancelling={cancellingDownload}
                   />
-                )}
-                <details
-                  class="model-disclosure"
-                  onToggle={(e) => {
-                    if (e.currentTarget.open) return;
-                    setConfirmDeleteAll(false);
-                    setRowConfirmReset((n) => n + 1);
-                  }}
-                >
-                  <summary>{t('model.choose')}</summary>
-                  <LocalModelPicker
-                    models={models}
-                    status={status}
-                    activeId={activeId}
+                </label>
+                <label class="toggle">
+                  <span>
+                    <strong>{t('localEngine.diagnostics')}</strong>
+                    <small>{t('localEngine.diagnosticsHint')}</small>
+                  </span>
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    checked={diagnostics}
                     disabled={busy !== null}
-                    onPick={(model) => choose(model, t('localEngine.downloadingModel', { name: model.displayName }))}
-                    onDelete={canManageModels ? deleteModel : undefined}
-                    onConfirmDelete={() => setConfirmDeleteAll(false)}
-                    confirmReset={rowConfirmReset}
-                    deletingId={deletingModelId}
+                    onChange={(e) => {
+                      const enabled = e.currentTarget.checked;
+                      void run('diagnostics', async () => {
+                        await call('update_settings', { telemetryEnabled: enabled });
+                        setDiagnostics(enabled);
+                      });
+                    }}
                   />
-                  {canManageModels && localInstalled.length > 0 && (
-                    <div class="model-storage-footer" data-testid="model-storage-footer">
-                      <span class="model-storage-size">
-                        {t('model.storageUsed', { size: gigabytes(totalLocalGb) })}
-                      </span>
-                      {confirmDeleteAll ? (
-                        <span class="model-delete-confirm">
-                          <button
-                            type="button"
-                            class="button small danger"
-                            data-action="confirm-delete-all-models"
-                            disabled={busy !== null}
-                            onClick={deleteAllModels}
-                          >
-                            {t('model.deleteAllConfirm')}
-                          </button>
-                          <button
-                            type="button"
-                            class="button small ghost"
-                            data-action="cancel-delete-all-models"
-                            disabled={busy !== null}
-                            onClick={() => setConfirmDeleteAll(false)}
-                          >
-                            {t('common.cancel')}
-                          </button>
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          class="button small ghost"
-                          data-action="delete-all-models"
-                          disabled={busy !== null}
-                          onClick={() => {
-                            setConfirmDeleteAll(true);
-                            setRowConfirmReset((n) => n + 1);
-                          }}
-                        >
-                          {t('model.cleanUpAll')}
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </details>
-              </>
-            ))}
-        </section>
-
-        {instructions !== null && !kioskLocked && (
-          <section>
-            <CustomInstructions saved={instructions} />
-          </section>
-        )}
-
-        <section>
-          <h3>{t('localEngine.look')}</h3>
-          <div class="toggle">
-            <strong>{t('studio.theme')}</strong>
-            <div class="segmented" role="group" aria-label={t('studio.theme')}>
-              {THEMES.map(([id, label]) => (
-                <button key={id} type="button" aria-pressed={props.theme === id} onClick={() => props.onTheme(id)}>
-                  {t(label)}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div class="toggle">
-            <strong>{t('studio.skin')}</strong>
-            <div class="segmented" role="group" aria-label={t('studio.skin')}>
-              {SKINS.map(([id, label]) => (
-                <button key={id} type="button" aria-pressed={props.skin === id} onClick={() => props.onSkin(id)}>
-                  {t(label)}
-                </button>
-              ))}
-            </div>
-          </div>
-          <label class="toggle">
-            <span>
-              <strong>{t('localEngine.strict')}</strong>
-              <small>{t('localEngine.strictBody')}</small>
-            </span>
-            <input
-              type="checkbox"
-              role="switch"
-              checked={status?.offlineMode ?? true}
-              disabled={busy !== null || kioskLocked}
-              onChange={(e) => void setOffline(e.currentTarget.checked)}
-            />
-          </label>
-          <label class="toggle">
-            <strong>{t('prefs.awake')}</strong>
-            <input
-              type="checkbox"
-              role="switch"
-              checked={awake}
-              disabled={busy !== null || kioskLocked}
-              onChange={(e) => {
-                const on = e.currentTarget.checked;
-                void run('awake', async () => {
-                  await call('update_settings', { keepAwake: on });
-                  setAwake(on);
-                });
-              }}
-            />
-          </label>
-          <label class="toggle">
-            <span>
-              <strong>{t('localEngine.diagnostics')}</strong>
-              <small>{t('localEngine.diagnosticsHint')}</small>
-            </span>
-            <input
-              type="checkbox"
-              role="switch"
-              checked={diagnostics}
-              disabled={busy !== null}
-              onChange={(e) => {
-                const enabled = e.currentTarget.checked;
-                void run('diagnostics', async () => {
-                  await call('update_settings', { telemetryEnabled: enabled });
-                  setDiagnostics(enabled);
-                });
-              }}
-            />
-          </label>
-        </section>
-
-        <section>
-          <h3>{t('localEngine.appUpdates')}</h3>
-          <div class="engine">
-            <span>
-              <strong>{appUpdateLine(appUpdate)}</strong>
-            </span>
-            {appUpdate?.state === 'ready' ? (
-              <button
-                type="button"
-                class="button small primary"
-                disabled={busy !== null || kioskLocked}
-                onClick={() => void run('app-apply', async () => void (await call('app_update_apply')))}
-              >
-                {busy === 'app-apply' ? t('update.restarting') : t('update.restart')}
-              </button>
-            ) : appUpdate?.state === 'blocked' && appUpdate?.dmgPath ? (
-              <button
-                type="button"
-                class="button small primary"
-                disabled={busy !== null || kioskLocked}
-                onClick={() => void run('app-open-installer', async () => void (await call('app_update_open_installer')))}
-              >
-                {t('update.openInstaller')}
-              </button>
-            ) : appUpdate?.state === 'available' ? (
-              <button
-                type="button"
-                class="button small primary"
-                disabled={busy !== null}
-                onClick={() =>
-                  void run('app-stage', async () => {
-                    try {
-                      setAppUpdate(await call<AppUpdateStatus>('app_update_stage'));
-                    } catch (reason) {
-                      const current = await call<AppUpdateStatus>('app_update_status').catch(() => null);
-                      if (mountedRef.current && current) setAppUpdate(current);
-                      throw reason;
-                    }
-                  })
-                }
-              >
-                {busy === 'app-stage' ? t('localEngine.downloading') : t('localEngine.updateShort')}
-              </button>
-            ) : (
-              <button
-                type="button"
-                class="button small"
-                disabled={busy !== null}
-                onClick={() =>
-                  void run('app-check', async () => {
-                    const checked = await call<AppUpdateStatus>('app_update_check');
-                    if (mountedRef.current) setAppUpdate(checked);
-                    if (checked.state === 'available') {
-                      try {
-                        const staged = await call<AppUpdateStatus>('app_update_stage');
-                        if (mountedRef.current) setAppUpdate(staged);
-                      } catch (reason) {
-                        const current = await call<AppUpdateStatus>('app_update_status').catch(() => null);
-                        if (mountedRef.current && current) setAppUpdate(current);
-                        throw reason;
+                </label>
+              </section>
+              {instructions !== null && !kioskLocked && (
+                <section>
+                  <CustomInstructions saved={instructions} />
+                </section>
+              )}
+              <section>
+                <h3>{t('localEngine.appUpdates')}</h3>
+                <div class="engine">
+                  <span>
+                    <strong>{appUpdateLine(appUpdate)}</strong>
+                  </span>
+                  {appUpdate?.state === 'ready' ? (
+                    <button
+                      type="button"
+                      class="button small primary"
+                      disabled={busy !== null || kioskLocked}
+                      onClick={() => void run('app-apply', async () => void (await call('app_update_apply')))}
+                    >
+                      {busy === 'app-apply' ? t('update.restarting') : t('update.restart')}
+                    </button>
+                  ) : appUpdate?.state === 'blocked' && appUpdate?.dmgPath ? (
+                    <button
+                      type="button"
+                      class="button small primary"
+                      disabled={busy !== null || kioskLocked}
+                      onClick={() => void run('app-open-installer', async () => void (await call('app_update_open_installer')))}
+                    >
+                      {t('update.openInstaller')}
+                    </button>
+                  ) : appUpdate?.state === 'available' ? (
+                    <button
+                      type="button"
+                      class="button small primary"
+                      disabled={busy !== null}
+                      onClick={() =>
+                        void run('app-stage', async () => {
+                          try {
+                            setAppUpdate(await call<AppUpdateStatus>('app_update_stage'));
+                          } catch (reason) {
+                            const current = await call<AppUpdateStatus>('app_update_status').catch(() => null);
+                            if (mountedRef.current && current) setAppUpdate(current);
+                            throw reason;
+                          }
+                        })
                       }
-                    }
-                  })
-                }
-              >
-                {busy === 'app-check' ? t('common.checking') : t('localEngine.checkShort')}
-              </button>
-            )}
-          </div>
-        </section>
-
-        <details class="disclosure">
-          <summary>{t('localEngine.advanced')}</summary>
-          <div class="disclosure-body">
-            {props.engines?.custom && props.onEngines && (
-              <CustomServerPicker custom={props.engines.custom} busy={busy !== null} onUse={(next) => void select(next)} />
-            )}
-            <div class="engine">
-              <span>
-                <strong>{t('localEngine.engine')}</strong>
-                <small>
-                  {status?.running
-                    ? t(status.loading ? 'localEngine.engineLoading' : 'localEngine.runningShort')
-                    : t('localEngine.stoppedShort')}
-                  {status?.localEngineVersion && ` · ${versionLabel(status.localEngineVersion)}`}
-                </small>
-              </span>
-              <button type="button" class="button small" disabled={busy !== null} onClick={() => void reread()}>
-                {t('localEngine.refresh')}
-              </button>
-              {!status?.installed || managedExternally ? null : status.running ? (
-                <button
-                  type="button"
-                  class="button small"
-                  disabled={busy !== null}
-                  onClick={() => void command('stop', 'local_engine_stop')}
-                >
-                  {t('localEngine.stopEngine')}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  class="button small primary"
-                  disabled={busy !== null && busy !== 'start'}
-                  onClick={() => (busy === 'start' ? cancelStart() : void command('start', 'local_engine_start'))}
-                >
-                  {busy === 'start' ? t('localEngine.cancelStart') : t('localEngine.startEngine')}
+                    >
+                      {busy === 'app-stage' ? t('localEngine.downloading') : t('localEngine.updateShort')}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      class="button small"
+                      disabled={busy !== null}
+                      onClick={() =>
+                        void run('app-check', async () => {
+                          const checked = await call<AppUpdateStatus>('app_update_check');
+                          if (mountedRef.current) setAppUpdate(checked);
+                          if (checked.state === 'available') {
+                            try {
+                              const staged = await call<AppUpdateStatus>('app_update_stage');
+                              if (mountedRef.current) setAppUpdate(staged);
+                            } catch (reason) {
+                              const current = await call<AppUpdateStatus>('app_update_status').catch(() => null);
+                              if (mountedRef.current && current) setAppUpdate(current);
+                              throw reason;
+                            }
+                          }
+                        })
+                      }
+                    >
+                      {busy === 'app-check' ? t('common.checking') : t('localEngine.checkShort')}
+                    </button>
+                  )}
+                </div>
+              </section>
+              {props.onReplay && !kioskLocked && (
+                <button type="button" class="link" onClick={props.onReplay}>
+                  {t('tour.replay')}
                 </button>
               )}
-            </div>
-            {managedExternally && (
+            </>
+          )}
+          {tab === 'appearance' && (
+            <section>
+              <div class="toggle">
+                <strong>{t('studio.theme')}</strong>
+                <div class="segmented" role="group" aria-label={t('studio.theme')}>
+                  {THEMES.map(([id, label]) => (
+                    <button key={id} type="button" aria-pressed={props.theme === id} onClick={() => props.onTheme(id)}>
+                      {t(label)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div class="toggle">
+                <strong>{t('studio.skin')}</strong>
+                <div class="segmented" role="group" aria-label={t('studio.skin')}>
+                  {SKINS.map(([id, label]) => (
+                    <button key={id} type="button" aria-pressed={props.skin === id} onClick={() => props.onSkin(id)}>
+                      {t(label)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </section>
+          )}
+          {tab === 'advanced' && (
+            <div class="disclosure-body">
+              {props.engines?.custom && props.onEngines && (
+                <CustomServerPicker custom={props.engines.custom} busy={busy !== null} onUse={(next) => void select(next)} />
+              )}
+              <div class="engine">
+                <span>
+                  <strong>{t('localEngine.engine')}</strong>
+                  <small>
+                    {status?.running
+                      ? t(status.loading ? 'localEngine.engineLoading' : 'localEngine.runningShort')
+                      : t('localEngine.stoppedShort')}
+                    {status?.localEngineVersion && ` · ${versionLabel(status.localEngineVersion)}`}
+                  </small>
+                </span>
+                <button type="button" class="button small" disabled={busy !== null} onClick={() => void reread()}>
+                  {t('localEngine.refresh')}
+                </button>
+                {!status?.installed || managedExternally ? null : status.running ? (
+                  <button
+                    type="button"
+                    class="button small"
+                    disabled={busy !== null}
+                    onClick={() => void command('stop', 'local_engine_stop')}
+                  >
+                    {t('localEngine.stopEngine')}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    class="button small primary"
+                    disabled={busy !== null && busy !== 'start'}
+                    onClick={() => (busy === 'start' ? cancelStart() : void command('start', 'local_engine_start'))}
+                  >
+                    {busy === 'start' ? t('localEngine.cancelStart') : t('localEngine.startEngine')}
+                  </button>
+                )}
+              </div>
+              {managedExternally && (
+                <form
+                  class="import"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void run('api-key', async () => {
+                      const key = apiKey.trim();
+                      props.onStatus(await call<LocalEngineStatus>('local_engine_set_api_key', { apiKey: key || null }));
+                      setApiKey('');
+                      setApiKeySet(Boolean(key));
+                    });
+                  }}
+                >
+                  <label>
+                    {t('localEngine.apiKey')}
+                    <input
+                      type="password"
+                      value={apiKey}
+                      placeholder={apiKeySet ? '••••••••' : t('localEngine.apiKeyPlaceholder')}
+                      autocomplete="off"
+                      spellcheck={false}
+                      onInput={(e) => setApiKey(e.currentTarget.value)}
+                    />
+                  </label>
+                  <button type="submit" class="button" disabled={busy !== null || (!apiKey.trim() && !apiKeySet)}>
+                    {apiKey.trim() || !apiKeySet ? t('common.save') : t('localEngine.apiKeyClear')}
+                  </button>
+                </form>
+              )}
+              {hardware && (
+                <dl class="hardware">
+                  <div>
+                    <dt>{t('localEngine.ram')}</dt>
+                    <dd>{gigabytes(hardware.totalRamGb)}</dd>
+                  </div>
+                  <div>
+                    <dt>macOS</dt>
+                    <dd>{hardware.macosVersion}</dd>
+                  </div>
+                  <div>
+                    <dt>{t('localEngine.disk')}</dt>
+                    <dd>{gigabytes(hardware.freeDiskGb)}</dd>
+                  </div>
+                  <div>
+                    <dt>{t('localEngine.budget')}</dt>
+                    <dd>{gigabytes(hardware.recommendedRamBudgetGb)}</dd>
+                  </div>
+                </dl>
+              )}
+              {status?.baseUrl && <p class="rail-hint">{t('localEngine.endpoint', { url: status.baseUrl })}</p>}
+
+              {!managedExternally && (
+                <form
+                  class="import"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!path.trim()) return;
+                    void run('import', async () => {
+                      const model = await changesModels(() =>
+                        call<ModelCatalogItem>('local_engine_import_local_model', { path: path.trim() }),
+                      );
+                      setPath('');
+                      notify(t('localEngine.imported', { name: model.displayName }));
+                    });
+                  }}
+                >
+                  <label>
+                    {t('localEngine.importLabel')}
+                    <input value={path} placeholder="/Volumes/Drive/model-folder" spellcheck={false} onInput={(e) => setPath(e.currentTarget.value)} />
+                  </label>
+                  <button type="submit" class="button" disabled={busy !== null || !path.trim()}>
+                    {t('localEngine.import')}
+                  </button>
+                </form>
+              )}
+
+              <div class="toggle">
+                <span>
+                  <strong>{t('localEngine.channel')}</strong>
+                  {kioskLocked && (
+                    <small>
+                      <Icon name="lock" size={12} /> {t('localEngine.kioskLocked')}
+                    </small>
+                  )}
+                </span>
+                <div class="segmented" role="group" aria-label={t('localEngine.channel')}>
+                  {CHANNELS.map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      aria-pressed={channel === id}
+                      disabled={busy !== null || kioskLocked}
+                      onClick={() => void (channel !== id && follow(id))}
+                    >
+                      {t(label)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {channel !== 'stable' && (
+                <button type="button" class="link" disabled={busy !== null || kioskLocked} onClick={() => void follow('stable')}>
+                  {t('localEngine.returnStable')}
+                </button>
+              )}
               <form
                 class="import"
                 onSubmit={(e) => {
                   e.preventDefault();
-                  void run('api-key', async () => {
-                    const key = apiKey.trim();
-                    props.onStatus(await call<LocalEngineStatus>('local_engine_set_api_key', { apiKey: key || null }));
-                    setApiKey('');
-                    setApiKeySet(Boolean(key));
+                  void run('app-source', async () => {
+                    await call('app_update_set_source', { source: updateSource.trim() || null });
+                    setAppUpdate(await call<AppUpdateStatus>('app_update_check'));
                   });
                 }}
               >
                 <label>
-                  {t('localEngine.apiKey')}
+                  {t('localEngine.updateSource')}
                   <input
-                    type="password"
-                    value={apiKey}
-                    placeholder={apiKeySet ? '••••••••' : t('localEngine.apiKeyPlaceholder')}
-                    autocomplete="off"
+                    value={updateSource}
+                    placeholder="/Volumes/Dist/didactum or http://host:8765/latest.json"
                     spellcheck={false}
-                    onInput={(e) => setApiKey(e.currentTarget.value)}
+                    onInput={(e) => setUpdateSource(e.currentTarget.value)}
                   />
                 </label>
-                <button type="submit" class="button" disabled={busy !== null || (!apiKey.trim() && !apiKeySet)}>
-                  {apiKey.trim() || !apiKeySet ? t('common.save') : t('localEngine.apiKeyClear')}
+                <button type="submit" class="button" disabled={busy !== null || kioskLocked}>
+                  {t('common.save')}
                 </button>
               </form>
-            )}
-            {hardware && (
-              <dl class="hardware">
-                <div>
-                  <dt>{t('localEngine.ram')}</dt>
-                  <dd>{gigabytes(hardware.totalRamGb)}</dd>
-                </div>
-                <div>
-                  <dt>macOS</dt>
-                  <dd>{hardware.macosVersion}</dd>
-                </div>
-                <div>
-                  <dt>{t('localEngine.disk')}</dt>
-                  <dd>{gigabytes(hardware.freeDiskGb)}</dd>
-                </div>
-                <div>
-                  <dt>{t('localEngine.budget')}</dt>
-                  <dd>{gigabytes(hardware.recommendedRamBudgetGb)}</dd>
-                </div>
-              </dl>
-            )}
-            {status?.baseUrl && <p class="rail-hint">{t('localEngine.endpoint', { url: status.baseUrl })}</p>}
-
-            {!managedExternally && (
-              <form
-                class="import"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (!path.trim()) return;
-                  void run('import', async () => {
-                    const model = await changesModels(() =>
-                      call<ModelCatalogItem>('local_engine_import_local_model', { path: path.trim() }),
-                    );
-                    setPath('');
-                    notify(t('localEngine.imported', { name: model.displayName }));
-                  });
-                }}
+              <button
+                type="button"
+                class="button small ghost"
+                data-action="copy-mcp"
+                title={t('localEngine.copyMcpHint')}
+                onClick={() => void copyMcpConfig()}
               >
-                <label>
-                  {t('localEngine.importLabel')}
-                  <input value={path} placeholder="/Volumes/Drive/model-folder" spellcheck={false} onInput={(e) => setPath(e.currentTarget.value)} />
-                </label>
-                <button type="submit" class="button" disabled={busy !== null || !path.trim()}>
-                  {t('localEngine.import')}
-                </button>
-              </form>
-            )}
-
-            <div class="toggle">
-              <span>
-                <strong>{t('localEngine.channel')}</strong>
-                {kioskLocked && (
-                  <small>
-                    <Icon name="lock" size={12} /> {t('localEngine.kioskLocked')}
-                  </small>
-                )}
-              </span>
-              <div class="segmented" role="group" aria-label={t('localEngine.channel')}>
-                {CHANNELS.map(([id, label]) => (
-                  <button
-                    key={id}
-                    type="button"
-                    aria-pressed={channel === id}
-                    disabled={busy !== null || kioskLocked}
-                    onClick={() => void (channel !== id && follow(id))}
-                  >
-                    {t(label)}
-                  </button>
-                ))}
-              </div>
+                {t('localEngine.copyMcp')}
+              </button>
             </div>
-            {channel !== 'stable' && (
-              <button type="button" class="link" disabled={busy !== null || kioskLocked} onClick={() => void follow('stable')}>
-                {t('localEngine.returnStable')}
-              </button>
-            )}
-            <form
-              class="import"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void run('app-source', async () => {
-                  await call('app_update_set_source', { source: updateSource.trim() || null });
-                  setAppUpdate(await call<AppUpdateStatus>('app_update_check'));
-                });
-              }}
-            >
-              <label>
-                {t('localEngine.updateSource')}
-                <input
-                  value={updateSource}
-                  placeholder="/Volumes/Dist/didactum or http://host:8765/latest.json"
-                  spellcheck={false}
-                  onInput={(e) => setUpdateSource(e.currentTarget.value)}
-                />
-              </label>
-              <button type="submit" class="button" disabled={busy !== null || kioskLocked}>
-                {t('common.save')}
-              </button>
-            </form>
-            <button
-              type="button"
-              class="button small ghost"
-              data-action="copy-mcp"
-              title={t('localEngine.copyMcpHint')}
-              onClick={() => void copyMcpConfig()}
-            >
-              {t('localEngine.copyMcp')}
-            </button>
-          </div>
-        </details>
+          )}
+        </Tabs>
       </div>
     </Modal>
   );

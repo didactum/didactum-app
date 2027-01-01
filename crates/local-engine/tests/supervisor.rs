@@ -311,6 +311,9 @@ class H(http.server.BaseHTTPRequestHandler):
             self.reply(401, {})
         elif self.path == "/v1/models/status":
             self.reply(200, {"models": [{"id": m, "loaded": True} for m in state["loaded"]]})
+        elif self.path.endswith("/plan") and os.path.exists(os.path.join(base, "plans")):
+            with open(os.path.join(base, "plans")) as f:
+                self.reply(200, json.loads(f.read() or "{}"))
         else:
             self.reply(404, {})
     def do_POST(self):
@@ -324,6 +327,9 @@ class H(http.server.BaseHTTPRequestHandler):
             self.reply(200, {"status": "unloaded", "model": mid})
         elif self.path.startswith("/v1/models/") and self.path.endswith("/load"):
             mid = self.path[len("/v1/models/"):-len("/load")]
+            if mid == "qwen3-broken":
+                self.reply(500, {"detail": "broken weights"})
+                return
             if mid not in state["loaded"]:
                 state["loaded"].append(mid)
             self.reply(200, {"status": "loaded", "model": mid})
@@ -381,6 +387,74 @@ async fn set_active_model_auto_starts_and_unloads_previous_model_before_loading_
         "unload ({unload_pos}) must happen before load ({load_b_pos}): {reqs:?}"
     );
 
+    sup.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_switch_puts_back_only_what_was_taken_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let binary = dir.path().join("swap-mock-dade");
+    script(&binary, SWAP_DADE);
+    let mut config = LocalEngineConfig::new(&base, dir.path().join("models"));
+    config.port = 0;
+    config.binary_override = Some(binary);
+    let sup = LocalEngineSupervisor::new(config)
+        .with_timeouts(Duration::from_secs(30), Duration::from_millis(500));
+    sup.set_active_model("qwen3-a").await.unwrap();
+
+    let log = base.join("requests.jsonl");
+    let (unload, broken, load) =
+        ("/v1/models/qwen3-a/unload", "/v1/models/qwen3-broken/load", "/v1/models/qwen3-a/load");
+    // An older engine has no plan to ask for; one that plans keeps answering with the model it has.
+    for (plans, expected) in [(false, vec![unload, broken, load]), (true, vec![broken])] {
+        if plans {
+            std::fs::write(base.join("plans"), "").unwrap();
+        }
+        std::fs::write(&log, "").unwrap();
+        sup.set_active_model("qwen3-broken").await.unwrap_err();
+        let text = std::fs::read_to_string(&log).unwrap();
+        let asked: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let asked: Vec<&str> = asked.iter().map(|r| r["path"].as_str().unwrap()).collect();
+        assert_eq!(asked, expected, "plans: {plans}");
+    }
+    sup.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_switch_the_server_has_no_room_for_leaves_the_answering_model_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let binary = dir.path().join("swap-mock-dade");
+    script(&binary, SWAP_DADE);
+    let mut config = LocalEngineConfig::new(&base, dir.path().join("models"));
+    config.port = 0;
+    config.binary_override = Some(binary);
+    let sup = LocalEngineSupervisor::new(config)
+        .with_timeouts(Duration::from_secs(30), Duration::from_millis(500));
+    sup.set_active_model("qwen3-a").await.unwrap();
+
+    let log = base.join("requests.jsonl");
+    std::fs::write(&log, "").unwrap();
+    let said = "Model 'qwen3-b' (21.92GB) does not fit under the dynamic memory ceiling (15.06GB).";
+    for plan in [
+        json!({ "fit_class": "needs_more_memory", "reason": said }),
+        json!({ "fits": false, "detail": said }),
+        json!({ "can_load": false, "message": said }),
+    ] {
+        std::fs::write(base.join("plans"), plan.to_string()).unwrap();
+        let refused = sup.set_active_model("qwen3-b").await.unwrap_err().to_string();
+        assert!(refused.contains("needs 21.9 GB, 15.1 GB available"), "{plan}: {refused}");
+    }
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "", "nothing was unloaded or loaded");
+    let status = sup.refresh_health().await;
+    assert_eq!(status.active_model.as_deref(), Some("qwen3-a"));
+    assert_eq!(status.loaded_models, ["qwen3-a"]);
+
+    // A plan that fits goes ahead, and the server makes the room.
+    std::fs::write(base.join("plans"), json!({ "fit_class": "fits", "fits": true }).to_string()).unwrap();
+    sup.set_active_model("qwen3-b").await.unwrap();
+    assert!(!std::fs::read_to_string(&log).unwrap().contains("/unload"));
     sup.stop().await.unwrap();
 }
 

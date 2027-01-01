@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { t } from '../i18n';
 import type { Arrival } from '../lib/handover';
-import type { LiveTurn } from '../lib/stream';
+import { type LiveTurn, turnActive } from '../lib/stream';
 import type { LessonBuild } from '../types';
 import { runningLabel } from './ChatPane';
 import { craftStep, craftStepLabel } from './CraftingCanvas';
@@ -105,7 +105,7 @@ export function deriveWork(input: {
 
 function turnWork(input: { turn: LiveTurn | null; chatHidden: boolean; since: number }): PaneWork | null {
   const { turn, chatHidden, since } = input;
-  if (!turn || turn.status !== 'streaming') return null;
+  if (!turn || !turnActive(turn) || turn.status === 'stopping') return null;
 
   if (turn.draft) {
     const meta = resolveWorkMeta(turn.draft.tool, turn.draft.kind);

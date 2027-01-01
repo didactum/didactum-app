@@ -756,6 +756,7 @@ async fn attempt(
             let recovery = crate::commands::local_engine_recovery(state, model.clone());
             let config = InklingClientConfig::new(base_url, api_key, model)
                 .with_affinity_key("didactum-build")
+                .unattended()
                 .with_thinking(thinking);
             LessonBuilderAgent::new(InklingClient::new(config))
                 .with_endpoint_recovery(recovery)
@@ -769,6 +770,7 @@ async fn attempt(
         } => {
             let config = InklingClientConfig::new(base_url, api_key, model)
                 .generic_openai()
+                .unattended()
                 .with_thinking(thinking);
             LessonBuilderAgent::new(InklingClient::new(config))
                 .run(&input, &host, control, &cancel)

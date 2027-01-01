@@ -807,6 +807,7 @@ async fn mock_local_engine_sse_end_to_end_multimodal_tool_burst_compact_results_
             TutorStreamEvent::StageOps { .. } => "stage_ops",
             TutorStreamEvent::ExplainerUpdated { .. } => "explainer_updated",
             TutorStreamEvent::LibraryChanged { .. } => "library_changed",
+            TutorStreamEvent::Heartbeat { .. } => "heartbeat",
             TutorStreamEvent::Done { .. } => "done",
             TutorStreamEvent::Error { .. } => "error",
         };
@@ -1528,9 +1529,9 @@ async fn a_request_that_fails_before_any_output_is_recovered_mid_turn() {
 
     // A wedged server cannot hold a learner for longer than this.
     let bounds = StreamTimeouts::default();
-    assert!(bounds.first_byte <= Duration::from_secs(90));
-    assert!(bounds.idle <= Duration::from_secs(60));
-    assert!(bounds.stall <= Duration::from_secs(600));
+    assert!(bounds.first_byte <= Duration::from_secs(15));
+    assert!(bounds.idle <= Duration::from_secs(30));
+    assert!(bounds.stall <= Duration::from_secs(90));
 }
 
 #[tokio::test]

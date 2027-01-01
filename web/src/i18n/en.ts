@@ -73,8 +73,6 @@ export const en = {
   'model.great': 'Great fit',
   'model.tight': 'Tight on {size}',
   'model.needs': 'Needs {size}',
-  'localEngine.tutor': 'Your Tutor',
-  'localEngine.look': 'Appearance & Privacy',
   'localEngine.engine': 'Engine',
 
   'app.toggleSidebar': 'Toggle sidebar (⌘\\)',
@@ -545,7 +543,6 @@ export const en = {
   'localEngine.appUpToDateShort': 'Didactum {version} · Up to date',
   'localEngine.appAvailableShort': 'Didactum {version} · Update available',
   'localEngine.appReadyShort': 'Didactum {version} · Update ready',
-  'localEngine.advanced': 'Advanced / Developer',
   'localEngine.tutorVia': '{model} · via {provider}',
   'localEngine.tutorLocal': '{model} · On-device',
 
@@ -1103,6 +1100,22 @@ export const en = {
   'account.team': 'Manage team & seats',
   'account.seats': '{used} / {total} seats',
   'account.joined': 'Licence added to this Mac',
+  'chat.startingModel': 'Starting the model…',
+  'chat.switchingModel': 'Switching model…',
+  'chat.retrying': 'Retrying…',
+  'chat.noReply': 'No answer came back.',
+  'chat.stalled': 'The reply stopped partway.',
+  'chat.modelSlow': 'The model took too long to start.',
+  'model.tinyGroup': 'Tiny models',
+  'model.serverHere': 'Connected server · this Mac',
+  'model.serverAt': 'Connected server · {host}',
+  'settings.models': 'Models',
+  'settings.general': 'General',
+  'settings.appearance': 'Appearance',
+  'tour.step': 'Step {n} of {total}',
+  'tour.replay': 'Replay walkthrough',
+  'tour.fits': 'Room for models up to {size}',
+  'code.via': 'Connected through {name}',
 } as const;
 
 export type MessageKey = keyof typeof en;

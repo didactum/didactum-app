@@ -30,7 +30,7 @@ afterEach(() => {
 
 const settle = () => act(async () => void (await new Promise((r) => setTimeout(r, 80))));
 
-async function boot() {
+async function boot(over: Record<string, unknown> = {}) {
   stubDom();
   const store = new Map<string, string>();
   vi.stubGlobal('localStorage', {
@@ -64,6 +64,7 @@ async function boot() {
         summary: '', tags: [], versions: [], links: [], flashcards: [], store: {}, currentVersion: 1, masteryScore: 0, dueCards: 1,
       },
     },
+    ...over,
   };
   call.mockImplementation(async (cmd: string) => answers[cmd] ?? null);
   await act(() => void render(<App />, root));
@@ -96,5 +97,28 @@ describe('control show { view }', () => {
     await settle();
     expect(root.querySelector('section.stage iframe[title="Wave Optics"]')).not.toBeNull();
     expect(call).toHaveBeenCalledWith('control_reply', { id: 's1', ok: true, outcome: 'opened' });
+  });
+
+  it.each(['code', 'focus'])('the replayed walkthrough opens in the chat, also from %s', async (from) => {
+    await boot({ local_engine_status: { installed: true, running: true, loadedModels: ['m'], activeModel: 'm', offlineMode: true } });
+    if (from === 'focus') {
+      await act(async () => onControl?.({ kind: 'show', id: 'f1', level: 'full', op: { artifact: { id: 'l1', slug: 'wave-optics', version: 1 } } }));
+      await settle();
+      await act(() => void document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', metaKey: true, shiftKey: true })));
+      expect(root.querySelector('.app.focused')).not.toBeNull();
+    }
+    const press = (name: string) => act(() => void [...document.querySelectorAll('button')].find((b) => b.textContent!.trim() === name)!.click());
+    if (from === 'code') {
+      await press('Code');
+      expect(root.querySelector('section.code')).not.toBeNull();
+    }
+    await act(() => void root.querySelector<HTMLButtonElement>('.studio-anchor')!.click());
+    await act(() => void document.querySelector<HTMLButtonElement>('[data-action="settings"]')!.click());
+    await settle();
+    await press('General');
+    await press('Replay walkthrough');
+    await settle();
+    expect(root.querySelector('.app.focused, section.code')).toBeNull();
+    expect([...root.querySelectorAll('.first-run button')].map((b) => b.textContent)).toContain('Next');
   });
 });

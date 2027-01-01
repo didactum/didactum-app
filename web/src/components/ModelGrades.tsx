@@ -2,6 +2,7 @@
 
 import { PRODUCT } from '../brand.generated';
 import { t } from '../i18n';
+import { isServed } from '../lib/format';
 import type { ModelCatalogItem } from '../types';
 
 const LEVELS = [1, 2, 3, 4, 5];
@@ -44,7 +45,7 @@ export function FastBadge({ live = false, bare = false }: { live?: boolean; /** 
 }
 
 export const speedLine = (model: ModelCatalogItem): string =>
-  model.decodeTokS ? t(model.speedMeasured ? 'grade.measured' : 'grade.estimated', { n: Math.round(model.decodeTokS) }) : '';
+  !model.decodeTokS ? '' : isServed(model) ? `${Math.round(model.decodeTokS)} tok/s` : t(model.speedMeasured ? 'grade.measured' : 'grade.estimated', { n: Math.round(model.decodeTokS) });
 
 /** Nothing for a model nobody graded, or from an older app. */
 export function ModelGrades({ model, live = false }: { model: ModelCatalogItem; live?: boolean }) {

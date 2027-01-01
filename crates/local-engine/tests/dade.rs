@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::{recorder, script, Route, Server};
+use local_engine::hardware::GpuProfile;
 use local_engine::{classify_hardware, EngineKind, LocalEngineConfig, LocalEngineSupervisor};
 use protocol::ModelCatalogItem;
 use serde_json::{json, Value};
@@ -741,4 +742,32 @@ async fn an_unrunnable_copy_does_not_hide_the_one_that_runs() {
     assert!(card.local_path.is_some());
     supervisor.set_active_model(&card.id).await.unwrap();
     supervisor.stop().await.unwrap();
+}
+
+/// A connected server has a model under the name of a folder here: they are still two models.
+#[tokio::test]
+async fn a_servers_model_is_never_taken_for_the_folder_of_the_same_name() {
+    const NAME: &str = "gemma-3-12b-it-4bit";
+    let repo = format!("mlx-community/{NAME}");
+    let server = Server::start().await;
+    server.json("/health", json!({ "status": "ok", "version": "0.2.3", "loaded_model": NAME }));
+    server.json("/v1/models/status", json!({ "models": [{ "id": NAME, "loaded": true }] }));
+    let dir = tempfile::tempdir().unwrap();
+    model(dir.path(), &repo, "gemma3");
+    let supervisor = attached(dir.path(), &server);
+    supervisor.refresh_health().await;
+    supervisor.update_pace(|pace| {
+        pace.gpu = GpuProfile { chip: "Apple M5 Pro".into(), gpu_cores: Some(20), probed_gb_s: None };
+        pace.own = vec![(repo.clone(), 35.0)];
+        pace.served = vec![("http://elsewhere:1".into(), NAME.into(), 900.0)];
+    });
+
+    let card = row(&supervisor, NAME).await.unwrap();
+    assert_eq!((&card.local_path, &card.local_id, card.installed), (&None, &None, true));
+    // This Mac's own speed, its memory and another server's replies say nothing about it.
+    assert_eq!((card.decode_tok_s, card.estimated_decode_tok_s, card.speed_measured), (None, None, false));
+
+    supervisor.update_pace(|pace| pace.served.push((server.url.clone(), NAME.into(), 72.0)));
+    let card = row(&supervisor, NAME).await.unwrap();
+    assert_eq!((card.decode_tok_s, card.estimated_decode_tok_s, card.speed_measured), (Some(72.0), None, true));
 }

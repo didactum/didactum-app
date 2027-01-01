@@ -292,8 +292,8 @@ async fn send(state: &Arc<AppState>, conv: &str, text: &str) {
     tokio::time::timeout(PATIENCE, async {
         loop {
             match events.recv().await.expect("event") {
-                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }) => break,
-                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) => {
+                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }, _) => break,
+                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }, _) => {
                     panic!("{message}")
                 }
                 _ => {}

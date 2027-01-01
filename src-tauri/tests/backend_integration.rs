@@ -6,7 +6,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use didactum_desktop_lib::commands::dispatch_command;
 use didactum_desktop_lib::headless::HeadlessServer;
-use didactum_desktop_lib::state::{AppEvent, AppState, AppStateConfig};
+use didactum_desktop_lib::state::{ActiveTurn, AppEvent, AppState, AppStateConfig};
 use protocol::TutorStreamEvent;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -502,12 +502,12 @@ async fn full_command_dispatcher_and_tutor_round_trip() {
         loop {
             match events_rx.recv().await.expect("broadcast event") {
                 AppEvent::LibraryChanged(_) => saw_library_changed = true,
-                AppEvent::TutorEvent(TutorStreamEvent::TextDelta { .. }) => saw_text_delta = true,
-                AppEvent::TutorEvent(TutorStreamEvent::Done { message_id, .. }) => {
+                AppEvent::TutorEvent(TutorStreamEvent::TextDelta { .. }, _) => saw_text_delta = true,
+                AppEvent::TutorEvent(TutorStreamEvent::Done { message_id, .. }, _) => {
                     done_message_id = Some(message_id);
                     break;
                 }
-                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) => {
+                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }, _) => {
                     panic!("unexpected tutor error: {message}");
                 }
                 _ => {}
@@ -1016,7 +1016,7 @@ async fn stop_chat_generation_cancels_inflight_turn() {
     // Wait for first streamed token before cancelling
     timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(AppEvent::TutorEvent(TutorStreamEvent::TextDelta { .. })) = rx.recv().await {
+            if let Ok(AppEvent::TutorEvent(TutorStreamEvent::TextDelta { .. }, _)) = rx.recv().await {
                 break;
             }
         }
@@ -1035,7 +1035,7 @@ async fn stop_chat_generation_cancels_inflight_turn() {
 
     timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. })) = rx.recv().await {
+            if let Ok(AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }, _)) = rx.recv().await {
                 assert!(message.to_ascii_lowercase().contains("cancel"), "{message}");
                 break;
             }
@@ -1092,7 +1092,7 @@ async fn a_failed_turn_keeps_the_partial_reply_and_finished_tool_calls() {
     .await;
     timeout(Duration::from_secs(10), async {
         loop {
-            if let Ok(AppEvent::TutorEvent(TutorStreamEvent::Error { .. })) = rx.recv().await {
+            if let Ok(AppEvent::TutorEvent(TutorStreamEvent::Error { .. }, _)) = rx.recv().await {
                 break;
             }
         }
@@ -1148,8 +1148,8 @@ async fn out_of_memory_unloads_the_other_model_and_answers() {
     timeout(Duration::from_secs(10), async {
         loop {
             match rx.recv().await {
-                Ok(AppEvent::TutorEvent(TutorStreamEvent::Done { .. })) => break,
-                Ok(AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. })) => panic!("{message}"),
+                Ok(AppEvent::TutorEvent(TutorStreamEvent::Done { .. }, _)) => break,
+                Ok(AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }, _)) => panic!("{message}"),
                 _ => {}
             }
         }
@@ -1384,7 +1384,7 @@ async fn airdrop_arrivals_are_announced_and_ingested_while_a_lesson_is_generatin
     .unwrap();
     timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(AppEvent::TutorEvent(TutorStreamEvent::TextDelta { .. })) = rx.recv().await {
+            if let Ok(AppEvent::TutorEvent(TutorStreamEvent::TextDelta { .. }, _)) = rx.recv().await {
                 break;
             }
         }
@@ -1986,7 +1986,7 @@ mod silent_updates {
             .active_turns
             .lock()
             .unwrap()
-            .insert(conversation.clone(), tutor::CancelToken::new());
+            .insert(conversation.clone(), ActiveTurn::new("lesson", tutor::CancelToken::new()));
         assert!(state.is_generating());
         let ready = state.updater.ready().is_some();
         assert_eq!(updater::silent_trigger(ready, state.is_generating(), true, Duration::MAX, Duration::ZERO), None);
@@ -2932,17 +2932,17 @@ mod local_engine_lifecycle_matrix {
             let mut text = String::new();
             loop {
                 match rx.recv().await.expect("broadcast event") {
-                    AppEvent::TutorEvent(TutorStreamEvent::TextDelta { conversation_id, delta })
+                    AppEvent::TutorEvent(TutorStreamEvent::TextDelta { conversation_id, delta }, _)
                         if conversation_id == conv_id =>
                     {
                         text.push_str(&delta);
                     }
-                    AppEvent::TutorEvent(TutorStreamEvent::Done { conversation_id, .. })
+                    AppEvent::TutorEvent(TutorStreamEvent::Done { conversation_id, .. }, _)
                         if conversation_id == conv_id =>
                     {
                         return Ok(text);
                     }
-                    AppEvent::TutorEvent(TutorStreamEvent::Error { conversation_id, message })
+                    AppEvent::TutorEvent(TutorStreamEvent::Error { conversation_id, message }, _)
                         if conversation_id == conv_id =>
                     {
                         return Err(message);
@@ -3175,6 +3175,58 @@ S((host, port), H).serve_forever()
             .await
             .unwrap_err();
         assert!(err.contains("404"), "{err}");
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_turn_stopped_while_it_waits_for_a_model_keeps_nothing_and_frees_the_chat() {
+        let dir = TestDir::new("stop-while-waiting");
+        let srv = FakeLocalEngineServer::start(FakeLocalEngineState::new(vec!["gemma-4-12B-it-MLX-4bit"], vec![])).await;
+        let state = init_external(&dir, &srv.url, None).await;
+        {
+            let mut s = srv.state.lock().unwrap();
+            s.health_status = 503;
+            s.health_body = json!({"status": "loading"});
+        }
+        assert_eq!(call(&state, "local_engine_status", json!({})).await["loading"], true);
+        let conv = call(&state, "create_conversation", json!({})).await;
+        let conv_id = conv["id"].as_str().unwrap().to_string();
+
+        let send = |turn: &str| {
+            let (state, args) = (Arc::clone(&state), json!({ "conversationId": conv_id, "turnId": turn, "content": turn }));
+            tokio::spawn(async move { dispatch_command(&state, "send_chat_message", args).await })
+        };
+        let waits = || async {
+            timeout(Duration::from_secs(5), async {
+                while !state.has_active_turn(&conv_id) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the turn is there while it waits");
+        };
+        let stopped = send("turn-1");
+        waits().await;
+        let stop = call(&state, "stop_chat_generation", json!({ "conversationId": conv_id, "turnId": "turn-1" })).await;
+        assert_eq!(stop["stopped"], true);
+        let refused = timeout(Duration::from_secs(5), stopped).await.expect("stops at once").unwrap().unwrap_err();
+        assert_eq!(refused.code, protocol::ErrorCode::Cancelled);
+
+        // The next one waits in its place, and a Stop that comes late for the first leaves it there.
+        let next = send("turn-2");
+        waits().await;
+        let late = call(&state, "stop_chat_generation", json!({ "conversationId": conv_id, "turnId": "turn-1" })).await;
+        assert_eq!(late["stopped"], false);
+        {
+            let mut s = srv.state.lock().unwrap();
+            s.health_status = 200;
+            s.health_body = json!({"status": "healthy"});
+        }
+        let taken = timeout(Duration::from_secs(20), next).await.expect("the engine is ready").unwrap().unwrap();
+        assert_eq!(taken["userMessage"]["content"], "turn-2");
+        let kept = call(&state, "list_messages", json!({ "conversationId": conv_id })).await;
+        let asked: Vec<_> = kept.as_array().unwrap().iter().filter(|m| m["role"] == "user").map(|m| m["content"].clone()).collect();
+        assert_eq!(asked, ["turn-2"], "{kept}");
         state.shutdown().await;
     }
 
@@ -3600,8 +3652,8 @@ async fn send_recovers_dropped_vision_cache_off_the_runtime_and_writes_it_back()
     timeout(Duration::from_secs(10), async {
         loop {
             match events_rx.recv().await.unwrap() {
-                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }) => break,
-                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) => {
+                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }, _) => break,
+                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }, _) => {
                     panic!("unexpected tutor error: {message}")
                 }
                 _ => {}
@@ -3696,8 +3748,8 @@ async fn text_only_endpoint_and_persisted_vision_sidecar_skip_blob_reprocessing(
     timeout(Duration::from_secs(10), async {
         loop {
             match events_rx.recv().await.unwrap() {
-                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }) => break,
-                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) => {
+                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }, _) => break,
+                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }, _) => {
                     panic!("unexpected tutor error: {message}")
                 }
                 _ => {}
@@ -3729,8 +3781,8 @@ async fn text_only_endpoint_and_persisted_vision_sidecar_skip_blob_reprocessing(
     timeout(Duration::from_secs(10), async {
         loop {
             match events_rx.recv().await.unwrap() {
-                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }) => break,
-                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) => {
+                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }, _) => break,
+                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }, _) => {
                     panic!("unexpected tutor error: {message}")
                 }
                 _ => {}

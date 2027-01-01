@@ -641,6 +641,9 @@ pub struct ModelCatalogItem {
     /// It writes at `product::FAST_BADGE_TOK_S` or more on this Mac.
     #[serde(default)]
     pub is_fast_badge: bool,
+    /// Under two billion parameters on a Mac with memory for better: a fallback.
+    #[serde(default)]
+    pub tiny_for_host: bool,
     /// This Mac has less memory than `min_ram_gb`.
     #[serde(default)]
     pub short_of_ram: bool,
@@ -862,6 +865,10 @@ pub enum TutorStreamEvent {
         version: i64,
     },
     LibraryChanged {
+        conversation_id: String,
+    },
+    /// The turn is still at work and has nothing new to show.
+    Heartbeat {
         conversation_id: String,
     },
     Done {

@@ -96,7 +96,8 @@ pub struct LibraryChangedPayload {
 /// Unified event envelope broadcast to both Tauri windows and headless SSE subscribers.
 #[derive(Debug, Clone)]
 pub enum AppEvent {
-    TutorEvent(TutorStreamEvent),
+    /// An event of a reply, and the turn it belongs to: a late one must not end the next turn.
+    TutorEvent(TutorStreamEvent, Option<Arc<str>>),
     InstallProgress(InstallProgress),
     LibraryChanged(LibraryChangedPayload),
     /// One background lesson build changed or moved on.
@@ -174,7 +175,7 @@ pub enum AppEvent {
 impl AppEvent {
     pub fn name(&self) -> &'static str {
         match self {
-            Self::TutorEvent(_) => EVENT_TUTOR,
+            Self::TutorEvent(..) => EVENT_TUTOR,
             Self::InstallProgress(_) => EVENT_INSTALL_PROGRESS,
             Self::LibraryChanged(_) => EVENT_LIBRARY_CHANGED,
             Self::LessonBuild(_) => EVENT_LESSON_BUILD,
@@ -204,7 +205,13 @@ impl AppEvent {
 
     pub fn payload(&self) -> Value {
         match self {
-            Self::TutorEvent(ev) => serde_json::to_value(ev).unwrap_or_else(|_| json!({})),
+            Self::TutorEvent(ev, turn_id) => {
+                let mut value = serde_json::to_value(ev).unwrap_or_else(|_| json!({}));
+                if let Some(turn_id) = turn_id {
+                    value["turn_id"] = json!(&**turn_id);
+                }
+                value
+            }
             Self::InstallProgress(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
             Self::LibraryChanged(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
             Self::LessonBuild(v) => serde_json::to_value(v).unwrap_or_else(|_| json!({})),
@@ -384,6 +391,9 @@ pub struct AppSettings {
     pub custom_instructions: Option<String>,
     #[serde(default = "default_true")]
     pub keep_awake: bool,
+    /// The first steps were taken or skipped.
+    #[serde(default)]
+    pub walkthrough_completed: bool,
 }
 
 fn default_true() -> bool {
@@ -426,6 +436,7 @@ impl Default for AppSettings {
             custom_api_key_set: false,
             custom_instructions: None,
             keep_awake: true,
+            walkthrough_completed: false,
         }
     }
 }
@@ -450,6 +461,7 @@ pub const SETTING_CUSTOM_API_KEY: &str = "custom_api_key";
 /// What the person asked of every reply; each profile has its own.
 pub const SETTING_CUSTOM_INSTRUCTIONS: &str = "custom_instructions";
 pub const SETTING_KEEP_AWAKE: &str = "keep_awake";
+pub const SETTING_WALKTHROUGH_COMPLETED: &str = "walkthrough_completed";
 
 const ENGINE_DIR: &str = "local-engine";
 /// The engine folder of releases through 1.6.0.
@@ -694,8 +706,8 @@ pub struct AppState {
     /// Keeps the Mac from sleeping under a download, a reply or a task.
     pub power: Arc<crate::power::KeepAwake>,
     pub event_tx: broadcast::Sender<AppEvent>,
-    pub active_turns: Mutex<HashMap<String, CancelToken>>,
-    pub active_continuation_turns: Mutex<HashMap<String, CancelToken>>,
+    /// The turn each conversation is in, from before it waits for a model.
+    pub active_turns: Mutex<HashMap<String, ActiveTurn>>,
     /// Ticks as each tutor turn starts, so background model work yields at once.
     pub(crate) turn_started: tokio::sync::watch::Sender<u64>,
     pub vision_cache: Mutex<VisionCache>,
@@ -740,6 +752,22 @@ pub struct AppState {
     resume_conversation: Mutex<Option<String>>,
     /// Live Stage sessions driven by attached `didactum-mcp` (`control.sock` / `/mcp/cmd/stage_rpc`).
     pub stages: Mutex<stage::Stages>,
+}
+
+/// A turn that waits for a model or answers.
+#[derive(Debug, Clone)]
+pub struct ActiveTurn {
+    /// The page's name for it.
+    pub turn_id: Arc<str>,
+    pub cancel: CancelToken,
+    /// The tutor went on by itself: stopping it pauses the lesson plan.
+    pub continuation: bool,
+}
+
+impl ActiveTurn {
+    pub fn new(turn_id: impl Into<Arc<str>>, cancel: CancelToken) -> Self {
+        Self { turn_id: turn_id.into(), cancel, continuation: false }
+    }
 }
 
 pub type SystemIdleProbe = Box<dyn Fn() -> Option<Duration> + Send + Sync>;
@@ -1008,7 +1036,6 @@ impl AppState {
             power,
             event_tx,
             active_turns: Mutex::new(HashMap::new()),
-            active_continuation_turns: Mutex::new(HashMap::new()),
             turn_started: tokio::sync::watch::Sender::new(0),
             builds: Default::default(),
             lesson_write: Mutex::new(()),
@@ -1115,30 +1142,30 @@ impl AppState {
         })
     }
 
-    /// Registers `cancel` as the conversation's live turn, cancelling any turn it replaces.
-    pub fn register_turn(&self, conversation_id: &str, cancel: &CancelToken) {
-        self.active_continuation_turns
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(conversation_id);
+    /// Makes `turn` the conversation's live turn, cancelling any turn it replaces.
+    pub fn register_turn(&self, conversation_id: &str, turn: ActiveTurn) {
         let prev = self
             .active_turns
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(conversation_id.to_string(), cancel.clone());
+            .insert(conversation_id.to_string(), turn);
         if let Some(prev) = prev {
-            prev.cancel();
+            prev.cancel.cancel();
         }
         self.turn_started.send_modify(|n| *n += 1);
     }
 
-    /// Registers `cancel` as an automatic arc-continuation turn for `conversation_id`.
-    pub fn register_continuation_turn(&self, conversation_id: &str, cancel: &CancelToken) {
-        self.register_turn(conversation_id, cancel);
-        self.active_continuation_turns
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(conversation_id.to_string(), cancel.clone());
+    /// Cancels the conversation's live turn. With a `turn_id` only that turn: a Stop that comes
+    /// late must not end the one after it.
+    pub fn stop_turn(&self, conversation_id: &str, turn_id: Option<&str>) -> Option<ActiveTurn> {
+        let mut turns = self.active_turns.lock().unwrap_or_else(PoisonError::into_inner);
+        let live = turns.get(conversation_id)?;
+        if turn_id.is_some_and(|id| *id != *live.turn_id) {
+            return None;
+        }
+        let turn = turns.remove(conversation_id)?;
+        turn.cancel.cancel();
+        Some(turn)
     }
 
     /// Drops the conversation's entry only while it is still `cancel`'s own: a finishing older
@@ -1150,19 +1177,9 @@ impl AppState {
             .unwrap_or_else(PoisonError::into_inner);
         if turns
             .get(conversation_id)
-            .is_some_and(|cur| cur.same_as(cancel))
+            .is_some_and(|cur| cur.cancel.same_as(cancel))
         {
             turns.remove(conversation_id);
-            let mut cont_turns = self
-                .active_continuation_turns
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if cont_turns
-                .get(conversation_id)
-                .is_some_and(|cur| cur.same_as(cancel))
-            {
-                cont_turns.remove(conversation_id);
-            }
             self.steward.note_turn_finished();
         }
     }
@@ -1499,16 +1516,12 @@ impl AppState {
         self.control.end_for_profile_switch();
         // The folder was opened by the one who leaves.
         self.tasks.close();
-        self.active_continuation_turns
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
         let tokens: Vec<CancelToken> = self
             .active_turns
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .drain()
-            .map(|(_, token)| token)
+            .map(|(_, turn)| turn.cancel)
             .collect();
         for token in tokens {
             token.cancel();
@@ -1680,6 +1693,7 @@ impl AppState {
                 .unwrap_or(false),
             custom_instructions: self.custom_instructions()?,
             keep_awake: get_bool(SETTING_KEEP_AWAKE, defaults.keep_awake)?,
+            walkthrough_completed: get_bool(SETTING_WALKTHROUGH_COMPLETED, defaults.walkthrough_completed)?,
         })
     }
 
@@ -1880,16 +1894,12 @@ impl AppState {
         self.cast_sight.stop().await;
         self.steward.stop().await;
         self.cast.stop().await;
-        self.active_continuation_turns
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
         let tokens: Vec<CancelToken> = {
             let mut turns = self
                 .active_turns
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            turns.drain().map(|(_, token)| token).collect()
+            turns.drain().map(|(_, turn)| turn.cancel).collect()
         };
         for token in tokens {
             token.cancel();

@@ -345,7 +345,7 @@ describe('study surface voice playback', () => {
 
     // Tutor reply finishes -> spoken aloud via speak_text.
     renderPane({
-      turn: { status: 'done', text: 'Rayleigh scattering scatters shorter blue wavelengths.', thinking: '', tools: [], error: null },
+      turn: { turnId: 't', status: 'done', text: 'Rayleigh scattering scatters shorter blue wavelengths.', thinking: '', tools: [], error: null },
     });
     await flush(20);
     expect(call).toHaveBeenCalledWith('speak_text', {
@@ -370,8 +370,8 @@ describe('study surface voice playback', () => {
     await flush(1050);
     expect(send).toHaveBeenCalledWith('What about sunsets?', expect.objectContaining({ fromComposer: true }));
 
-    renderPane({ turn: { status: 'streaming', text: 'At sunset', thinking: '', tools: [], error: null } });
-    renderPane({ turn: { status: 'done', text: 'Red light travels farther through the atmosphere.', thinking: '', tools: [], error: null } });
+    renderPane({ turn: { turnId: 't', status: 'streaming', text: 'At sunset', thinking: '', tools: [], error: null } });
+    renderPane({ turn: { turnId: 't', status: 'done', text: 'Red light travels farther through the atmosphere.', thinking: '', tools: [], error: null } });
     await flush(20);
     expect(call).toHaveBeenCalledWith('speak_text', {
       text: 'Red light travels farther through the atmosphere.',

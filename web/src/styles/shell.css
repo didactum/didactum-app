@@ -1408,6 +1408,12 @@ button.tool-pill:hover {
   font-variant-numeric: tabular-nums;
 }
 
+.chat-waiting em {
+  color: var(--ink-muted);
+  font-size: 13px;
+  font-style: normal;
+}
+
 .chat-waiting span {
   width: 6px;
   height: 6px;
@@ -1458,6 +1464,32 @@ button.tool-pill:hover {
   display: grid;
   gap: 8px;
   padding: 16px;
+}
+
+.tour-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+
+  ol {
+    display: flex;
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  li {
+    width: 18px;
+    height: 3px;
+    border-radius: 2px;
+    background: var(--line-strong);
+  }
+
+  li:is([aria-current], [data-done]) {
+    background: var(--accent);
+  }
 }
 
 .first-run > strong {

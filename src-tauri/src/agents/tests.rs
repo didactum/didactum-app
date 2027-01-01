@@ -4,7 +4,7 @@ const BASE: &str = "http://127.0.0.1:18420";
 const MODEL: &str = "mlx-community/Qwen3.5-9B-4bit";
 
 fn provider(model: &str) -> Provider {
-    Provider { base_url: BASE.into(), model_id: model.into(), context_tokens: 131_072, vision: true }
+    Provider { base_url: BASE.into(), engine_url: Some("http://127.0.0.1:8094".into()), model_id: model.into(), context_tokens: 131_072, vision: true }
 }
 
 struct Mac {
@@ -46,7 +46,7 @@ impl Mac {
 }
 
 /// One hand-written file per agent, with comments and unrelated settings to lose.
-const FIXTURES: [(&str, &str, &str); 11] = [
+const FIXTURES: [(&str, &str, &str); 13] = [
     ("pi", ".pi/agent/models.json", "{\n  \"providers\": {\n    \"other\": { \"baseUrl\": \"http://x\" }\n  }\n}\n"),
     ("omp", ".omp/agent/models.yml", "# mine\nproviders:\n  other:\n    baseUrl: http://x  # keep\n"),
     ("claude", ".claude/settings.json", "{\n  \"theme\": \"dark\",\n  \"env\": {\n    \"ANTHROPIC_MODEL\": \"opus\"\n  }\n}\n"),
@@ -57,6 +57,8 @@ const FIXTURES: [(&str, &str, &str); 11] = [
     ("aider", ".aider.conf.yml", "# my aider\nauto-commits: false\nmodel: sonnet\n"),
     ("cline", ".cline/data/settings/providers.json", "{\n  \"version\": 1,\n  \"lastUsedProvider\": \"anthropic\",\n  \"providers\": {}\n}\n"),
     ("cursor", ".cursor/mcp.json", "{\n  \"mcpServers\": {\n    \"gh\": { \"command\": \"gh\" }\n  }\n}\n"),
+    ("agy", ".gemini/config/mcp_config.json", "{\n  \"mcpServers\": {\n    \"docs\": { \"url\": \"https://x/mcp\" }\n  }\n}\n"),
+    ("hermes", ".hermes/config.yaml", "# mine\nmodel:\n  default: cloud\nproviders:\n  other:\n    api: http://x  # keep\ntoolsets:\n- web\n"),
     ("windsurf", ".codeium/windsurf/mcp_config.json", "{\"mcpServers\":{}}"),
 ];
 
@@ -221,6 +223,47 @@ fn opencode_files_written_for_version_one_keep_their_shape() {
 }
 
 #[test]
+fn an_entry_of_the_persons_own_counts_and_is_never_taken_out() {
+    for (id, path, text, name) in [
+        ("pi", ".pi/agent/models.json", r#"{"providers":{"far":{"baseUrl":"http://192.0.2.7:8094/v1"},"dade":{"baseUrl":"http://localhost:8094/v1"}}}"#, "dade"),
+        ("opencode", ".config/opencode/opencode.jsonc", r#"{"provider":{"omlx":{"options":{"baseURL":"http://[::1]:8094/v1/"}}}}"#, "omlx"),
+        ("codex", ".codex/config.toml", "[model_providers.mine]\nbase_url = \"http://127.0.0.1:18420/v1\"\n", "mine"),
+        ("hermes", ".hermes/config.yaml", "providers:\n  router:\n    base_url: http://127.0.0.1:8094/v1\n", "router"),
+        ("claude", ".claude/settings.json", r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:8094"}}"#, "localhost:8094"),
+    ] {
+        let mac = mac();
+        mac.write(path, text);
+        let all = detect_coding_agents(&mac.env, &provider(MODEL));
+        let agent = all.iter().find(|a| a.id == id).unwrap();
+        assert_eq!((agent.enrolled, agent.via.as_deref()), (false, Some(name)), "{id}");
+        // It takes no place on the plan, and turning the agent off leaves it alone.
+        assert!(enrolled_ids(&mac.env, BASE).is_empty(), "{id}");
+        mac.disenroll(id);
+        assert_eq!(mac.read(path), text, "{id}");
+        assert_eq!(in_use(&mac.env, BASE), id == "codex", "{id}");
+    }
+    let mac = mac();
+    mac.write(".pi/agent/models.json", r#"{"providers":{"far":{"baseUrl":"http://192.0.2.7:8094/v1"}}}"#);
+    assert!(detect_coding_agents(&mac.env, &provider(MODEL)).iter().all(|a| a.via.is_none()));
+}
+
+#[test]
+fn opencode_is_read_from_the_file_it_is_configured_in() {
+    let (jsonc, json) = (".config/opencode/opencode.jsonc", ".config/opencode/opencode.json");
+    let own = r#"{"provider":{"dade":{"options":{"baseURL":"http://127.0.0.1:8094/v1"}}}}"#;
+    for unrelated in ["", "// nothing yet\n", r#"{"theme":"dark"}"#] {
+        let mac = mac();
+        mac.write(jsonc, unrelated);
+        mac.write(json, own);
+        let status = mac.enroll("opencode");
+        assert!(status.enrolled && status.config_path.ends_with("opencode.json"), "{status:?}");
+        assert!(mac.read(json).contains("\"dade\""));
+        assert_eq!(mac.disenroll("opencode"), Restored::Exact);
+        assert_eq!((mac.read(jsonc).as_str(), mac.read(json).as_str()), (unrelated, own));
+    }
+}
+
+#[test]
 fn the_preview_hides_secrets_and_nothing_is_written_by_looking() {
     let mac = mac();
     let path = ".claude/settings.json";
@@ -236,7 +279,6 @@ fn the_preview_hides_secrets_and_nothing_is_written_by_looking() {
     let windsurf = all.iter().find(|a| a.id == "windsurf").unwrap();
     assert!(!windsurf.detected && windsurf.diff.is_empty());
     assert!(enroll_coding_agent(&mac.env, "windsurf", &provider(MODEL)).is_err());
-    assert_eq!(all.len(), 11);
 }
 
 #[test]

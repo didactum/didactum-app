@@ -111,12 +111,13 @@ describe('arc continuation', () => {
     expect(sendCalls).toEqual([
       {
         conversationId: 'c1',
+        turnId: expect.any(String),
         content: '',
         continueArc: true,
         activeExplainerId: 'exp-quiz',
       },
     ]);
-    expect(chat.turn?.status).toBe('streaming');
+    expect(chat.turn?.status).toBe('thinking');
     expect(chat.messages).toHaveLength(2);
     expect(chat.messages.filter((m) => m.role === 'user')).toHaveLength(1);
 

@@ -118,6 +118,12 @@ async fn connected(state: &Arc<AppState>) -> Result<Vec<String>, ApiError> {
     blocking(state, move |s| Ok(agents::enrolled_ids(&agent_env(s)?, &base_url))).await
 }
 
+/// Whether the port has to be held: an agent may have been pointed at it by hand.
+async fn in_use(state: &Arc<AppState>) -> Result<bool, ApiError> {
+    let base_url = state.gateway.base_url();
+    blocking(state, move |s| Ok(agents::in_use(&agent_env(s)?, &base_url))).await
+}
+
 /// What agents are told: this address, and the model the app is on.
 fn provider(state: &AppState, base_url: String, model: Option<String>) -> Provider {
     let catalog = catalog(state);
@@ -125,6 +131,7 @@ fn provider(state: &AppState, base_url: String, model: Option<String>) -> Provid
     let folder = entry.and_then(|m| m.local_path.as_deref()).map(Path::new);
     Provider {
         base_url,
+        engine_url: state.local_engine.base_url(),
         context_tokens: folder.and_then(local_engine::model_context_tokens).unwrap_or(DEFAULT_CONTEXT_TOKENS),
         vision: entry.is_some_and(|m| m.supports_vision),
         model_id: model.unwrap_or_default(),
@@ -136,7 +143,7 @@ pub async fn resume_agent_gateway(state: Arc<AppState>) {
     if !protocol::product::has_mode("code") {
         return;
     }
-    if connected(&state).await.is_ok_and(|ids| !ids.is_empty()) {
+    if in_use(&state).await.is_ok_and(|used| used) {
         if let Err(error) = state.gateway.start(resolver(&state)).await {
             tracing::warn!(error = %error.message, "connected agents cannot reach the app");
         }
@@ -180,7 +187,7 @@ fn require_code(state: &AppState) -> Result<(), ApiError> {
 pub async fn agents_list(state: &Arc<AppState>) -> Result<Value, ApiError> {
     require_code(state)?;
     let mut problem = None;
-    if !connected(state).await?.is_empty() {
+    if in_use(state).await? {
         problem = state.gateway.start(resolver(state)).await.err().map(|e| e.message);
     }
     let gateway_url = state.gateway.base_url();
@@ -219,7 +226,7 @@ pub async fn agents_enroll(state: &Arc<AppState>, id: String) -> Result<Value, A
 
 /// The port is held only while an agent needs it.
 async fn stop_if_unused(state: &Arc<AppState>) {
-    if connected(state).await.is_ok_and(|ids| ids.is_empty()) {
+    if in_use(state).await.is_ok_and(|used| !used) {
         state.gateway.stop().await;
     }
 }

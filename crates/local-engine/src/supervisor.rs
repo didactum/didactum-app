@@ -1629,6 +1629,15 @@ impl LocalEngineSupervisor {
         }
     }
 
+    /// Ask the server what loading `model_id` would take. Asking changes nothing there.
+    async fn plan_switch(server: &Server, model_id: &str) -> SwitchPlan {
+        let path = format!("/v1/models/{}/plan", encode_segment(model_id));
+        match server.call_within(Method::GET, &path, None, Duration::from_secs(5)).await {
+            Ok((200, body)) => SwitchPlan::parse(&body),
+            _ => SwitchPlan::Unsupported,
+        }
+    }
+
     async fn best_effort_restore_previous(server: &Option<Server>, previously_loaded: &[String]) {
         let Some(server) = server else {
             return;
@@ -1765,16 +1774,29 @@ impl LocalEngineSupervisor {
                     others
                 };
 
-                // Swap out previously loaded models on the managed server before loading the new one.
-                if !external {
-                    for other in &to_unload {
-                        Self::best_effort_unload(&server, other).await;
-                    }
-                }
-
                 let resolved = Self::resolve_server_model_id(&server, model_id).await;
                 let mut listed = resolved.is_some();
                 let mut target_id = resolved.unwrap_or_else(|| model_id.to_string());
+
+                let plan = match to_unload.is_empty() {
+                    true => SwitchPlan::Unsupported,
+                    false => Self::plan_switch(&server, &target_id).await,
+                };
+                // Refused while the model that is answering is still loaded.
+                if let SwitchPlan::NeedsMoreMemory(reason) = &plan {
+                    let detail = reason.as_deref().unwrap_or_default();
+                    tracing::warn!(model_id, detail, "the server has no room for this model; keeping the one it serves");
+                    return Err(LocalEngineError::Unavailable(friendly_oom_message(model_id, detail)));
+                }
+                // Swap out previously loaded models on the managed server before loading the new
+                // one, unless it makes the room itself. What we never took out needs no putting back.
+                let mut unloaded: &[String] = &[];
+                if !external && !to_unload.is_empty() && plan == SwitchPlan::Unsupported {
+                    for other in &to_unload {
+                        Self::best_effort_unload(&server, other).await;
+                    }
+                    unloaded = &to_unload;
+                }
                 let first = {
                     let path = format!("/v1/models/{}/load", encode_segment(&target_id));
                     server
@@ -1834,6 +1856,7 @@ impl LocalEngineSupervisor {
                     for other in &to_unload {
                         Self::best_effort_unload(&active_server, other).await;
                     }
+                    unloaded = &to_unload;
                     let path = format!("/v1/models/{}/load", encode_segment(&target_id));
                     answer = active_server
                         .call_within(Method::POST, &path, None, MODEL_LOAD_TIMEOUT)
@@ -1867,7 +1890,7 @@ impl LocalEngineSupervisor {
                         if external {
                             return Err(self.missing_on_server(model_id));
                         }
-                        Self::best_effort_restore_previous(&self.server(), &to_unload).await;
+                        Self::best_effort_restore_previous(&self.server(), unloaded).await;
                         return Err(LocalEngineError::NotFound(format!(
                             "{} has no model named {model_id}",
                             self.serving_name()
@@ -1881,7 +1904,7 @@ impl LocalEngineSupervisor {
                         );
                         self.report(LocalEngineFault::Oom507);
                         if !external {
-                            Self::best_effort_restore_previous(&self.server(), &to_unload).await;
+                            Self::best_effort_restore_previous(&self.server(), unloaded).await;
                         }
                         return Err(LocalEngineError::Unavailable(friendly_oom_message(
                             model_id, detail,
@@ -1890,7 +1913,7 @@ impl LocalEngineSupervisor {
                     _ => {
                         self.report(LocalEngineFault::Http(status));
                         if !external {
-                            Self::best_effort_restore_previous(&self.server(), &to_unload).await;
+                            Self::best_effort_restore_previous(&self.server(), unloaded).await;
                         }
                         return Err(LocalEngineError::Unavailable(format!(
                             "could not load {model_id} (HTTP {status}): {detail}"
@@ -2910,6 +2933,33 @@ fn parse_size_gb(formatted: &str) -> Option<f64> {
         mb.trim().parse::<f64>().ok().map(|v| v / 1024.0)
     } else {
         None
+    }
+}
+
+/// What a server says of a switch before it is made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SwitchPlan {
+    /// An older server has no such route: the room is made for it.
+    Unsupported,
+    /// The server makes the room itself.
+    Fits,
+    /// It cannot, whatever it unloads. Its reason, if it gave one.
+    NeedsMoreMemory(Option<String>),
+}
+
+impl SwitchPlan {
+    fn parse(body: &serde_json::Value) -> Self {
+        if !body.is_object() {
+            return Self::Unsupported;
+        }
+        let refused = body["fit_class"].as_str() == Some("needs_more_memory")
+            || body["fits"].as_bool() == Some(false)
+            || body["can_load"].as_bool() == Some(false);
+        if !refused {
+            return Self::Fits;
+        }
+        let reason = ["reason", "detail", "message"].iter().find_map(|key| body[*key].as_str());
+        Self::NeedsMoreMemory(reason.map(str::to_string))
     }
 }
 

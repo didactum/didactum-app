@@ -15,7 +15,7 @@ import {
   toBase64,
 } from '../lib/files';
 import { CopyButton, Markdown } from '../lib/markdown';
-import { learnerError } from '../lib/format';
+import { learnerError, turnLine } from '../lib/format';
 import { DECK_STARTER_SLUG, GAME_STARTER_SLUG, LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from '../lib/starters';
 import { type LiveTurn, splitBetHold, type ToolActivity, turnActive, unsavedWork } from '../lib/stream';
 import { type MessageKey, t, tn, useLocale } from '../i18n';
@@ -23,13 +23,14 @@ import type {
   AttachmentRecord,
   ChatMessage,
   ExplainerDetail,
+  ModelCatalogItem,
   PhoneDropSession,
   TrailEntry,
 } from '../types';
 import { hasIcon, Icon } from './Icons';
 import { LessonCard } from './LessonCard';
 import { setPendingSourceInk, takePendingSourceInk, useSourceFocus, useStageFocus } from '../lib/stageFocus';
-import { FirstReply, type FirstRun, FirstRunCard } from './FirstRun';
+import { type FirstRun, FirstRunCard, Walkthrough } from './FirstRun';
 import { notify } from './ui';
 
 interface Starter {
@@ -395,10 +396,12 @@ function Live({
   predictionOnStage,
   builds,
   onStageId,
+  switching,
 }: {
   builds?: LessonBuilds;
   onStageId?: string;
   predictionOnStage?: boolean;
+  switching?: boolean;
   turn: LiveTurn;
   onOpen: (id: string, version?: number) => void;
   tutorName: string;
@@ -458,6 +461,7 @@ function Live({
           <span />
           <span />
           <span />
+          {(turn.status === 'waiting_model' || turn.status === 'retrying') && <em role="status">{turnLine(turn.status, switching === true)}</em>}
           {elapsed >= 10 && (
             <time class="chat-waiting-elapsed" dir="ltr">
               {`${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`}
@@ -498,8 +502,12 @@ export interface ChatPaneProps {
   onSetupAi?: () => void;
   /** No tutor is on this Mac yet: one tap downloads and starts the chosen tier. */
   firstRun?: FirstRun;
-  /** The tutor has just been set up: put this question to it, or none (null). */
+  /** The first steps are on: put this question to the tutor, or end them (null). */
   onFirstReply?: (text: string | null) => void;
+  /** The tutor has just been set up. */
+  tutorArrived?: boolean;
+  /** The model that suits this Mac, or the one in use. */
+  tourModel?: ModelCatalogItem | null;
   /** A tutor is on this Mac and not running. */
   wake?: { busy: boolean; run: () => void };
   /** The tutor reasons before it answers. */
@@ -619,6 +627,7 @@ export function ChatPane(props: ChatPaneProps) {
   // While a jump scrolls, following the newest message would cancel it.
   const jumpingUntil = useRef(0);
   const busy = turnActive(chat.turn);
+  const waiting = chat.queue ?? (chat.queued ? [chat.queued] : []);
   const uploading = chat.attachments.some((a) => !a.record);
   const hasInput = chat.draft.trim() !== '' || chat.attachments.length > 0;
   const canSend = !busy && !uploading && hasInput;
@@ -1046,6 +1055,7 @@ export function ChatPane(props: ChatPaneProps) {
                 predictionOnStage={props.predictionOnStage}
                 onOpen={props.onOpenExplainer}
                 tutorName={props.tutorName}
+                switching={props.wake?.busy === true}
                 onRetry={() => chat.retry(activeExplainer?.id, sourcePage)}
                 onRevealBetGate={() => chat.revealBetGate?.()}
               />
@@ -1113,7 +1123,12 @@ export function ChatPane(props: ChatPaneProps) {
           </div>
         ))}
         {props.aiReady && empty && !chat.queued && props.onFirstReply && (
-          <FirstReply onPick={(text) => props.onFirstReply?.(text)} onSkip={() => props.onFirstReply?.(null)} />
+          <Walkthrough
+            model={props.tourModel ?? null}
+            arrived={props.tutorArrived === true}
+            onPick={(text) => props.onFirstReply?.(text)}
+            onSkip={() => props.onFirstReply?.(null)}
+          />
         )}
         {!props.aiReady &&
           (props.firstRun && props.onSetupAi && !props.agyOfflineBlocked ? (
@@ -1137,10 +1152,10 @@ export function ChatPane(props: ChatPaneProps) {
               </div>
             )
           ))}
-        {chat.queued && (
-          <div class="queued-chip" role="status" aria-live="polite">
-            <span class="ellipsis" dir="auto" title={chat.queued.text}>
-              {t('chat.queued', { preview: chat.queued.text })}
+        {waiting.map((item) => (
+          <div key={item.turnId} class="queued-chip" role="status" aria-live="polite">
+            <span class="ellipsis" dir="auto" title={item.text}>
+              {t('chat.queued', { preview: item.text })}
             </span>
             <button
               type="button"
@@ -1148,14 +1163,14 @@ export function ChatPane(props: ChatPaneProps) {
               aria-label={t('chat.cancelQueued')}
               title={t('chat.cancelQueued')}
               onClick={() => {
-                chat.cancelQueued?.();
+                chat.cancelQueued?.(item.turnId);
                 input.current?.focus();
               }}
             >
               <Icon name="close" size={11} />
             </button>
           </div>
-        )}
+        ))}
         <form
           class="composer"
           onSubmit={(e) => {

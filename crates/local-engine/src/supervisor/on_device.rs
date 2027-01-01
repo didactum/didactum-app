@@ -266,7 +266,10 @@ impl LocalEngineSupervisor {
 
     /// What this Mac's speed is judged by.
     pub fn pace(&self) -> Pace {
-        self.inner.pace.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        let mut pace = self.inner.pace.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let server = self.external_url();
+        pace.served.retain(|(at, ..)| Some(at) == server.as_ref());
+        pace
     }
 
     pub fn update_pace(&self, change: impl FnOnce(&mut Pace)) {
@@ -402,8 +405,9 @@ impl LocalEngineSupervisor {
                 .min_by_key(|(_, m)| (catalog_entry(&m.item.repo_id).is_none(), !m.item.installed))
                 .map(|(at, _)| at)
         });
-        // A card on disk keeps its delete key only while the server's model is that copy.
-        let remote = found.is_some_and(|at| !holds(&models[at]));
+        // A card on disk keeps its delete key only while the built-in engine has that copy: another
+        // server's model is its own, whatever its name, and says nothing of this Mac's speed.
+        let remote = elsewhere || found.is_some_and(|at| !holds(&models[at]));
         match found.map(|at| &mut models[at]) {
             Some(row) => {
                 // The loaded model keeps its card over another the same server only lists.
@@ -452,6 +456,7 @@ impl LocalEngineSupervisor {
                     intelligence_grade: crate::recommend::intelligence_of(paired.then(|| tiers::recommended_tier(ram_gb))),
                     speed_grade: 0,
                     is_fast_badge: false,
+                    tiny_for_host: false,
                     short_of_ram: false,
                     fit_label: label,
                     fit: ModelFit::Great,
