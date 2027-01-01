@@ -35,10 +35,30 @@ export function tauriOverlay({ brand, product }, conf, { icons, infoPlist }) {
   };
 }
 
+/** `<slug>://`, for the invite links of a brand that sells licences. */
+function urlScheme({ brand, product }) {
+  if (!product.licenseEnabled) return '';
+  return `\t<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>${xml(brand.reverse_dns)}</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>${xml(brand.slug)}</string>
+			</array>
+		</dict>
+	</array>
+`;
+}
+
 /** Merged over src-tauri/Info.plist, which Tauri always reads: every key naming Didactum. */
-export function infoPlistOverlay({ brand, product }, tracked) {
+export function infoPlistOverlay(config, tracked) {
+  const { brand, product } = config;
   if (product.modes.includes('study')) {
-    return branded(tracked, brand).replace('_didactum-cast._tcp', castService(brand.slug));
+    return branded(tracked, brand)
+      .replace('_didactum-cast._tcp', castService(brand.slug))
+      .replace(/<\/dict>\s*<\/plist>\s*$/, () => `${urlScheme(config)}</dict>\n</plist>\n`);
   }
   const usage = {
     NSSpeechRecognitionUsageDescription: `${brand.display} turns what you say into text on this Mac.`,
@@ -56,7 +76,7 @@ ${Object.entries(usage)
 	<array/>
 	<key>NSServices</key>
 	<array/>
-</dict>
+${urlScheme(config)}</dict>
 </plist>
 `;
 }

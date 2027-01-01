@@ -27,9 +27,11 @@ use crate::make::{execute_make, execute_plan, queue_make, ToolOutcome, TurnMade,
 use crate::media::{AttachmentKind, ProcessedAttachment};
 use crate::prompt::{
     build_system_prompt_for_turn_with_registry, build_tier2_context_tail, builds_tail, plain_system_prompt,
+    push_custom_instructions, ChatStyle,
     push_explainer_outline_line,
 };
 use crate::tools::{
+    may_draw, producer_kinds, producer_tool_definitions,
     execute_load_skill_with_registry, foreground_tool_definitions, inspect_attachment, parse_get_explainer_args, parse_read_conversation_args, parse_search_conversations_args,
     parse_link_concepts_args, parse_log_mastery_args, parse_organize_library_args,
     parse_save_learner_profile_args, parse_search_library_args, parse_show_args,
@@ -193,16 +195,22 @@ impl TutorEngine {
         let locale = resolve_locale(profile.as_ref().map_or("", |p| p.language.as_str()));
         // Skills the learner's message calls for join the end of the prompt: no extra round trip.
         let skills = host.skill_registry();
+        let style = host.chat_style();
+        let plain_tools = producer_tool_definitions(&style.producers);
+        // `<stage>` markup is the person's own text unless this chat may draw.
+        let passes_markup = self.plain && !may_draw(&style.producers);
         let system_prompt = if self.plain {
-            plain_system_prompt()
+            plain_system_prompt(&style)
         } else {
-            build_system_prompt_for_turn_with_registry(
+            let mut prompt = build_system_prompt_for_turn_with_registry(
                 &outline,
                 req.active_explainer.as_ref(),
                 profile.as_ref(),
                 &req.user_text,
                 &skills,
-            )
+            );
+            push_custom_instructions(&mut prompt, &style);
+            prompt
         };
         let mut history = history_turns(&req.history, HISTORY_CHAR_BUDGET);
         // A question that never got an answer joins this one, so roles keep alternating.
@@ -225,7 +233,7 @@ impl TutorEngine {
             Some(active) => host.get_explainer(&active.id).await.ok(),
             None => None,
         };
-        let mut arc = host.load_arc().await;
+        let mut arc = if self.plain { None } else { host.load_arc().await };
         if !req.user_text.trim().is_empty() {
             if let Some(arc_ref) = arc.as_mut() {
                 if arc_ref.note_learner_message() {
@@ -236,7 +244,7 @@ impl TutorEngine {
         let mut turn_made = turn_state(&req);
         let foreground_tools = host.builds().map(|_| foreground_tool_definitions());
         let tools: &[ToolDefinition] = match foreground_tools.as_deref() {
-            _ if self.plain => &[],
+            _ if self.plain => &plain_tools,
             Some(foreground) => foreground,
             None => &self.tools,
         };
@@ -355,7 +363,7 @@ impl TutorEngine {
                     ExternalActionFilter::with_stage_id(format!("stage-{conv_id}-t{}", turn + 1))
                         .with_conversation(&conv_id)
                         .with_prior_stage(active_prior_stage.clone())
-                        .pass_through(self.plain);
+                        .pass_through(passes_markup);
                 let mut visible_buf = String::new();
                 let emitted_stage_this_attempt = std::sync::atomic::AtomicBool::new(false);
                 let attempt = client
@@ -585,7 +593,7 @@ impl TutorEngine {
             } else {
                 strip_protocol_artifacts(&streamed_visible)
             };
-            let turn_content = if !self.plain
+            let turn_content = if !passes_markup
                 && !resp.tool_calls.is_empty()
                 && looks_like_leaked_tool_fragment(&sanitized_content)
             {
@@ -828,6 +836,9 @@ impl TutorEngine {
                 });
 
                 let outcome = match parsed_call {
+                    Ok(args_val) if self.plain && !plain_may_call(&style, &tool_name, &args_val) => {
+                        tool_error_outcome(&tc.id, &tool_name, NOT_OFFERED)
+                    }
                     Ok(args_val) => {
                         execute_tool(
                             &tc.id,
@@ -2789,7 +2800,7 @@ fn session_has_bet_gate(session: &stage::Session) -> bool {
         .any(|(_, op)| matches!(op, stage::Op::Gate { .. } | stage::Op::Mark { hidden: true, .. }))
 }
 
-fn stage_session_title(session: &stage::Session) -> String {
+pub(crate) fn stage_session_title(session: &stage::Session) -> String {
     session
         .scene()
         .iter()
@@ -3056,6 +3067,14 @@ impl ExternalActionFilter {
     /// Pass every byte through, tags included.
     pub fn pass_through(mut self, off: bool) -> Self {
         self.off = off;
+        self
+    }
+
+    /// Route `<didactum_tool>` actions while passing `<stage>` blocks through as ordinary text.
+    pub fn without_stage(mut self, without: bool) -> Self {
+        if without {
+            self.router = stage::TagRouter::new(&EXTERNAL_ROUTES[..1]);
+        }
         self
     }
 
@@ -3389,6 +3408,23 @@ fn normalize_external_tool_invocation(name: &str, args: Value) -> (String, Value
     (trimmed.to_string(), args)
 }
 
+const NOT_OFFERED: &str = "That is not available in this chat.";
+
+/// Whether a chat outside study mode may run this call: `make`, for a kind its producers allow.
+fn plain_may_call(style: &ChatStyle, tool: &str, args: &Value) -> bool {
+    tool == TOOL_MAKE
+        && args
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| producer_kinds(&style.producers).contains(&kind.trim()))
+}
+
+const PLAIN_TOOL_NOTE: &str = "\n\n\
+Call `make` by writing a tag in your reply, never in a code fence:\n\
+<didactum_tool>{\"name\":\"make\",\"arguments\":{...}}</didactum_tool>\n\
+It runs after your reply ends and nothing comes back, so do not say that it was saved. Every other tool is off.\n\
+TOOL (JSON Schema)\n";
+
 const EXTERNAL_TOOL_NAMES: &[&str] = &[
     TOOL_CANCEL_BUILD,
     TOOL_LINK_CONCEPTS,
@@ -3410,12 +3446,17 @@ fn build_external_prompt_parts(
     attachments: &[ProcessedAttachment],
     external_mcp_tools: &[&str],
     builds: bool,
-    plain: bool,
+    plain: Option<&ChatStyle>,
 ) -> (String, String) {
     let mut system_out = String::with_capacity(system_prompt.len() + 22_000);
     system_out.push_str(system_prompt);
-    // The tools and playbooks are for making study material.
-    if !plain {
+    if let Some(style) = plain {
+        let defs = producer_tool_definitions(&style.producers);
+        if let [make] = defs.as_slice() {
+            system_out.push_str(PLAIN_TOOL_NOTE);
+            system_out.push_str(&serde_json::to_string(&make.function).unwrap_or_default());
+        }
+    } else {
         let note = external_protocol_note(external_mcp_tools);
         let defs = if builds {
             // The builder has the Study Kit; the chat only briefs it.
@@ -3447,7 +3488,7 @@ fn build_external_prompt_parts(
     }
 
     let mut user_out = String::with_capacity(1536);
-    let (asker, answerer) = if plain { ("User", "Assistant") } else { ("Learner", "Tutor") };
+    let (asker, answerer) = if plain.is_some() { ("User", "Assistant") } else { ("Learner", "Tutor") };
 
     let history_items: Vec<&ChatMessage> = history
         .iter()
@@ -3507,7 +3548,7 @@ fn build_external_prompt_parts(
         user_out.push('\n');
         user_out.push_str(tier2_tail);
     }
-    if !plain && outline.recent_explainers.len() > 12 {
+    if plain.is_none() && outline.recent_explainers.len() > 12 {
         user_out.push_str("\n- Additional library items (for direct organize_library actions):\n");
         for item in outline.recent_explainers.iter().skip(12) {
             push_explainer_outline_line(&mut user_out, item);
@@ -3827,16 +3868,19 @@ where
     let locale = resolve_locale(profile.as_ref().map_or("", |p| p.language.as_str()));
     let skills = host.skill_registry();
     let plain = !protocol::product::has_mode("study");
+    let style = host.chat_style();
     let system_prompt = if plain {
-        plain_system_prompt()
+        plain_system_prompt(&style)
     } else {
-        build_system_prompt_for_turn_with_registry(
+        let mut prompt = build_system_prompt_for_turn_with_registry(
             &outline,
             req.active_explainer.as_ref(),
             profile.as_ref(),
             &req.user_text,
             &skills,
-        )
+        );
+        push_custom_instructions(&mut prompt, &style);
+        prompt
     };
     let external_images = extract_external_images(&req.attachments);
     let active_explainer_read = match req.active_explainer.as_ref() {
@@ -3861,7 +3905,7 @@ where
             },
         )
     };
-    let mut arc = host.load_arc().await;
+    let mut arc = if plain { None } else { host.load_arc().await };
     if !req.user_text.trim().is_empty() {
         if let Some(arc_ref) = arc.as_mut() {
             if arc_ref.note_learner_message() {
@@ -3891,7 +3935,7 @@ where
         &req.attachments,
         host.external_mcp_tools(),
         host.builds().is_some(),
-        plain,
+        plain.then_some(&style),
     );
     if let Some(cue) = guard_ctx.turn_ladder_cue() {
         user_part.push_str("\n\n");
@@ -3919,7 +3963,8 @@ where
                 ExternalActionFilter::with_stage_id(attempt_stage_id)
                     .with_conversation(&conv_id)
                     .with_prior_stage(active_prior_stage.clone())
-                    .pass_through(plain),
+                    .pass_through(plain && style.producers.is_empty())
+                    .without_stage(plain && !may_draw(&style.producers)),
             ));
             let filter_cb = std::sync::Arc::clone(&filter);
             let drafts = std::sync::Arc::new(std::sync::Mutex::new(crate::sketch::DraftTracker::new()));
@@ -4197,6 +4242,9 @@ where
         });
 
         let outcome = match parsed_args {
+            Ok(args_val) if plain && !plain_may_call(&style, &tool_name, &args_val) => {
+                tool_error_outcome(&tool_id, &tool_name, NOT_OFFERED)
+            }
             Ok(args_val) => {
                 execute_tool(
                     &tool_id,
@@ -4473,6 +4521,107 @@ mod tests {
         for leak in ["tutor", "[LEARNER PROFILE]", "quiz", "lesson"] {
             assert!(!bodies[0].contains(leak), "{leak}: {}", bodies[0]);
         }
+    }
+
+    /// A chat outside study mode, set up by the person, whose host keeps what it makes.
+    struct Maker {
+        style: ChatStyle,
+        made: std::sync::Mutex<Vec<String>>,
+    }
+    impl TutorHost for Maker {
+        fn chat_style(&self) -> ChatStyle {
+            self.style.clone()
+        }
+        fn save_stage_session(&self, req: SaveStageSessionRequest) -> BoxFuture<'_, Result<Option<ExplainerWriteResult>, TutorError>> {
+            self.made.lock().unwrap().push(format!("stage {}", req.title));
+            Box::pin(async { Ok(None) })
+        }
+        fn create_explainer(&self, req: CreateExplainerRequest) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> {
+            self.made.lock().unwrap().push(req.title);
+            unused()
+        }
+        fn list_library_outline(&self) -> BoxFuture<'_, Result<LibraryOutline, TutorError>> { Quiet.list_library_outline() }
+        fn patch_explainer(&self, _: PatchExplainerRequest) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> { unused() }
+        fn create_quiz(&self, _: CreateQuizRequest) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> { unused() }
+        fn create_flashcards(&self, _: CreateFlashcardsRequest) -> BoxFuture<'_, Result<FlashcardsWriteResult, TutorError>> { unused() }
+        fn organize_library(&self, _: OrganizeLibraryRequest) -> BoxFuture<'_, Result<OrganizeLibraryResult, TutorError>> { unused() }
+        fn link_concepts(&self, _: LinkConceptsRequest) -> BoxFuture<'_, Result<LinkConceptsResult, TutorError>> { unused() }
+        fn search_library(&self, _: SearchQuery) -> BoxFuture<'_, Result<Vec<SearchHit>, TutorError>> { unused() }
+        fn get_explainer(&self, _: &str) -> BoxFuture<'_, Result<ExplainerReadResult, TutorError>> { unused() }
+        fn log_mastery(&self, _: LogMasteryRequest) -> BoxFuture<'_, Result<LogMasteryResult, TutorError>> { unused() }
+    }
+
+    /// The model's reply to a plain chat with these producers on: what was sent and what was made.
+    async fn plain_with(producers: &[&str], user_text: &str, reply: &str) -> (TurnOutput, Value, Vec<String>) {
+        let reply: &'static str = Box::leak(reply.to_string().into_boxed_str());
+        let (url, seen) = serve(vec![(reply, "stop")]).await;
+        let engine = TutorEngine::new(InklingClient::new(InklingClientConfig::new(url, "", "m"))).plain_chat();
+        let host = Maker {
+            style: ChatStyle {
+                custom_instructions: Some("  Answer in haiku.\r\n".into()),
+                producers: producers.iter().map(|p| p.to_string()).collect(),
+            },
+            made: std::sync::Mutex::default(),
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let req = TurnRequest {
+            conversation_id: "c".into(),
+            history: Vec::new(),
+            user_text: user_text.into(),
+            attachments: Vec::new(),
+            active_explainer: None,
+            trail: Vec::new(),
+            cancel: CancelToken::new(),
+        };
+        let out = engine.run_turn(req, &host, &tx).await.unwrap();
+        let sent = serde_json::from_str(&seen.lock().unwrap()[0]).unwrap();
+        (out, sent, host.made.into_inner().unwrap())
+    }
+
+    const DRAWN: &str = "Here it is.\n<stage>\nscene \"Request path\"\n@mermaid\nflowchart LR\n  A --> B\n@end\n</stage>";
+
+    #[tokio::test]
+    async fn producers_let_a_plain_chat_draw_and_make_without_the_tutor() {
+        let all = ["diagrams", "slides", "cheatsheets", "notebooks", "stage"];
+        let (out, sent, made) = plain_with(&all, "draw it", DRAWN).await;
+        assert_eq!((out.content.trim(), made), ("Here it is.", vec!["stage Request path".to_string()]));
+        let tools = sent["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        let kinds = &tools[0]["function"]["parameters"]["properties"]["kind"]["enum"];
+        assert_eq!(*kinds, json!(["slideshow", "notebook", "cheatsheet"]));
+        let text = sent.to_string();
+        for leak in ["tutor", "HINT LADDER", "[LEARNER PROFILE]", "[LESSON ARC]", "log_mastery", "flashcards"] {
+            assert!(!text.to_lowercase().contains(&leak.to_lowercase()), "{leak}: {text}");
+        }
+
+        // Off, the same reply is just text, and the prompt offers nothing.
+        let (out, sent, made) = plain_with(&[], "draw it", DRAWN).await;
+        assert_eq!((out.content.as_str(), made.len()), (DRAWN, 0));
+        assert!(sent["tools"].as_array().is_none_or(Vec::is_empty) && !sent.to_string().contains("mermaid\\nflowchart LR\\n  App"));
+
+        // Non-drawing producers (slides, notebooks) expose `make` without enabling `<stage>` interception.
+        let (out, sent, made) = plain_with(&["slides", "notebooks"], "draw it", DRAWN).await;
+        assert_eq!((out.content.as_str(), made.len()), (DRAWN, 0));
+        let kinds = &sent["tools"][0]["function"]["parameters"]["properties"]["kind"]["enum"];
+        assert_eq!(*kinds, json!(["slideshow", "notebook"]));
+    }
+
+    #[test]
+    fn a_plain_chat_runs_only_the_kinds_that_are_on() {
+        let style = ChatStyle { producers: vec!["slides".into()], ..ChatStyle::default() };
+        assert!(plain_may_call(&style, TOOL_MAKE, &json!({ "kind": "slideshow" })));
+        assert!(!plain_may_call(&style, TOOL_MAKE, &json!({ "kind": "notebook" })));
+        assert!(!plain_may_call(&style, TOOL_MAKE, &json!({ "kind": "quiz" })));
+        assert!(!plain_may_call(&style, TOOL_PLAN, &json!({})));
+    }
+
+    #[tokio::test]
+    async fn custom_instructions_keep_the_system_prompt_the_same_bytes_every_turn() {
+        let system = |sent: &Value| sent["messages"][0]["content"].as_str().unwrap().to_string();
+        let (_, first, _) = plain_with(&["slides"], "one", "ok").await;
+        let (_, second, _) = plain_with(&["slides"], "something else entirely", "ok").await;
+        assert_eq!(system(&first), system(&second));
+        assert!(system(&first).contains("\nAnswer in haiku.\n"), "{}", system(&first));
     }
 
     #[tokio::test]
@@ -6295,6 +6444,25 @@ What undoes times zero?
             assert_eq!(arc.is_finished(), !waits, "{stage}");
             assert_eq!(arc.mark_board_done("gate passed"), waits, "{stage}");
             assert!(arc.is_finished(), "{stage}");
+        }
+    }
+
+    #[test]
+    fn without_stage_routes_tool_calls_while_passing_stage_as_text() {
+        let mut filter = ExternalActionFilter::with_stage_id("stage-plain-doc")
+            .without_stage(true);
+        let input = r#"Here is <stage>raw board</stage> and <didactum_tool>{"name":"make","arguments":{"kind":"slides","title":"Deck"}}</didactum_tool> done."#;
+        let mut streamed = String::new();
+        let mut stage_events = 0usize;
+        filter.push_with_stage(input, |s| streamed.push_str(&s), |_, _| stage_events += 1);
+        let (visible, actions, capture) = filter.finish_with_stage(|s| streamed.push_str(&s), |_, _| stage_events += 1);
+        assert!(visible.contains("<stage>raw board</stage>"), "stage must pass through verbatim: {visible}");
+        assert!(!visible.contains("<didactum_tool>"), "tool tag must be intercepted: {visible}");
+        assert_eq!(stage_events, 0);
+        assert!(capture.is_none());
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            ExternalAction::DidactumTool(raw) => assert!(raw.contains(r#""name":"make""#), "unexpected payload: {raw}"),
         }
     }
 }

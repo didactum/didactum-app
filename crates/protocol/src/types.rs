@@ -623,9 +623,24 @@ pub struct ModelCatalogItem {
     /// The smartest model that fits this Mac's memory with nothing written to the SSD.
     #[serde(default)]
     pub deepest_for_host: bool,
-    /// How fast it writes on this Mac: measured on Macs like it, else worked out.
+    /// How fast it writes on this Mac: measured here or on Macs like it, else worked out.
     #[serde(default)]
     pub decode_tok_s: Option<f64>,
+    /// What memory bandwidth alone allows, worked out.
+    #[serde(default)]
+    pub estimated_decode_tok_s: Option<f64>,
+    /// `decode_tok_s` comes from real replies.
+    #[serde(default)]
+    pub speed_measured: bool,
+    /// How capable it is, 1 to 5; 0 where nothing says.
+    #[serde(default)]
+    pub intelligence_grade: u8,
+    /// How fast it writes on this Mac, 1 to 5; 0 where nothing says.
+    #[serde(default)]
+    pub speed_grade: u8,
+    /// It writes at `product::FAST_BADGE_TOK_S` or more on this Mac.
+    #[serde(default)]
+    pub is_fast_badge: bool,
     /// This Mac has less memory than `min_ram_gb`.
     #[serde(default)]
     pub short_of_ram: bool,

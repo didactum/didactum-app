@@ -1,10 +1,10 @@
 // Which tutor answers: this Mac's own at one of four speeds, or an installed cloud tutor. The
 // Studio menu, Settings and the first-run card offer the same choice the same way.
 
-import { useState } from 'preact/hooks';
 import { type MessageKey, t } from '../i18n';
 import { type Engines, installedProviders, type Provider } from '../lib/engines';
 import { gigabytes, tierLabel, tierPick, TIERS } from '../lib/format';
+import { speedText, timeText, useTransfer } from '../lib/transfer';
 import type { InstallProgress, ModelCatalogItem, ModelTier } from '../types';
 import { Progress } from './ui';
 
@@ -54,14 +54,26 @@ export function TierPicker(props: {
   );
 }
 
-/** `Downloading Balanced Tutor · 42%` over one bar. */
+/** `Downloading Balanced Tutor · 42%` over one bar, then how much, how fast and how long. */
 export function TutorDownload(props: {
   label: string;
   progress?: InstallProgress | null;
+  /** It waits, and goes on where it stopped. */
+  paused?: boolean;
+  onPause?: () => void;
+  onResume?: () => void;
   onCancel?: () => void;
   cancelling?: boolean;
 }) {
-  const percent = props.progress && !props.progress.error ? props.progress.percent : null;
+  const { progress, paused } = props;
+  const percent = progress && !progress.error ? progress.percent : null;
+  const transfer = useTransfer(paused ? null : progress);
+  const { bytesDone: done, bytesTotal: total } = progress ?? {};
+  const facts = [
+    done != null && total ? t('download.of', { done: gigabytes(done / 1e9), total: gigabytes(total / 1e9) }) : '',
+    paused ? t('download.paused') : transfer && speedText(transfer.bytesPerSecond),
+    transfer && t('download.left', { time: timeText(transfer.secondsLeft) }),
+  ].filter(Boolean);
   return (
     <div class="install-progress" data-testid="model-progress">
       <div class="install-progress-head">
@@ -69,6 +81,18 @@ export function TutorDownload(props: {
           {props.label}
           {percent !== null && ` · ${Math.round(percent)}%`}
         </span>
+        {paused && props.onResume ? (
+          <button type="button" class="button small" data-action="resume-download" onClick={props.onResume}>
+            {t('download.resume')}
+          </button>
+        ) : (
+          // Only bytes can wait: setting up or checking a model cannot.
+          props.onPause && Boolean(total) && (
+            <button type="button" class="button small ghost" data-action="pause-download" disabled={props.cancelling} onClick={props.onPause}>
+              {t('download.pause')}
+            </button>
+          )
+        )}
         {props.onCancel && (
           <button
             type="button"
@@ -82,6 +106,7 @@ export function TutorDownload(props: {
         )}
       </div>
       <Progress value={percent} label={props.label} />
+      {facts.length > 0 && <small class="install-progress-facts">{facts.join(' · ')}</small>}
     </div>
   );
 }
@@ -107,57 +132,5 @@ export function ProviderSwitch(props: { engines: Engines | null; offline: boolea
         </button>
       ))}
     </div>
-  );
-}
-
-export interface FirstRun {
-  models: ModelCatalogItem[];
-  model: ModelCatalogItem;
-  /** Null when an older app lists no tiers. */
-  tier: ModelTier | null;
-  onTier: (tier: ModelTier) => void;
-  busy: boolean;
-  progress: InstallProgress | null;
-  run: () => void;
-  onCancel?: () => void;
-  cancelling?: boolean;
-}
-
-/** No tutor on this Mac yet: one tap downloads one. The question already asked goes out by itself. */
-export function FirstRunCard(props: FirstRun) {
-  const { model, tier, busy, progress } = props;
-  const [choosing, setChoosing] = useState(false);
-  const name = tier ? tierLabel(tier) : model.displayName;
-  const downloading = tier ? t('tier.downloading', { tier: name }) : t('localEngine.downloadingModel', { name });
-  const facts = model.installed ? name : `${name} (~${gigabytes(model.sizeGb)})`;
-  return (
-    <section class="notice first-run" aria-label={t('chat.firstTitle')}>
-      <strong>{t('chat.firstTitle')}</strong>
-      {busy ? (
-        <TutorDownload
-          label={progress?.done ? t('chat.tutorStarting') : downloading}
-          progress={progress?.done ? null : progress}
-          onCancel={progress?.done ? undefined : props.onCancel}
-          cancelling={props.cancelling}
-        />
-      ) : (
-        <>
-          <p>{t('chat.firstBody', { tutor: facts })}</p>
-          {choosing && (
-            <TierPicker models={props.models} selected={tier} disabled={false} onPick={(next) => props.onTier(next)} />
-          )}
-          <div class="first-run-actions">
-            <button type="button" class="button primary" onClick={props.run}>
-              {t('chat.firstStart')}
-            </button>
-            {tier && !choosing && (
-              <button type="button" class="link" onClick={() => setChoosing(true)}>
-                {t('chat.firstSpeed')}
-              </button>
-            )}
-          </div>
-        </>
-      )}
-    </section>
   );
 }

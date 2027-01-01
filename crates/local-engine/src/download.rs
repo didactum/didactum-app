@@ -48,13 +48,34 @@ struct RepoFile {
     sha256: Option<String>,
 }
 
-/// Resolves as soon as the cancellation channel carries `true`.
-async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
-    if *cancel.borrow() {
+/// What a running download was told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stop {
+    No,
+    /// Keep what is here; the next attempt goes on from it.
+    Pause,
+    /// Throw it away.
+    Cancel,
+}
+
+fn stopped(cancel: &watch::Receiver<Stop>) -> bool {
+    *cancel.borrow() != Stop::No
+}
+
+fn stop_error(cancel: &watch::Receiver<Stop>) -> LocalEngineError {
+    match *cancel.borrow() {
+        Stop::Pause => LocalEngineError::Paused("Download paused".into()),
+        _ => LocalEngineError::Cancelled("Download cancelled".into()),
+    }
+}
+
+/// Resolves as soon as the download is told to stop.
+async fn wait_cancelled(cancel: &mut watch::Receiver<Stop>) {
+    if stopped(cancel) {
         return;
     }
     while cancel.changed().await.is_ok() {
-        if *cancel.borrow() {
+        if stopped(cancel) {
             return;
         }
     }
@@ -71,7 +92,7 @@ pub(crate) async fn direct(
     progress: &ProgressSink,
     file_retry: &RetryPolicy,
     metadata_retry: &RetryPolicy,
-    mut cancel: watch::Receiver<bool>,
+    mut cancel: watch::Receiver<Stop>,
 ) -> Result<()> {
     let (owner, name) = split_repo_id(repo_id)?;
     let endpoint = endpoint.trim_end_matches('/');
@@ -79,11 +100,14 @@ pub(crate) async fn direct(
     let staging = models_dir
         .join(".downloads")
         .join(format!("{owner}--{name}"));
+    let told = cancel.clone();
     let abort = || {
-        discard_staging(&staging);
-        Err(LocalEngineError::Cancelled("Download cancelled".into()))
+        if *told.borrow() != Stop::Pause {
+            discard_staging(&staging);
+        }
+        Err(stop_error(&told))
     };
-    if *cancel.borrow() {
+    if stopped(&cancel) {
         return abort();
     }
     emit(progress, "resolving", format!("Looking up {repo_id}"), None);
@@ -107,7 +131,7 @@ pub(crate) async fn direct(
         res = within(LISTING_TIMEOUT, listing) => res?,
     };
 
-    if *cancel.borrow() {
+    if stopped(&cancel) {
         return abort();
     }
     prepare_staging(&staging, &destination, &revision)?;
@@ -131,7 +155,7 @@ pub(crate) async fn direct(
     ));
     let mut completed = 0u64;
     for file in &files {
-        if *cancel.borrow() {
+        if stopped(&cancel) {
             return abort();
         }
         if !present(file) {
@@ -164,7 +188,7 @@ pub(crate) async fn direct(
         report(completed);
     }
 
-    if *cancel.borrow() {
+    if stopped(&cancel) {
         return abort();
     }
     validate_model_dir(&staging)?;
@@ -177,20 +201,66 @@ pub(crate) async fn direct(
     }
     std::fs::remove_file(staging.join(".revision")).map_err(LocalEngineError::io("finish download"))?;
     // Checking and clearing above take a while on a large model.
-    if *cancel.borrow() {
+    if stopped(&cancel) {
         return abort();
     }
     std::fs::rename(&staging, &destination).map_err(LocalEngineError::io("finish download"))
 }
 
 /// Remove a cancelled download. A link is never followed: what it leads to is not ours.
-fn discard_staging(staging: &Path) {
+fn discard_staging(staging: &Path) -> bool {
     let real_dir = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
     if staging.parent().is_some_and(real_dir) && real_dir(staging) {
-        if let Err(error) = std::fs::remove_dir_all(staging) {
-            tracing::warn!(%error, "could not remove the cancelled download");
+        match std::fs::remove_dir_all(staging) {
+            Ok(()) => return true,
+            Err(error) => tracing::warn!(%error, "could not remove the cancelled download"),
         }
     }
+    false
+}
+
+/// Remove paused partial staging folder(s) under `models_dir/.downloads` matching `target`
+/// (or all inactive staging folders when `target` is `None`), skipping anything in `active`.
+pub(crate) fn discard_paused_staging(
+    models_dir: &Path,
+    target: Option<&str>,
+    active: &[String],
+) -> bool {
+    let downloads = models_dir.join(".downloads");
+    if !std::fs::symlink_metadata(&downloads).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(&downloads) else {
+        return false;
+    };
+    let matches_entry = |entry_name: &str, repo: &str| -> bool {
+        if let Ok((owner, name)) = split_repo_id(repo) {
+            if entry_name.eq_ignore_ascii_case(&format!("{owner}--{name}")) {
+                return true;
+            }
+        }
+        entry_name
+            .split_once("--")
+            .is_some_and(|(owner, name)| crate::cleanup::model_ids_match(&format!("{owner}/{name}"), repo))
+    };
+    let mut removed = false;
+    for entry in entries.flatten() {
+        let Some(entry_name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if active.iter().any(|repo| matches_entry(&entry_name, repo)) {
+            continue;
+        }
+        if target.is_none_or(|wanted| matches_entry(&entry_name, wanted))
+            && discard_staging(&entry.path())
+        {
+            removed = true;
+        }
+    }
+    if removed {
+        let _ = std::fs::remove_dir(&downloads);
+    }
+    removed
 }
 
 /// A server using `huggingface_hub` marks files it has not finished writing.
@@ -344,11 +414,11 @@ pub(crate) async fn through_server(
     progress: &ProgressSink,
     poll: Duration,
     stall: Duration,
-    mut cancel_rx: watch::Receiver<bool>,
+    mut cancel_rx: watch::Receiver<Stop>,
 ) -> Result<AdminOutcome> {
     split_repo_id(repo_id)?;
-    if *cancel_rx.borrow() {
-        return Err(LocalEngineError::Cancelled("Download cancelled".into()));
+    if stopped(&cancel_rx) {
+        return Err(stop_error(&cancel_rx));
     }
     let body = serde_json::json!({ "repo_id": repo_id });
     let started = tokio::select! {
@@ -356,7 +426,7 @@ pub(crate) async fn through_server(
         () = wait_cancelled(&mut cancel_rx) => {
             // The server may have taken the request already.
             cancel(server, None, repo_id).await;
-            return Err(LocalEngineError::Cancelled("Download cancelled".into()));
+            return Err(stop_error(&cancel_rx));
         }
         res = server.call(Method::POST, "/admin/api/hf/download", Some(body)) => res,
     };
@@ -386,7 +456,7 @@ pub(crate) async fn through_server(
             biased;
             () = wait_cancelled(&mut cancel_rx) => {
                 cancel(server, task_id.as_deref(), repo_id).await;
-                return Err(LocalEngineError::Cancelled("Download cancelled".into()));
+                return Err(stop_error(&cancel_rx));
             }
             () = tokio::time::sleep(poll) => {}
         }
@@ -398,7 +468,7 @@ pub(crate) async fn through_server(
             biased;
             () = wait_cancelled(&mut cancel_rx) => {
                 cancel(server, task_id.as_deref(), repo_id).await;
-                return Err(LocalEngineError::Cancelled("Download cancelled".into()));
+                return Err(stop_error(&cancel_rx));
             }
             res = server.call(Method::GET, "/admin/api/hf/tasks", None) => res,
         };
@@ -517,7 +587,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_download_cancels_fast_against_stalled_server_and_removes_staging() {
+    async fn a_stalled_download_stops_at_once_and_only_a_pause_keeps_what_arrived() {
+        for how in [Stop::Cancel, Stop::Pause] {
+            stop_a_stalled_download(how).await;
+        }
+    }
+
+    async fn stop_a_stalled_download(how: Stop) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel::<()>();
@@ -574,7 +650,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let models_dir = dir.path().join("models");
         let staging = models_dir.join(".downloads/org--stalled-model");
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = watch::channel(Stop::No);
         let progress: ProgressSink = Arc::new(|_| {});
 
         let download_fut = direct(
@@ -597,21 +673,17 @@ mod tests {
         assert!(staging.exists(), "staging directory should exist before cancel");
 
         let t0 = Instant::now();
-        cancel_tx.send(true).unwrap();
+        cancel_tx.send(how).unwrap();
         let outcome = tokio::time::timeout(Duration::from_secs(1), download_fut)
             .await
             .expect("cancel must abort within 1s");
 
-        assert!(
-            matches!(outcome, Err(LocalEngineError::Cancelled(_))),
-            "expected Cancelled, got {outcome:?}"
-        );
         assert!(t0.elapsed() < Duration::from_secs(1));
-        assert!(
-            !staging.exists(),
-            "staging dir {} must be removed on cancel",
-            staging.display()
-        );
+        match how {
+            Stop::Pause => assert!(matches!(outcome, Err(LocalEngineError::Paused(_))), "{outcome:?}"),
+            _ => assert!(matches!(outcome, Err(LocalEngineError::Cancelled(_))), "{outcome:?}"),
+        }
+        assert_eq!(staging.join("config.json").exists(), how == Stop::Pause);
         server_task.abort();
     }
 }

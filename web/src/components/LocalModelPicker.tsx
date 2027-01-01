@@ -6,6 +6,7 @@ import { t } from '../i18n';
 import { fitText, gigabytes, groupModelsByFamily, modelMarks, servedModel } from '../lib/format';
 import type { ModelCatalogItem, LocalEngineStatus } from '../types';
 import { Icon } from './Icons';
+import { ModelGrades } from './ModelGrades';
 
 /** An older app still lists models its engine cannot run. */
 export const runnable = (models: ModelCatalogItem[]): ModelCatalogItem[] =>
@@ -99,6 +100,7 @@ export function LocalModelPicker(props: {
                   ))}
                   {facts(model).join(' · ')}
                 </small>
+                <ModelGrades model={model} live={model === active} />
                 {model === active && <Icon name="check" size={14} />}
               </button>
             );

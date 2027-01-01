@@ -12,7 +12,7 @@ vi.mock('../src/brand.generated', async (original) => {
     ...real,
     DISPLAY: 'Acme',
     BRAND: { ...real.BRAND, DISPLAY: 'Acme' },
-    PRODUCT: { ...real.PRODUCT, profile: 'personal', modes: ['chat', 'code'], defaultMode: 'chat', tagline: 'Your models, on your Mac.', apiBase: 'https://api.example.test' },
+    PRODUCT: { ...real.PRODUCT, profile: 'personal', modes: ['chat', 'code'], defaultMode: 'chat', licenseEnabled: true, tagline: 'Your models, on your Mac.', apiBase: 'https://api.example.test' },
   };
 });
 vi.mock('../src/api', async () => (await import('./appHarness')).apiMock);
@@ -46,14 +46,15 @@ describe('the personal profile', () => {
     await act(() => void render(<App />, root));
     await settle();
 
-    const nav = [...root.querySelectorAll('.rail-list')[0]!.querySelectorAll('.rail-item')].map((b) => b.textContent);
-    expect(nav).toEqual(['Chat', 'Code', 'Settings']);
+    const nav = [...root.querySelectorAll<HTMLButtonElement>('.work-modes button, .rail-foot .rail-item')];
+    expect(nav.map((b) => b.textContent)).toEqual(['Chat', 'Code', 'Settings']);
     expect(root.textContent).toContain('Acme');
     // The server names the model with its owner; the list does not.
     expect(root.querySelector<HTMLSelectElement>('.work-active select')!.value).toBe('fast');
 
-    for (const page of nav) {
-      await act(() => void [...root.querySelectorAll<HTMLButtonElement>('.rail-item')].find((b) => b.textContent === page)!.click());
+    for (const button of nav) {
+      const page = button.textContent!;
+      await act(() => void button.click());
       await settle();
       const words = [...root.querySelectorAll('*')]
         .flatMap((el) => ['aria-label', 'title', 'placeholder'].map((a) => el.getAttribute(a)))

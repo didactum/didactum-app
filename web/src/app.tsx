@@ -30,7 +30,7 @@ import { IconButton, notify, Toasts } from './components/ui';
 import { loadCheckpoints, takeRestored, useCheckpoint } from './lib/checkpoint';
 import { adaptLiveStageOps, buildPinnedExplainerArtifact } from './lib/livingSheetAdapter';
 import { consumeHotReloadState, useAppUpdate, useHotUpdateReload } from './hooks/useAppUpdate';
-import { announceCancelled, expectCancel, useDownloadCancel } from './hooks/useDownloadCancel';
+import { announceCancelled, expectCancel, nextProgress, pauseDownload, useDownloadCancel, wasPaused } from './hooks/useDownloadCancel';
 import { buildOpen, useLessonBuilds } from './hooks/useLessonBuilds';
 import { useChat } from './hooks/useChat';
 import { PRODUCT } from './brand.generated';
@@ -781,13 +781,18 @@ function Studio(props: StudioProps) {
   const [modelsEpoch, setModelsEpoch] = useState(0);
   const [chosenTier, setChosenTier] = useState<ModelTier | null>(null);
   const [provisioning, setProvisioning] = useState(false);
-  useEffect(() => {
-    if (aiUp || cliActive || localModels) return;
+  /** The first tutor has just arrived, and nothing was asked yet. */
+  const [firstReply, setFirstReply] = useState(false);
+  const readLocalModels = () => {
     let off = false;
     call<ModelCatalogItem[]>('local_engine_models').then((list) => !off && Array.isArray(list) && setLocalModels(runnable(list)), () => {});
     return () => {
       off = true;
     };
+  };
+  useEffect(() => {
+    if (aiUp || cliActive || localModels) return;
+    return readLocalModels();
   }, [aiUp, cliActive, localModels, modelsEpoch]);
   const matched = (chosenTier && tierPick(localModels ?? [], chosenTier)) || hardwareModel(localModels);
   const lastUsed = findLocalModel(localModels ?? [], status?.activeModel);
@@ -799,9 +804,12 @@ function Studio(props: StudioProps) {
     setProgress(null);
     try {
       await provisionTutor({ model, installed: status?.installed === true, engines, onLocalEngine: setStatus, onEngines: setEngines });
+      if (!model.installed) setFirstReply(true);
       setLocalModels(null);
     } catch (reason) {
-      if (isCancelledError(reason)) {
+      if (isCancelledError(reason) && wasPaused()) {
+        // Its bar stays, with the way to go on.
+      } else if (isCancelledError(reason)) {
         setProgress(null);
         announceCancelled();
       } else {
@@ -1008,7 +1016,7 @@ function Studio(props: StudioProps) {
             scheduleLibraryReload();
           }
         },
-        installProgress: (next) => setProgress(next.stage === 'cancelled' ? null : next),
+        installProgress: (next) => setProgress((held) => nextProgress(held, next)),
         libraryChanged: (payload?: LibraryChanged) => {
           scheduleLibraryReload();
           const idOrSlug = payload?.explainerId || payload?.slug;
@@ -2047,8 +2055,18 @@ function Studio(props: StudioProps) {
                       busy: provisioning,
                       progress,
                       run: () => void setUpTutor(matched),
-                      onCancel: () => void cancelDownload(matched.repoId),
+                      onPause: () => void pauseDownload((reason) => notify(errorText(reason), 'bad'), matched.repoId),
+                      onCancel: () => void cancelDownload(matched.repoId, { paused: progress?.stage === 'paused' }),
                       cancelling: cancellingDownload,
+                      onTuned: readLocalModels,
+                    }
+                  : undefined
+              }
+              onFirstReply={
+                firstReply && !locked
+                  ? (text) => {
+                      setFirstReply(false);
+                      if (text) void chat.send(text);
                     }
                   : undefined
               }

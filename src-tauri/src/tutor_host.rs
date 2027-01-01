@@ -721,6 +721,7 @@ pub struct AppTutorHost {
     /// The files of this turn, handed to a build it queues.
     turn_attachment_ids: Vec<String>,
     turn_attachments: Vec<ProcessedAttachment>,
+    style: tutor::ChatStyle,
 }
 
 impl AppTutorHost {
@@ -741,7 +742,13 @@ impl AppTutorHost {
             quiet: false,
             turn_attachment_ids: Vec::new(),
             turn_attachments: Vec::new(),
+            style: tutor::ChatStyle::default(),
         }
+    }
+
+    pub fn with_style(mut self, style: tutor::ChatStyle) -> Self {
+        self.style = style;
+        self
     }
 
     pub fn for_conversation(mut self, conversation_id: impl Into<String>) -> Self {
@@ -1976,8 +1983,13 @@ impl TutorHost for AppTutorHost {
         self.external_mcp_tools
     }
 
+    fn chat_style(&self) -> tutor::ChatStyle {
+        self.style.clone()
+    }
+
     fn builds(&self) -> Option<&dyn BuildQueue> {
-        (self.conversation_id.is_some() && !self.quiet).then_some(self as &dyn BuildQueue)
+        // The builder writes lessons. Elsewhere a chat writes its own documents.
+        (self.conversation_id.is_some() && !self.quiet && protocol::product::has_mode("study")).then_some(self as &dyn BuildQueue)
     }
 
     fn load_arc(&self) -> BoxFuture<'_, Option<tutor::Arc>> {

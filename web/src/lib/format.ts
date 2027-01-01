@@ -113,7 +113,8 @@ export function modelMarks(model: ModelCatalogItem, figures: boolean): string[] 
   const mark = (on: boolean | undefined, name: MessageKey, figure: string) =>
     on ? [[t(name), figures && figure].filter(Boolean).join(' · ')] : [];
   return [
-    ...mark(model.recommendedForHost, 'model.recommended', speed ? `${speed}+ tok/s` : ''),
+    // The badge beside the grades says the speed once.
+    ...mark(model.recommendedForHost, 'model.recommended', speed && !model.isFastBadge ? `${speed}+ tok/s` : ''),
     ...mark(model.deepestForHost, 'model.deepest', '0 B SSD'),
   ];
 }

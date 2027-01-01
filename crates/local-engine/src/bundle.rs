@@ -15,8 +15,26 @@ const QUARANTINE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const QUARANTINE_CLEAR_TIMEOUT: Duration = Duration::from_secs(120);
 const CODESIGN_TIMEOUT: Duration = Duration::from_secs(600);
 
+const WATCH_EVERY: Duration = Duration::from_millis(100);
+
 /// Run a tool with stdin closed, bounded by `limit`, and return its stdout.
 pub async fn run_bounded(program: &Path, args: &[&OsStr], limit: Duration) -> Result<String> {
+    run_watched(program, args, limit, |_| ()).await
+}
+
+/// [`run_bounded`], showing `watch` the process a few times a second while it runs.
+pub async fn run_watched(program: &Path, args: &[&OsStr], limit: Duration, watch: impl FnMut(u32)) -> Result<String> {
+    run_watched_without_env(program, args, &[], limit, watch).await
+}
+
+/// [`run_watched`], stripping `remove_env` variables from the spawned child environment.
+pub async fn run_watched_without_env(
+    program: &Path,
+    args: &[&OsStr],
+    remove_env: &[&str],
+    limit: Duration,
+    mut watch: impl FnMut(u32),
+) -> Result<String> {
     let name = program.file_name().unwrap_or_default().to_string_lossy();
     let mut command = Command::new(program);
     command
@@ -25,7 +43,26 @@ pub async fn run_bounded(program: &Path, args: &[&OsStr], limit: Duration) -> Re
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(limit, command.output())
+    for key in remove_env {
+        command.env_remove(key);
+    }
+    let running = async {
+        let child = command.spawn()?;
+        let pid = child.id();
+        let output = child.wait_with_output();
+        tokio::pin!(output);
+        loop {
+            tokio::select! {
+                done = &mut output => return done,
+                () = tokio::time::sleep(WATCH_EVERY) => {
+                    if let Some(pid) = pid {
+                        watch(pid);
+                    }
+                }
+            }
+        }
+    };
+    let output = tokio::time::timeout(limit, running)
         .await
         .map_err(|_| LocalEngineError::Unavailable(format!("{name} timed out")))?
         .map_err(LocalEngineError::io(format!("run {name}")))?;

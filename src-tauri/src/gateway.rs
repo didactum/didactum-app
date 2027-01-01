@@ -28,6 +28,8 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
+use crate::power::{Hold, KeepAwake};
+
 const RECENT: usize = 40;
 /// Agents send whole files and images.
 const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
@@ -44,6 +46,37 @@ pub struct Upstream {
     pub model: String,
     /// What an agent may ask for by name. Any other name becomes `model`.
     pub known: Vec<String>,
+    /// The person's own, for every agent.
+    pub custom_instructions: Option<String>,
+}
+
+/// Put the person's instructions at the end of the system prompt, in the shape the agent's API
+/// has for one. Always the same bytes in the same place, so the engine's prefix cache holds.
+fn add_instructions(path: &str, body: &mut Value, text: &str) {
+    let block = tutor::custom_instructions_block(text);
+    let append = |to: &mut Value| match to {
+        Value::String(own) => {
+            own.push_str("\n\n");
+            own.push_str(&block);
+        }
+        Value::Array(parts) => parts.push(json!({ "type": "text", "text": block })),
+        other => *other = json!(block),
+    };
+    match path {
+        "/v1/messages" | "/v1/messages/count_tokens" => append(&mut body["system"]),
+        "/v1/responses" => append(&mut body["instructions"]),
+        "/v1/chat/completions" => {
+            let Some(messages) = body["messages"].as_array_mut() else {
+                return;
+            };
+            let is_system = |m: &Value| matches!(m["role"].as_str(), Some("system" | "developer"));
+            match messages.iter_mut().take_while(|m| is_system(m)).last() {
+                Some(system) => append(&mut system["content"]),
+                None => messages.insert(0, json!({ "role": "system", "content": block })),
+            }
+        }
+        _ => {}
+    }
 }
 
 pub type Resolver =
@@ -85,12 +118,12 @@ struct Traffic {
 }
 
 /// Counts a request from its arrival to the last byte of its reply.
-struct InFlight(Arc<Traffic>);
+struct InFlight(Arc<Traffic>, #[allow(dead_code, reason = "held, not read")] Option<Hold>);
 
 impl InFlight {
-    fn new(traffic: &Arc<Traffic>) -> Self {
+    fn new(traffic: &Arc<Traffic>, awake: Option<&Arc<KeepAwake>>) -> Self {
         traffic.in_flight.fetch_add(1, Ordering::SeqCst);
-        Self(Arc::clone(traffic))
+        Self(Arc::clone(traffic), awake.map(KeepAwake::hold))
     }
 }
 
@@ -125,6 +158,7 @@ pub struct Gateway {
     port: AtomicU16,
     traffic: Arc<Traffic>,
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    awake: Option<Arc<KeepAwake>>,
 }
 
 impl Gateway {
@@ -135,7 +169,14 @@ impl Gateway {
             port: AtomicU16::new(port),
             traffic: Arc::default(),
             task: tokio::sync::Mutex::new(None),
+            awake: None,
         }
+    }
+
+    /// Hold the Mac awake while an agent waits for an answer.
+    pub fn keeping_awake(mut self, awake: Arc<KeepAwake>) -> Self {
+        self.awake = Some(awake);
+        self
     }
 
     /// `http://127.0.0.1:<port>`.
@@ -184,6 +225,7 @@ impl Gateway {
             traffic: Arc::clone(&self.traffic),
             client: Client::builder(TokioExecutor::new()).build_http(),
             served: Mutex::default(),
+            awake: self.awake.clone(),
         });
         *task = Some(tokio::spawn(async move {
             // Dropped with this task, so stopping also ends the open connections.
@@ -231,6 +273,7 @@ struct Server {
     /// The models the app has run on. An agent still asking for an earlier one was set up with
     /// it and gets the current one.
     served: Mutex<Vec<String>>,
+    awake: Option<Arc<KeepAwake>>,
 }
 
 type Reply = Response<ReplyBody>;
@@ -249,7 +292,7 @@ fn failure(status: StatusCode, message: &str) -> Reply {
 }
 
 /// The engine must be on this Mac.
-fn on_this_mac(base_url: &str) -> bool {
+pub(crate) fn on_this_mac(base_url: &str) -> bool {
     base_url
         .parse::<http::Uri>()
         .ok()
@@ -385,7 +428,7 @@ impl Server {
 
     async fn forward(&self, request: Request<Incoming>) -> Reply {
         let started = Instant::now();
-        let in_flight = InFlight::new(&self.traffic);
+        let in_flight = InFlight::new(&self.traffic, self.awake.as_ref());
         let (parts, body) = request.into_parts();
         let path = parts.uri.path().to_string();
         let agent = agent_name(
@@ -405,6 +448,9 @@ impl Server {
         let asked = body.get("model").and_then(Value::as_str).unwrap_or_default();
         if !self.may_choose(asked, &upstream) {
             body["model"] = json!(upstream.model);
+        }
+        if let Some(text) = &upstream.custom_instructions {
+            add_instructions(&path, &mut body, text);
         }
         let path_and_query = parts.uri.path_and_query().map_or(path.as_str(), |p| p.as_str()).to_string();
         let mut meter = Meter::new(Arc::clone(&self.traffic), agent, path, started);
@@ -498,7 +544,7 @@ impl Server {
     }
 
     async fn ask(&self, prompt: &str) -> Result<String, String> {
-        let _in_flight = InFlight::new(&self.traffic);
+        let _in_flight = InFlight::new(&self.traffic, self.awake.as_ref());
         let upstream = self.upstream().await.map_err(|(_, message)| message)?;
         let body = json!({ "model": upstream.model, "stream": false,
             "messages": [{ "role": "user", "content": prompt }] });
@@ -806,6 +852,7 @@ mod tests {
                     api_key: "engine-key".into(),
                     model: active.lock().unwrap().clone(),
                     known: vec!["picked".into(), "also-here".into(), "next".into()],
+                    custom_instructions: None,
                 };
                 Box::pin(async move { Ok(upstream) })
             }))
@@ -862,6 +909,27 @@ data: {\"choices\":[{\"delta\":{\"content\":\" again\"}}]}\n\ndata: [DONE]\n\n";
         assert_eq!(traffic.local_words_written, 8);
         assert_eq!(traffic.external_words_sent, 0);
         assert_eq!(traffic.requests[0].agent, "Claude Code");
+    }
+
+    #[test]
+    fn custom_instructions_join_the_end_of_an_agents_system_prompt() {
+        let with = |path: &str, mut body: Value| {
+            add_instructions(path, &mut body, "Be brief.");
+            body
+        };
+        let block = tutor::custom_instructions_block("Be brief.");
+        let (joined, user) = (format!("Own\n\n{block}"), json!({ "role": "user", "content": "hi" }));
+        assert_eq!(with("/v1/messages", json!({ "system": "Own" }))["system"], joined);
+        assert_eq!(with("/v1/messages", json!({}))["system"], block);
+        let parts = with("/v1/messages", json!({ "system": [{ "type": "text", "text": "Own" }] }));
+        assert_eq!(parts["system"][1], json!({ "type": "text", "text": block }));
+        assert_eq!(with("/v1/responses", json!({ "instructions": null }))["instructions"], block);
+
+        let own = json!({ "messages": [{ "role": "system", "content": "Own" }, user] });
+        assert_eq!(with("/v1/chat/completions", own)["messages"][0]["content"], joined);
+        let none = with("/v1/chat/completions", json!({ "messages": [user] }));
+        assert_eq!(none["messages"], json!([{ "role": "system", "content": block }, user]));
+        assert_eq!(with("/v1/embeddings", json!({ "input": "x" })), json!({ "input": "x" }));
     }
 
     #[tokio::test]

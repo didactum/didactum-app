@@ -43,6 +43,8 @@ const PATHS = {
   tool: 'M14 6a4 4 0 0 0-5 5l-6 6 3 3 6-6a4 4 0 0 0 5-5l-3 3-3-3z',
   cpu: 'M7 7h10v10H7zM10 10h4v4h-4zM9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4',
   file: 'M6 3h9l4 4v14H6zM15 3v4h4',
+  folder: 'M3 6h6l2 2h10v11H3z',
+  arrow: 'M5 12h14M13 6l6 6-6 6',
   history: 'M4 5v5h5M4.5 10A8 8 0 1 1 4 13M12 8v5l3 2',
   link: 'M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-1 1M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l1-1',
   reload: 'M20 5v5h-5M19.5 10A8 8 0 1 0 20 13',

@@ -27,3 +27,13 @@ telemetry_url = "https://didactum.org/api/telemetry/events"
 release_channel_base = ""
 tagline = "A teacher at the board, offline."
 gateway_port = 18420
+# Who the assistant is outside study mode; empty keeps the built-in line.
+system_prompt = ""
+# What a chat outside study mode may be asked to make: diagrams, slides, cheatsheets, notebooks, stage.
+optional_producers = []
+# Where an account or a team is managed; empty for none.
+portal_url = ""
+# A model that writes this many tokens a second on this Mac wears the badge.
+fast_badge_tok_s = 100
+fast_badge_label = "Fast"
+# fast_badge_icon = "badge.svg"  # a one-colour SVG next to this file

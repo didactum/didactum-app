@@ -25,6 +25,10 @@ const ADVICE_TIMEOUT: Duration = Duration::from_secs(5);
 const ADVICE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const ADVICE_RETRY: Duration = Duration::from_secs(30 * 60);
 const SETTING_SENT_VERSION: &str = "benchmark_sent_version";
+/// Tokens a second of this Mac's last replies, by published model. Never leaves it.
+const SETTING_OWN_SPEED: &str = "own_speed";
+/// The median of so few replies follows a new engine within a day.
+const OWN_SPEEDS_KEPT: usize = 5;
 const POST_TIMEOUT: Duration = Duration::from_secs(10);
 /// A shorter reply says little about speed.
 const MIN_TOKENS: u64 = 32;
@@ -58,6 +62,8 @@ pub struct HardwareReport {
     pub recommended_models: Vec<String>,
     /// `None` until the local model has answered.
     pub measured: Option<Measured>,
+    /// What the engine wrote to disk while it was probed, where that was watched.
+    pub probe_writes_bytes: Option<u64>,
 }
 
 #[derive(Default)]
@@ -66,6 +72,7 @@ pub struct Bench {
     /// The engine process and its disk counter at the end of the last reply.
     disk: Mutex<Option<(u32, u64)>>,
     ready: Notify,
+    probed: tokio::sync::Mutex<Option<local_engine::hardware::Probed>>,
 }
 
 impl Bench {
@@ -97,6 +104,7 @@ impl Bench {
         };
         let version = state.local_engine.engine_version();
         if let Some(measured) = measure(model, version, sample, counter.saturating_sub(before)) {
+            remember_speed(state, &measured);
             *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(measured);
             self.wake();
         }
@@ -104,6 +112,46 @@ impl Bench {
 
     fn last(&self) -> Option<Measured> {
         self.last.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+/// Add a speed to what is kept and give the median of each model.
+fn own_speeds(kept: &mut Value, new: Option<(&str, f64)>) -> Vec<(String, f64)> {
+    if !kept.is_object() {
+        *kept = json!({});
+    }
+    if let Some((model, speed)) = new {
+        let mut list = kept[model].as_array().cloned().unwrap_or_default();
+        list.push(json!(speed));
+        let extra = list.len().saturating_sub(OWN_SPEEDS_KEPT);
+        kept[model] = json!(list[extra..]);
+    }
+    let median = |list: &Value| {
+        let mut speeds: Vec<f64> = list.as_array()?.iter().filter_map(Value::as_f64).collect();
+        speeds.sort_by(f64::total_cmp);
+        speeds.get(speeds.len() / 2).copied()
+    };
+    kept.as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(model, list)| Some((model.clone(), median(list)?)))
+        .collect()
+}
+
+fn remember_speed(state: &AppState, measured: &Measured) {
+    let mut kept = state.machine_db.get_setting(SETTING_OWN_SPEED).ok().flatten().unwrap_or_default();
+    let own = own_speeds(&mut kept, Some((&measured.active_model, measured.decode_tok_s)));
+    if let Err(error) = state.machine_db.set_setting(SETTING_OWN_SPEED, &kept) {
+        tracing::info!(%error, "could not keep the model's speed");
+    }
+    state.local_engine.update_pace(|pace| pace.own = own);
+}
+
+/// What this Mac measured in earlier sessions, for the grades on the model cards.
+pub fn recall_speeds(state: &AppState) {
+    if let Ok(Some(mut kept)) = state.machine_db.get_setting(SETTING_OWN_SPEED) {
+        let own = own_speeds(&mut kept, None);
+        state.local_engine.update_pace(|pace| pace.own = own);
     }
 }
 
@@ -159,6 +207,7 @@ fn report(
         tier: hardware.tier.clone(),
         recommended_models,
         measured,
+        probe_writes_bytes: None,
     }
 }
 
@@ -198,10 +247,23 @@ pub async fn probe_bandwidth(state: &AppState) {
     let Some(binary) = state.local_engine.status().binary_path else {
         return;
     };
-    let probed_gb_s = local_engine::hardware::probe_bandwidth(Path::new(&binary)).await;
-    if probed_gb_s.is_some() {
-        state.local_engine.update_pace(|pace| pace.gpu.probed_gb_s = probed_gb_s);
+    // Two probes at once would each find half a Mac.
+    let mut probed = state.bench.probed.lock().await;
+    if probed.is_some() {
+        return;
     }
+    *probed = local_engine::hardware::probe_bandwidth(Path::new(&binary)).await;
+    if let Some(found) = *probed {
+        state.local_engine.update_pace(|pace| pace.gpu.probed_gb_s = Some(found.gb_s));
+    }
+}
+
+/// The report once this Mac has been probed: what the first run waits for.
+pub async fn tune(state: &Arc<AppState>) -> Result<HardwareReport, ApiError> {
+    probe_bandwidth(state).await;
+    let mut report = probe(state).await?;
+    report.probe_writes_bytes = state.bench.probed.lock().await.and_then(|found| found.ssd_writes_bytes);
+    Ok(report)
 }
 
 /// Where the brand's server recommends models for this Mac.
@@ -286,6 +348,17 @@ mod tests {
         let mut sample = InferenceSample { usage: Some(usage), ..Default::default() };
         sample.timing.ttft_ms = Some(180);
         sample
+    }
+
+    #[test]
+    fn a_models_own_speed_is_the_median_of_its_last_replies() {
+        let mut kept = Value::Null;
+        for speed in [900.0, 60.0, 61.0, 20.0, 62.0, 63.0] {
+            own_speeds(&mut kept, Some(("org/a", speed)));
+        }
+        // The first has gone, and one slow reply does not decide.
+        assert_eq!(own_speeds(&mut kept, Some(("org/b", 9.5))), [("org/a".into(), 61.0), ("org/b".into(), 9.5)]);
+        assert!(own_speeds(&mut json!("damaged"), None).is_empty());
     }
 
     #[test]

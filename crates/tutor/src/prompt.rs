@@ -7,12 +7,33 @@ use protocol::types::{
 use crate::arc::Arc;
 use crate::capabilities::recent_formats_block;
 use crate::skills::SkillRegistry;
-use crate::tools::{ActiveMisconception, BuildNote, BuildPhase, LibraryOutline, SyllabusOutline};
+use crate::tools::{
+    may_draw, producer_kinds, ActiveMisconception, BuildNote, BuildPhase, LibraryOutline, SyllabusOutline,
+};
 
 const MAX_PROMPT_MISCONCEPTIONS: usize = 6;
 const MAX_PROMPT_BRIDGES: usize = 5;
 /// A lesson counts as mastered from this score.
 const BRIDGE_MASTERY: f64 = 0.8;
+
+/// How a `<stage>` block is written, for the tutor and for a chat that may draw.
+macro_rules! stage_syntax {
+    () => {
+        r##"Open ONE <stage> block per turn, one line per action, close </stage>. Lines draw in order: cause before effect, labels with objects. None of it shows in chat. Put <stage> before chat. Switch forms with @<form-id> (`arch.k8s`, `audio.strudel`, `board`, `chem.molecule`, `cutaway`, `explainer`, `haptics.motif`, `html`, `kinetic`, `math`, `math.lab`, `mermaid`, `motion`, `plot`, `sculpt`, `shader.wave`, `stack`, `study.quiz`, `svg`; never `@form`).
+  scene "title"  fresh board
+  put ID "label" as:KIND right-of ID  (below, above, inside; relative only)
+  link A -> B "label"
+  write ID "words or $math$"  reusing an ID morphs it
+  mark ID circle|underline|strike|spotlight|lie why:"..."|reveal
+  set ID key:value
+  sound rise|fall
+  say "..."  voice; [word]{a}, end any line with @a
+  beat  pause; beat wait:ID waits for learner
+  drop ID
+Movable: handle, slider, toggle, vector, token; feel:heavy|sticky|snap|detent.
+"##
+    };
+}
 
 /// Static core kept byte-identical across turns and sessions so the local engine's SSD KV prefix cache
 /// achieves maximum reuse. Everything that varies (learner profile, library) comes after it,
@@ -45,19 +66,9 @@ MAKING THINGS
 - File under an existing subject and topic.
 
 THE STAGE
-Open ONE <stage> block per turn, one line per action, close </stage>. Lines draw in order: cause before effect, labels with objects. None of it shows in chat. Put <stage> before chat. Switch forms with @<form-id> (`arch.k8s`, `audio.strudel`, `board`, `chem.molecule`, `cutaway`, `explainer`, `haptics.motif`, `html`, `kinetic`, `math`, `math.lab`, `mermaid`, `motion`, `plot`, `sculpt`, `shader.wave`, `stack`, `study.quiz`, `svg`; never `@form`).
-  scene "title"  fresh board
-  put ID "label" as:KIND right-of ID  (below, above, inside; relative only)
-  link A -> B "label"
-  write ID "words or $math$"  reusing an ID morphs it
-  mark ID circle|underline|strike|spotlight|lie why:"..."|reveal
-  set ID key:value
-  sound rise|fall
-  say "..."  voice; [word]{a}, end any line with @a
-  beat  pause; beat wait:ID waits for learner
-  drop ID
-Movable: handle, slider, toggle, vector, token; feel:heavy|sticky|snap|detent.
-Edit later: <stage edit:ID>, changed lines only.
+"##,
+    stage_syntax!(),
+    r##"Edit later: <stage edit:ID>, changed lines only.
 
 BOARD CRAFT
 - Ask for a prediction before revealing (handle + `beat wait:`, then compare to truth), or hide one lie (`mark ID lie why:"..."`: a real misconception, exposed on the same board). Then state the idea plainly once.
@@ -278,13 +289,91 @@ pub fn build_system_prompt_for_turn(
     DIDACTUM_STATIC_SYSTEM_PROMPT.to_string()
 }
 
-/// The system prompt of a build without study mode: an assistant, with no tutor persona or tools.
-pub fn plain_system_prompt() -> String {
-    format!(
-        "You are {}, an assistant running on this Mac. Answer directly, in the user's language. \
-         Put code in fenced Markdown blocks and math in $...$ or $$...$$.",
-        protocol::brand::DISPLAY
-    )
+/// How one chat is set up: what the person asked of every reply, and what it may make. Both are
+/// part of the system prompt, which so stays the same bytes from turn to turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatStyle {
+    pub custom_instructions: Option<String>,
+    /// Some of `protocol::product::OPTIONAL_PRODUCERS`. Only a chat outside study mode reads it.
+    pub producers: Vec<String>,
+}
+
+/// The longest custom instructions kept: they are sent with every message.
+pub const MAX_CUSTOM_INSTRUCTIONS_CHARS: usize = 4_000;
+
+/// The one spelling of custom instructions: trimmed, `\n` line ends, no control characters.
+/// `None` when nothing is left.
+pub fn clean_custom_instructions(raw: &str) -> Option<String> {
+    let text: String = raw
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|c| matches!(c, '\n' | '\t') || !c.is_control())
+        .collect();
+    let text: String = text.trim().chars().take(MAX_CUSTOM_INSTRUCTIONS_CHARS).collect();
+    let text = text.trim_end();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// The block custom instructions are sent in, here and to the coding agents.
+pub fn custom_instructions_block(text: &str) -> String {
+    format!("CUSTOM INSTRUCTIONS\nFrom the person you are working for, for every conversation:\n{text}")
+}
+
+pub(crate) fn push_custom_instructions(prompt: &mut String, style: &ChatStyle) {
+    if let Some(text) = style.custom_instructions.as_deref().and_then(clean_custom_instructions) {
+        prompt.push_str("\n\n");
+        prompt.push_str(&custom_instructions_block(&text));
+        prompt.push_str("\nThey shape what you say and how. The rules above still hold.");
+    }
+}
+
+const PLAIN_DRAWING: &str = concat!(
+    r##"
+
+DRAWING
+Draw when it is asked for, or when a picture answers better than words. A drawing is a <stage> block in your reply; it opens beside the chat.
+"##,
+    stage_syntax!(),
+    r##"Forms to reach for first: `@mermaid` (flow, sequence, state, class and ER diagrams), `@plot` (Vega-Lite JSON with inline `data.values`), `@kinetic` and `@motion` for things that move.
+
+<stage>
+scene "Where a request goes"
+@mermaid
+flowchart LR
+  App --> Gateway --> Model
+@end
+</stage>
+
+<stage>
+scene "Sales by quarter"
+@plot
+{"mark":"bar","data":{"values":[{"q":"Q1","n":12},{"q":"Q2","n":19}]},"encoding":{"x":{"field":"q","type":"nominal"},"y":{"field":"n","type":"quantitative"}}}
+@end
+</stage>"##
+);
+
+/// The system prompt of a chat outside study mode: an assistant, with no tutor persona.
+pub fn plain_system_prompt(style: &ChatStyle) -> String {
+    let mut prompt = match protocol::product::SYSTEM_PROMPT {
+        "" => format!(
+            "You are {}, an assistant running on this Mac. Answer directly, in the user's language. \
+             Put code in fenced Markdown blocks and math in $...$ or $$...$$.",
+            protocol::brand::DISPLAY
+        ),
+        own => own.to_string(),
+    };
+    if !producer_kinds(&style.producers).is_empty() {
+        prompt.push_str(
+            "\n\nMAKING FILES\nWhen a document is asked for, write it with `make`, then say in one line what is in it. \
+             One new document per reply. If `make` returns ok:false, fix the call and try once more.",
+        );
+    }
+    if may_draw(&style.producers) {
+        prompt.push_str(&PLAIN_DRAWING.replace("waits for learner", "waits for an answer"));
+    }
+    push_custom_instructions(&mut prompt, style);
+    prompt
 }
 
 /// Like [`build_system_prompt_for_turn`], accepting a layered [`SkillRegistry`].

@@ -1,22 +1,32 @@
-// The window of a build without study mode (`profile = "personal"`): Chat and Code, nothing
-// about learning. Chosen in `App` from brand.toml.
+// The window of a build without study mode (`profile = "personal"`): Chat, Tasks and Code,
+// nothing about learning. Chosen in `App` from brand.toml.
 
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText, subscribeEvents } from './api';
 import { BRAND, PRODUCT } from './brand.generated';
 import { CodeView } from './components/CodeView';
+import { FirstReply, FirstRunCard } from './components/FirstRun';
 import { BrandMark, Icon, type IconName } from './components/Icons';
+import { LessonCard } from './components/LessonCard';
+import { License } from './components/License';
 import { findLocalModel, folderId, LocalModelPicker } from './components/LocalModelPicker';
+import { type Made, MadePane } from './components/MadePane';
+import { FastBadge, speedLine } from './components/ModelGrades';
 import { SafeMode } from './components/SafeMode';
+import { TasksView } from './components/TasksView';
+import { TutorDownload } from './components/TierPicker';
 import { notify, Toasts } from './components/ui';
+import { CustomInstructions } from './components/CustomInstructions';
 import { useAppUpdate, switchUpdateChannel } from './hooks/useAppUpdate';
 import { useChat } from './hooks/useChat';
-import { announceCancelled, expectCancel, useDownloadCancel } from './hooks/useDownloadCancel';
+import { announceCancelled, expectCancel, nextProgress, pauseDownload, useDownloadCancel, wasPaused } from './hooks/useDownloadCancel';
+import { useLessonBuilds } from './hooks/useLessonBuilds';
 import { getLocale, LANGUAGES, type Locale, type MessageKey, setLocale, t, useLocale } from './i18n';
-import { isCancelledError, loadBootstrap, provisionTutor } from './lib/engines';
+import { hardwareModel, isCancelledError, loadBootstrap, provisionTutor } from './lib/engines';
 import { aiStatus, gigabytes } from './lib/format';
 import { Markdown } from './lib/markdown';
 import { applyTheme, storedTheme } from './lib/prefs';
+import { OFFERS_VISUALS, useVisuals } from './lib/visuals';
 import type {
   AppUpdateStatus,
   HardwareReport,
@@ -30,16 +40,22 @@ import type {
   UpdateChannel,
 } from './types';
 
-type View = 'chat' | 'code' | 'settings';
+type Mode = 'chat' | 'tasks' | 'code';
+type View = Mode | 'settings';
 
 const fail = (reason: unknown) => notify(errorText(reason), 'bad');
 
 /** Downloads, installs and switches models; shared by the empty chat and Settings. */
-function useModels() {
+function useModels(onFirstReady?: () => void) {
   const [status, setStatus] = useState<LocalEngineStatus | null>(null);
   const [models, setModels] = useState<ModelCatalogItem[] | null>(null);
   const [progress, setProgress] = useState<InstallProgress | null>(null);
   const [busy, setBusy] = useState(false);
+  /** What the running or paused download brings. */
+  const [target, setTarget] = useState<ModelCatalogItem | null>(null);
+  const [paused, setPaused] = useState(false);
+  const firstReadyRef = useRef(onFirstReady);
+  firstReadyRef.current = onFirstReady;
   const { cancelling, cancel } = useDownloadCancel({ cancelled: () => setProgress(null), failed: fail });
 
   /** What the server serves may be named differently from the model's own card. */
@@ -52,25 +68,48 @@ function useModels() {
     void reload();
     return subscribeEvents({
       localEngineStatus: setStatus,
-      installProgress: (next) => setProgress(next.stage === 'cancelled' ? null : next),
+      installProgress: (next) => setProgress((held) => nextProgress(held, next)),
       reconnected: () => void reload(),
     });
   }, []);
 
-  const use = async (model: ModelCatalogItem) => {
-    if (busy) return;
+  /** False if it did not get as far as answering. */
+  const use = async (model: ModelCatalogItem): Promise<boolean> => {
+    if (busy) return false;
+    const isFirstModel = !model.installed && !models?.some((m) => m.installed) && !status?.activeModel;
     expectCancel();
     setBusy(true);
-    setProgress(null);
+    setTarget(model);
+    setPaused(false);
+    // A download goes on from what its bar already shows.
+    if (!paused || model.id !== target?.id) setProgress(null);
+    let ready = false;
     try {
       await provisionTutor({ model, installed: status?.installed === true, onLocalEngine: setStatus });
+      ready = true;
     } catch (reason) {
-      if (isCancelledError(reason)) announceCancelled();
-      else fail(reason);
+      if (!isCancelledError(reason)) fail(reason);
+      else if (wasPaused()) setPaused(true);
+      else announceCancelled();
     }
-    setProgress(null);
+    if (!wasPaused()) {
+      setProgress(null);
+      setTarget(null);
+    }
     await reload();
     setBusy(false);
+    if (ready && isFirstModel) firstReadyRef.current?.();
+    return ready;
+  };
+  const pause = () => void pauseDownload(fail, target?.repoId);
+  const drop = () => {
+    const wasPausedNow = paused;
+    void cancel(target?.repoId, { paused: wasPausedNow }).then((ok) => {
+      if (ok && wasPausedNow) {
+        setPaused(false);
+        setTarget(null);
+      }
+    });
   };
 
   const remove = async (model: ModelCatalogItem) => {
@@ -92,7 +131,7 @@ function useModels() {
     setBusy(false);
   };
 
-  return { status, models, active, progress, busy, cancelling, cancel, use, remove, fullSpeed };
+  return { status, models, active, progress, target, paused, busy, cancelling, cancel: drop, pause, reload, use, remove, fullSpeed };
 }
 
 /** The plan this Mac is on, for the settings and for what each model costs. */
@@ -104,10 +143,30 @@ function useLicense() {
 
 type Models = ReturnType<typeof useModels>;
 
+/** Nothing on this Mac can answer yet. */
+const modelMissing = ({ models, status }: Models) => models !== null && !models.some((m) => m.installed) && !status?.activeModel;
+
 const priceOf = (model: ModelCatalogItem) => t(model.tier === 'smart' || model.tier === 'genius' ? 'work.paid' : 'work.noCost');
 
+function ModelDownload({ models }: { models: Models }) {
+  const { target, progress, paused } = models;
+  if (!target || !(models.busy || paused)) return null;
+  const arriving = progress !== null && (paused || !progress.done);
+  return (
+    <TutorDownload
+      label={arriving ? t('localEngine.downloadingModel', { name: target.displayName }) : t('ai.loading')}
+      progress={arriving ? progress : null}
+      paused={paused}
+      onPause={models.pause}
+      onResume={() => void models.use(target)}
+      onCancel={arriving ? models.cancel : undefined}
+      cancelling={models.cancelling}
+    />
+  );
+}
+
 function ModelChoice({ models, license }: { models: Models; license: LicenseStatus | null }) {
-  const { status, progress } = models;
+  const { status } = models;
   return (
     <>
       <LocalModelPicker
@@ -120,22 +179,13 @@ function ModelChoice({ models, license }: { models: Models; license: LicenseStat
         priceOf={license?.state === 'free' ? priceOf : undefined}
         figures
       />
-      {models.busy && (
-        <p class="work-progress" role="status">
-          <span>{progress?.message ?? t('chat.thinking')}</span>
-          {progress && (
-            <button type="button" class="button small ghost" disabled={models.cancelling} onClick={() => void models.cancel()}>
-              {t('common.cancel')}
-            </button>
-          )}
-        </p>
-      )}
+      <ModelDownload models={models} />
     </>
   );
 }
 
-/** Which model answers, and whether it can right now. */
-function ActiveModel({ models }: { models: Models }) {
+/** Which model answers, how fast, and whether it can right now. */
+function ActiveModel({ models, thinking, writing }: { models: Models; thinking: boolean; writing: boolean }) {
   const { status, active, busy } = models;
   const installed = (models.models ?? []).filter((m) => m.installed);
   if (!status || !installed.length) return null;
@@ -158,44 +208,88 @@ function ActiveModel({ models }: { models: Models }) {
           </option>
         ))}
       </select>
-      <span role="status">{t(state === 'ready' ? 'ai.ready' : state === 'loading' ? 'ai.loading' : 'work.stopped')}</span>
+      <span class={state === 'loading' || thinking ? 'breathing' : undefined} role="status">
+        {t(state === 'loading' ? 'ai.loading' : state !== 'ready' ? 'work.stopped' : thinking ? 'chat.thinking' : 'ai.ready')}
+      </span>
+      {active?.isFastBadge && <FastBadge live={thinking || writing} bare />}
+      {(active?.decodeTokS ?? 0) > 0 && (
+        <span class={writing ? 'throughput racing' : 'throughput'} title={speedLine(active!)} dir="ltr">
+          {Math.round(active!.decodeTokS!)} tok/s
+        </span>
+      )}
     </div>
   );
 }
 
-function Chat({ chat, models, license }: { chat: ReturnType<typeof useChat>; models: Models; license: LicenseStatus | null }) {
+function Chat({
+  chat,
+  models,
+  license,
+  firstReply,
+  onFirstReply,
+}: {
+  chat: ReturnType<typeof useChat>;
+  models: Models;
+  license: LicenseStatus | null;
+  firstReply: boolean;
+  onFirstReply: (text: string | null) => void;
+}) {
   const files = useRef<HTMLInputElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const end = useRef<HTMLDivElement>(null);
   const turn = chat.turn;
   const running = turn?.status === 'streaming' || turn?.status === 'stopping';
-  const needsModel = models.models !== null && !models.models.some((m) => m.installed) && !models.status?.activeModel;
+  const needsModel = modelMissing(models);
   const empty = chat.messages.length === 0 && !turn;
+  const [visuals, toggleVisuals] = useVisuals(chat.activeId);
+  const builds = useLessonBuilds(chat.activeId);
+  const [page, setPage] = useState<string | null>(null);
+  useEffect(() => setPage(null), [chat.activeId]);
+  // A drawing opens itself; a page waits to be asked for.
+  const drawing = chat.liveStageOps?.length ? { ops: chat.liveStageOps, source: chat.liveStageSource ?? '' } : null;
+  const made: Made | null = page ? { page } : drawing;
+
+  /** The model to begin with, until the person would rather see them all. */
+  const [all, setAll] = useState(false);
+  const first = needsModel && !all ? (models.target ?? hardwareModel(models.models)) : null;
 
   useEffect(() => input.current?.focus(), [chat.activeId, chat.focusRequest]);
   useEffect(() => end.current?.scrollIntoView?.({ block: 'end' }), [chat.messages.length, turn?.text]);
 
   const send = () => {
     if (running || needsModel || (!chat.draft.trim() && !chat.attachments.length)) return;
+    if (firstReply) onFirstReply(null);
     const text = chat.draft;
     chat.setDraft('');
     void chat.send(text, { fromComposer: true });
   };
 
   return (
-    <section class="work-chat" aria-label={t('work.chat')}>
-      <ActiveModel models={models} />
+    <section class="work-chat" data-made={made ? true : undefined} aria-label={t('work.chat')}>
+      <ActiveModel models={models} thinking={running && !turn?.text} writing={running && Boolean(turn?.text)} />
       <div class="work-log">
-        {empty && <h1>{PRODUCT.tagline}</h1>}
+        {empty && !first && !firstReply && <h1>{PRODUCT.tagline}</h1>}
         {chat.messages.map((m) => (
           <article key={m.id} class={`work-message ${m.role}`} dir="auto">
             {m.role === 'user' ? <p>{m.content}</p> : <Markdown text={m.content} copyable />}
             {m.attachments?.map((a) => <small key={a.id}>{a.filename}</small>)}
+            {m.toolCalls?.map((tool) => {
+              const build = tool.build ? builds.byId[tool.build] : undefined;
+              if (build) return <LessonCard key={tool.id} build={build} builds={builds} onStage={page !== null && page === build.explainerId} onOpen={setPage} />;
+              const made = tool.ok ? tool.explainerId : null;
+              return (
+                made && (
+                  <button key={tool.id} type="button" class="button small" aria-pressed={page === made} onClick={() => setPage(made)}>
+                    <Icon name="board" size={14} /> {t('live.open')}
+                  </button>
+                )
+              );
+            })}
           </article>
         ))}
         {turn && (running || turn.error) && (
           <article class="work-message assistant" dir="auto">
-            {turn.text ? <Markdown text={turn.text} streaming /> : running && <p class="work-thinking">{t('chat.thinking')}</p>}
+            {turn.text ? <Markdown text={turn.text} streaming /> : running && <p class="work-thinking breathing">{t('chat.thinking')}</p>}
             {turn.error && (
               <p class="work-error" role="alert">
                 {turn.error}{' '}
@@ -206,7 +300,31 @@ function Chat({ chat, models, license }: { chat: ReturnType<typeof useChat>; mod
             )}
           </article>
         )}
-        {needsModel && <ModelChoice models={models} license={license} />}
+        {first ? (
+          <div class="work-first">
+            <FirstRunCard
+              models={models.models ?? []}
+              model={first}
+              tier={null}
+              onOther={() => setAll(true)}
+              busy={models.busy}
+              progress={models.progress}
+              run={() => void models.use(first)}
+              onPause={models.pause}
+              onCancel={models.cancel}
+              cancelling={models.cancelling}
+              onTuned={() => void models.reload()}
+            />
+          </div>
+        ) : (
+          needsModel && <ModelChoice models={models} license={license} />
+        )}
+        {firstReply && empty && !needsModel && (
+          <FirstReply
+            onPick={(text) => onFirstReply(text)}
+            onSkip={() => onFirstReply(null)}
+          />
+        )}
         <div ref={end} />
       </div>
       <form
@@ -241,6 +359,11 @@ function Chat({ chat, models, license }: { chat: ReturnType<typeof useChat>; mod
             event.currentTarget.value = '';
           }}
         />
+        {OFFERS_VISUALS && (
+          <button type="button" class="icon-button visuals" aria-label={t('work.visuals')} title={t('work.visuals')} aria-pressed={visuals} onClick={toggleVisuals}>
+            <Icon name="board" />
+          </button>
+        )}
         <textarea
           ref={input}
           rows={2}
@@ -266,85 +389,14 @@ function Chat({ chat, models, license }: { chat: ReturnType<typeof useChat>; mod
           </button>
         )}
       </form>
-    </section>
-  );
-}
-
-function License({ license, setLicense }: { license: LicenseStatus | null; setLicense: (next: LicenseStatus) => void }) {
-  const [key, setKey] = useState('');
-  /** Set while asking for a lost key: the address to send it to. */
-  const [email, setEmail] = useState<string | null>(null);
-  if (!license || license.state === 'always_unlocked') return null;
-
-  const line =
-    license.state === 'trial'
-      ? t('work.trial', { n: license.daysLeft ?? 0 })
-      : license.state === 'owned'
-        ? t('work.owned', { version: license.fallbackVersion ?? '' })
-        : license.state === 'licensed'
-          ? [t('work.licensed'), license.expires].filter(Boolean).join(' · ')
-          : t('work.free');
-
-  return (
-    <section>
-      <h2>{t('work.license')}</h2>
-      <p>{line}</p>
-      {email !== null ? (
-        <form
-          class="work-row"
-          onSubmit={(event) => {
-            event.preventDefault();
-            call('license_recover', { email }).then(() => {
-              setEmail(null);
-              notify(t('work.keySent'));
-            }, fail);
+      {made && (
+        <MadePane
+          made={made}
+          onClose={() => {
+            setPage(null);
+            if (!page) chat.dismissLiveStage?.();
           }}
-        >
-          <input
-            type="email"
-            required
-            autoFocus
-            autocomplete="email"
-            aria-label={t('work.licenseEmail')}
-            placeholder={t('work.licenseEmail')}
-            value={email}
-            onInput={(e) => setEmail(e.currentTarget.value)}
-          />
-          <button type="submit" class="button small" disabled={!email.trim()}>
-            {t('work.sendKey')}
-          </button>
-          <button type="button" class="button small ghost" onClick={() => setEmail(null)}>
-            {t('common.cancel')}
-          </button>
-        </form>
-      ) : (
-        <form
-          class="work-row"
-          onSubmit={(event) => {
-            event.preventDefault();
-            call<LicenseStatus>('license_activate', { key }).then((next) => {
-              setLicense(next);
-              setKey('');
-              // It may open a newer release, which then announces itself.
-              call('app_update_stage').catch(() => {});
-            }, fail);
-          }}
-        >
-          <input aria-label={t('work.licenseKey')} placeholder={t('work.licenseKey')} value={key} onInput={(e) => setKey(e.currentTarget.value)} />
-          <button type="submit" class="button small" disabled={!key.trim()}>
-            {t('work.activate')}
-          </button>
-          {license.plan && (
-            <button type="button" class="button small ghost" onClick={() => call<LicenseStatus>('license_deactivate').then(setLicense, fail)}>
-              {t('work.deactivate')}
-            </button>
-          )}
-        </form>
-      )}
-      {PRODUCT.apiBase && !license.plan && email === null && (
-        <button type="button" class="button small ghost" onClick={() => setEmail('')}>
-          {t('work.lostKey')}
-        </button>
+        />
       )}
     </section>
   );
@@ -368,18 +420,35 @@ const updateLine = ({ state, currentVersion: version }: AppUpdateStatus): string
         ? t('localEngine.appUpToDateShort', { version })
         : `${BRAND.DISPLAY} ${version}`;
 
-function Settings(props: { models: Models; license: LicenseStatus | null; setLicense: (next: LicenseStatus) => void }) {
+function Settings(props: { models: Models; license: LicenseStatus | null; setLicense: (next: LicenseStatus) => void; invite: string | null }) {
   const { models, license } = props;
   const [theme, setTheme] = useState<Theme>(storedTheme);
   const [app, setApp] = useState<AppUpdateStatus | null>(null);
   const [checking, setChecking] = useState(false);
-  const [reports, setReports] = useState<boolean | null>(null);
+  const [saved, setSaved] = useState<SavedSettings | null>(null);
+  const [reports, setReports] = useState(false);
+  const [awake, setAwake] = useState(true);
   const [mac, setMac] = useState<HardwareReport | null>(null);
   useEffect(() => {
     void call<HardwareReport>('hardware_bench').then(setMac, () => {});
     void call<AppUpdateStatus>('app_update_status').then(setApp, () => {});
-    if (REPORTS) void call<SavedSettings>('get_settings').then((s) => setReports(s?.telemetryEnabled === true), () => {});
+    void call<SavedSettings>('get_settings').then((s) => {
+      if (!s) return;
+      setReports(s.telemetryEnabled === true);
+      setAwake(s.keepAwake !== false);
+      setSaved(s);
+    }, () => {});
   }, []);
+
+  /** A switch that shows its new place at once, and goes back if it could not be saved. */
+  const change = (set: (on: boolean) => void, field: 'telemetryEnabled' | 'keepAwake') => (e: { currentTarget: HTMLInputElement }) => {
+    const on = e.currentTarget.checked;
+    set(on);
+    call('update_settings', { [field]: on }).catch((reason) => {
+      set(!on);
+      fail(reason);
+    });
+  };
 
   return (
     <div class="work-settings">
@@ -387,6 +456,11 @@ function Settings(props: { models: Models; license: LicenseStatus | null; setLic
         <h2>{t('work.model')}</h2>
         <ModelChoice models={models} license={license} />
       </section>
+      {saved && (
+        <section>
+          <CustomInstructions saved={saved.customInstructions ?? ''} />
+        </section>
+      )}
       {mac && (
         <section>
           <h2>{t('work.thisMac')}</h2>
@@ -401,7 +475,7 @@ function Settings(props: { models: Models; license: LicenseStatus | null; setLic
           )}
         </section>
       )}
-      <License license={license} setLicense={props.setLicense} />
+      {PRODUCT.licenseEnabled && <License license={license} setLicense={props.setLicense} invite={props.invite} />}
       <section class="work-prefs">
         <label>
           {t('studio.theme')}
@@ -436,20 +510,15 @@ function Settings(props: { models: Models; license: LicenseStatus | null; setLic
           />
           {t('ai.offline')}
         </label>
-        {reports !== null && (
+        {saved && (
           <label class="work-check">
-            <input
-              type="checkbox"
-              checked={reports}
-              onChange={(e) => {
-                const on = e.currentTarget.checked;
-                setReports(on);
-                call('update_settings', { telemetryEnabled: on }).catch((reason) => {
-                  setReports(!on);
-                  fail(reason);
-                });
-              }}
-            />
+            <input type="checkbox" checked={awake} onChange={change(setAwake, 'keepAwake')} />
+            {t('prefs.awake')}
+          </label>
+        )}
+        {saved && REPORTS && (
+          <label class="work-check">
+            <input type="checkbox" checked={reports} onChange={change(setReports, 'telemetryEnabled')} />
             {t('work.reports')}
           </label>
         )}
@@ -496,17 +565,22 @@ function Settings(props: { models: Models; license: LicenseStatus | null; setLic
   );
 }
 
-const NAV: [View, MessageKey, IconName][] = [
-  ['chat', 'work.chat', 'chat'],
-  ['code', 'nav.code', 'tool'],
-  ['settings', 'studio.openSettings', 'settings'],
-];
+const MODES = (
+  [
+    ['chat', 'work.chat', 'chat'],
+    ['tasks', 'mode.tasks', 'folder'],
+    ['code', 'nav.code', 'tool'],
+  ] as [Mode, MessageKey, IconName][]
+).filter(([id]) => PRODUCT.modes.includes(id));
 
 export function Workstation() {
   useLocale();
-  const [view, setView] = useState<View>(PRODUCT.defaultMode === 'code' ? 'code' : 'chat');
-  const models = useModels();
+  const [view, setView] = useState<View>(MODES.find(([id]) => id === PRODUCT.defaultMode)?.[0] ?? 'chat');
+  /** The first model has just arrived, and nothing was asked yet. */
+  const [firstReply, setFirstReply] = useState(false);
+  const models = useModels(() => setFirstReply(true));
   const [license, setLicense] = useLicense();
+  const [invite, setInvite] = useState<string | null>(null);
   const ready = models.status === null || aiStatus(models.status).state === 'ready';
   const [seed] = useState(() => loadBootstrap([]).then((info) => info?.conversations));
   const chat = useChat(BRAND.DISPLAY, ready, seed);
@@ -521,11 +595,25 @@ export function Workstation() {
           setView('chat');
           void events.current.select(null);
         },
+        licenseInvite: ({ code, error }) => {
+          setView('settings');
+          setInvite(code);
+          if (error) return notify(error, 'bad');
+          if (code) return;
+          notify(t('account.joined'));
+          void call<LicenseStatus>('license_status').then(setLicense, () => {});
+        },
         reconnected: () => void events.current.resync(),
       }),
     [],
   );
   const running = chat.turn?.status === 'streaming';
+  // Each reply is measured: the list knows this Mac's real speed after it.
+  const wasRunning = useRef(false);
+  useEffect(() => {
+    if (wasRunning.current && !running) void models.reload();
+    wasRunning.current = running;
+  }, [running]);
   const { update, applying, restart } = useAppUpdate({ isStreaming: running });
 
   // A message sent while the engine sleeps wakes it with the model already chosen.
@@ -553,17 +641,17 @@ export function Workstation() {
             <span>{t('nav.newChat')}</span>
           </button>
         </div>
-        <div class="rail-scroll">
-          <ul class="rail-list">
-            {NAV.filter(([id]) => id === 'settings' || PRODUCT.modes.includes(id)).map(([id, key, icon]) => (
-              <li key={id}>
-                <button type="button" class="rail-item" aria-current={view === id ? 'page' : undefined} onClick={() => setView(id)}>
-                  <Icon name={icon} />
-                  <span>{t(key)}</span>
-                </button>
-              </li>
+        {MODES.length > 1 && (
+          <div class="segmented work-modes" role="group" aria-label={t('mode.label')}>
+            {MODES.map(([id, key, icon]) => (
+              <button key={id} type="button" aria-pressed={view === id} onClick={() => setView(id)}>
+                <Icon name={icon} size={14} />
+                <span>{t(key)}</span>
+              </button>
             ))}
-          </ul>
+          </div>
+        )}
+        <div class="rail-scroll">
           <ul class="rail-list work-recent">
             {chat.conversations.map((c) => (
               <li key={c.id} class="rail-row">
@@ -591,19 +679,35 @@ export function Workstation() {
             ))}
           </ul>
         </div>
-        {update && (
-          <div class="rail-foot">
+        <div class="rail-foot">
+          {update && (
             <button type="button" class="button small" disabled={applying} onClick={() => void restart()}>
               {t('update.restart')}
             </button>
-          </div>
-        )}
+          )}
+          <button type="button" class="rail-item" aria-current={view === 'settings' ? 'page' : undefined} onClick={() => setView('settings')}>
+            <Icon name="settings" />
+            <span>{t('studio.openSettings')}</span>
+          </button>
+        </div>
       </nav>
       <main class="workspace">
         <SafeMode status={models.status} busy={models.busy} onFullSpeed={() => void models.fullSpeed()} />
-        {view === 'chat' && <Chat chat={chat} models={models} license={license} />}
+        {view === 'chat' && (
+          <Chat
+            chat={chat}
+            models={models}
+            license={license}
+            firstReply={firstReply}
+            onFirstReply={(text) => {
+              setFirstReply(false);
+              if (text) void chat.send(text);
+            }}
+          />
+        )}
+        {view === 'tasks' && <TasksView needsModel={modelMissing(models)} onGetModel={() => setView('settings')} />}
         {view === 'code' && <CodeView onGetModel={() => setView('settings')} />}
-        {view === 'settings' && <Settings models={models} license={license} setLicense={setLicense} />}
+        {view === 'settings' && <Settings models={models} license={license} setLicense={setLicense} invite={invite} />}
       </main>
       <Toasts />
     </div>

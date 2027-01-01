@@ -689,7 +689,11 @@ async fn a_server_name_matches_the_card_that_reads_the_same() {
         .map(|m| m.id)
         .collect();
     cards.sort();
-    assert_eq!(cards, ["mistral-5-95b", "mistral-7b", "mistral-small-24b"]);
+    // The preview is another build, which that server does not have.
+    assert_eq!(
+        cards,
+        ["NemoChonk-Nano-95B-A7B-Preview", "mistral-5-95b", "mistral-7b", "mistral-small-24b"]
+    );
 }
 
 /// A folder under two publishers, and the Mac's engine to serve it.

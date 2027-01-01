@@ -193,6 +193,39 @@ async fn cancel_download_aborts_in_flight_transfer_and_delete_refuses_conflict()
 }
 
 #[tokio::test]
+async fn cancel_download_cleans_up_paused_staging_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let models = root.path().join("models");
+    let staging = models.join(".downloads/org--paused-model");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(staging.join(".revision"), "abc123").unwrap();
+    std::fs::write(staging.join("model.safetensors.part"), vec![0u8; 4096]).unwrap();
+
+    let supervisor =
+        LocalEngineSupervisor::new(LocalEngineConfig::new(root.path().join("local-engine"), &models));
+
+    // A non-matching repo id leaves the paused partial staging directory alone.
+    assert!(!supervisor.cancel_download(Some("other/paused-model")));
+    assert!(staging.exists());
+
+    // Cancelling the paused repo cleans up its partial staging directory and returns true.
+    assert!(supervisor.cancel_download(Some("ORG/PAUSED-MODEL")));
+    assert!(!staging.exists());
+    assert!(!models.join(".downloads").exists());
+
+    // Once removed, a repeated cancel returns false.
+    assert!(!supervisor.cancel_download(Some("org/paused-model")));
+
+    // Wildcard cancel (None) also removes any lingering paused partial staging directories.
+    let other_staging = models.join(".downloads/org--another-model");
+    std::fs::create_dir_all(&other_staging).unwrap();
+    std::fs::write(other_staging.join("model.safetensors.part"), b"partial").unwrap();
+    assert!(supervisor.cancel_download(None));
+    assert!(!other_staging.exists());
+    assert!(!supervisor.cancel_download(None));
+}
+
+#[tokio::test]
 async fn delete_active_model_stops_managed_server_first_and_clears_active_model() {
     use common::script;
     use std::time::Duration;

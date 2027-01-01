@@ -21,6 +21,8 @@
 	</array>
 	<key>CFBundleAllowMixedLocalizations</key>
 	<true/>
+	<key>MetalCaptureEnabled</key>
+	<false/>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Didactum uses on-device speech recognition when you enable Think Aloud so your tutor can hear your questions alongside your screen.</string>
 	<key>NSMicrophoneUsageDescription</key>

@@ -225,6 +225,7 @@ pub fn is_held(cmd: &str, args: &Value) -> bool {
         | "local_engine_update"
         | "local_engine_download_model"
         | "local_engine_cancel_download"
+        | "local_engine_pause_download"
         | "local_engine_delete_model"
         | "local_engine_delete_all_models"
         | "local_engine_import_local_model"
@@ -241,10 +242,18 @@ pub fn is_held(cmd: &str, args: &Value) -> bool {
         | "open_privacy_settings"
         // These rewrite other apps' settings, or change what was paid for.
         | "agents_enroll"
+        // The person's own files stay between them and the app.
+        | "tasks_pick_folder"
+        | "tasks_list"
+        | "tasks_read"
+        | "tasks_run"
+        | "tasks_apply"
+        | "tasks_undo"
         | "agents_disenroll"
         | "license_activate"
         | "license_recover"
-        | "license_deactivate" => true,
+        | "license_deactivate"
+        | "license_unlink" => true,
         // These change what leaves this Mac, or who it answers to.
         "update_settings" => has_any(
             args,
@@ -347,6 +356,7 @@ mod tests {
             "local_engine_update",
             "local_engine_download_model",
             "local_engine_cancel_download",
+            "local_engine_pause_download",
             "local_engine_delete_model",
             "local_engine_delete_all_models",
             "local_engine_import_local_model",
@@ -362,10 +372,17 @@ mod tests {
             "voice_dictation_start",
             "open_privacy_settings",
             "agents_enroll",
+            "tasks_pick_folder",
+            "tasks_list",
+            "tasks_read",
+            "tasks_run",
+            "tasks_apply",
+            "tasks_undo",
             "agents_disenroll",
             "license_activate",
             "license_recover",
             "license_deactivate",
+            "license_unlink",
         ];
 
         for cmd in held {

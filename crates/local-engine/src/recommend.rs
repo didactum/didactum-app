@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use protocol::{HardwareProfile, ModelCatalogItem, ModelTier};
 use serde_json::Value;
 
-use crate::catalog::catalog_entry;
+use crate::catalog::{catalog_entry, INKLING_VQ2_REPO_ID, MISTRAL_FITQ_REPO_ID};
 use crate::hardware::{GpuProfile, BALANCED_RAM_SHARE};
 use crate::tiers::recommended_tier;
 
@@ -20,7 +20,9 @@ pub const LEAST_DECODE_TOK_S: f64 = 60.0;
 /// GB held in memory and GB read for each token, for the models with experts. A dense model holds
 /// and reads its whole file. From timed runs on an M5 Pro,
 /// drafting counted in; a build we did not time is scaled from one we did.
-const EXPERTS: [(&str, f64, f64); 5] = [
+const EXPERTS: [(&str, f64, f64); 7] = [
+    (INKLING_VQ2_REPO_ID, 8.99, 1.89),
+    (MISTRAL_FITQ_REPO_ID, 36.41, 3.23),
     ("mlx-community/gemma-4-26b-a4b-it-4bit", 15.37, 3.24),
     ("lmstudio-community/Inkling-2-Mini-MLX-4bit", 17.27, 4.08),
     // 12.8 GB of the file are word tables, read from disk as they are needed.
@@ -34,6 +36,8 @@ const EXPERTS: [(&str, f64, f64); 5] = [
 pub struct Pace {
     pub gpu: GpuProfile,
     pub advice: Option<Advice>,
+    /// Tokens a second of real replies on this very Mac, by repository. Outranks the advice.
+    pub own: Vec<(String, f64)>,
 }
 
 /// What the maker's server says about Macs like this one, by repository.
@@ -74,22 +78,57 @@ fn weights(item: &ModelCatalogItem) -> (f64, f64) {
         .map_or((item.size_gb, item.size_gb), |(_, held, read)| (*held, *read))
 }
 
+/// The most tokens a second `gb_s` of memory bandwidth allows a model that reads `read_gb` for
+/// each one.
+pub fn roofline(gb_s: f64, read_gb: f64) -> f64 {
+    gb_s / read_gb
+}
+
+/// How capable a model outside the catalog is taken to be: what its tier is for.
+pub(crate) fn intelligence_of(tier: Option<ModelTier>) -> u8 {
+    match tier {
+        None => 0,
+        Some(ModelTier::Fast) => 2,
+        Some(ModelTier::Balanced) => 3,
+        Some(ModelTier::Smart) => 4,
+        Some(ModelTier::Genius) => 5,
+    }
+}
+
+/// 1 to 5: slower than reading, reading pace, ahead of a reader, no wait to speak of, and
+/// `TARGET_DECODE_TOK_S`.
+fn speed_grade(decode_tok_s: Option<f64>) -> u8 {
+    match decode_tok_s {
+        None => 0,
+        Some(speed) if speed < 15.0 => 1,
+        Some(speed) if speed < 30.0 => 2,
+        Some(speed) if speed < LEAST_DECODE_TOK_S => 3,
+        Some(speed) if speed < TARGET_DECODE_TOK_S => 4,
+        Some(_) => 5,
+    }
+}
+
 impl Pace {
-    /// Tokens a second on this Mac; `None` for a model outside the catalog, one another machine
-    /// serves, or an unknown chip.
-    fn decode_tok_s(&self, item: &ModelCatalogItem) -> Option<f64> {
+    /// Fill in how fast `item` writes on this Mac. Nothing is said of a model outside the
+    /// catalog, one another machine serves, or an unknown chip.
+    fn judge(&self, item: &mut ModelCatalogItem) {
         let served_elsewhere = item.installed && item.local_path.is_none();
-        if served_elsewhere || catalog_entry(&item.repo_id).is_none() {
-            return None;
-        }
-        let measured = self.advice.iter().flat_map(|a| &a.measured);
-        let (_, read) = weights(item);
-        measured
-            .clone()
-            .find(|(repo, _)| *repo == item.repo_id)
-            .map(|(_, speed)| *speed)
-            .or_else(|| self.gpu.dram_bw_gbs().map(|gb_s| gb_s / read))
-            .map(|speed| (speed * 10.0).round() / 10.0)
+        let known = !served_elsewhere && catalog_entry(&item.repo_id).is_some();
+        let round = |speed: f64| (speed * 10.0).round() / 10.0;
+        let measured = self
+            .own
+            .iter()
+            .chain(self.advice.iter().flat_map(|a| &a.measured))
+            .find(|(repo, _)| known && *repo == item.repo_id)
+            .map(|(_, speed)| round(*speed));
+        let gb_s = self.gpu.dram_bw_gbs().filter(|_| known);
+        item.estimated_decode_tok_s = gb_s.map(|gb_s| round(roofline(gb_s, weights(item).1)));
+        item.speed_measured = measured.is_some();
+        item.decode_tok_s = measured.or(item.estimated_decode_tok_s);
+        item.speed_grade = speed_grade(item.decode_tok_s);
+        item.is_fast_badge = item
+            .decode_tok_s
+            .is_some_and(|speed| speed >= f64::from(protocol::product::FAST_BADGE_TOK_S));
     }
 }
 
@@ -110,9 +149,15 @@ pub(crate) fn mark(
     runs: impl Fn(&ModelCatalogItem) -> bool,
 ) {
     for item in items.iter_mut() {
-        item.decode_tok_s = pace.decode_tok_s(item);
+        pace.judge(item);
     }
-    let usual = recommended_tier(hw.total_ram_gb);
+    let floor = recommended_tier(hw.total_ram_gb);
+    let usual = picks
+        .iter()
+        .map(|(tier, _)| *tier)
+        .filter(|tier| (*tier as usize) <= (floor as usize))
+        .max_by_key(|tier| *tier as usize)
+        .unwrap_or(floor);
     let by_memory = picks.iter().find(|(tier, _)| *tier == usual).map(|(_, at)| *at);
     let least = ModelTier::ALL[(usual as usize).saturating_sub(1)] as usize;
     let good = |at: usize| {

@@ -14,7 +14,8 @@ use serde_json::{json, Value};
 
 use crate::device_id::{self, device_id};
 use crate::license::{self, Gate};
-use crate::state::AppState;
+use crate::license_account::{self, is_device_id, Account};
+use crate::state::{AppEvent, AppState};
 use crate::telemetry::Consent;
 
 const POST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -38,15 +39,18 @@ impl Publisher<'_> {
     fn url(self, db: &db::DidactumDb, action: &str) -> Option<String> {
         let base = self.api_base.trim_end_matches('/');
         let may_ask = self.gate.enabled && !base.is_empty() && !Consent::read(db).offline_mode;
-        may_ask.then(|| format!("{base}/v1/license/{action}"))
+        may_ask.then(|| format!("{base}/v1/{action}"))
     }
 
     /// The stored key and what to send about it, or `None` where nothing may be asked.
     fn request(self, db: &db::DidactumDb, action: &str) -> Result<Option<(String, String, Value)>, ApiError> {
-        let Some((url, key)) = self.url(db, action).zip(license::stored(db)?) else {
+        let Some((url, key)) = self.url(db, &format!("license/{action}")).zip(license::stored(db)?) else {
             return Ok(None);
         };
-        let body = json!({ "offline_key": key, "device_id": device_id(db, device_id::LICENSE)? });
+        let mut body = json!({ "offline_key": key, "device_id": device_id(db, device_id::LICENSE)? });
+        if matches!(action, "activate" | "refresh") {
+            body["device_name"] = json!(crate::cast::computer_name());
+        }
         Ok(Some((key, url, body)))
     }
 }
@@ -57,7 +61,185 @@ fn failed(error: tokio::task::JoinError) -> ApiError {
 
 /// Take the key a person typed: a signed one, or the short one their account shows.
 pub async fn activate(state: &Arc<AppState>, typed: &str) -> Result<(), ApiError> {
-    activate_with(BUILD, &state.machine_db, typed).await
+    take(BUILD, &state.machine_db, typed).await
+}
+
+/// A key, or an invite to a team: its link, or the code in it.
+async fn take(publisher: Publisher<'static>, db: &db::DidactumDb, typed: &str) -> Result<(), ApiError> {
+    if let Some(code) = tauri::Url::parse(typed.trim()).ok().as_ref().and_then(invite) {
+        return join(publisher, db, &code).await;
+    }
+    let refused = match activate_with(publisher, db, typed).await {
+        // Not a licence this server knows. It may still be an invite.
+        Err(error) if error.code == ErrorCode::BadRequest && !typed.contains('.') && is_code(typed.trim()) => error,
+        done => {
+            if done.is_ok() {
+                refresh(publisher, db).await;
+            }
+            return done;
+        }
+    };
+    join(publisher, db, typed.trim()).await.map_err(|invite_err| {
+        // Keep the licence refusal only when the code was not an invite either;
+        // surface meaningful invite errors (expired, seats full, Offline Mode, server failure).
+        if invite_err.code == ErrorCode::NotFound {
+            refused
+        } else {
+            invite_err
+        }
+    })
+}
+
+/// An invite is a short code or a signed token: nothing in either needs escaping.
+fn is_code(text: &str) -> bool {
+    (6..=2_048).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~+/=".contains(&b))
+}
+
+/// The code of `<slug>://enroll?token=<code>`.
+pub fn invite(url: &tauri::Url) -> Option<String> {
+    let ours = url.scheme() == protocol::brand::SLUG && (url.host_str() == Some("enroll") || url.path().trim_matches('/') == "enroll");
+    let (_, code) = url.query_pairs().find(|(name, _)| ours && name == "token")?;
+    Some(code.into_owned()).filter(|code| is_code(code))
+}
+
+/// A link that was clicked. Any page can hold one, so it never takes the place of a licence that
+/// is already here: that code is shown for the person to take or leave.
+pub async fn follow_invite(state: &Arc<AppState>, code: String) {
+    if !Gate::BUILD.enabled {
+        return;
+    }
+    let db = state.machine_db.clone();
+    let held = tokio::task::spawn_blocking(move || license::stored(&db)).await;
+    let event = match held {
+        Ok(Ok(None)) => match join(BUILD, &state.machine_db, &code).await {
+            Ok(()) => AppEvent::LicenseInvite { code: None, error: None },
+            Err(error) => AppEvent::LicenseInvite { code: Some(code), error: Some(error.message) },
+        },
+        _ => AppEvent::LicenseInvite { code: Some(code), error: None },
+    };
+    state.emit(event);
+}
+
+/// Take a seat in a team, and keep the licence that comes with it.
+async fn join(publisher: Publisher<'static>, db: &db::DidactumDb, code: &str) -> Result<(), ApiError> {
+    const UNREACHED: &str = "The licence server did not answer. Check your connection and try again.";
+    let (reading, code) = (db.clone(), code.to_string());
+    let asking = move || {
+        let Some(url) = publisher.url(&reading, "org/invites/accept") else {
+            return Ok(None);
+        };
+        let body = json!({
+            "token_or_code": code,
+            "device_id": device_id(&reading, device_id::LICENSE)?,
+            "device_name": crate::cast::computer_name(),
+        });
+        Ok::<_, ApiError>(Some((url, body)))
+    };
+    let (url, body) = tokio::task::spawn_blocking(asking)
+        .await
+        .map_err(failed)??
+        .ok_or_else(|| ApiError::unavailable("Turn off Offline Mode to join a team."))?;
+    let (status, answer) = local_engine::post_for_json(&url, body, POST_TIMEOUT).await.map_err(|error| {
+        tracing::info!(%error, "the licence server was not reached");
+        ApiError::unavailable(UNREACHED)
+    })?;
+    match status {
+        200..=299 => {}
+        404 => {
+            return Err(ApiError::not_found(refusal(&answer).unwrap_or_else(|| "That invite was not accepted.".into())));
+        }
+        409 => {
+            return Err(ApiError::conflict(refusal(&answer).unwrap_or_else(|| "That invite was not accepted.".into())));
+        }
+        400..=499 => {
+            return Err(ApiError::bad_request(refusal(&answer).unwrap_or_else(|| "That invite was not accepted.".into())));
+        }
+        _ => return Err(ApiError::unavailable(UNREACHED)),
+    }
+    let key = ["offline_key", "license_token", "token"]
+        .iter()
+        .filter_map(|field| answer[field].as_str())
+        .find(|key| license::verify(key, publisher.gate).is_ok())
+        .map(str::to_string)
+        .ok_or_else(|| ApiError::unavailable("The licence server sent no key for this team."))?;
+    let keeping = db.clone();
+    tokio::task::spawn_blocking(move || {
+        license::activate(&keeping, publisher.gate, &key)?;
+        license::set_pending_enroll(&keeping, false)?;
+        license_account::keep(&keeping, Account::parse(&answer).as_ref())
+    })
+    .await
+    .map_err(failed)??;
+    refresh(publisher, db).await;
+    Ok(())
+}
+
+/// Ask how the licence and its account stand now.
+pub async fn refresh_now(state: &Arc<AppState>) {
+    if Gate::BUILD.enabled && !BUILD.api_base.is_empty() {
+        refresh(BUILD, &state.machine_db).await;
+    }
+}
+
+/// Free the place another Mac holds on the licence.
+pub async fn unlink(state: &Arc<AppState>, id: &str) -> Result<(), ApiError> {
+    unlink_with(BUILD, &state.machine_db, id).await
+}
+
+async fn unlink_with(publisher: Publisher<'static>, db: &db::DidactumDb, id: &str) -> Result<(), ApiError> {
+    const UNREACHED: &str = "That Mac is still linked. Check your connection and try again.";
+    if !is_device_id(id) {
+        return Err(ApiError::bad_request("There is no such Mac on this licence."));
+    }
+    let (reading, action) = (db.clone(), format!("devices/{id}"));
+    let asking = move || {
+        let request = publisher.request(&reading, &action)?;
+        Ok::<_, ApiError>((request, device_id(&reading, device_id::LICENSE)?))
+    };
+    let (request, this_mac) = tokio::task::spawn_blocking(asking).await.map_err(failed)??;
+    if id == this_mac {
+        return deactivate_with(publisher, db).await;
+    }
+    let (_, url, body) = request.ok_or_else(|| ApiError::unavailable("Turn off Offline Mode to unlink a Mac."))?;
+    let answer = local_engine::delete_for_json(&url, body, POST_TIMEOUT).await;
+    match answer {
+        // Gone already is gone.
+        Ok((200..=299 | 404, _)) => {}
+        Ok((status, answer)) => {
+            tracing::info!(status, "a Mac was not unlinked");
+            return Err(ApiError::unavailable(refusal(&answer).unwrap_or_else(|| UNREACHED.into())));
+        }
+        Err(error) => {
+            tracing::info!(%error, "a Mac was not unlinked");
+            return Err(ApiError::unavailable(UNREACHED));
+        }
+    }
+    let (writing, id) = (db.clone(), id.to_string());
+    tokio::task::spawn_blocking(move || {
+        let Some(mut account) = license_account::stored(&writing)? else {
+            return Ok(());
+        };
+        account.devices.retain(|device| device.id != id);
+        license_account::keep(&writing, Some(&account))
+    })
+    .await
+    .map_err(failed)?
+}
+
+/// Open the page where the plan, the Macs and the seats are managed.
+pub async fn open_portal(state: &Arc<AppState>) -> Result<(), ApiError> {
+    let db = state.machine_db.clone();
+    let account = tokio::task::spawn_blocking(move || license_account::stored(&db)).await.map_err(failed)??;
+    let page = account
+        .and_then(|account| account.portal_url)
+        .or_else(|| license_account::web_page(protocol::product::PORTAL_URL))
+        .ok_or_else(|| ApiError::not_found("This app has no account page."))?;
+    let opened = tokio::process::Command::new("/usr/bin/open").arg(page).status().await;
+    if opened.is_ok_and(|status| status.success()) {
+        Ok(())
+    } else {
+        Err(ApiError::unavailable("The browser did not open."))
+    }
 }
 
 async fn activate_with(publisher: Publisher<'static>, db: &db::DidactumDb, typed: &str) -> Result<(), ApiError> {
@@ -80,8 +262,14 @@ async fn activate_with(publisher: Publisher<'static>, db: &db::DidactumDb, typed
         return keep(typed, true).await;
     }
     let reading = db.clone();
-    let asking = move || Ok::<_, ApiError>((publisher.url(&reading, "activate"), device_id(&reading, device_id::LICENSE)?));
-    let (url, device) = tokio::task::spawn_blocking(asking).await.map_err(failed)??;
+    let asking = move || {
+        Ok::<_, ApiError>((
+            publisher.url(&reading, "license/activate"),
+            device_id(&reading, device_id::LICENSE)?,
+            crate::cast::computer_name(),
+        ))
+    };
+    let (url, device, device_name) = tokio::task::spawn_blocking(asking).await.map_err(failed)??;
     let Some(url) = url else {
         return match signed {
             true => keep(typed, true).await,
@@ -90,7 +278,7 @@ async fn activate_with(publisher: Publisher<'static>, db: &db::DidactumDb, typed
         };
     };
     let kind = if signed { "offline_key" } else { "license_key" };
-    let body = json!({ kind: typed, "device_id": device });
+    let body = json!({ kind: typed, "device_id": device, "device_name": device_name });
     let (status, answer) = match local_engine::post_for_json(&url, body, POST_TIMEOUT).await {
         Ok(answer) => answer,
         Err(error) => {
@@ -139,7 +327,7 @@ async fn recover_with(publisher: Publisher<'static>, db: &db::DidactumDb, email:
         return Err(ApiError::bad_request("That isn’t a full email address."));
     }
     let reading = db.clone();
-    let url = tokio::task::spawn_blocking(move || publisher.url(&reading, "recover")).await.map_err(failed)?;
+    let url = tokio::task::spawn_blocking(move || publisher.url(&reading, "license/recover")).await.map_err(failed)?;
     let url = url.ok_or_else(|| ApiError::unavailable("Turn off Offline Mode to have your key sent."))?;
     match local_engine::post_for_json(&url, json!({ "email": email }), POST_TIMEOUT).await {
         Ok((200, _)) => Ok(json!({ "message": "If a licence matches that address, its key is on the way." })),
@@ -183,6 +371,16 @@ async fn refresh(publisher: Publisher<'static>, db: &db::DidactumDb) -> bool {
         });
         if !matches!(enrolled.await, Ok(Ok(()))) {
             return false;
+        }
+    }
+    if let Some(account) = Account::parse(&answer) {
+        let (db, sent) = (db.clone(), sent.clone());
+        let kept = tokio::task::spawn_blocking(move || match license::stored(&db)? {
+            Some(held) if held == sent => license_account::keep(&db, Some(&account)),
+            _ => Ok(()),
+        });
+        if !matches!(kept.await, Ok(Ok(()))) {
+            tracing::warn!("what the server says about the account was not kept");
         }
     }
     if let Some(fresh) = answer["offline_key"].as_str().map(str::to_string) {
@@ -373,6 +571,113 @@ mod tests {
         assert_eq!(paths, ["activate", "activate", "activate", "activate", "refresh", "activate", "activate", "activate"]);
         assert!(asked[0].contains(&format!(r#""offline_key":"{typed}""#)));
         assert!(asked[7].contains(&format!(r#""license_key":"{short}""#)));
+    }
+
+    #[test]
+    fn only_this_apps_own_enroll_link_carries_an_invite() {
+        let slug = protocol::brand::SLUG;
+        let code = |url: &str| invite(&tauri::Url::parse(url).unwrap());
+        assert_eq!(code(&format!("{slug}://enroll?token=inv_7Q2M-K4XR")).as_deref(), Some("inv_7Q2M-K4XR"));
+        assert_eq!(code(&format!("{slug}:///enroll/?a=b&token=a.b_c-d")).as_deref(), Some("a.b_c-d"));
+        for other in ["other://enroll?token=abcdefgh", "{slug}://open?token=abcdefgh", "{slug}://enroll?token=", "{slug}://enroll?token=a%0Ab%20cdefg", "{slug}://enroll"] {
+            assert_eq!(code(&other.replace("{slug}", slug)), None, "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invite_brings_its_licence_and_another_mac_can_be_unlinked() {
+        let (pair, gate) = publisher();
+        let team = key(&pair, r#"{"plan":"team","updates_until":"2028-06-30"}"#);
+        let account = json!({
+            "org": { "name": "Ada & Co", "seats_used": 2, "seat_limit": 5 },
+            "devices": [{ "device_id": "here", "current": true }, { "device_id": "old-mac" }],
+        });
+        let unknown = json!({ "error": { "message": "Not one of ours." } });
+        let (api_base, asked) = server(vec![
+            (410, json!({ "error": { "message": "This invite has ended." } })),
+            (200, json!({ "offline_key": "ACME1.e30.e30" })),
+            (404, unknown.clone()),
+            (200, json!({ "token": "session", "offline_key": team })),
+            (200, account),
+            (500, json!({})),
+            (200, json!({})),
+        ])
+        .await;
+        let build = Publisher { api_base, gate };
+        let db = db::DidactumDb::open_in_memory().unwrap();
+        db.set_setting("offline_mode", &json!(false)).unwrap();
+
+        // Refused, then answered with a key nobody signed: nothing is kept.
+        assert_eq!(join(build, &db, "inv-7Q2M-K4XR").await.unwrap_err().message, "This invite has ended.");
+        assert!(join(build, &db, "inv-7Q2M-K4XR").await.is_err());
+        assert_eq!(license::stored(&db).unwrap(), None);
+
+        // Typed where a key goes, the code still works.
+        take(build, &db, " inv-7Q2M-K4XR ").await.unwrap();
+        assert_eq!(license::stored(&db).unwrap().as_ref(), Some(&team));
+        let now = || license_account::stored(&db).unwrap().unwrap();
+        assert_eq!((now().org.unwrap().seats_used, now().devices.len()), (Some(2), 2));
+
+        assert!(unlink_with(build, &db, "../recover").await.is_err());
+        assert!(unlink_with(build, &db, "old-mac").await.is_err());
+        assert_eq!(now().devices.len(), 2);
+        unlink_with(build, &db, "old-mac").await.unwrap();
+        assert_eq!(now().devices.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["here"]);
+
+        let asked = asked.await.unwrap();
+        let lines: Vec<&str> = asked.iter().map(|r| r.split(" HTTP").next().unwrap()).collect();
+        let accept = "POST /v1/org/invites/accept";
+        assert_eq!(lines[..3], [accept, accept, "POST /v1/license/activate"]);
+        assert_eq!(lines[3..5], [accept, "POST /v1/license/refresh"]);
+        assert_eq!(lines[5..], ["DELETE /v1/license/devices/old-mac"; 2]);
+        assert!(asked[0].contains(r#""token_or_code":"inv-7Q2M-K4XR""#) && asked[0].contains(r#""device_id":"#));
+        assert!(asked[2].contains(r#""device_name":"#), "activate sends device_name: {}", asked[2]);
+        assert!(asked[4].contains(r#""device_name":"#), "refresh sends device_name: {}", asked[4]);
+        let this_mac = device_id(&db, device_id::LICENSE).unwrap();
+        assert!(
+            asked[5].contains(&format!(r#""offline_key":"{team}""#)) && asked[5].contains(&format!(r#""device_id":"{this_mac}""#)),
+            "unlink sends offline_key + device_id: {}",
+            asked[5]
+        );
+
+        license::remove(&db).unwrap();
+        assert_eq!(license_account::stored(&db).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn invite_errors_are_not_masked_by_license_activate_404() {
+        let (_, gate) = publisher();
+        let unknown_license = json!({ "error": { "message": "Unknown licence key." } });
+        let (api_base, asked) = server(vec![
+            (404, unknown_license.clone()),
+            (410, json!({ "error": { "message": "This invite has expired." } })),
+            (404, unknown_license.clone()),
+            (409, json!({ "error": { "message": "All seats in this team are full." } })),
+            (404, unknown_license),
+            (404, json!({ "error": { "message": "Invite not found." } })),
+        ])
+        .await;
+        let build = Publisher { api_base, gate };
+        let db = db::DidactumDb::open_in_memory().unwrap();
+        db.set_setting("offline_mode", &json!(false)).unwrap();
+
+        let expired = take(build, &db, "inv-expired-123").await.unwrap_err();
+        assert_eq!((expired.code, expired.message.as_str()), (ErrorCode::BadRequest, "This invite has expired."));
+
+        let full = take(build, &db, "inv-full-123").await.unwrap_err();
+        assert_eq!((full.code, full.message.as_str()), (ErrorCode::Conflict, "All seats in this team are full."));
+
+        // Unknown to both endpoints keeps the licence refusal.
+        let bogus = take(build, &db, "not-either-123").await.unwrap_err();
+        assert_eq!((bogus.code, bogus.message.as_str()), (ErrorCode::BadRequest, "Unknown licence key."));
+
+        // Short 6-char invite code in Offline Mode surfaces the invite Offline Mode error.
+        db.set_setting("offline_mode", &json!(true)).unwrap();
+        let offline = take(build, &db, "INV123").await.unwrap_err();
+        assert_eq!(offline.code, ErrorCode::Unavailable);
+        assert!(offline.message.contains("Offline Mode"), "{}", offline.message);
+
+        let _ = asked.await.unwrap();
     }
 
     #[tokio::test]

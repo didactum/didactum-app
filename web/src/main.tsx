@@ -9,6 +9,7 @@ import './styles/tokens.css';
 import './styles/shell.css';
 import './styles/views.css';
 import './styles/code.css';
+import './styles/work.css';
 
 declare global {
   interface Window {

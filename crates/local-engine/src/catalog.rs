@@ -12,7 +12,7 @@ use protocol::{HardwareProfile, ModelCatalogItem, ModelFit, ModelTier};
 use crate::engine::{DadeEngine, LocalEngine};
 use crate::error::{LocalEngineError, Result};
 use crate::hardware::{free_disk_bytes, TIER_COMPACT, TIER_UNSUPPORTED};
-use crate::recommend::Pace;
+use crate::recommend::{self, Pace};
 use crate::tiers;
 
 /// RAM bracket edges (GiB). A "24 GB" Mac reports 24.0; the half-gigabyte slack keeps a
@@ -20,13 +20,17 @@ use crate::tiers;
 pub(crate) const BRACKET_16: f64 = 15.5;
 pub(crate) const BRACKET_24: f64 = 23.5;
 pub(crate) const BRACKET_36: f64 = 35.5;
-pub(crate) const BRACKET_48: f64 = 47.5;
+pub(crate) const BRACKET_64: f64 = 63.5;
 
 /// Swap usage threshold (MB) above which 16 GB compact Macs are likely to hit HTTP 507
 /// on 6+ GB models unless the learner closes other apps or picks the 3.1 GB model.
 pub const COMPACT_HIGH_SWAP_MB: u64 = 2048;
 /// The largest download (GB) offered without a warning while such a Mac is short of memory.
 const COMPACT_CONSTRAINED_MAX_GB: f64 = 4.0;
+/// The two-bit Inkling, small enough for a 16 GB Mac.
+pub const INKLING_VQ2_REPO_ID: &str = "Hewale/Inkling-2-Mini-VQ2";
+/// The 95B Mistral at two and a half bits, for 64 GB Macs.
+pub const MISTRAL_FITQ_REPO_ID: &str = "Hewale/Mistral-5-Nano-95B-FitQ";
 /// The model for 8 GB Macs and swap-constrained 16 GB Macs.
 pub const LIGHT_REPO_ID: &str = "mlx-community/Qwen3.5-4B-MLX-4bit";
 
@@ -170,6 +174,11 @@ pub fn family_label(family: &str) -> &'static str {
     }
 }
 
+/// The bits of a vector-quantised build: `vq2`.
+fn vector_bits(lower: &str) -> Option<&str> {
+    lower.strip_prefix("vq").filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// A build detail in a folder name that tells a learner nothing: format, precision, tuning.
 fn is_build_detail(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
@@ -181,8 +190,9 @@ fn is_build_detail(token: &str) -> bool {
     matches!(
         &*lower,
         "mlx" | "it" | "instruct" | "chat" | "qat" | "mtp" | "text" | "bf16" | "fp16" | "fp8"
-            | "mxfp4" | "mxfp8" | "nvfp4" | "dwq" | "optiq"
+            | "mxfp4" | "mxfp8" | "nvfp4" | "dwq" | "optiq" | "fitq"
     ) || digits_then(&lower, "bit")
+        || vector_bits(&lower).is_some()
         || lower.strip_prefix('a').is_some_and(|rest| digits_then(rest, "b"))
         || quant
             .strip_prefix('q')
@@ -234,12 +244,17 @@ fn declared_precision(model_id: &str) -> Option<String> {
         if matches!(token, "bf16" | "fp16" | "fp8" | "mxfp4" | "mxfp8" | "nvfp4") {
             return Some(token.to_ascii_uppercase());
         }
-        // `4bit`, or a `q4`/`oQ4e` recipe.
-        let bits = match token.strip_suffix("bit") {
+        // FitQ is published at one width.
+        if token == "fitq" {
+            return Some("2.5-bit".into());
+        }
+        // `4bit`, or a `vq2`/`q4`/`q2.5`/`oQ4e` recipe.
+        let bits = match token.strip_suffix("bit").or_else(|| vector_bits(token)) {
             Some(bits) => bits,
             None => {
                 let recipe = token.strip_prefix('o').unwrap_or(token).strip_prefix('q')?;
-                recipe.split(|c: char| !c.is_ascii_digit()).next()?
+                let end = recipe.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(recipe.len());
+                recipe[..end].trim_end_matches('.')
             }
         };
         let number = bits.starts_with(|c: char| c.is_ascii_digit())
@@ -326,22 +341,36 @@ pub struct CatalogEntry {
     /// The least memory it runs in with room for the learner's other apps.
     pub comfort_ram_gb: u32,
     pub supports_vision: bool,
+    /// How capable it is among these models, 1 to 5.
+    pub intelligence: u8,
 }
 
 /// The catalog, best first within each tier, and the same tiers, order and memory floors as the
 /// recommendations a brand's server gives. Repository ids and sizes were checked against
 /// huggingface.co on 2026-12-31. `dade-server` does not load the dense Gemma 4 sizes or
 /// Qwen 3.5 35B: those are offered only where a connected server has them.
-pub const CATALOG: [CatalogEntry; 18] = [
+pub const CATALOG: [CatalogEntry; 20] = [
+    CatalogEntry {
+        tier: ModelTier::Fast,
+        family: INKLING_FAMILY,
+        repo_id: INKLING_VQ2_REPO_ID,
+        display_name: "Inkling 2 · Mini",
+        size_gb: 9.0,
+        min_ram_gb: 16,
+        comfort_ram_gb: 24,
+        supports_vision: true,
+        intelligence: 3,
+    },
     CatalogEntry {
         tier: ModelTier::Fast,
         family: INKLING_FAMILY,
         repo_id: "lmstudio-community/Inkling-2-Mini-MLX-4bit",
-        display_name: "Inkling 2 · Mini",
+        display_name: "Inkling 2 · Mini Plus",
         size_gb: 17.27,
         min_ram_gb: 32,
         comfort_ram_gb: 32,
         supports_vision: true,
+        intelligence: 3,
     },
     CatalogEntry {
         tier: ModelTier::Fast,
@@ -352,6 +381,7 @@ pub const CATALOG: [CatalogEntry; 18] = [
         min_ram_gb: 16,
         comfort_ram_gb: 16,
         supports_vision: true,
+        intelligence: 2,
     },
     CatalogEntry {
         tier: ModelTier::Fast,
@@ -362,6 +392,7 @@ pub const CATALOG: [CatalogEntry; 18] = [
         min_ram_gb: 8,
         comfort_ram_gb: 8,
         supports_vision: true,
+        intelligence: 2,
     },
     CatalogEntry {
         tier: ModelTier::Fast,
@@ -372,6 +403,7 @@ pub const CATALOG: [CatalogEntry; 18] = [
         min_ram_gb: 8,
         comfort_ram_gb: 16,
         supports_vision: true,
+        intelligence: 1,
     },
     CatalogEntry {
         tier: ModelTier::Fast,
@@ -382,6 +414,7 @@ pub const CATALOG: [CatalogEntry; 18] = [
         min_ram_gb: 8,
         comfort_ram_gb: 16,
         supports_vision: false,
+        intelligence: 1,
     },
     CatalogEntry {
         tier: ModelTier::Fast,
@@ -392,6 +425,7 @@ pub const CATALOG: [CatalogEntry; 18] = [
         min_ram_gb: 8,
         comfort_ram_gb: 16,
         supports_vision: true,
+        intelligence: 1,
     },
     CatalogEntry {
         tier: ModelTier::Fast,
@@ -402,6 +436,7 @@ pub const CATALOG: [CatalogEntry; 18] = [
         min_ram_gb: 8,
         comfort_ram_gb: 8,
         supports_vision: true,
+        intelligence: 1,
     },
     CatalogEntry {
         tier: ModelTier::Balanced,
@@ -412,6 +447,7 @@ pub const CATALOG: [CatalogEntry; 18] = [
         min_ram_gb: 32,
         comfort_ram_gb: 32,
         supports_vision: true,
+        intelligence: 3,
     },
     CatalogEntry {
         tier: ModelTier::Balanced,
@@ -422,6 +458,7 @@ pub const CATALOG: [CatalogEntry; 18] = [
         min_ram_gb: 32,
         comfort_ram_gb: 36,
         supports_vision: true,
+        intelligence: 3,
     },
     CatalogEntry {
         tier: ModelTier::Balanced,
@@ -432,6 +469,7 @@ pub const CATALOG: [CatalogEntry; 18] = [
         min_ram_gb: 16,
         comfort_ram_gb: 16,
         supports_vision: true,
+        intelligence: 3,
     },
     CatalogEntry {
         tier: ModelTier::Balanced,
@@ -442,6 +480,7 @@ pub const CATALOG: [CatalogEntry; 18] = [
         min_ram_gb: 16,
         comfort_ram_gb: 24,
         supports_vision: true,
+        intelligence: 2,
     },
     CatalogEntry {
         tier: ModelTier::Balanced,
@@ -452,6 +491,7 @@ pub const CATALOG: [CatalogEntry; 18] = [
         min_ram_gb: 24,
         comfort_ram_gb: 32,
         supports_vision: false,
+        intelligence: 2,
     },
     CatalogEntry {
         tier: ModelTier::Smart,
@@ -462,6 +502,7 @@ pub const CATALOG: [CatalogEntry; 18] = [
         min_ram_gb: 48,
         comfort_ram_gb: 48,
         supports_vision: true,
+        intelligence: 4,
     },
     CatalogEntry {
         tier: ModelTier::Smart,
@@ -472,6 +513,7 @@ pub const CATALOG: [CatalogEntry; 18] = [
         min_ram_gb: 36,
         comfort_ram_gb: 36,
         supports_vision: true,
+        intelligence: 4,
     },
     CatalogEntry {
         tier: ModelTier::Smart,
@@ -482,6 +524,7 @@ pub const CATALOG: [CatalogEntry; 18] = [
         min_ram_gb: 36,
         comfort_ram_gb: 48,
         supports_vision: true,
+        intelligence: 4,
     },
     CatalogEntry {
         tier: ModelTier::Smart,
@@ -492,6 +535,7 @@ pub const CATALOG: [CatalogEntry; 18] = [
         min_ram_gb: 32,
         comfort_ram_gb: 36,
         supports_vision: true,
+        intelligence: 4,
     },
     CatalogEntry {
         tier: ModelTier::Genius,
@@ -502,16 +546,29 @@ pub const CATALOG: [CatalogEntry; 18] = [
         min_ram_gb: 768,
         comfort_ram_gb: 1024,
         supports_vision: false,
+        intelligence: 5,
+    },
+    CatalogEntry {
+        tier: ModelTier::Genius,
+        family: MISTRAL_FAMILY,
+        repo_id: MISTRAL_FITQ_REPO_ID,
+        display_name: "Mistral 5 · 95B",
+        size_gb: 36.4,
+        min_ram_gb: 64,
+        comfort_ram_gb: 64,
+        supports_vision: true,
+        intelligence: 5,
     },
     CatalogEntry {
         tier: ModelTier::Genius,
         family: MISTRAL_FAMILY,
         repo_id: "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-        display_name: "Mistral 5 · 95B",
+        display_name: "Mistral 5 · 95B Preview",
         size_gb: 63.33,
         min_ram_gb: 128,
         comfort_ram_gb: 128,
         supports_vision: true,
+        intelligence: 5,
     },
 ];
 
@@ -581,6 +638,11 @@ pub fn model_catalog_with_pressure(
             recommended_for_host: false,
             deepest_for_host: false,
             decode_tok_s: None,
+            estimated_decode_tok_s: None,
+            speed_measured: false,
+            intelligence_grade: entry.intelligence,
+            speed_grade: 0,
+            is_fast_badge: false,
             short_of_ram: short_of_ram(hw, entry.min_ram_gb),
             fit_label: String::new(),
             fit: ModelFit::Great,
@@ -652,6 +714,11 @@ fn local_item(model: &LocalModel) -> ModelCatalogItem {
         recommended_for_host: false,
         deepest_for_host: false,
         decode_tok_s: None,
+        estimated_decode_tok_s: None,
+        speed_measured: false,
+        intelligence_grade: recommend::intelligence_of(tiers::tier_for_size(size_gb)),
+        speed_grade: 0,
+        is_fast_badge: false,
         short_of_ram: false,
         fit_label: "Local model".to_string(),
         fit: ModelFit::Great,

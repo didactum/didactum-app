@@ -31,20 +31,16 @@ fn dade_launch_flags_and_key() {
     assert_eq!(spec.args[..10], base);
     assert_eq!(spec.args[10..], ["/tmp/models", "--no-load"]);
     let var = |name: &str, value: &str| (name.to_string(), Some(OsString::from(value)));
-    assert_eq!(
-        spec.env,
-        [
-            var("DADE_BINARY_ARCHIVE_MAX_MB", "256"),
-            var("DADE_API_KEY", "secret"),
-        ]
-    );
+    let gone = |name: &str| (name.to_string(), None);
+    let no_capture = [gone("MTL_CAPTURE_ENABLED"), gone("MTL_DEBUG_LAYER"), gone("MTL_SHADER_VALIDATION")];
+    assert_eq!(spec.env[..3], no_capture);
+    assert_eq!(spec.env[3..], [var("DADE_API_KEY", "secret")]);
     let keyless = DadeEngine.launch_spec(&LaunchConfig {
         api_key: None,
         ..config()
     });
     // Without a key of its own, no inherited one may stand in.
-    assert_eq!(keyless.env[1], ("DADE_API_KEY".to_string(), None));
-    assert_eq!(keyless.env.len(), 2);
+    assert_eq!(keyless.env[3..], [gone("DADE_API_KEY")]);
     let panel = DadeEngine.launch_spec(&LaunchConfig {
         panel_dir: Some("/tmp/base/panel".into()),
         ..config()
@@ -98,6 +94,8 @@ fn dade_serves_its_families_and_no_others() {
         "DeepSeekV41",
         "Qwen3-VL-8B",
         "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+        "Inkling-2-Mini-VQ2",
+        "Mistral-5-Nano-95B-FitQ",
     ] {
         assert!(DadeEngine.supports_model(id, None), "{id}");
     }
