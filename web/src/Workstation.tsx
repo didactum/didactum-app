@@ -22,7 +22,7 @@ import { announceCancelled, expectCancel, nextProgress, pauseDownload, useDownlo
 import { useLessonBuilds } from './hooks/useLessonBuilds';
 import { getLocale, LANGUAGES, type Locale, type MessageKey, setLocale, t, useLocale } from './i18n';
 import { hardwareModel, isCancelledError, loadBootstrap, provisionTutor } from './lib/engines';
-import { aiStatus, gigabytes, turnLine } from './lib/format';
+import { aiStatus, canAnswer, gigabytes, turnLine } from './lib/format';
 import { Markdown } from './lib/markdown';
 import { applyTheme, storedTheme } from './lib/prefs';
 import { turnActive } from './lib/stream';
@@ -48,6 +48,8 @@ const fail = (reason: unknown) => notify(errorText(reason), 'bad');
 /** Downloads, installs and switches models; shared by the empty chat and Settings. */
 function useModels(onFirstReady?: () => void) {
   const [status, setStatus] = useState<LocalEngineStatus | null>(null);
+  /** The engine was asked what it runs and did not say. */
+  const [silent, setSilent] = useState(false);
   const [models, setModels] = useState<ModelCatalogItem[] | null>(null);
   const [progress, setProgress] = useState<InstallProgress | null>(null);
   const [busy, setBusy] = useState(false);
@@ -66,7 +68,7 @@ function useModels(onFirstReady?: () => void) {
   const reload = () =>
     call<ModelCatalogItem[]>('local_engine_models').then((list) => Array.isArray(list) && setModels(list), () => {});
   useEffect(() => {
-    void call<LocalEngineStatus>('local_engine_status').then(setStatus, () => {});
+    void call<LocalEngineStatus | null>('local_engine_status').then((now) => (now ? setStatus(now) : setSilent(true)), () => setSilent(true));
     void reload();
     return subscribeEvents({
       localEngineStatus: setStatus,
@@ -88,7 +90,7 @@ function useModels(onFirstReady?: () => void) {
     if (!paused || model.id !== target?.id) setProgress(null);
     let ready = false;
     try {
-      await provisionTutor({ model, installed: status?.installed === true, onLocalEngine: setStatus });
+      await provisionTutor({ model, installed: status?.installed ?? model.installed, onLocalEngine: setStatus });
       ready = true;
     } catch (reason) {
       if (!isCancelledError(reason)) setFailure({ model, message: errorText(reason) });
@@ -134,7 +136,7 @@ function useModels(onFirstReady?: () => void) {
     setBusy(false);
   };
 
-  return { status, models, active, progress, target, paused, failure, busy, cancelling, cancel: drop, pause, reload, use, remove, fullSpeed };
+  return { status, models, active, progress, target, paused, failure, busy, cancelling, cancel: drop, pause, reload, silent, use, remove, fullSpeed };
 }
 
 /** The plan this Mac is on, for the settings and for what each model costs. */
@@ -615,7 +617,7 @@ function Settings(props: {
             </button>
           </>
         )}
-        {props.tab === 'licence' && <License license={license} setLicense={props.setLicense} invite={props.invite} />}
+        {props.tab === 'licence' && PRODUCT.licenseEnabled && <License license={license} setLicense={props.setLicense} invite={props.invite} />}
         {props.tab === 'advanced' && (
           <>
             {mac && (
@@ -683,7 +685,7 @@ export function Workstation() {
   const models = useModels(() => setArrived(true));
   const [license, setLicense] = useLicense();
   const [invite, setInvite] = useState<string | null>(null);
-  const ready = models.status === null || aiStatus(models.status).state === 'ready';
+  const ready = canAnswer(models.status);
   const [seed] = useState(() => loadBootstrap([]).then((info) => info?.conversations));
   const chat = useChat(BRAND.DISPLAY, ready, seed);
   const events = useRef(chat);
@@ -698,6 +700,7 @@ export function Workstation() {
           void events.current.select(null);
         },
         licenseInvite: ({ code, error }) => {
+          if (!PRODUCT.licenseEnabled) return;
           setView('settings');
           setTab('licence');
           setInvite(code);
@@ -723,13 +726,15 @@ export function Workstation() {
   // this Mac, else whatever is here. A failed start is the person's to try again.
   const installed = (models.models ?? []).filter((m) => m.installed);
   const wake = models.active?.installed ? models.active : (installed.find((m) => m.recommendedForHost) ?? installed[0]);
-  const waiting = chat.queued?.turnId;
-  const wokenFor = useRef<string | undefined>(undefined);
+  const waiting = chat.anyQueuedTurnId;
+  const wokenFor = useRef<string | null>(null);
+  // Waking a model before the engine has said what it runs could take another's place.
+  const unknown = models.status === null && !models.silent;
   useEffect(() => {
-    if (!waiting || ready || !wake || models.busy || models.status?.loading || wokenFor.current === waiting) return;
+    if (!waiting || ready || unknown || !wake || models.busy || models.status?.loading || wokenFor.current === waiting) return;
     wokenFor.current = waiting;
     void models.use(wake);
-  }, [waiting, ready, wake?.id, models.busy, models.status?.loading]);
+  }, [waiting, ready, unknown, wake?.id, models.busy, models.status?.loading]);
 
   const active = (
     <ActiveModel models={models} thinking={running && !chat.turn?.text} writing={running && Boolean(chat.turn?.text)} />

@@ -16,6 +16,8 @@ import { App } from '../src/app';
 let root: HTMLElement;
 let running: boolean;
 let removed: boolean;
+/** What the engine says of itself, if not `status()`. */
+let before: LocalEngineStatus | null | undefined;
 const status = () =>
   ({
     installed: true, binaryPath: '/opt/didactum/dade-server', running, loading: false, offlineMode: true, activeModel: 'Mistral-7B-Instruct-v0.3-4bit', loadedModels: [],
@@ -25,7 +27,7 @@ const sent = (cmd: string) => call.mock.calls.filter(([c]) => c === cmd);
 
 async function ask(installed: boolean, start: () => LocalEngineStatus) {
   answerCalls({
-    local_engine_status: status,
+    local_engine_status: () => (before === undefined ? status() : before),
     local_engine_models: () =>
       tutorModels().map((m) => {
         const here = installed && !removed && m.tier === 'balanced';
@@ -61,6 +63,7 @@ beforeEach(() => {
   root = setupApp();
   running = false;
   removed = false;
+  before = undefined;
 });
 afterEach(() => teardownApp(root));
 
@@ -71,6 +74,22 @@ it('starts the model last used and sends the question', async () => {
   });
   // Not the recommended one: the learner chose this.
   expect(sent('local_engine_set_active_model').map(([, args]) => args)).toEqual([{ modelId: 'Mistral-7B-Instruct-v0.3-4bit' }]);
+  expect(sent('send_chat_message')).toHaveLength(1);
+});
+
+it.each([
+  ['says nothing', null],
+  ['runs without a model', { running: true, activeModel: null, loadedModels: [] }],
+])('wakes a model when the engine %s, and only then sends the question', async (_, over) => {
+  let started!: (value: LocalEngineStatus) => void;
+  before = over && ({ ...status(), ...over } as LocalEngineStatus);
+  await ask(true, () => new Promise<LocalEngineStatus>((resolve) => (started = resolve)) as never);
+  expect(sent('local_engine_start')).toHaveLength(1);
+  expect(sent('local_engine_install')).toHaveLength(0);
+  expect(sent('send_chat_message')).toHaveLength(0);
+  running = true;
+  await act(async () => started(status()));
+  await settle();
   expect(sent('send_chat_message')).toHaveLength(1);
 });
 

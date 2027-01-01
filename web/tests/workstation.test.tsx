@@ -8,6 +8,7 @@ import { App } from '../src/app';
 import type { FolderTask, InstallProgress, LicenseStatus } from '../src/types';
 import { call, emit, stubDom } from './appHarness';
 
+const licensed = vi.hoisted(() => ({ on: true }));
 vi.mock('../src/brand.generated', async (original) => {
   const real = await original<typeof import('../src/brand.generated')>();
   return {
@@ -17,7 +18,9 @@ vi.mock('../src/brand.generated', async (original) => {
       profile: 'personal',
       modes: ['chat', 'tasks', 'code'],
       defaultMode: 'chat',
-      licenseEnabled: true,
+      get licenseEnabled() {
+        return licensed.on;
+      },
       apiBase: 'https://api.example.test',
       portalUrl: 'https://example.test/account',
       optionalProducers: ['diagrams', 'slides'],
@@ -72,6 +75,7 @@ beforeEach(() => {
     removeItem: (k: string) => void store.delete(k),
   });
   installed = true;
+  licensed.on = true;
   answers = {
     local_engine_models: () => [{ ...model, installed, localPath: installed ? '/m' : null }],
     local_engine_status: () => ({ installed: true, running: installed, activeModel: installed ? 'o/m' : null, offlineMode: true, hardware: { totalRamGb: 48 } }),
@@ -346,6 +350,63 @@ describe('a message on its way', () => {
     expect(log()).toContain('wake up');
     expect(call).toHaveBeenCalledWith('local_engine_set_active_model', { modelId: 'm' });
   });
+
+  it.each([
+    ['does not say what it runs', null],
+    ['runs without a model', { installed: true, running: true, activeModel: null, loadedModels: [], offlineMode: true, hardware: { totalRamGb: 48 } }],
+  ])('keeps a message while the engine %s, wakes a model, and then sends it', async (_, status) => {
+    const up = answers.local_engine_status!;
+    let started!: (value: unknown) => void;
+    answers.local_engine_status = () => status;
+    answers.local_engine_set_active_model = () => status;
+    answers.local_engine_start = () => new Promise((resolve) => (started = resolve));
+    const sent = () => call.mock.calls.filter(([cmd]) => cmd === 'send_chat_message');
+    await open();
+    await ask('wake up');
+    expect(sent()).toHaveLength(0);
+    expect(call).toHaveBeenCalledWith('local_engine_set_active_model', { modelId: 'm' });
+    expect(call.mock.calls.some(([cmd]) => cmd === 'local_engine_install')).toBe(false);
+    await act(() => started(up({})));
+    await settle();
+    expect(sent()).toHaveLength(1);
+  });
+
+  it('wakes no model before the engine has said which one it runs', async () => {
+    const up = answers.local_engine_status!;
+    let say!: (value: unknown) => void;
+    answers.local_engine_status = () => new Promise((resolve) => (say = resolve));
+    await open();
+    await ask('hello');
+    await act(() => say(up({})));
+    await settle();
+    expect(call.mock.calls.some(([cmd]) => cmd === 'local_engine_set_active_model')).toBe(false);
+    expect(call).toHaveBeenCalledWith('send_chat_message', expect.objectContaining({ content: 'hello' }));
+  });
+});
+
+it('Tasks shows the model with its speed beside the folder, and no list of files', async () => {
+  const fast = { ...model, installed: true, localPath: '/m' };
+  answers.tasks_state = () => ({
+    folder: { path: '/work/notes', name: 'notes' }, status: 'ready', kind: null, instruction: '', steps: [], text: '', changes: [], error: null, canUndo: false,
+  });
+  await open();
+  await press('Tasks');
+  const head = () => root.querySelector('.tasks-head')!;
+  expect(head().querySelector('.task-folder')!.textContent).toBe('notes');
+  expect(head().querySelector('.throughput')!.textContent).toBe('~118 tok/s');
+  expect(root.querySelector('.task-files')).toBeNull();
+
+  answers.local_engine_models = () => [{ ...fast, decodeTokS: 104, speedMeasured: true }];
+  await act(() => void emit('reconnected', undefined as never));
+  await settle();
+  expect(head().querySelector('.throughput')!.textContent).toBe('104 tok/s');
+});
+
+it('a build without licences opens no page for an invite', async () => {
+  licensed.on = false;
+  await open();
+  await tell('licenseInvite', { code: 'ABC', error: null } as never);
+  expect(root.querySelector('.work-settings')).toBeNull();
 });
 
 describe('the walkthrough', () => {

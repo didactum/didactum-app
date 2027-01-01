@@ -56,7 +56,7 @@ import {
   provisionTutor,
   tutorName as engineTutorName,
 } from './lib/engines';
-import { aiStatus, tierOf, tierPick } from './lib/format';
+import { canAnswer, tierOf, tierPick } from './lib/format';
 import { type Arrival, decideHandover, type PaneFacts } from './lib/handover';
 import { applySkin, applyTheme, parseSkin, readPref, storedSkin, storedTheme, writePref } from './lib/prefs';
 import { setPendingSourceInk, type SourcePage } from './lib/stageFocus';
@@ -229,7 +229,7 @@ function Studio(props: StudioProps) {
   const cliActive = activeCli(engines) !== null;
   const customActive = customReady(engines);
   const tutorName = engineTutorName(engines && { ...engines, offlineMode }, status);
-  const aiUp = status === null || customActive || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
+  const aiUp = customActive || (cliActive ? !offlineMode : canAnswer(status));
   const [seed] = useState(() => props.boot.then((info) => info?.conversations));
   const chat = useChat(tutorName, aiUp, seed);
   const chatResyncRef = useRef(chat.resync);
@@ -418,8 +418,11 @@ function Studio(props: StudioProps) {
     };
   }, []);
 
+  /** The engine was asked what it runs and did not say. */
+  const [engineSilent, setEngineSilent] = useState(false);
+  const engineUnknown = status === null && !engineSilent;
   const refreshStatus = useCallback(() => {
-    call<LocalEngineStatus>('local_engine_status').then(setStatus, () => {});
+    call<LocalEngineStatus | null>('local_engine_status').then((now) => (now ? setStatus(now) : setEngineSilent(true)), () => setEngineSilent(true));
   }, []);
 
   const libraryAsked = useRef(false);
@@ -792,9 +795,9 @@ function Studio(props: StudioProps) {
     };
   };
   useEffect(() => {
-    if (aiUp || cliActive || localModels) return;
+    if (engineUnknown || aiUp || cliActive || localModels) return;
     return readLocalModels();
-  }, [aiUp, cliActive, localModels, modelsEpoch]);
+  }, [engineUnknown, aiUp, cliActive, localModels, modelsEpoch]);
   const matched = (chosenTier && tierPick(localModels ?? [], chosenTier)) || hardwareModel(localModels);
   const lastUsed = findLocalModel(localModels ?? [], status?.activeModel);
   const toWake = lastUsed?.installed ? lastUsed : matched?.installed ? matched : (localModels?.find((m) => m.installed) ?? null);
@@ -808,7 +811,7 @@ function Studio(props: StudioProps) {
     setSetupError(null);
     setProgress(null);
     try {
-      await provisionTutor({ model, installed: status?.installed === true, engines, onLocalEngine: setStatus, onEngines: setEngines });
+      await provisionTutor({ model, installed: status?.installed ?? model.installed, engines, onLocalEngine: setStatus, onEngines: setEngines });
       if (!model.installed) setFirstReply(true);
       setLocalModels(null);
     } catch (reason) {
@@ -836,17 +839,21 @@ function Studio(props: StudioProps) {
   // Asking anything ends the first steps, whichever way it was asked.
   useEffect(() => void (chat.turn && tour.finish()), [chat.turn?.turnId]);
   const wokenFor = useRef<string | null>(null);
-  const waiting = chat.queued?.turnId;
+  const waiting = chat.anyQueuedTurnId;
   const modelsChanged = () => {
     setLocalModels(null);
     setModelsEpoch((n) => n + 1);
     wokenFor.current = null;
   };
+  // Waking a model before the engine has said what it runs could take another's place.
   useEffect(() => {
-    if (!waiting || wokenFor.current === waiting || aiUp || cliActive || status?.loading || provisioning || !toWake) return;
+    if (waiting && engineUnknown) refreshStatus();
+  }, [waiting, engineUnknown, refreshStatus]);
+  useEffect(() => {
+    if (!waiting || wokenFor.current === waiting || engineUnknown || aiUp || cliActive || status?.loading || provisioning || !toWake) return;
     wokenFor.current = waiting;
     void setUpTutor(toWake);
-  }, [waiting, aiUp, cliActive, status?.loading, provisioning, toWake]);
+  }, [waiting, engineUnknown, aiUp, cliActive, status?.loading, provisioning, toWake]);
 
   const cliThink = cliThinking(engines);
   const thinkOnCli = (effort: AgyEffort) => {
@@ -913,7 +920,7 @@ function Studio(props: StudioProps) {
       if (found) setEngines(found);
       const bootCli = activeCli(found ?? null) !== null;
       const bootOffline = localEngine?.offlineMode ?? found?.offlineMode ?? true;
-      const bootReady = customReady(found ?? null) || (bootCli ? !bootOffline : aiStatus(localEngine).state === 'ready');
+      const bootReady = customReady(found ?? null) || (bootCli ? !bootOffline : canAnswer(localEngine));
       const pending = Array.isArray(info?.pendingArrivals) ? info.pendingArrivals : [];
       const latePending = await call<AirDropArrival[]>('list_pending_arrivals').catch(() => []);
       if (cancelled) return;
@@ -1466,8 +1473,7 @@ function Studio(props: StudioProps) {
     // Anything short of a click inside the explainer leaves the prompt waiting in the composer.
     const clicked = askedByClick(navigator.userActivation?.isActive, performance.now() - ownInput.current);
     const busy = turnActive(chat.turn);
-    const engineReady = customActive || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
-    if (clicked && !busy && engineReady) {
+    if (clicked && !busy && aiUp) {
       void chat.send(prompt, { activeExplainerId: source.id });
     } else {
       chat.prefill(prompt);
@@ -1483,13 +1489,12 @@ function Studio(props: StudioProps) {
   const continueArc = useCallback(
     (conversationId: string) => {
       const busy = activeTurnRef.current;
-      const engineReady = customActive || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
       const stageOpen =
         modeRef.current === 'studio' &&
         !sourceRef.current &&
         !castStageOpenRef.current &&
         (targetRef.current !== null || showLivingSheetRef.current);
-      if (!engineReady || chatIdRef.current !== conversationId || !stageOpen) {
+      if (!aiUp || chatIdRef.current !== conversationId || !stageOpen) {
         return;
       }
       if (busy || draftRef.current.trim() !== '') {
@@ -1499,7 +1504,7 @@ function Studio(props: StudioProps) {
       const openArtifactId = explainerRef.current?.id ?? targetRef.current?.idOrSlug ?? null;
       void chat.continueArc?.(conversationId, openArtifactId);
     },
-    [chat.continueArc, cliActive, customActive, offlineMode, status],
+    [chat.continueArc, aiUp],
   );
   const continueArcRef = useRef(continueArc);
   continueArcRef.current = continueArc;
@@ -1545,7 +1550,7 @@ function Studio(props: StudioProps) {
   const askAboutSource = (prompt: string, sourcePage: SourcePage, ink?: string) => {
     setFocus(false);
     const busy = turnActive(chat.turn);
-    const engineReady = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
+    const engineReady = cliActive ? !offlineMode : canAnswer(status);
     // Waiting in the composer, the next send still carries the page (and ink) on the Stage.
     if (!busy && engineReady) {
       setPendingSourceInk(sourcePage.attachmentId, sourcePage.page, undefined);
@@ -1599,14 +1604,13 @@ function Studio(props: StudioProps) {
   const sendOrPrefill = useCallback(
     (prompt: string, options?: { castDeckMode?: boolean; activeExplainerId?: string; diagnostic?: string }) => {
       const busy = turnActive(chat.turn);
-      const engineReady = customActive || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
-      if (!busy && engineReady) {
+      if (!busy && aiUp) {
         void chat.send(prompt, options);
       } else {
         chat.prefill(prompt);
       }
     },
-    [chat, cliActive, offlineMode, status],
+    [chat, aiUp],
   );
 
   const changeAllowAirdrop = (allow: boolean) => {
@@ -1617,9 +1621,8 @@ function Studio(props: StudioProps) {
     });
   };
 
-  const ready = customActive || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
-  const readyRef = useRef(ready);
-  readyRef.current = status !== null && ready;
+  const readyRef = useRef(aiUp);
+  readyRef.current = status !== null && aiUp;
   const handledServicesRef = useRef(new Set<string>());
   const handlingServicesRef = useRef(new Set<string>());
   const serviceLaunchedRef = useRef(false);
@@ -1696,13 +1699,13 @@ function Studio(props: StudioProps) {
   useEffect(() => {
     const fresh = chat.attachments.flatMap((a) => (a.record && !arrived.current.has(a.record.id) ? [a.record.id] : []));
     for (const id of fresh) arrived.current.add(id);
-    if (fresh[0] && status !== null && !ready) openSource(fresh[0]);
+    if (fresh[0] && status !== null && !aiUp) openSource(fresh[0]);
   }, [chat.attachments]);
   handlers.current.phoneDrop = (ev) => {
     const sameChat = !ev.conversationId || ev.conversationId === chat.activeId;
     if (!sameChat) return;
     const busy = turnActive(chat.turn);
-    if (!busy && ready && chat.draft.trim() === '') {
+    if (!busy && aiUp && chat.draft.trim() === '') {
       setPhoneDropCloseSeq((n) => n + 1);
       setMode('studio');
       setFocus(false);
@@ -2027,7 +2030,7 @@ function Studio(props: StudioProps) {
               lessonBuilds={lessonBuilds}
               predictionOnStage={showLivingSheet && mode === 'studio' && !source}
               chat={chat}
-              aiReady={status === null || ready}
+              aiReady={status === null || aiUp}
               tutorName={tutorName}
               mode={mode === 'code' ? 'studio' : mode}
               activeExplainer={
@@ -2182,7 +2185,7 @@ function Studio(props: StudioProps) {
                 onOpenExplainer={openExplainer}
                 onAskTutor={askAboutCard}
                 onStartLesson={
-                  (cliActive ? !offlineMode : aiStatus(status).state === 'ready')
+                  (cliActive ? !offlineMode : canAnswer(status))
                     ? (prompt) => {
                         endReview();
                         sendOrPrefill(prompt);
@@ -2414,6 +2417,9 @@ function Studio(props: StudioProps) {
           onModelsChanged={modelsChanged}
           onReplay={() => {
             setSetup(false);
+            // It stands in the chat beside the Stage.
+            setMode('studio');
+            setFocus(false);
             tour.replay();
             readLocalModels();
             void chat.select(null);

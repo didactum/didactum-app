@@ -111,6 +111,8 @@ export interface LiveDraft {
 
 export interface LiveTurn {
   turnId: string;
+  /** The last saved message before this turn's reply: only a newer one can be that reply. */
+  baselineMessageId?: string;
   thinking: string;
   text: string;
   tools: ToolActivity[];

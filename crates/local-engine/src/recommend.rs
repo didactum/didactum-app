@@ -231,7 +231,7 @@ pub(crate) fn mark(
     let least = ModelTier::ALL[(usual as usize).saturating_sub(1)] as usize;
     let good = |at: usize| {
         let item = &items[at];
-        item.decode_tok_s.is_some() && stays_in_memory(hw, item) && runs(item)
+        item.decode_tok_s.is_some() && !item.tiny_for_host && stays_in_memory(hw, item) && runs(item)
     };
     let advised = |repo: Option<&String>| {
         let at = items.iter().position(|m| Some(&m.repo_id) == repo)?;

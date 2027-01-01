@@ -81,7 +81,7 @@ export function LocalModelPicker(props: {
   const external = managedExternally(status);
   const facts = (model: ModelCatalogItem) =>
     [
-      isServed(model) && external
+      isServed(model) && (props.hostFirst || external)
         ? [!props.hostFirst && t('model.connectedServer'), !model.decodeTokS && '—'].filter(Boolean).join(' · ')
         : model.installed
           ? t('model.downloaded')

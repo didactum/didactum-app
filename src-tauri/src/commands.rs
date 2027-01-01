@@ -19,9 +19,9 @@ use tutor::{
     TurnRequest, TutorEngine,
 };
 
-use crate::chat_turn::TurnGuard;
+use crate::chat_turn::{OpenTurn, TurnGuard};
 use crate::product_commands;
-use crate::state::{content_error_to_api, AppEvent, AppState};
+use crate::state::{content_error_to_api, ActiveTurn, AppEvent, AppState};
 use crate::cli_sandbox::{CliChatError, CliProvider};
 use crate::updater;
 use crate::tutor_host::{load_learner_profile, store_learner_profile, AppTutorHost};
@@ -4033,16 +4033,7 @@ fn cmd_create_conversation(state: &Arc<AppState>, args: Value) -> Result<Value, 
 
 fn cmd_delete_conversation(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let id = req_str(&args, "id")?;
-    let cancelled = {
-        let mut turns = state
-            .active_turns
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        turns.remove(id)
-    };
-    if let Some(token) = cancelled {
-        token.cancel();
-    }
+    state.stop_turn(id, None);
     state.builds.cancel_conversation(state, id);
     let att_ids = state.db().list_conversation_attachment_ids(id)?;
     state.db().delete_conversation(id)?;
@@ -4076,16 +4067,7 @@ fn cmd_purge_conversation(state: &Arc<AppState>, args: Value) -> Result<Value, A
     let id = opt_str(&args, "id")
         .or_else(|| opt_str(&args, "conversationId"))
         .ok_or_else(|| ApiError::bad_request("missing required field 'id'"))?;
-    let cancelled = {
-        let mut turns = state
-            .active_turns
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        turns.remove(id)
-    };
-    if let Some(token) = cancelled {
-        token.cancel();
-    }
+    state.stop_turn(id, None);
     state.builds.cancel_conversation(state, id);
     let att_ids = state.db().purge_conversation(id)?;
     for att_id in att_ids {
@@ -5392,10 +5374,27 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     }
     let thinking_enabled = settings.thinking_enabled;
 
-    let backend = resolve_engine_backend(state, &settings, EngineSurface::Chat).await?;
+    // Registered before the wait for a model, so that Stop, a newer message or a switch of learner
+    // finds the turn there. Any return before it is accepted lets it go.
+    let cancel = CancelToken::new();
+    let open_turn = OpenTurn::register(
+        state,
+        &conversation_id,
+        ActiveTurn { turn_id, cancel: cancel.clone(), continuation: continue_arc },
+    );
+    let stopped = || match continue_arc {
+        true => Ok(json!({ "continued": false })),
+        false => Err(ApiError::new(ErrorCode::Cancelled, "The reply was stopped.")),
+    };
+    let backend = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return stopped(),
+        backend = resolve_engine_backend(state, &settings, EngineSurface::Chat) => backend?,
+    };
     let supports_vision = backend_supports_vision(&backend);
 
     let db_turn = db.clone();
+    let cancel_turn = cancel.clone();
     let conv_id_turn = conversation_id.clone();
     let content_turn = content.clone();
     let active_explainer_lookup = active_explainer_id.clone();
@@ -5404,6 +5403,10 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let conv_id_turn_trail = conv_id_turn.clone();
     let turn_setup = off_worker(move || {
         let mut history = db_turn.list_messages(&conv_id_turn)?;
+        // Stopped while it waited: nothing of it is kept.
+        if cancel_turn.is_cancelled() {
+            return Ok(None);
+        }
         // Only an unanswered question is asked again in its place; after a partial reply it is
         // a new one.
         let asked = history
@@ -5472,7 +5475,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     })
     .await?;
     let Some((history, user_message, active_explainer, trail)) = turn_setup else {
-        return Ok(json!({ "continued": false }));
+        return stopped();
     };
 
     let user_attachments = user_message
@@ -5624,12 +5627,6 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     };
     let turn_started_ms = protocol::clock::now_millis();
     let turn_attachment_ids: Vec<String> = user_attachments.iter().map(|a| a.id.clone()).collect();
-    let cancel = CancelToken::new();
-    if continue_arc {
-        state.register_continuation_turn(&conversation_id, &cancel);
-    } else {
-        state.register_turn(&conversation_id, &cancel);
-    }
 
     let user_message_id = user_message.as_ref().map(|m| m.id.clone());
     let baseline_message_count = history.len();
@@ -5638,12 +5635,16 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let bg_state = Arc::clone(state);
     let bg_conv_id = conversation_id.clone();
     let user_prompt_for_title = content.clone();
-    let turn = Arc::new(TurnGuard::new(
-        Arc::clone(state),
-        conversation_id.clone(),
-        turn_id,
-        cancel.clone(),
-    ));
+    let turn = Arc::new(TurnGuard::new(open_turn));
+    let accepted = match user_message {
+        Some(message) => json!({ "userMessage": message }),
+        None => json!({ "continued": true }),
+    };
+    // Stopped while its files were read: the question is kept, and no model is asked.
+    if cancel.is_cancelled() {
+        turn.fail_with(&tutor::TutorError::Cancelled, None);
+        return Ok(accepted);
+    }
 
     tokio::spawn(async move {
         // From the first token read to the reply saved.
@@ -5917,58 +5918,28 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         }
     });
 
-    if continue_arc {
-        Ok(json!({
-            "continued": true,
-        }))
-    } else {
-        Ok(json!({
-            "userMessage": user_message.expect("user message saved for non-continuation turn"),
-        }))
-    }
+    Ok(accepted)
 }
 
 fn cmd_stop_chat_generation(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let conversation_id = req_str(&args, "conversationId")?;
-    let (token, was_continuation) = {
-        let mut turns = state
-            .active_turns
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let tok = turns.remove(conversation_id);
-        let mut cont_turns = state
-            .active_continuation_turns
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let was_cont = match (&tok, cont_turns.get(conversation_id)) {
-            (Some(t), Some(c)) if t.same_as(c) => {
-                cont_turns.remove(conversation_id);
-                true
-            }
-            _ => false,
-        };
-        (tok, was_cont)
+    let Some(turn) = state.stop_turn(conversation_id, opt_str(&args, "turnId")) else {
+        return Ok(json!({ "stopped": false }));
     };
-    let stopped = if let Some(tok) = token {
-        tok.cancel();
-        if was_continuation {
-            let db = state.db();
-            if let Ok(Some(raw)) = db.get_conversation_arc(conversation_id) {
-                if let Ok(mut arc) = serde_json::from_str::<tutor::Arc>(&raw) {
-                    if !arc.paused {
-                        arc.paused = true;
-                        if let Ok(encoded) = serde_json::to_string(&arc) {
-                            let _ = db.set_conversation_arc(conversation_id, Some(&encoded));
-                        }
+    if turn.continuation {
+        let db = state.db();
+        if let Ok(Some(raw)) = db.get_conversation_arc(conversation_id) {
+            if let Ok(mut arc) = serde_json::from_str::<tutor::Arc>(&raw) {
+                if !arc.paused {
+                    arc.paused = true;
+                    if let Ok(encoded) = serde_json::to_string(&arc) {
+                        let _ = db.set_conversation_arc(conversation_id, Some(&encoded));
                     }
                 }
             }
         }
-        true
-    } else {
-        false
-    };
-    Ok(json!({ "stopped": stopped }))
+    }
+    Ok(json!({ "stopped": true }))
 }
 
 /* ---------------- LAN Cast Receiver + Teacher Sight ---------------- */

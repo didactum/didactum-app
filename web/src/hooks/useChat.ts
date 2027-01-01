@@ -112,11 +112,21 @@ function scheduleFrame(flush: () => void): () => void {
   };
 }
 
+/** The reply to `turn`, if the saved conversation ends in one. */
+function savedReply(list: ChatMessage[], turn: LiveTurn): ChatMessage | undefined {
+  const last = list[list.length - 1];
+  return last?.role === 'assistant' && last.id !== turn.baselineMessageId ? last : undefined;
+}
+
 /** `reduceTurn` over the buffered deltas, as if each had arrived alone. */
-function withDeltas(all: Record<string, LiveTurn>, pending: Map<string, PendingDeltas>): Record<string, LiveTurn> {
+function withDeltas(
+  all: Record<string, LiveTurn>,
+  pending: Map<string, PendingDeltas>,
+  saved: Map<string, string | undefined>,
+): Record<string, LiveTurn> {
   const next = { ...all };
   for (const [conversationId, { turnId, thinking, text }] of pending) {
-    let turn = next[conversationId] ?? newTurn(turnId);
+    let turn = next[conversationId] ?? { ...newTurn(turnId), baselineMessageId: saved.get(conversationId) };
     if (thinking) turn = reduceTurn(turn, { conversationId, type: 'thinking_delta', delta: thinking });
     if (text) turn = reduceTurn(turn, { conversationId, type: 'text_delta', delta: text });
     next[conversationId] = turn;
@@ -162,7 +172,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
   const turnsRef = useRef(turns);
   const queueRef = useRef(queue);
   const conversationsRef = useRef(conversations);
-  const sendRef = useRef<(text: string, options?: SendOptions) => Promise<void>>(async () => {});
+  const sendRef = useRef<(text: string, options?: SendOptions, ahead?: boolean) => Promise<void>>(async () => {});
   const flushRef = useRef<(id: string) => boolean>(() => false);
   const creating = useRef<Promise<string> | null>(null);
   const settling = useRef(new Set<string>());
@@ -178,12 +188,20 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
   /** Turns that are over (done, stopped, replaced, deleted): a late event must not reopen or end another. */
   const closedTurns = useRef(new Set<string>());
   const cancelFrame = useRef<(() => void) | null>(null);
+  /** The newest message known to be saved, per conversation. */
+  const lastSaved = useRef(new Map<string, string | undefined>());
+
+  /** Shows a conversation as it is saved. */
+  const showSaved = useCallback((id: string, list: ChatMessage[]) => {
+    lastSaved.current.set(id, list[list.length - 1]?.id);
+    setMessages((all) => ({ ...all, [id]: list }));
+  }, []);
 
   /** Every change to the turns lands buffered deltas first, so nothing renders out of order. */
   const patchTurns = useCallback((update: (all: Record<string, LiveTurn>) => Record<string, LiveTurn>) => {
     cancelFrame.current?.();
     cancelFrame.current = null;
-    const current = pendingDeltas.current.size ? withDeltas(turnsRef.current, pendingDeltas.current) : turnsRef.current;
+    const current = pendingDeltas.current.size ? withDeltas(turnsRef.current, pendingDeltas.current, lastSaved.current) : turnsRef.current;
     turnsRef.current = update(current);
     setTurns(turnsRef.current);
   }, []);
@@ -262,14 +280,14 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
       tasks.push(
         call<ChatMessage[]>('list_messages', { conversationId: id }).then(
           (list) => {
-            if (!turnActive(turnsRef.current[id])) setMessages((all) => ({ ...all, [id]: list }));
+            if (!turnActive(turnsRef.current[id])) showSaved(id, list);
           },
           (error) => notify(errorText(error), 'bad'),
         ),
       );
     }
     await Promise.all(tasks);
-  }, [refreshConversations]);
+  }, [refreshConversations, showSaved]);
 
   /** After dropped events: a turn the backend already finished (reply persisted) is swapped for it. */
   const resync = useCallback(async () => {
@@ -280,15 +298,17 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
       try {
         // Asked first: a turn that ends in between has its reply in the list.
         const host = await call<{ active?: boolean } | null>('chat_turn_active', { conversationId: id });
+        if (host?.active === true) continue;
         const list = await call<ChatMessage[]>('list_messages', { conversationId: id });
         const now = turnsRef.current[id];
         if (!mountedRef.current || now?.turnId !== turn.turnId || !turnActive(now)) continue;
-        if (list[list.length - 1]?.role === 'assistant') {
-          setMessages((all) => ({ ...all, [id]: list }));
+        // A reply cut short by a failure is saved too.
+        if (savedReply(list, now)) {
+          showSaved(id, list);
           if (id === activeRef.current && turn.stageOps?.length) setSettledStage({ id, ops: turn.stageOps });
           dropTurn(id);
           flushRef.current(id);
-        } else if (host?.active === false) {
+        } else if (host?.active === false && now.status !== 'stopping') {
           patchRunning(id, turn.turnId, { status: 'error', error: t('chat.stalled') });
           unwatch(turn.turnId);
         }
@@ -296,7 +316,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
         // The streamed turn stays on screen.
       }
     }
-  }, [refresh, dropTurn, patchRunning, unwatch]);
+  }, [refresh, dropTurn, patchRunning, showSaved, unwatch]);
 
   useEffect(() => {
     if (!seed) return void refreshConversations();
@@ -326,7 +346,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
       if (!item || !aiReadyRef.current || turnActive(turnsRef.current[id])) return false;
       changeQueue(queueRef.current.filter((q) => q !== item));
       const { turnId: _turnId, text, ...options } = item;
-      void sendRef.current(text, options);
+      void sendRef.current(text, options, true);
       return true;
     },
     [changeQueue],
@@ -369,13 +389,12 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
       // A running turn already holds the newest view of this conversation.
       if (turnActive(turnsRef.current[id])) return;
       try {
-        const list = await call<ChatMessage[]>('list_messages', { conversationId: id });
-        setMessages((all) => ({ ...all, [id]: list }));
+        showSaved(id, await call<ChatMessage[]>('list_messages', { conversationId: id }));
       } catch (error) {
         notify(errorText(error), 'bad');
       }
     },
-    [dropTurn],
+    [dropTurn, showSaved],
   );
 
   /** The conversation to write into, created on first use so no empty chats pile up. */
@@ -412,11 +431,11 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
           const list = await call<ChatMessage[]>('list_messages', { conversationId: id });
           if (!mountedRef.current) return;
           // `done` can arrive just before the reply is written.
-          const lastMsg = list[list.length - 1];
           const settledTurn = turnsRef.current[id];
           if (settledTurn?.turnId !== turnId) return;
-          if (lastMsg?.role === 'assistant' && !turnActive(settledTurn)) {
-            setMessages((all) => ({ ...all, [id]: list }));
+          const reply = savedReply(list, settledTurn);
+          if (reply && !turnActive(settledTurn)) {
+            showSaved(id, list);
             const keepStage =
               id === activeRef.current &&
               Boolean(settledTurn.stageOps?.length) &&
@@ -425,7 +444,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
               setSettledStage({ id, ops: settledTurn.stageOps! });
               // Carry an unrevealed prediction/lie hold onto the settled message only while its board remains active.
               if (settledTurn.betGateActive && !settledTurn.betGateRevealed) {
-                setHeldBetMessages((all) => ({ ...all, [id]: lastMsg.id }));
+                setHeldBetMessages((all) => ({ ...all, [id]: reply.id }));
               }
             } else {
               setHeldBetMessages((all) => {
@@ -450,7 +469,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
         if (mountedRef.current) void refreshConversations();
       }
     },
-    [dropTurn, patchTurns, refreshConversations],
+    [dropTurn, patchTurns, refreshConversations, showSaved],
   );
 
   /** Ends a turn the host will not end: says so, and keeps what was written. */
@@ -458,10 +477,23 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
     (id: string, turnId: string, error: string) => {
       unwatch(turnId);
       if (!patchRunning(id, turnId, { status: 'error', error, draft: null })) return;
-      call('stop_chat_generation', { conversationId: id }).catch(() => {});
+      call('stop_chat_generation', { conversationId: id, turnId }).catch(() => {});
       void settle(id);
     },
     [patchRunning, settle, unwatch],
+  );
+
+  /** Ends a turn that was being stopped, and goes on with what waits. */
+  const finishStop = useCallback(
+    (id: string, turnId: string) => {
+      const turn = turnsRef.current[id];
+      if (!mountedRef.current || turn?.turnId !== turnId || turn.status !== 'stopping') return;
+      unwatch(turnId);
+      patchRunning(id, turnId, { status: 'stopped' });
+      closedTurns.current.add(turnId);
+      if (!flushQueued(id)) void settle(id);
+    },
+    [flushQueued, patchRunning, settle, unwatch],
   );
 
   const askAgainRef = useRef<(id: string, turnId: string) => void>(() => {});
@@ -505,79 +537,6 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
     [failTurn, unwatch],
   );
 
-  const handleEvent = useCallback(
-    (raw: unknown): TutorEvent | null => {
-      const event = normalizeTutorEvent(raw);
-      if (!event) return null;
-      const id = event.conversationId;
-      const running = turnsRef.current[id];
-      const turnId = event.turnId ?? running?.turnId ?? pendingDeltas.current.get(id)?.turnId ?? untagged(id);
-      // Only new content opens a turn: a late notice after `done` must not look like a reply in progress.
-      const opens = event.type === 'tool_started' || event.type === 'stage_ops' || event.type === 'drafting';
-      if (opens && !event.turnId) closedTurns.current.delete(turnId);
-      // Another turn's news, or news of one that is over.
-      if (closedTurns.current.has(turnId)) return event;
-      if (running && running.turnId !== turnId && turnActive(running)) return event;
-
-      const seen = watches.current.get(turnId);
-      if (seen) {
-        seen.heard = Date.now();
-        if (event.type !== 'heartbeat') {
-          seen.progressed = seen.heard;
-          seen.output = true;
-        }
-      }
-      if (event.type === 'heartbeat') return event;
-
-      if (event.type === 'thinking_delta' || event.type === 'text_delta') {
-        if (running && !turnActive(running)) return event;
-        const pending = pendingDeltas.current.get(id) ?? { turnId, thinking: '', text: '' };
-        if (event.type === 'thinking_delta') pending.thinking += event.delta;
-        else pending.text += event.delta;
-        pendingDeltas.current.set(id, pending);
-        if (!seen) watch(id, turnId, true);
-        cancelFrame.current ??= scheduleFrame(() => {
-          cancelFrame.current = null;
-          flushDeltas();
-        });
-        return event;
-      }
-      // Structural events see every character that came before them.
-      flushDeltas();
-      const current = turnsRef.current[id];
-      if (!current && !opens) return event;
-      if (event.type === 'done' || event.type === 'error') {
-        // Given up here, yet the host finished it after all: the reply wins.
-        const late = event.type === 'done' && current?.status === 'error';
-        if (!current || (!turnActive(current) && !late)) return event;
-        unwatch(turnId);
-        patchTurns((all) => ({ ...all, [id]: late ? { ...current, status: 'done', error: null } : reduceTurn(current, event) }));
-        const ended = turnsRef.current[id]?.status;
-        // After a failure what waits stays waiting: the person may want to ask again first.
-        if (ended === 'error' || !flushQueued(id)) void settle(id);
-        return event;
-      }
-      if (event.type === 'stage_ops') setRpcStageOps([]);
-      if (!seen && opens) watch(id, turnId, true);
-      patchTurns((all) => ({ ...all, [id]: reduceTurn(all[id] ?? newTurn(turnId), event) }));
-      // A reply that starts a build and draws nothing leaves the board of an earlier reply behind.
-      if (event.type === 'tool_finished' && event.record.build && !turnsRef.current[id]?.stageOps?.length) {
-        setSettledStage((held) => (held?.id === id ? null : held));
-      }
-      return event;
-    },
-    [flushDeltas, flushQueued, patchTurns, settle, unwatch, watch],
-  );
-
-  const releaseBet = useCallback((id: string) => {
-    setHeldBetMessages((all) => {
-      if (!(id in all)) return all;
-      const next = { ...all };
-      delete next[id];
-      return next;
-    });
-  }, []);
-
   /** Puts a turn on screen in place of the one before it, whose reply stays in the transcript if it was never saved. */
   const openTurn = useCallback(
     (id: string, turn: LiveTurn, question?: ChatMessage) => {
@@ -602,10 +561,98 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
       }
       pendingDeltas.current.delete(id);
       closedTurns.current.delete(untagged(id));
-      patchTurns((all) => ({ ...all, [id]: turn }));
+      patchTurns((all) => ({ ...all, [id]: { ...turn, baselineMessageId: lastSaved.current.get(id) } }));
     },
     [patchTurns, unwatch],
   );
+
+  const handleEvent = useCallback(
+    (raw: unknown): TutorEvent | null => {
+      const event = normalizeTutorEvent(raw);
+      if (!event) return null;
+      const id = event.conversationId;
+      const running = turnsRef.current[id];
+      const turnId = event.turnId ?? running?.turnId ?? pendingDeltas.current.get(id)?.turnId ?? untagged(id);
+      // Only new content opens a turn: a late notice after `done` must not look like a reply in progress.
+      const opens = event.type === 'tool_started' || event.type === 'stage_ops' || event.type === 'drafting';
+      if (opens && turnId === untagged(id)) closedTurns.current.delete(turnId);
+      // Another turn's news, or news of one that is over. Only its first work makes a turn the next one.
+      if (closedTurns.current.has(turnId)) return event;
+      if (running && running.turnId !== turnId && (turnActive(running) || !opens)) return event;
+
+      const seen = watches.current.get(turnId);
+      if (seen) {
+        seen.heard = Date.now();
+        if (event.type !== 'heartbeat') {
+          seen.progressed = seen.heard;
+          seen.output = true;
+        }
+      }
+      if (event.type === 'heartbeat') return event;
+
+      if (event.type === 'thinking_delta' || event.type === 'text_delta') {
+        if (running && !turnActive(running)) return event;
+        const pending = pendingDeltas.current.get(id) ?? { turnId, thinking: '', text: '' };
+        if (pending.turnId !== turnId) return event;
+        if (event.type === 'thinking_delta') pending.thinking += event.delta;
+        else pending.text += event.delta;
+        pendingDeltas.current.set(id, pending);
+        if (!seen) watch(id, turnId, true);
+        cancelFrame.current ??= scheduleFrame(() => {
+          cancelFrame.current = null;
+          flushDeltas();
+        });
+        return event;
+      }
+      // Structural events see every character that came before them.
+      flushDeltas();
+      let current: LiveTurn | undefined = turnsRef.current[id];
+      if (!current && !opens) return event;
+      if (current && current.turnId !== turnId) {
+        if (turnActive(current) || !opens) return event;
+        openTurn(id, newTurn(turnId));
+        current = turnsRef.current[id];
+      }
+      if (event.type === 'done' || event.type === 'error') {
+        // Given up here, yet the host finished it after all: the reply wins.
+        const late = event.type === 'done' && current?.status === 'error';
+        if (!current || (!turnActive(current) && !late)) return event;
+        unwatch(turnId);
+        let next = late ? { ...current, status: 'done' as const, error: null } : reduceTurn(current, event);
+        if (event.type === 'done' && event.messageId) {
+          lastSaved.current.set(id, event.messageId);
+          // The list may have been read between the reply's saving and this news of it.
+          if (next.baselineMessageId === event.messageId) next = { ...next, baselineMessageId: undefined };
+        }
+        patchTurns((all) => ({ ...all, [id]: next }));
+        const ended = turnsRef.current[id]?.status;
+        // After a failure what waits stays waiting: the person may want to ask again first.
+        if (ended === 'error' || !flushQueued(id)) void settle(id);
+        return event;
+      }
+      // Work of a turn that was stopped or given up changes nothing on screen.
+      if (current && !turnActive(current)) return event;
+      if (event.type === 'stage_ops') setRpcStageOps([]);
+      if (!seen && opens) watch(id, turnId, true);
+      if (!current) openTurn(id, newTurn(turnId));
+      patchTurns((all) => ({ ...all, [id]: reduceTurn(all[id]!, event) }));
+      // A reply that starts a build and draws nothing leaves the board of an earlier reply behind.
+      if (event.type === 'tool_finished' && event.record.build && !turnsRef.current[id]?.stageOps?.length) {
+        setSettledStage((held) => (held?.id === id ? null : held));
+      }
+      return event;
+    },
+    [flushDeltas, flushQueued, openTurn, patchTurns, settle, unwatch, watch],
+  );
+
+  const releaseBet = useCallback((id: string) => {
+    setHeldBetMessages((all) => {
+      if (!(id in all)) return all;
+      const next = { ...all };
+      delete next[id];
+      return next;
+    });
+  }, []);
 
   /** Hands a turn to the host. False if the host had nothing to go on with. */
   const ask = useCallback(
@@ -639,6 +686,11 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
         const taken = reply?.userMessage;
         if (taken) {
           request.messageId = taken.id;
+          const asking = turnsRef.current[id];
+          if (asking?.turnId === turnId && turnActive(asking)) {
+            lastSaved.current.set(id, taken.id);
+            patchRunning(id, turnId, { baselineMessageId: taken.id });
+          }
           setMessages((all) => ({ ...all, [id]: (all[id] ?? []).map((m) => (m.id === messageId ? taken : m)) }));
         }
         const turn = turnsRef.current[id];
@@ -651,18 +703,20 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
           if (turn.status === 'sending' || turn.status === 'waiting_model') patchRunning(id, turnId, { status: 'thinking' });
         } else if (!turnActive(turn) && turn?.turnId === turnId && turn.status !== 'done') {
           // Stopped or given up while the host was still waiting for a model.
-          call('stop_chat_generation', { conversationId: id }).catch(() => {});
+          call('stop_chat_generation', { conversationId: id, turnId }).catch(() => {});
         }
         return true;
       } catch (error) {
         unwatch(turnId);
-        patchRunning(id, turnId, { status: 'error', error: errorText(error) });
+        // Stopped while it waited for a model: the host kept nothing of it.
+        if (turnsRef.current[id]?.status === 'stopping') finishStop(id, turnId);
+        else patchRunning(id, turnId, { status: 'error', error: errorText(error) });
         return false;
       } finally {
         clearTimeout(slow);
       }
     },
-    [dropTurn, patchRunning, unwatch, watch],
+    [dropTurn, finishStop, patchRunning, unwatch, watch],
   );
 
   askAgainRef.current = (id, turnId) => {
@@ -676,10 +730,14 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
     void (async () => {
       // The reply may be there, and only its events were lost.
       const list = await call<ChatMessage[]>('list_messages', { conversationId: id }).catch(() => []);
-      if (turnsRef.current[id]?.turnId !== again) return;
-      const asked = request.messageId ? list.findIndex((m) => m.id === request.messageId) : -1;
-      if (asked >= 0 && list[list.length - 1]?.role === 'assistant') {
-        setMessages((all) => ({ ...all, [id]: list }));
+      const turn = turnsRef.current[id];
+      if (turn?.turnId !== again || turn.status !== 'retrying') {
+        // Stopped meanwhile: the host still has the turn under its first name.
+        call('stop_chat_generation', { conversationId: id, turnId }).catch(() => {});
+        return;
+      }
+      if (savedReply(list, turn)) {
+        showSaved(id, list);
         dropTurn(id);
         flushQueued(id);
         return;
@@ -689,7 +747,8 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
   };
 
   const send = useCallback(
-    async (text: string, options: SendOptions = {}) => {
+    /** `ahead`: it was asked before what waits now. */
+    async (text: string, options: SendOptions = {}, ahead = false) => {
       const ready = options.fromComposer
         ? attachments.flatMap((a) => (a.record ? [a.record] : []))
         : (options.attach ?? []);
@@ -715,10 +774,14 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
         }
       }
       // With no tutor running a question waits in the queued chip and goes out the moment one is ready.
-      if (!aiReadyRef.current || turnActive(turnsRef.current[id])) {
+      // After a failure it goes behind what already waits, which goes on with it.
+      const behind = !ahead && queueRef.current.some((item) => item.conversationId === id);
+      if (!aiReadyRef.current || turnActive(turnsRef.current[id]) || behind) {
         const { fromComposer: _fromComposer, ...rest } = options;
-        changeQueue([...queueRef.current, { ...rest, turnId, conversationId: id, text: content, attach: ready }]);
+        const item = { ...rest, turnId, conversationId: id, text: content, attach: ready };
+        changeQueue(ahead ? [item, ...queueRef.current] : [...queueRef.current, item]);
         emptyComposer();
+        flushQueued(id);
         return;
       }
 
@@ -728,7 +791,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
       emptyComposer();
       await ask(id, turnId, { content, options, attachments: ready, messageId: question.id });
     },
-    [ask, attachments, changeQueue, ensureConversation, openTurn, releaseBet],
+    [ask, attachments, changeQueue, ensureConversation, flushQueued, openTurn, releaseBet],
   );
   sendRef.current = send;
 
@@ -778,7 +841,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
         setMessages((all) => ({ ...all, [id]: (all[id] ?? []).filter((m) => m.id !== last.id) }));
       }
       if (!id) dropTurn(UNSAVED);
-      void send(last.content, options);
+      void send(last.content, options, true);
     },
     [ask, continueArc, dropTurn, messages, openTurn, send],
   );
@@ -790,20 +853,14 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
     const { turnId } = turn;
     const before = turn.status === 'stopping' ? 'streaming' : turn.status;
     patchRunning(id, turnId, { status: 'stopping' });
-    const finish = () => {
-      if (!mountedRef.current || turnsRef.current[id]?.turnId !== turnId || turnsRef.current[id]?.status !== 'stopping') return;
-      unwatch(turnId);
-      patchRunning(id, turnId, { status: 'stopped' });
-      if (!flushQueued(id)) void settle(id);
-    };
     try {
-      const { stopped } = await call<{ stopped: boolean }>('stop_chat_generation', { conversationId: id });
+      const { stopped } = await call<{ stopped: boolean }>('stop_chat_generation', { conversationId: id, turnId });
       if (!mountedRef.current) return;
-      if (!stopped) finish();
+      if (!stopped) finishStop(id, turnId);
       else {
         const timer = setTimeout(() => {
           stopTimersRef.current.delete(timer);
-          finish();
+          finishStop(id, turnId);
         }, STOP_GRACE_MS);
         stopTimersRef.current.add(timer);
       }
@@ -811,7 +868,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
       if (mountedRef.current && turnsRef.current[id]?.status === 'stopping') patchRunning(id, turnId, { status: before });
       notify(errorText(error), 'bad');
     }
-  }, [flushQueued, patchRunning, settle, unwatch]);
+  }, [finishStop, patchRunning]);
 
   const restore = useCallback(
     async (id: string, selectAfter = false) => {
@@ -972,6 +1029,8 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
     attachments,
     queue: waiting,
     queued: waiting[0] ?? null,
+    /** The first message that waits in any conversation, so that a tutor is woken for it. */
+    anyQueuedTurnId: queue[0]?.turnId ?? null,
     cancelQueued,
     addFiles,
     ingestAirDrop,
@@ -1000,6 +1059,7 @@ export type Chat = Omit<
   ReturnType<typeof useChat>,
   | 'queue'
   | 'queued'
+  | 'anyQueuedTurnId'
   | 'cancelQueued'
   | 'appendAttachment'
   | 'continueArc'

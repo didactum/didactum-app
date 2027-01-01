@@ -6,7 +6,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use didactum_desktop_lib::commands::dispatch_command;
 use didactum_desktop_lib::headless::HeadlessServer;
-use didactum_desktop_lib::state::{AppEvent, AppState, AppStateConfig};
+use didactum_desktop_lib::state::{ActiveTurn, AppEvent, AppState, AppStateConfig};
 use protocol::TutorStreamEvent;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1986,7 +1986,7 @@ mod silent_updates {
             .active_turns
             .lock()
             .unwrap()
-            .insert(conversation.clone(), tutor::CancelToken::new());
+            .insert(conversation.clone(), ActiveTurn::new("lesson", tutor::CancelToken::new()));
         assert!(state.is_generating());
         let ready = state.updater.ready().is_some();
         assert_eq!(updater::silent_trigger(ready, state.is_generating(), true, Duration::MAX, Duration::ZERO), None);
@@ -3175,6 +3175,58 @@ S((host, port), H).serve_forever()
             .await
             .unwrap_err();
         assert!(err.contains("404"), "{err}");
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_turn_stopped_while_it_waits_for_a_model_keeps_nothing_and_frees_the_chat() {
+        let dir = TestDir::new("stop-while-waiting");
+        let srv = FakeLocalEngineServer::start(FakeLocalEngineState::new(vec!["gemma-4-12B-it-MLX-4bit"], vec![])).await;
+        let state = init_external(&dir, &srv.url, None).await;
+        {
+            let mut s = srv.state.lock().unwrap();
+            s.health_status = 503;
+            s.health_body = json!({"status": "loading"});
+        }
+        assert_eq!(call(&state, "local_engine_status", json!({})).await["loading"], true);
+        let conv = call(&state, "create_conversation", json!({})).await;
+        let conv_id = conv["id"].as_str().unwrap().to_string();
+
+        let send = |turn: &str| {
+            let (state, args) = (Arc::clone(&state), json!({ "conversationId": conv_id, "turnId": turn, "content": turn }));
+            tokio::spawn(async move { dispatch_command(&state, "send_chat_message", args).await })
+        };
+        let waits = || async {
+            timeout(Duration::from_secs(5), async {
+                while !state.has_active_turn(&conv_id) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the turn is there while it waits");
+        };
+        let stopped = send("turn-1");
+        waits().await;
+        let stop = call(&state, "stop_chat_generation", json!({ "conversationId": conv_id, "turnId": "turn-1" })).await;
+        assert_eq!(stop["stopped"], true);
+        let refused = timeout(Duration::from_secs(5), stopped).await.expect("stops at once").unwrap().unwrap_err();
+        assert_eq!(refused.code, protocol::ErrorCode::Cancelled);
+
+        // The next one waits in its place, and a Stop that comes late for the first leaves it there.
+        let next = send("turn-2");
+        waits().await;
+        let late = call(&state, "stop_chat_generation", json!({ "conversationId": conv_id, "turnId": "turn-1" })).await;
+        assert_eq!(late["stopped"], false);
+        {
+            let mut s = srv.state.lock().unwrap();
+            s.health_status = 200;
+            s.health_body = json!({"status": "healthy"});
+        }
+        let taken = timeout(Duration::from_secs(20), next).await.expect("the engine is ready").unwrap().unwrap();
+        assert_eq!(taken["userMessage"]["content"], "turn-2");
+        let kept = call(&state, "list_messages", json!({ "conversationId": conv_id })).await;
+        let asked: Vec<_> = kept.as_array().unwrap().iter().filter(|m| m["role"] == "user").map(|m| m["content"].clone()).collect();
+        assert_eq!(asked, ["turn-2"], "{kept}");
         state.shutdown().await;
     }
 

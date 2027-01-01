@@ -114,15 +114,19 @@ export function groupModelsForHost(
   serverUrl?: string | null,
 ): ModelGroup<ModelCatalogItem>[] {
   const speedOf = (m: ModelCatalogItem) => m.decodeTokS ?? -1;
-  const proven = (m: ModelCatalogItem) => Number(m.id === activeId || Boolean(m.speedMeasured));
-  const byUse = (a: ModelCatalogItem, b: ModelCatalogItem) =>
-    proven(b) - proven(a) || (b.intelligenceGrade ?? 0) - (a.intelligenceGrade ?? 0) || speedOf(b) - speedOf(a);
-  const byFit = (a: ModelCatalogItem, b: ModelCatalogItem) =>
+  const first = (a: ModelCatalogItem, b: ModelCatalogItem) =>
     Number(b.id === activeId) - Number(a.id === activeId) ||
-    Number(Boolean(b.recommendedForHost)) - Number(Boolean(a.recommendedForHost)) ||
-    Number(b.installed) - Number(a.installed) ||
-    speedOf(b) - speedOf(a) ||
-    (b.intelligenceGrade ?? 0) - (a.intelligenceGrade ?? 0);
+    Number(Boolean(b.recommendedForHost)) - Number(Boolean(a.recommendedForHost));
+  const smarter = (a: ModelCatalogItem, b: ModelCatalogItem) => (b.intelligenceGrade ?? 0) - (a.intelligenceGrade ?? 0);
+  const here = (a: ModelCatalogItem, b: ModelCatalogItem) => Number(Boolean(b.installed)) - Number(Boolean(a.installed));
+  // All of these are fast enough, so what a model can do comes before how fast it is.
+  const byUse = (a: ModelCatalogItem, b: ModelCatalogItem) =>
+    first(a, b) ||
+    smarter(a, b) ||
+    here(a, b) ||
+    Number(Boolean(b.speedMeasured)) - Number(Boolean(a.speedMeasured)) ||
+    speedOf(b) - speedOf(a);
+  const byFit = (a: ModelCatalogItem, b: ModelCatalogItem) => first(a, b) || here(a, b) || speedOf(b) - speedOf(a) || smarter(a, b);
 
   const groupOf = (m: ModelCatalogItem) =>
     isServed(m) ? 'server' : m.shortOfRam && !m.installed ? 'needs' : m.tinyForHost ? 'tiny' : m.isFastBadge ? 'fast' : 'deeper';
@@ -183,7 +187,7 @@ export type AiState = 'setup' | 'loading' | 'ready' | 'offline' | 'stopped' | 'u
 
 /** The model the tutor is actually running on, from the engine's own report. */
 export const servedModel = (status: LocalEngineStatus | null): string | null =>
-  status?.activeModel || status?.loadedModels.find(Boolean) || null;
+  status?.activeModel || status?.loadedModels?.find(Boolean) || null;
 
 /** What to call the tutor in copy: the loaded model's family, or `Tutor` while none is loaded. */
 export function tutorDisplayName(status: LocalEngineStatus | null): string {
@@ -207,6 +211,9 @@ export function aiStatus(status: LocalEngineStatus | null): { state: AiState; la
   if (status.offlineMode) return { state: 'offline', label: t('ai.offline') };
   return { state: 'stopped', label: t('ai.stopped') };
 }
+
+/** Whether the local engine can answer now: it runs, and with a model. Unknown counts as no. */
+export const canAnswer = (status: LocalEngineStatus | null): boolean => aiStatus(status).state === 'ready' && servedModel(status) !== null;
 
 /** Messages written for a developer. A learner gets nothing from them. */
 const INTERNAL = /\bline \d+|\bcolumn \d+|json|serde|panicked|tool error|\bexpected\b|\btool turns\b|\bmodel server returned\b|::|[{}<>]/i;

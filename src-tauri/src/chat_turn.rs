@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use protocol::TutorStreamEvent;
-use tutor::{CancelToken, TutorError};
+use tutor::TutorError;
 
-use crate::state::{AppEvent, AppState};
+use crate::state::{ActiveTurn, AppEvent, AppState};
 
 /// How often a turn that has nothing to show yet says it is still at work. The page gives a
 /// silent turn up well after two of these.
@@ -28,21 +28,42 @@ pub(crate) fn friendly_error(error: &TutorError) -> String {
     }
 }
 
+/// Keeps a conversation's place from before its turn waits for a model. Dropped, it lets the
+/// conversation take the next message.
+pub(crate) struct OpenTurn {
+    state: Arc<AppState>,
+    conversation_id: String,
+    turn: ActiveTurn,
+}
+
+impl OpenTurn {
+    pub(crate) fn register(state: &Arc<AppState>, conversation_id: &str, turn: ActiveTurn) -> Self {
+        state.register_turn(conversation_id, turn.clone());
+        Self { state: Arc::clone(state), conversation_id: conversation_id.to_string(), turn }
+    }
+}
+
+impl Drop for OpenTurn {
+    fn drop(&mut self) {
+        self.state.finish_turn(&self.conversation_id, &self.turn.cancel);
+        // A build held back for this turn may start now.
+        self.state.builds.wake();
+    }
+}
+
 /// Holds a turn open. Dropped, by a return or a panic, it ends the turn: an error is sent if
 /// nothing else said how it ended, and the conversation takes the next message.
 pub(crate) struct TurnGuard {
-    state: Arc<AppState>,
-    conversation_id: String,
-    turn_id: Arc<str>,
-    cancel: CancelToken,
+    /// Dropped last, after the ending is told.
+    open: OpenTurn,
     ended: AtomicBool,
     heartbeat: tokio::task::AbortHandle,
 }
 
 impl TurnGuard {
-    /// Call inside the runtime, after the turn was registered.
-    pub(crate) fn new(state: Arc<AppState>, conversation_id: String, turn_id: Arc<str>, cancel: CancelToken) -> Self {
-        let (beating, id, turn) = (Arc::clone(&state), conversation_id.clone(), Arc::clone(&turn_id));
+    /// Call inside the runtime, once the turn was accepted.
+    pub(crate) fn new(open: OpenTurn) -> Self {
+        let (beating, id, turn) = (Arc::clone(&open.state), open.conversation_id.clone(), Arc::clone(&open.turn.turn_id));
         let heartbeat = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(HEARTBEAT).await;
@@ -51,7 +72,7 @@ impl TurnGuard {
             }
         })
         .abort_handle();
-        Self { state, conversation_id, turn_id, cancel, ended: AtomicBool::new(false), heartbeat }
+        Self { open, ended: AtomicBool::new(false), heartbeat }
     }
 
     /// Send the page an event of this turn.
@@ -60,11 +81,11 @@ impl TurnGuard {
             self.heartbeat.abort();
             self.ended.store(true, Ordering::SeqCst);
         }
-        self.state.emit(AppEvent::TutorEvent(event, Some(Arc::clone(&self.turn_id))));
+        self.open.state.emit(AppEvent::TutorEvent(event, Some(Arc::clone(&self.open.turn.turn_id))));
     }
 
     pub(crate) fn fail(&self, message: String) {
-        self.emit(TutorStreamEvent::Error { conversation_id: self.conversation_id.clone(), message });
+        self.emit(TutorStreamEvent::Error { conversation_id: self.open.conversation_id.clone(), message });
     }
 
     /// The turn failed with `error`. What the engine already `said` about it is passed on.
@@ -82,9 +103,6 @@ impl Drop for TurnGuard {
         if !self.ended.load(Ordering::SeqCst) {
             self.fail(STOPPED_UNEXPECTEDLY.into());
         }
-        self.state.finish_turn(&self.conversation_id, &self.cancel);
-        // A build held back for this turn may start now.
-        self.state.builds.wake();
     }
 }
 
@@ -92,6 +110,7 @@ impl Drop for TurnGuard {
 mod tests {
     use super::*;
     use crate::state::AppStateConfig;
+    use tutor::CancelToken;
 
     async fn open_turn() -> (tempfile::TempDir, Arc<AppState>, TurnGuard) {
         let dir = tempfile::tempdir().unwrap();
@@ -104,9 +123,8 @@ mod tests {
             local_engine_binary_override: None,
         };
         let state = Arc::new(AppState::init(config).await.unwrap());
-        let cancel = CancelToken::new();
-        state.register_turn("chat", &cancel);
-        let guard = TurnGuard::new(Arc::clone(&state), "chat".into(), "turn-1".into(), cancel);
+        let turn = ActiveTurn::new("turn-1", CancelToken::new());
+        let guard = TurnGuard::new(OpenTurn::register(&state, "chat", turn));
         (dir, state, guard)
     }
 

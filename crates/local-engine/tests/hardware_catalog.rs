@@ -544,3 +544,50 @@ fn a_tiny_model_is_put_forward_only_where_little_else_fits() {
     let small = card(8);
     assert!(!small.tiny_for_host && small.is_fast_badge);
 }
+
+/// What each of these reads for a token, as an M5 Pro's memory allows it: none is judged by the
+/// size of its file.
+#[test]
+fn models_that_read_part_of_their_file_are_judged_by_that_part() {
+    let empty = tempfile::tempdir().unwrap();
+    let gpu = GpuProfile { chip: "Apple M5 Pro".into(), gpu_cores: Some(20), probed_gb_s: None };
+    let catalog = model_catalog_with_pressure(&mac(64), empty.path(), None, None, &Pace { gpu, ..Pace::default() });
+    for (repo, tok_s) in [
+        ("mlx-community/gemma-4-26b-a4b-it-4bit", 108.0),
+        // With its drafter.
+        ("mlx-community/Qwen4-35B-A3B-oQ4e-mtp", 100.7),
+        ("mlx-community/Qwen3.5-35B-A3B-4bit", 129.3),
+        ("mlx-community/gemma-4-e2b-it-4bit", 191.9),
+        ("mlx-community/gemma-4-e4b-it-4bit", 94.1),
+        ("mlx-community/gemma-4-31b-it-4bit", 14.2),
+        ("mlx-community/Qwen3.5-27B-4bit", 17.0),
+    ] {
+        let card = catalog.iter().find(|m| m.repo_id == repo).unwrap_or_else(|| panic!("{repo} is listed"));
+        let speed = card.decode_tok_s.unwrap();
+        assert!((speed - tok_s).abs() <= 0.3, "{repo}: {speed}, not {tok_s}");
+        assert!(!card.speed_measured, "{repo}");
+    }
+}
+
+#[test]
+fn no_advice_puts_a_tiny_model_forward_from_12_gb_up() {
+    let empty = tempfile::tempdir().unwrap();
+    let gpu = GpuProfile { chip: "Apple M4 Pro".into(), gpu_cores: Some(20), probed_gb_s: None };
+    for repo in ["mlx-community/gemma-3-1b-it-4bit", "mlx-community/Qwen3.5-0.8B-MLX-4bit"] {
+        let advice = Advice { recommended: Some(repo.into()), deepest: Some(repo.into()), measured: vec![(repo.into(), 400.0)] };
+        for ram in [16, 24, 32] {
+            let pace = Pace { gpu: gpu.clone(), advice: Some(advice.clone()), ..Pace::default() };
+            let catalog = model_catalog_with_pressure(&mac(ram), empty.path(), None, None, &pace);
+            let marked: Vec<_> = catalog.iter().filter(|m| m.recommended_for_host || m.deepest_for_host).collect();
+            assert!(!marked.is_empty() && marked.iter().all(|m| !m.tiny_for_host), "{repo} on {ram} GB: {marked:?}");
+        }
+    }
+
+    for (ram, tiny) in [(8, false), (11, false), (12, true), (16, true)] {
+        let catalog = model_catalog(&mac(ram), empty.path());
+        let gemma = catalog.iter().find(|m| m.display_name == "Gemma 3 · 1B").unwrap();
+        assert_eq!(gemma.tiny_for_host, tiny, "{ram} GB");
+        let two_billion = catalog.iter().find(|m| m.display_name == "Qwen 3.5 · 2B").unwrap();
+        assert!(!two_billion.tiny_for_host, "{ram} GB");
+    }
+}

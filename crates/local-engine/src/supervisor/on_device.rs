@@ -405,8 +405,9 @@ impl LocalEngineSupervisor {
                 .min_by_key(|(_, m)| (catalog_entry(&m.item.repo_id).is_none(), !m.item.installed))
                 .map(|(at, _)| at)
         });
-        // A card on disk keeps its delete key only while the server's model is that copy.
-        let remote = found.is_some_and(|at| !holds(&models[at]));
+        // A card on disk keeps its delete key only while the built-in engine has that copy: another
+        // server's model is its own, whatever its name, and says nothing of this Mac's speed.
+        let remote = elsewhere || found.is_some_and(|at| !holds(&models[at]));
         match found.map(|at| &mut models[at]) {
             Some(row) => {
                 // The loaded model keeps its card over another the same server only lists.
