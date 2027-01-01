@@ -1987,6 +1987,11 @@ pub fn resume_after_update(state: &Arc<AppState>, app: Option<&Path>) -> ResumeR
             );
             let lines: Vec<String> = trigger.map(|t| format!("trigger: {t}")).into_iter().collect();
             state.telemetry.record_diagnostic("updater_failure", "updater_error", &summary, &lines, None);
+            if let Some(version) = pending_to.as_deref() {
+                if let Err(error) = state.updater.channels().did_not_boot(version) {
+                    tracing::warn!(%error, "could not record the build that did not boot");
+                }
+            }
         }
         report.outcome = Some(outcome);
     }

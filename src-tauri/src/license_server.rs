@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use local_engine::remote::refusal;
 use protocol::clock::now_secs;
 use protocol::{ApiError, ErrorCode};
 use serde_json::{json, Value};
@@ -48,13 +49,6 @@ impl Publisher<'_> {
         let body = json!({ "offline_key": key, "device_id": device_id(db, device_id::LICENSE)? });
         Ok(Some((key, url, body)))
     }
-}
-
-/// What the server says went wrong, when it says so in words for a person.
-fn refusal(answer: &Value) -> Option<String> {
-    let said = answer["error"]["message"].as_str()?.trim();
-    let plain = !said.is_empty() && said.chars().count() <= 400 && !said.chars().any(char::is_control);
-    plain.then(|| said.to_string())
 }
 
 fn failed(error: tokio::task::JoinError) -> ApiError {

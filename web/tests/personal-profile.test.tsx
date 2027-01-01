@@ -85,6 +85,7 @@ describe('the personal profile', () => {
     await press('Activate');
     await settle();
     expect(call).toHaveBeenCalledWith('license_activate', { key: 'ACME-1234' });
+    expect(call).toHaveBeenCalledWith('app_update_stage');
     await press('Deactivate this Mac');
     expect(call).toHaveBeenCalledWith('license_deactivate');
     const reports = [...root.querySelectorAll('label')].find((l) => l.textContent!.includes('Share anonymous'))!.querySelector('input')!;

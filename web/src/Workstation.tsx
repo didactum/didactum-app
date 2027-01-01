@@ -325,6 +325,8 @@ function License({ license, setLicense }: { license: LicenseStatus | null; setLi
             call<LicenseStatus>('license_activate', { key }).then((next) => {
               setLicense(next);
               setKey('');
+              // It may open a newer release, which then announces itself.
+              call('app_update_stage').catch(() => {});
             }, fail);
           }}
         >

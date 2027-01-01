@@ -332,6 +332,8 @@ pub const SEQ_HIGHWATER_KEY: &str = "update_seq_highwater";
 const BUCKET_KEY: &str = "update_bucket";
 const BUCKETS: u16 = 10_000;
 pub const CHANNEL_SWITCHING_KEY: &str = "update_channel_switching";
+/// The last native build that was put back because it did not start here.
+pub const UNBOOTABLE_KEY: &str = "update_unbootable_version";
 
 /// Where the chosen channel and the highwaters live: `machine.db` in the app.
 pub enum ChannelStore {
@@ -410,6 +412,15 @@ impl ChannelStore {
     /// A verified manifest was read: anything older on this channel is a replay from now on.
     fn saw(&self, channel: Channel, seq: u64) -> Result<(), ApiError> {
         self.raise(channel, |mark| mark.seen = mark.seen.max(seq))
+    }
+
+    /// `version` was swapped in, did not start, and was rolled back.
+    pub fn did_not_boot(&self, version: &str) -> Result<(), ApiError> {
+        self.put(UNBOOTABLE_KEY, serde_json::json!(version))
+    }
+
+    fn is_unbootable(&self, version: &str) -> Result<bool, ApiError> {
+        Ok(self.get(UNBOOTABLE_KEY)?.is_some_and(|v| v.as_str() == Some(version)))
     }
 
     /// The release is what runs now.
@@ -951,7 +962,9 @@ fn manifest_candidates(source: &UpdateSource, channel: Channel) -> Vec<Location>
             .map(|dir| Location::Url(format!("{dir}{name}"))),
         Location::Path(_) => None,
     };
-    folder.into_iter().chain(sibling).chain([source.manifest.clone()]).collect()
+    // There `latest.json` is Stable's, and no answer for another channel.
+    let latest = (channel == Channel::Stable || !source.is_own_feed()).then(|| source.manifest.clone());
+    folder.into_iter().chain(sibling).chain(latest).collect()
 }
 
 async fn fetch_manifest(location: &Location, key: Option<&str>, allow_lan_http: bool) -> Result<serde_json::Value, ApiError> {
@@ -964,6 +977,15 @@ async fn fetch_manifest(location: &Location, key: Option<&str>, allow_lan_http: 
                 .map_err(|e| ApiError::bad_request(format!("unreadable update manifest: {e}")))
         }
         Location::Url(url) => Ok(local_engine::remote::fetch_json_as(url, key, allow_lan_http).await?),
+    }
+}
+
+/// A 403 for a file a manifest names, or from GitHub, is an update that failed and is reported as
+/// one. [`ErrorCode::Forbidden`] is for a refusal the person can act on.
+pub(crate) fn not_fetched(error: LocalEngineError) -> ApiError {
+    match error {
+        LocalEngineError::Forbidden(why) => ApiError::new(ErrorCode::Unavailable, why),
+        error => error.into(),
     }
 }
 
@@ -1010,6 +1032,9 @@ pub async fn read_manifest(
             Err(error) if matches!(location, Location::Path(_)) && error.code == ErrorCode::BadRequest => {
                 return Err(error);
             }
+            // The brand's server says why this Mac may not have the channel. Elsewhere a 403 can
+            // mean no such file, as it does on S3.
+            Err(error) if source.is_own_feed() && error.code == ErrorCode::Forbidden => return Err(error),
             Err(error) => last = error,
         }
     }
@@ -1029,11 +1054,13 @@ pub fn channel_release_api(repo: &str, channel: Channel) -> String {
 }
 
 async fn releases_api_manifest(repo: &str, channel: Channel) -> Result<(serde_json::Value, Location), ApiError> {
-    let release = local_engine::remote::fetch_json(&channel_release_api(repo, channel), false).await?;
+    let release = local_engine::remote::fetch_json(&channel_release_api(repo, channel), false)
+        .await
+        .map_err(not_fetched)?;
     manifest_from_release(&release, channel, |manifest_url| async move {
         local_engine::remote::fetch_json(&manifest_url, false)
             .await
-            .map_err(ApiError::from)
+            .map_err(not_fetched)
     })
     .await
 }
@@ -1276,7 +1303,8 @@ async fn stage_into(
                 source.allows_lan_http(),
                 &|_| {},
             )
-            .await?;
+            .await
+            .map_err(not_fetched)?;
         }
     }
 
@@ -1925,13 +1953,6 @@ impl Updater {
                 return Err(older(seq));
             }
         }
-        // As below: never from a replayed manifest.
-        // A malformed engine entry must not hold the app's own update back.
-        let engine = manifest.engine(source, native).unwrap_or_else(|error| {
-            tracing::warn!(error = %error.message, "ignoring the engine in the update manifest");
-            None
-        });
-        *self.engine.lock().unwrap_or_else(PoisonError::into_inner) = engine;
         // From a verified manifest only, and only once its number is the newest seen: a replayed
         // one must not bring back an older rollback policy.
         if let Some(hot_manager) = &self.hot_manager {
@@ -1940,25 +1961,40 @@ impl Updater {
                 manifest.rollback_to.as_deref(),
             )?;
         }
-        if let Some(seq) = manifest.seq {
-            if !policy.switching && seq <= policy.mark.applied {
-                return Ok(None);
-            }
-        }
+        let applied = !policy.switching && manifest.seq.is_some_and(|seq| seq <= policy.mark.applied);
         // The publisher's own way back, as far down as the installed app: never an older binary.
         let rolls_back = manifest
             .rollback_to
             .as_deref()
             .is_some_and(|to| compare_versions(&manifest.version, to) == Ordering::Equal)
             && compare_versions(&manifest.version, native) != Ordering::Less;
-        match compare_versions(&manifest.version, running) {
-            Ordering::Equal => {
-                self.channels.installed(manifest.release(policy.channel, false))?;
-                Ok(None)
+        let order = compare_versions(&manifest.version, running);
+        let skipped = match order {
+            Ordering::Equal => false,
+            Ordering::Less => !policy.switching && (applied || !rolls_back),
+            // One number can carry several releases, a newer one for a Mac with a licence. But a
+            // build that already failed to start here waits for the next number.
+            Ordering::Greater => {
+                applied
+                    && (self.channels.is_unbootable(&manifest.version)?
+                        || self.hot_manager.as_ref().is_some_and(|hot| hot.failed_before(&manifest)))
             }
-            Ordering::Less if !policy.switching && !rolls_back => Ok(None),
-            _ => Ok(Some(manifest)),
+        };
+        if skipped {
+            return Ok(None);
         }
+        // Also for the version that runs now: its link may have expired before it was fetched.
+        // A malformed engine entry must not hold the app's own update back.
+        let engine = manifest.engine(source, native).unwrap_or_else(|error| {
+            tracing::warn!(error = %error.message, "ignoring the engine in the update manifest");
+            None
+        });
+        *self.engine.lock().unwrap_or_else(PoisonError::into_inner) = engine;
+        if order == Ordering::Equal {
+            self.channels.installed(manifest.release(policy.channel, false))?;
+            return Ok(None);
+        }
+        Ok(Some(manifest))
     }
 
     /// Check, and stage a newer build. Preserves backwards-compatible return type for native callers.
@@ -2073,9 +2109,10 @@ impl Updater {
             }
             false => Ok(()),
         };
-        // A bad archive stays bad. After anything else, a lost connection above all, the offer
-        // stands and the next round tries again.
-        if matches!(staged, Ok(()) | Err(LocalEngineError::Integrity(_))) {
+        // A bad archive stays bad, and a refused link has expired: the next check brings a new one.
+        // After anything else, a lost connection above all, the offer stands and the next round
+        // tries again.
+        if matches!(staged, Ok(()) | Err(LocalEngineError::Integrity(_) | LocalEngineError::Forbidden(_))) {
             *self.engine.lock().unwrap_or_else(PoisonError::into_inner) = None;
         }
         Ok(staged?)
@@ -2511,6 +2548,111 @@ mod tests {
         assert_eq!(store.licence_key(Gate { enabled: false, ..gate }), None);
     }
 
+    /// Answers every request 403 in the server's words, and lists what was asked for.
+    async fn refusing_server() -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = [0u8; 2048];
+                let n = stream.read(&mut head).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&head[..n]).into_owned();
+                log.lock().unwrap().push(head.split(' ').nth(1).unwrap_or_default().to_string());
+                let body = r#"{"error":{"code":"license_required","message":"Beta needs a licence."}}"#;
+                let answer = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        (base, asked)
+    }
+
+    #[tokio::test]
+    async fn a_channel_the_server_refuses_is_never_answered_with_stable() {
+        let (base, asked) = refusing_server().await;
+        let from = |origin| UpdateSource {
+            manifest: Location::Url(format!("{base}/releases/latest.json")),
+            origin,
+            github_repo: None,
+        };
+        let read = |origin| async move {
+            read_manifest(&from(origin), false, Channel::Beta, &Asker::default(), &local_trust()).await
+        };
+        let refused = read(SourceOrigin::Default).await.unwrap_err();
+        assert_eq!((refused.code, refused.message.as_str()), (ErrorCode::Forbidden, "Beta needs a licence."));
+        assert_eq!(*asked.lock().unwrap(), ["/releases/beta/latest.json?bucket=0"]);
+
+        // With no answer at all, what is left to try is still only this channel's.
+        let latest = |origin, channel| manifest_candidates(&from(origin), channel).contains(&from(origin).manifest);
+        assert!(!latest(SourceOrigin::Default, Channel::Beta) && latest(SourceOrigin::Default, Channel::Stable));
+
+        // A bucket somebody typed in may say 403 for a channel file it does not have.
+        asked.lock().unwrap().clear();
+        read(SourceOrigin::Settings).await.unwrap_err();
+        assert_eq!(*asked.lock().unwrap(), ["/releases/beta.json", "/releases/latest.json"]);
+    }
+
+    #[tokio::test]
+    async fn a_new_licence_brings_the_newer_release_of_the_same_number() {
+        use ring::signature::{Ed25519KeyPair, KeyPair as _};
+        let root = TestDir::new();
+        let pair = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let updater = Updater::new(Tools::default());
+        updater.set_trust(Trust {
+            keys: vec![("test".into(), pair.public_key().as_ref().to_vec())],
+            allow_unsigned_local: false,
+            team_id: None,
+        });
+        let source = folder_source(&root.0);
+        let publish = |version: &str, seq: u64| {
+            let mut manifest = serde_json::json!({
+                "schemaVersion": 2, "channel": compiled_channel().as_str(), "seq": seq, "keyId": "test",
+                "version": version, "sha256": "a".repeat(64), "url": "x.tar.gz",
+                "engineVersion": version, "engineUrl": "e.tar.gz", "engineSha256": "b".repeat(64), "engineSize": 1,
+            });
+            let sig = pair.sign(&canonical_manifest(&manifest).unwrap());
+            manifest["sig"] = base64::engine::general_purpose::STANDARD.encode(sig.as_ref()).into();
+            std::fs::write(root.0.join(MANIFEST_NAME), manifest.to_string()).unwrap();
+        };
+        let offered = |running: &'static str| {
+            let (updater, source) = (&updater, &source);
+            async move { updater.offered(source, true, running, running).await.map(|m| m.map(|m| m.version)) }
+        };
+        let engine = || updater.engine.lock().unwrap().take().map(|offer| offer.release.version);
+        let some = |version: &str| Some(version.to_string());
+
+        // Free, on the free release: nothing to install, now or at the next check. Its own engine
+        // is on offer each time, or an expired link would never be replaced.
+        publish("1.7.0", 5);
+        for _ in 0..2 {
+            assert_eq!((offered("1.7.0").await.unwrap(), engine()), (None, some("1.7.0")));
+        }
+        assert_eq!(updater.channels.policy().unwrap().mark.applied, 5);
+
+        // The licence opens the paid release, which the channel publishes under the same number.
+        publish("1.7.1", 5);
+        assert_eq!((offered("1.7.0").await.unwrap(), engine()), (some("1.7.1"), some("1.7.1")));
+
+        // It did not start and was put back: not again, nor its engine, until the next number.
+        updater.channels.did_not_boot("1.7.1").unwrap();
+        assert_eq!((offered("1.7.0").await.unwrap(), engine()), (None, None));
+        publish("1.7.1", 6);
+        assert_eq!(offered("1.7.0").await.unwrap(), some("1.7.1"));
+
+        // Never down within a number, and never back to an older one.
+        publish("1.7.0", 6);
+        updater.channels.installed(ReleaseMark { channel: compiled_channel(), seq: Some(6), complete: true }).unwrap();
+        engine();
+        assert_eq!((offered("1.7.1").await.unwrap(), engine()), (None, None));
+        publish("1.7.2", 5);
+        assert!(offered("1.7.1").await.is_err());
+    }
+
     /// A folder with `dade-server` in it that says it is `version`, packed as a release packs it.
     fn engine_archive(dir: &Path, version: &str) -> PathBuf {
         let server = dir.join("dade-server");
@@ -2562,6 +2704,13 @@ mod tests {
                 *updater.engine.lock().unwrap() = Some(gone);
                 assert!(updater.stage_engine(&engine, true).await.is_err());
                 assert!(updater.engine.lock().unwrap().is_some(), "the offer stands");
+            }
+            if let Some(offer) = offer.clone() {
+                let (base, _) = refusing_server().await;
+                let expired = EngineOffer { archive: Location::Url(format!("{base}/engine.tar.gz")), ..offer };
+                *updater.engine.lock().unwrap() = Some(expired);
+                assert!(updater.stage_engine(&engine, false).await.is_err());
+                assert!(updater.engine.lock().unwrap().is_none(), "an expired link is not tried again");
             }
             *updater.engine.lock().unwrap() = offer;
             let outcome = updater.stage_engine(&engine, true).await;

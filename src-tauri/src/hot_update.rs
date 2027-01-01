@@ -500,7 +500,8 @@ impl HotBundleManager {
                     allow_lan_http,
                     &|_| {},
                 )
-                .await?;
+                .await
+                .map_err(updater::not_fetched)?;
             }
         }
 

@@ -1064,12 +1064,12 @@ async fn download_once(
                 .map_err(LocalEngineError::io("discard a stale download"))?;
             return Err(LocalEngineError::Integrity("a partial download no longer matches its file".into()).into());
         } else if !response.status.is_success() {
-            let code = response.status.as_u16();
-            return Err(Failure::status(
-                response.status,
-                &response.headers,
-                LocalEngineError::Unavailable(format!("download failed with HTTP {code}")),
-            ));
+            let why = format!("download failed with HTTP {}", response.status.as_u16());
+            let error = match response.status {
+                StatusCode::FORBIDDEN => LocalEngineError::Forbidden(why),
+                _ => LocalEngineError::Unavailable(why),
+            };
+            return Err(Failure::status(response.status, &response.headers, error));
         }
         let mut file = tokio::fs::OpenOptions::new()
             .create(true)

@@ -1421,8 +1421,10 @@ async fn unsigned_tampered_foreign_key_cross_channel_and_replayed_manifests_are_
     publish("99.0.2", &|m| sign_with(TEST_SEED, m, "stable", 6));
     let replay = stage().await.unwrap_err();
     assert!(replay.message.contains("older"), "{}", replay.message);
-    publish("99.0.2", &|m| sign_with(TEST_SEED, m, "stable", 7));
-    assert_eq!(stage().await.unwrap()["state"], "up_to_date", "an installed seq is never installed again");
+    for version in ["99.0.1", "99.0.0"] {
+        publish(version, &|m| sign_with(TEST_SEED, m, "stable", 7));
+        assert_eq!(stage().await.unwrap()["state"], "up_to_date", "{version}: an installed seq brings only a newer version");
+    }
     publish("99.0.2", &|m| sign_with(TEST_SEED, m, "stable", 8));
     assert_eq!(stage().await.unwrap()["state"], "ready");
 
