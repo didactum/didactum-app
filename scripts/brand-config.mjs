@@ -1,7 +1,7 @@
 // The one reader of brand.toml for the JS build. `crates/protocol/build.rs` mirrors it for Rust.
 // `BRAND_TOML=<path>` builds an overlay without editing this repository.
 import { readFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -49,13 +49,19 @@ const KEY_32 = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/;
 /** What a build without study mode may offer to make in a chat. Mirrors crates/protocol/build.rs. */
 export const PRODUCERS = ['diagrams', 'slides', 'cheatsheets', 'notebooks', 'stage'];
 
-/** `fast_badge_icon`: an SVG next to brand.toml, inlined. The web app draws it in its own colour. */
+/** `fast_badge_icon`: an SVG inside brand.toml's folder (e.g. `mark.svg` or `icons/mark.svg`), inlined. */
 function badgeIcon(name, dir) {
   if (!name) return '';
-  if (!dir || name !== basename(name) || !name.endsWith('.svg')) {
-    throw new Error('product.fast_badge_icon must name an .svg file next to brand.toml');
+  if (!dir || isAbsolute(name) || name.includes('\\') || !name.endsWith('.svg')) {
+    throw new Error('product.fast_badge_icon must name a relative .svg file inside brand.toml’s folder');
   }
-  return `data:image/svg+xml,${encodeURIComponent(readFileSync(join(dir, name), 'utf8').trim())}`;
+  const base = resolve(dir);
+  const full = resolve(base, name);
+  const rel = relative(base, full);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error('product.fast_badge_icon must stay inside brand.toml’s folder');
+  }
+  return `data:image/svg+xml,${encodeURIComponent(readFileSync(full, 'utf8').trim())}`;
 }
 
 /** The `[product]` table with defaults filled in, refused when it cannot build. */

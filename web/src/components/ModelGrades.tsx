@@ -27,8 +27,8 @@ export function FastBadge({ live = false, bare = false }: { live?: boolean; /** 
         <span
           class="fast-badge-icon"
           style={{
-            maskImage: `url(${PRODUCT.fastBadgeIcon})`,
-            WebkitMaskImage: `url(${PRODUCT.fastBadgeIcon})`,
+            maskImage: `url("${PRODUCT.fastBadgeIcon}")`,
+            WebkitMaskImage: `url("${PRODUCT.fastBadgeIcon}")`,
           }}
           aria-hidden="true"
         />

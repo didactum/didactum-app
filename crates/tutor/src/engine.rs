@@ -3070,6 +3070,14 @@ impl ExternalActionFilter {
         self
     }
 
+    /// Route `<didactum_tool>` actions while passing `<stage>` blocks through as ordinary text.
+    pub fn without_stage(mut self, without: bool) -> Self {
+        if without {
+            self.router = stage::TagRouter::new(&EXTERNAL_ROUTES[..1]);
+        }
+        self
+    }
+
     pub fn take_drafts(&mut self) -> Vec<TutorStreamEvent> {
         std::mem::take(&mut self.draft_out)
     }
@@ -3955,7 +3963,8 @@ where
                 ExternalActionFilter::with_stage_id(attempt_stage_id)
                     .with_conversation(&conv_id)
                     .with_prior_stage(active_prior_stage.clone())
-                    .pass_through(plain && !may_draw(&style.producers)),
+                    .pass_through(plain && style.producers.is_empty())
+                    .without_stage(plain && !may_draw(&style.producers)),
             ));
             let filter_cb = std::sync::Arc::clone(&filter);
             let drafts = std::sync::Arc::new(std::sync::Mutex::new(crate::sketch::DraftTracker::new()));
@@ -6435,6 +6444,25 @@ What undoes times zero?
             assert_eq!(arc.is_finished(), !waits, "{stage}");
             assert_eq!(arc.mark_board_done("gate passed"), waits, "{stage}");
             assert!(arc.is_finished(), "{stage}");
+        }
+    }
+
+    #[test]
+    fn without_stage_routes_tool_calls_while_passing_stage_as_text() {
+        let mut filter = ExternalActionFilter::with_stage_id("stage-plain-doc")
+            .without_stage(true);
+        let input = r#"Here is <stage>raw board</stage> and <didactum_tool>{"name":"make","arguments":{"kind":"slides","title":"Deck"}}</didactum_tool> done."#;
+        let mut streamed = String::new();
+        let mut stage_events = 0usize;
+        filter.push_with_stage(input, |s| streamed.push_str(&s), |_, _| stage_events += 1);
+        let (visible, actions, capture) = filter.finish_with_stage(|s| streamed.push_str(&s), |_, _| stage_events += 1);
+        assert!(visible.contains("<stage>raw board</stage>"), "stage must pass through verbatim: {visible}");
+        assert!(!visible.contains("<didactum_tool>"), "tool tag must be intercepted: {visible}");
+        assert_eq!(stage_events, 0);
+        assert!(capture.is_none());
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            ExternalAction::DidactumTool(raw) => assert!(raw.contains(r#""name":"make""#), "unexpected payload: {raw}"),
         }
     }
 }
