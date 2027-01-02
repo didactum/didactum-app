@@ -116,7 +116,7 @@ pub enum Link {
 }
 
 pub fn link(url: &tauri::Url) -> Option<Link> {
-    if url.scheme() != protocol::brand::SLUG {
+    if url.scheme() != protocol::brand::SLUG || !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
         return None;
     }
     // `slug://activate?…`, or `slug:///activate?…`: nothing else before the query.

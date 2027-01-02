@@ -504,8 +504,19 @@ describe('Settings', () => {
       '4 / 10 seats',
     ]);
     expect(button('Manage team & seats ↗')).toBeTruthy();
-    expect(root.querySelector<HTMLInputElement>('input[aria-label="Licence key"]')!.value).toBe('join-me');
+    const input = root.querySelector<HTMLInputElement>('input[aria-label="Licence key"]')!;
+    expect(input.value).toBe('join-me');
     expect(call.mock.calls.some(([cmd]) => cmd === 'license_activate')).toBe(false);
+
+    // Consuming the link clears Workstation state so leaving and returning to Licence never re-exposes the key,
+    // and clicking the same link again still re-fills it.
+    await type(input, '');
+    await press('General');
+    await press('Licence');
+    expect(root.querySelector<HTMLInputElement>('input[aria-label="Licence key"]')!.value).toBe('');
+    answers.license_invite_pending = () => ({ code: 'join-me', error: null });
+    await tell('licenseInvite', { code: 'join-me', error: null });
+    expect(root.querySelector<HTMLInputElement>('input[aria-label="Licence key"]')!.value).toBe('join-me');
   });
 
   it('formats numeric Unix-second timestamps as human dates, keeps portal when account is null, and never leaks 0', async () => {

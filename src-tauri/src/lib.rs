@@ -556,6 +556,10 @@ async fn finish_desktop_setup(
         drain_pending_service_captures(&app_handle, &state);
     }
 
+    // Subscribe before resolving the state gate so cold-launch RunEvent::Opened links cannot
+    // broadcast into zero receivers while startup tasks run.
+    let mut rx = state.event_tx.subscribe();
+
     app_handle.manage(Arc::clone(&state));
     gate.resolve(Ok(Arc::clone(&state)));
 
@@ -590,7 +594,6 @@ async fn finish_desktop_setup(
     }
 
     // Bridge all backend AppEvents to Tauri window listeners.
-    let mut rx = state.event_tx.subscribe();
     let bridge_handle = app_handle.clone();
     let bridge_dock = dock.map(|dock| (dock, Arc::clone(&state)));
     tauri::async_runtime::spawn(async move {

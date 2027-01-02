@@ -1554,7 +1554,7 @@ fn combine(events: FlushOutcome, diagnostics: FlushOutcome) -> FlushOutcome {
 fn scrub_panic_message(message: &str) -> String {
     static HOME_AND_BLOB: OnceLock<[Regex; 2]> = OnceLock::new();
     let [home, blob] = HOME_AND_BLOB.get_or_init(|| {
-        [r#"/(?:Users|home)/(?:[^/:'"`\n]+/|[^/\s:'"`]+)"#, r"[A-Za-z0-9_+=.-]{40,}"]
+        [r#"/(?:Users|home)/(?:[^/\s:'"`\n]+(?: [^/\s:'"`\n]+)*/|[^/\s:'"`\n]+)"#, r"[A-Za-z0-9_+=.-]{40,}"]
             .map(|pattern| Regex::new(pattern).expect("panic pattern compiles"))
     });
     let text = home.replace_all(message, |c: &Captures| if c[0].ends_with('/') { "<home>/" } else { "<home>" });

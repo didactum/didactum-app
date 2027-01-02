@@ -504,6 +504,7 @@ function Settings(props: {
   license: LicenseStatus | null;
   setLicense: (next: LicenseStatus) => void;
   invite: string | null;
+  onInviteTaken: () => void;
   tab: SettingsTab;
   onTab: (tab: SettingsTab) => void;
   onReplay: () => void;
@@ -617,7 +618,9 @@ function Settings(props: {
             </button>
           </>
         )}
-        {props.tab === 'licence' && PRODUCT.licenseEnabled && <License license={license} setLicense={props.setLicense} invite={props.invite} />}
+        {props.tab === 'licence' && PRODUCT.licenseEnabled && (
+          <License license={license} setLicense={props.setLicense} invite={props.invite} onInviteTaken={props.onInviteTaken} />
+        )}
         {props.tab === 'advanced' && (
           <>
             {mac && (
@@ -864,6 +867,7 @@ export function Workstation() {
             license={license}
             setLicense={setLicense}
             invite={invite}
+            onInviteTaken={() => setInvite(null)}
             tab={tab}
             onTab={setTab}
             onReplay={() => {
