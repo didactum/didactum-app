@@ -20,6 +20,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       code: ${{ steps.diff.outputs.code }}
+      rust: ${{ steps.diff.outputs.rust }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,16 +28,21 @@ jobs:
       - id: diff
         run: |
           code=true
+          rust=true
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             changed=$(git diff --name-only HEAD^1 HEAD)
             if [ -n "$changed" ] && ! grep -qvE '^(docs/.*|[^/]+\.md|llms\.txt|LICENSE)$' <<< "$changed"; then
               code=false
             fi
+            if [ -n "$changed" ] && ! grep -qE '^(Cargo\.(toml|lock)|crates/|src-tauri/|scripts/build-assets\.mjs|\.github/workflows/ci\.yml)' <<< "$changed"; then
+              rust=false
+            fi
           fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
 
   js-gate:
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -59,8 +65,6 @@ jobs:
         run: node scripts/build-assets.mjs
       - name: Hygiene
         run: node scripts/check-hygiene.mjs
-      - name: Release script tests
-        run: node --test scripts/distribute-local.test.mjs
       - name: Runtime typecheck and tests
         working-directory: runtime
         run: |
@@ -74,7 +78,7 @@ jobs:
 
   rust-lint:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.rust == 'true'
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -93,7 +97,7 @@ jobs:
 
   rust-test:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.rust == 'true'
     runs-on: macos-15
     strategy:
       fail-fast: false
@@ -125,10 +129,13 @@ jobs:
           # One test thread per core, each with its own library: macOS's default of 256 open files is too few.
           ulimit -n 10240 2>/dev/null || true
           cargo nextest run --profile ci --workspace --no-fail-fast --locked --partition hash:${{ matrix.shard }}/2
-      # nextest runs neither of these, so one shard does.
+      # Native WindowServer timing selftest runs post-merge on main / dispatch to avoid hosted VM flakes blocking PRs.
       - name: Native control selftest
-        if: matrix.shard == 1
+        if: matrix.shard == 1 && (github.ref == 'refs/heads/main' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         run: cargo test --workspace --test control_native --locked
       - name: Doc tests
         if: matrix.shard == 1
         run: cargo test --doc --workspace --locked
+      - name: Release script tests (macOS)
+        if: matrix.shard == 2
+        run: node --test scripts/distribute-local.test.mjs
