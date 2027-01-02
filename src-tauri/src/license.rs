@@ -118,7 +118,7 @@ fn decode(part: &str) -> Option<Vec<u8>> {
     URL_SAFE_NO_PAD.decode(part).ok()
 }
 
-fn is_tag(tag: &str, prefix: &str) -> bool {
+pub(crate) fn is_tag(tag: &str, prefix: &str) -> bool {
     let well_formed = tag
         .strip_suffix('1')
         .is_some_and(|name| (2..=6).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_uppercase()));

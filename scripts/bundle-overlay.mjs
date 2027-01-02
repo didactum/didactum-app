@@ -35,9 +35,10 @@ export function tauriOverlay({ brand, product }, conf, { icons, infoPlist }) {
   };
 }
 
-/** `<slug>://`, for the invite links of a brand that sells licences. */
+/** `<slug>://`, for the invite and activation links of a brand that sells licences. The empty
+ * list takes the tracked scheme away from one that does not. */
 function urlScheme({ brand, product }) {
-  if (!product.licenseEnabled) return '';
+  if (!product.licenseEnabled) return '\t<key>CFBundleURLTypes</key>\n\t<array/>\n';
   return `\t<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -58,6 +59,7 @@ export function infoPlistOverlay(config, tracked) {
   if (product.modes.includes('study')) {
     return branded(tracked, brand)
       .replace('_didactum-cast._tcp', castService(brand.slug))
+      .replace(/\t<key>CFBundleURLTypes<\/key>\n\t<array>[\s\S]*?\n\t<\/array>\n/, '')
       .replace(/<\/dict>\s*<\/plist>\s*$/, () => `${urlScheme(config)}</dict>\n</plist>\n`);
   }
   const usage = {

@@ -116,6 +116,7 @@ pub async fn dispatch_command(
         "hardware_bench" => product_commands::hardware_report(state).await,
         "hardware_tune" => product_commands::hardware_tune(state).await,
         "license_status" => product_commands::license_get(state).await,
+        "license_invite_pending" => Ok(crate::license_server::take_followed(state)),
         "license_activate" => {
             let key = req_str(&args, "key")?.to_string();
             product_commands::license_activate(state, key).await

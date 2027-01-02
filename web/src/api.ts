@@ -64,8 +64,9 @@ function toApiError(raw: unknown, fallback: string): ApiError {
 
 export async function call<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   if (isTauri()) {
-    // The reply comes as events: none may be sent before the page listens.
-    if (cmd === 'send_chat_message') await Promise.all(registering);
+    // The reply comes as events: none may be sent before the page listens. Nor may what a link came
+    // to be asked for before then, or it could fall between the two.
+    if (cmd === 'send_chat_message' || cmd === 'license_invite_pending') await Promise.all(registering);
     try {
       return await invoke<T>('didactum_invoke', { cmd, args });
     } catch (error) {

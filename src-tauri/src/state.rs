@@ -699,6 +699,8 @@ pub struct AppState {
     pub telemetry: Telemetry,
     /// The loopback address coding agents are pointed at; listens once one is connected.
     pub gateway: crate::gateway::Gateway,
+    /// What came of a clicked link, until the page takes it.
+    pub license_link: std::sync::Mutex<Option<Value>>,
     /// Held while a coding agent is connected, updated or restored.
     pub agents_lock: tokio::sync::Mutex<()>,
     pub bench: crate::hardware_bench::Bench,
@@ -1029,6 +1031,7 @@ impl AppState {
             hot_updates,
             updater,
             telemetry,
+            license_link: Default::default(),
             agents_lock: tokio::sync::Mutex::new(()),
             bench: crate::hardware_bench::Bench::default(),
             tasks: crate::tasks::Tasks::default(),

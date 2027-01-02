@@ -690,29 +690,35 @@ export function Workstation() {
   const chat = useChat(BRAND.DISPLAY, ready, seed);
   const events = useRef(chat);
   events.current = chat;
-  useEffect(
-    () =>
-      subscribeEvents({
-        tutorEvent: (raw) => void events.current.handleEvent(raw),
-        menu: ({ action }) => {
-          if (action !== 'new_chat') return;
-          setView('chat');
-          void events.current.select(null);
-        },
-        licenseInvite: ({ code, error }) => {
-          if (!PRODUCT.licenseEnabled) return;
-          setView('settings');
-          setTab('licence');
-          setInvite(code);
-          if (error) return notify(error, 'bad');
-          if (code) return;
-          notify(t('account.joined'));
-          void call<LicenseStatus>('license_status').then(setLicense, () => {});
-        },
-        reconnected: () => void events.current.resync(),
-      }),
-    [],
-  );
+  useEffect(() => {
+    // A clicked link can open the app, so what it came to is taken from the host, on its event and
+    // once the page is up.
+    const followed = () => {
+      if (!PRODUCT.licenseEnabled) return;
+      void call<{ code: string | null; error: string | null } | null>('license_invite_pending').then((link) => {
+        if (!link) return;
+        setView('settings');
+        setTab('licence');
+        setInvite(link.code);
+        if (link.error) return notify(link.error, 'bad');
+        if (link.code) return;
+        notify(t('account.joined'));
+        void call<LicenseStatus>('license_status').then(setLicense, () => {});
+      }, () => {});
+    };
+    const unsubscribe = subscribeEvents({
+      tutorEvent: (raw) => void events.current.handleEvent(raw),
+      menu: ({ action }) => {
+        if (action !== 'new_chat') return;
+        setView('chat');
+        void events.current.select(null);
+      },
+      licenseInvite: followed,
+      reconnected: () => void events.current.resync(),
+    });
+    followed();
+    return unsubscribe;
+  }, []);
   const running = turnActive(chat.turn);
   // Each reply is measured: the list knows this Mac's real speed after it.
   const wasRunning = useRef(false);

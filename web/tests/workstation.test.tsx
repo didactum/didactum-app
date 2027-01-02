@@ -402,6 +402,13 @@ it('Tasks shows the model with its speed beside the folder, and no list of files
   expect(head().querySelector('.throughput')!.textContent).toBe('104 tok/s');
 });
 
+it('a link that opened the app is still there once the page is up', async () => {
+  answers.license_invite_pending = () => ({ code: 'ACME1.abc.def', error: null });
+  await open();
+  expect(root.querySelector<HTMLInputElement>('input[aria-label="Licence key"]')!.value).toBe('ACME1.abc.def');
+  expect(call.mock.calls.some(([cmd]) => cmd === 'license_activate')).toBe(false);
+});
+
 it('a build without licences opens no page for an invite', async () => {
   licensed.on = false;
   await open();
@@ -487,6 +494,7 @@ describe('Settings', () => {
   it('shows a team, seat progress bar, and leaves an invite for the person to take up', async () => {
     answers.license_status = answers.license_refresh = () => held({ org: { name: 'Ada & Co', seatsUsed: 4, seatLimit: 10 } });
     await open();
+    answers.license_invite_pending = () => ({ code: 'join-me', error: null });
     await tell('licenseInvite', { code: 'join-me', error: null });
     expect(root.querySelector('.account')!.textContent).toMatch(/Ada & Co.*4 \/ 10 seats/);
     const seatBar = root.querySelector('.account-team [role="progressbar"]')!;

@@ -8,6 +8,7 @@
 //!
 //! Crash and error reports (a Rust panic, an engine crash, a frontend error) carry a short summary
 //! and at most 30 log lines, each passed through [`scrub_diagnostic_line`] before it is stored.
+//! A panic's report has no log lines, and no message that was put together while running.
 //! They wait in the `telemetry_diagnostics` ring under the same consent rules, so a panic written
 //! while the process dies ships on the next online launch.
 
@@ -1456,16 +1457,23 @@ impl Telemetry {
         true
     }
 
-    /// Write a panic's report from a helper thread and wait at most [`PANIC_WRITE_TIMEOUT`]: the
-    /// panicking thread may hold the database lock, and a crash must never become a hang.
-    fn persist_panic(&self, summary: String, log_lines: Vec<String>) {
+    /// Queue a `rust_panic` report: `location` is `file.rs:line`, and `summary` is scrubbed and cut.
+    /// No log lines go with it. It is written from a helper thread, waited for at most
+    /// [`PANIC_WRITE_TIMEOUT`]: the panicking thread may hold the database lock, and a crash must
+    /// never become a hang.
+    pub fn record_app_panic_report(&self, location: Option<&str>, summary: &str) {
+        let message = scrub_panic_message(summary);
+        let summary = match location {
+            Some(at) => format!("panicked at {at}: {message}"),
+            None => format!("panicked: {message}"),
+        };
         let telemetry = self.clone();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("didactum-panic-report".into())
             .spawn(move || {
                 let uptime_s = telemetry.started.elapsed().as_secs();
-                if telemetry.record_diagnostic("rust_panic", "rust_panic", &summary, &log_lines, Some(uptime_s)) {
+                if telemetry.record_diagnostic("rust_panic", "rust_panic", &summary, &[], Some(uptime_s)) {
                     let mut extra = Map::new();
                     extra.insert("uptime_s".into(), uptime_s.into());
                     telemetry.record_error("rust_panic", extra);
@@ -1541,33 +1549,56 @@ fn combine(events: FlushOutcome, diagnostics: FlushOutcome) -> FlushOutcome {
     }
 }
 
-/// `panicked at src/x.rs:12:5: message`, from a panic's location and payload.
-fn panic_summary(info: &std::panic::PanicHookInfo<'_>) -> String {
-    let payload = info.payload();
-    let message = payload
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "non-string panic payload".into());
-    match info.location() {
-        Some(at) => format!("panicked at {}:{}:{}: {message}", at.file(), at.line(), at.column()),
-        None => format!("panicked: {message}"),
-    }
+/// [`scrub_diagnostic_line`], and for a panic also: a home folder is `<home>`, even one whose name
+/// has spaces, and any long unbroken run, such as a key or an encoded payload, is gone.
+fn scrub_panic_message(message: &str) -> String {
+    static HOME_AND_BLOB: OnceLock<[Regex; 2]> = OnceLock::new();
+    let [home, blob] = HOME_AND_BLOB.get_or_init(|| {
+        [r#"/(?:Users|home)/(?:[^/:'"`\n]+/|[^/\s:'"`]+)"#, r"[A-Za-z0-9_+=.-]{40,}"]
+            .map(|pattern| Regex::new(pattern).expect("panic pattern compiles"))
+    });
+    let text = home.replace_all(message, |c: &Captures| if c[0].ends_with('/') { "<home>/" } else { "<home>" });
+    scrub_diagnostic_line(&blob.replace_all(&text, "[REDACTED]"))
 }
 
-/// Record every Rust panic as a `rust_panic` report (location, scrubbed message and the newest
-/// engine log lines) in SQLite before the process dies, so it ships on the next online launch;
-/// then hand over to the hook that was installed before.
-pub fn install_panic_hook(telemetry: Telemetry, local_engine_log: Option<Arc<local_engine::LogRing>>) {
+/// What a panic may say of itself. A literal is part of the source. A message put together while
+/// running can hold anything, a chat or a file's name included, so of those only the standard
+/// library's own, which carry numbers alone, are kept.
+fn panic_message(payload: &dyn std::any::Any) -> String {
+    if let Some(literal) = payload.downcast_ref::<&'static str>() {
+        return (*literal).to_string();
+    }
+    static NUMBERS_ONLY: OnceLock<Regex> = OnceLock::new();
+    let numbers_only = NUMBERS_ONLY.get_or_init(|| {
+        Regex::new(concat!(
+            r"^(?:index out of bounds: the len is \d+ but the index is \d+",
+            r"|range (?:start|end) index \d+ out of range for slice of length \d+",
+            r"|slice index starts at \d+ but ends at \d+",
+            r"|called `Result::unwrap\(\)` on an `Err` value)",
+        ))
+        .expect("panic shape compiles")
+    });
+    payload
+        .downcast_ref::<String>()
+        .and_then(|text| numbers_only.find(text))
+        .map_or("message withheld", |found| found.as_str())
+        .to_string()
+}
+
+/// Record every Rust panic as a `rust_panic` report (`file.rs:line` and [`panic_message`]) in
+/// SQLite before the process dies, so it ships on the next online launch; then hand over to the
+/// hook that was installed before.
+pub fn install_panic_hook(telemetry: Telemetry) {
     let previous = std::panic::take_hook();
     let busy = AtomicBool::new(false);
     std::panic::set_hook(Box::new(move |info| {
         // A panic while reporting a panic only chains.
         if !busy.swap(true, Ordering::SeqCst) {
-            let thread = std::thread::current();
-            let mut lines = vec![format!("thread: {}", thread.name().unwrap_or("unnamed"))];
-            lines.extend(local_engine_log.as_ref().map(|ring| ring.try_snapshot()).unwrap_or_default());
-            telemetry.persist_panic(panic_summary(info), lines);
+            let location = info.location().map(|at| {
+                let file = at.file().rsplit(['/', '\\']).next().unwrap_or_default();
+                format!("{file}:{}", at.line())
+            });
+            telemetry.record_app_panic_report(location.as_deref(), &panic_message(info.payload()));
             busy.store(false, Ordering::SeqCst);
         }
         previous(info);
@@ -2174,13 +2205,52 @@ mod tests {
         assert!(telemetry.take_frontend_slot(Instant::now() + Duration::from_secs(61)));
     }
 
+    #[test]
+    fn a_panic_report_holds_no_home_folder_key_or_payload() {
+        let fake = Fake::answering(204, None);
+        let telemetry = setup(true, false, &fake);
+        let signed = format!("ACME1.{}.{}", "a1".repeat(30), "b2".repeat(30));
+        let spaced = home("Gail Example");
+        let token = format!("{}_{}", "sk-live", "A1b2C3d4E5f6");
+        let summary = format!("open {spaced}/essay.txt and {}: {token} {signed} gail@example.com {}", home("finn"), "word ".repeat(100));
+        telemetry.record_app_panic_report(Some("state.rs:12"), &summary);
+
+        let reports = report_rows(&telemetry);
+        let sent = reports[0]["summary"].as_str().unwrap();
+        assert!(
+            sent.starts_with("panicked at state.rs:12: open <home>/essay.txt and <home>: [REDACTED] [REDACTED] <redacted-email> word"),
+            "{sent}"
+        );
+        assert!(sent.chars().count() <= 256);
+        assert_eq!(reports[0]["log_lines"], json!([]));
+
+        // Without consent, nothing is kept.
+        let off = setup(false, false, &fake);
+        off.record_app_panic_report(None, "boom");
+        assert_eq!(off.db.diagnostics_len().unwrap(), 0);
+    }
+
+    #[test]
+    fn only_a_literal_or_numbers_are_said_of_a_panic() {
+        let said = |text: &str| panic_message(&text.to_string());
+        assert_eq!(panic_message(&"the deck is empty"), "the deck is empty");
+        for kept in ["index out of bounds: the len is 3 but the index is 7", "range end index 9 out of range for slice of length 4"] {
+            assert_eq!(said(kept), kept);
+        }
+        assert_eq!(said("called `Result::unwrap()` on an `Err` value: Custom(\"my essay\")"), "called `Result::unwrap()` on an `Err` value");
+        for private in [
+            "no chat called Tax return",
+            "byte index 1 is not a char boundary; it is inside 'é' (bytes 0..2) of `élan, my essay`",
+        ] {
+            assert_eq!(said(private), "message withheld");
+        }
+    }
+
     #[tokio::test]
     async fn a_panic_is_written_before_the_thread_dies_and_ships_on_the_next_launch() {
         let fake = Fake::answering(204, None);
         let telemetry = setup(true, false, &fake);
-        let ring = Arc::new(local_engine::LogRing::new());
-        ring.push("engine: model loaded");
-        install_panic_hook(telemetry.clone(), Some(ring));
+        install_panic_hook(telemetry.clone());
 
         let secret = home("gail");
         let joined = std::thread::Builder::new()
@@ -2189,17 +2259,18 @@ mod tests {
             .unwrap()
             .join();
         assert!(joined.is_err());
+        assert!(std::thread::spawn(|| panic!("the lesson worker gave up")).join().is_err());
 
-        // The hook is process-wide: pick this panic out of any another test raised.
-        let report = report_rows(&telemetry)
-            .into_iter()
-            .find(|r| r["summary"].as_str().is_some_and(|s| s.contains("notes.md")))
-            .expect("the panic was persisted");
-        assert_eq!((report["kind"].as_str(), report["category"].as_str()), (Some("rust_panic"), Some("rust_panic")));
-        let summary = report["summary"].as_str().unwrap();
-        assert!(summary.starts_with("panicked at ") && summary.contains("telemetry.rs:"), "{summary}");
-        assert!(summary.ends_with("could not open /Users/<redacted>/notes.md"), "{summary}");
-        assert_eq!(report["log_lines"], json!(["thread: lesson-worker", "engine: model loaded"]));
+        // The hook is process-wide: other tests' panics may be queued beside these.
+        let reports = report_rows(&telemetry);
+        let summaries: Vec<&str> = reports.iter().filter_map(|r| r["summary"].as_str()).collect();
+        let literal = summaries
+            .iter()
+            .find(|s| s.ends_with(": the lesson worker gave up"))
+            .unwrap_or_else(|| panic!("the panic was persisted: {summaries:?}"));
+        assert!(literal.starts_with("panicked at telemetry.rs:"), "{literal}");
+        assert!(summaries.iter().any(|s| s.starts_with("panicked at telemetry.rs:") && s.ends_with(": message withheld")));
+        assert!(!summaries.iter().any(|s| s.contains("notes.md") || s.contains("gail")), "{summaries:?}");
 
         // The next launch: a fresh recorder over the same database ships it.
         let next = Telemetry::with_transport(telemetry.db.clone(), telemetry.endpoint.clone(), fake.clone());
