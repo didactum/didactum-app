@@ -4,7 +4,7 @@
 //! back is checked exactly as one that is typed in, and kept only if it is worth as much. Only the
 //! short key an account shows needs the server, which gives the signed one for it.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use local_engine::remote::refusal;
@@ -95,29 +95,88 @@ fn is_code(text: &str) -> bool {
     (6..=2_048).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~+/=".contains(&b))
 }
 
-/// The code of `<slug>://enroll?token=<code>`.
-pub fn invite(url: &tauri::Url) -> Option<String> {
-    let ours = url.scheme() == protocol::brand::SLUG && (url.host_str() == Some("enroll") || url.path().trim_matches('/') == "enroll");
-    let (_, code) = url.query_pairs().find(|(name, _)| ours && name == "token")?;
-    Some(code.into_owned()).filter(|code| is_code(code))
+/// A signed key (`<tag>.<payload>.<signature>`) or the short one an account shows. Whether it
+/// opens anything is for activation to say.
+fn is_key(text: &str) -> bool {
+    let part = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b));
+    match text.split('.').collect::<Vec<_>>()[..] {
+        [short] => (8..=64).contains(&short.len()) && short.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        [tag, payload, signature] => text.len() <= 2_048 && license::is_tag(tag, "") && part(payload) && part(signature),
+        _ => false,
+    }
 }
 
-/// A link that was clicked. Any page can hold one, so it never takes the place of a licence that
-/// is already here: that code is shown for the person to take or leave.
-pub async fn follow_invite(state: &Arc<AppState>, code: String) {
+/// What a clicked `<slug>://` link carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Link {
+    /// `<slug>://enroll?token=<code>`: a place in a team.
+    Enroll(String),
+    /// `<slug>://activate?key=<key>`: a key just bought.
+    Activate(String),
+}
+
+pub fn link(url: &tauri::Url) -> Option<Link> {
+    if url.scheme() != protocol::brand::SLUG || !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
+        return None;
+    }
+    // `slug://activate?…`, or `slug:///activate?…`: nothing else before the query.
+    let action = match url.host_str().filter(|host| !host.is_empty()) {
+        Some(host) if url.path().trim_matches('/').is_empty() => host,
+        Some(_) => return None,
+        None => url.path().trim_matches('/'),
+    };
+    let value = |wanted: &str| url.query_pairs().find(|(name, _)| name == wanted).map(|(_, value)| value.into_owned());
+    match action {
+        "enroll" => value("token").filter(|code| is_code(code)).map(Link::Enroll),
+        "activate" => value("key").filter(|key| is_key(key)).map(Link::Activate),
+        _ => None,
+    }
+}
+
+/// The code of an invite link.
+fn invite(url: &tauri::Url) -> Option<String> {
+    match link(url)? {
+        Link::Enroll(code) => Some(code),
+        Link::Activate(_) => None,
+    }
+}
+
+/// A link that was clicked. What came of it is kept until the page takes it, as a link can open
+/// the app before the page listens.
+pub async fn follow(state: &Arc<AppState>, link: Link) {
     if !Gate::BUILD.enabled {
         return;
     }
-    let db = state.machine_db.clone();
-    let held = tokio::task::spawn_blocking(move || license::stored(&db)).await;
-    let event = match held {
-        Ok(Ok(None)) => match join(BUILD, &state.machine_db, &code).await {
-            Ok(()) => AppEvent::LicenseInvite { code: None, error: None },
-            Err(error) => AppEvent::LicenseInvite { code: Some(code), error: Some(error.message) },
-        },
-        _ => AppEvent::LicenseInvite { code: Some(code), error: None },
+    let (code, error) = follow_with(BUILD, &state.machine_db, link).await;
+    *state.license_link.lock().unwrap_or_else(PoisonError::into_inner) = Some(json!({ "code": code, "error": error }));
+    state.emit(AppEvent::LicenseInvite { code, error });
+}
+
+/// What came of the last link, once.
+pub fn take_followed(state: &AppState) -> Value {
+    state.license_link.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or(Value::Null)
+}
+
+/// Any page can hold a link, so one never takes the place of a licence that is already here. The
+/// answer is what the person is shown: a code or key that waits for their yes, and what went wrong.
+async fn follow_with(publisher: Publisher<'static>, db: &db::DidactumDb, link: Link) -> (Option<String>, Option<String>) {
+    // One at a time: two links opened together must not both find no licence.
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _held = ONE_AT_A_TIME.lock().await;
+    let reading = db.clone();
+    let held = tokio::task::spawn_blocking(move || license::stored(&reading)).await;
+    let (Link::Enroll(carried) | Link::Activate(carried)) = &link;
+    if !matches!(held, Ok(Ok(None))) {
+        return (Some(carried.clone()), None);
+    }
+    let taken = match &link {
+        Link::Enroll(code) => join(publisher, db, code).await,
+        Link::Activate(key) => take(publisher, db, key).await,
     };
-    state.emit(event);
+    match taken {
+        Ok(()) => (None, None),
+        Err(error) => (Some(carried.clone()), Some(error.message)),
+    }
 }
 
 /// Take a seat in a team, and keep the licence that comes with it.
@@ -574,14 +633,66 @@ mod tests {
     }
 
     #[test]
-    fn only_this_apps_own_enroll_link_carries_an_invite() {
+    fn only_this_apps_own_links_carry_an_invite_or_a_key() {
         let slug = protocol::brand::SLUG;
-        let code = |url: &str| invite(&tauri::Url::parse(url).unwrap());
-        assert_eq!(code(&format!("{slug}://enroll?token=inv_7Q2M-K4XR")).as_deref(), Some("inv_7Q2M-K4XR"));
-        assert_eq!(code(&format!("{slug}:///enroll/?a=b&token=a.b_c-d")).as_deref(), Some("a.b_c-d"));
-        for other in ["other://enroll?token=abcdefgh", "{slug}://open?token=abcdefgh", "{slug}://enroll?token=", "{slug}://enroll?token=a%0Ab%20cdefg", "{slug}://enroll"] {
-            assert_eq!(code(&other.replace("{slug}", slug)), None, "{other}");
+        let read = |url: &str| link(&tauri::Url::parse(&url.replace("{slug}", slug)).unwrap());
+        let enroll = |code: &str| Some(Link::Enroll(code.into()));
+        let activate = |key: &str| Some(Link::Activate(key.into()));
+        assert_eq!(read("{slug}://enroll?token=abc123"), enroll("abc123"));
+        assert_eq!(read("{slug}:///enroll/?a=b&token=a.b_c-d"), enroll("a.b_c-d"));
+        assert_eq!(read("{slug}://activate?key=ACME1.abc.def"), activate("ACME1.abc.def"));
+        assert_eq!(read("{slug}://activate?key=AC-7Q2M-K4XR-91TD"), activate("AC-7Q2M-K4XR-91TD"));
+        let oversized = format!("{{slug}}://activate?key=ACME1.{}.def", "a".repeat(2_048));
+        let long_short = format!("{{slug}}://activate?key={}", "a".repeat(65));
+        for other in [
+            "other://activate?key=ACME1.abc.def",
+            "{slug}://open?key=ACME1.abc.def",
+            "{slug}://open/activate?key=ACME1.abc.def",
+            "{slug}://activate/more?key=ACME1.abc.def",
+            "{slug}://activate?token=ACME1.abc.def",
+            "{slug}://enroll?key=ACME1.abc.def",
+            "{slug}://enroll?token=",
+            "{slug}://enroll?token=a%0Ab%20cdefg",
+            "{slug}://activate",
+            "{slug}://activate?key=",
+            "{slug}://activate?key=short",
+            "{slug}://activate?key=ACME1.abc",
+            "{slug}://activate?key=ACME1..def",
+            "{slug}://activate?key=acme1.abc.def",
+            "{slug}://activate?key=ACME1.abc.def%0A",
+            "{slug}://activate?key=ACME1.ab%20c.def",
+            "{slug}://activate?key=ACME-7Q2M%00K4XR",
+            &oversized,
+            &long_short,
+        ] {
+            assert_eq!(read(other), None, "{other}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_link_activates_a_bare_mac_and_never_replaces_a_licence() {
+        let (pair, gate) = publisher();
+        let signed = |plan: &str| key(&pair, &format!(r#"{{"plan":"{plan}"}}"#));
+        let (mine, theirs) = (signed("pro"), signed("team"));
+        // No server to ask: the signature alone decides.
+        let build = Publisher { api_base: "", gate };
+        let db = db::DidactumDb::open_in_memory().unwrap();
+
+        let (code, error) = follow_with(build, &db, Link::Activate("ACME1.abc.def".into())).await;
+        assert!(code.as_deref() == Some("ACME1.abc.def") && error.is_some(), "a forged key is shown, not kept");
+        assert_eq!(license::stored(&db).unwrap(), None);
+
+        // Two at once: the first is taken, the second waits for a yes.
+        let both = tokio::join!(
+            follow_with(build, &db, Link::Activate(mine.clone())),
+            follow_with(build, &db, Link::Activate(theirs.clone())),
+        );
+        assert_eq!(both, ((None, None), (Some(theirs.clone()), None)));
+        for link in [Link::Activate(theirs.clone()), Link::Enroll("inv-7Q2M-K4XR".into())] {
+            let (Link::Enroll(carried) | Link::Activate(carried)) = link.clone();
+            assert_eq!(follow_with(build, &db, link).await, (Some(carried), None));
+        }
+        assert_eq!(license::stored(&db).unwrap(), Some(mine));
     }
 
     #[tokio::test]

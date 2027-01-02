@@ -140,8 +140,10 @@ export function License(props: {
   setLicense: (next: LicenseStatus) => void;
   /** From an invite link, for the person to take up. */
   invite?: string | null;
+  /** Called once `invite` has been copied into the input so it is not re-shown on remount. */
+  onInviteTaken?: () => void;
 }) {
-  const { license, setLicense, invite } = props;
+  const { license, setLicense, invite, onInviteTaken } = props;
   const [key, setKey] = useState(invite ?? '');
   /** Set while asking for a lost key: the address to send it to. */
   const [email, setEmail] = useState<string | null>(null);
@@ -149,7 +151,8 @@ export function License(props: {
     if (!invite) return;
     setEmail(null);
     setKey(invite);
-  }, [invite]);
+    onInviteTaken?.();
+  }, [invite, onInviteTaken]);
   const held = Boolean(license?.plan);
   useEffect(() => {
     // Without a connection, what was last heard stays.

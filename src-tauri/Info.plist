@@ -21,6 +21,17 @@
 	</array>
 	<key>CFBundleAllowMixedLocalizations</key>
 	<true/>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>org.didactum.desktop</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>didactum</string>
+			</array>
+		</dict>
+	</array>
 	<key>MetalCaptureEnabled</key>
 	<false/>
 	<key>NSSpeechRecognitionUsageDescription</key>

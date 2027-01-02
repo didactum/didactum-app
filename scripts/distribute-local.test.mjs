@@ -137,7 +137,7 @@ test('only a brand that sells licences opens its own links', () => {
     return plist.CFBundleURLTypes?.flatMap((type) => type.CFBundleURLSchemes);
   };
   for (const modes of [['study', 'chat'], ['chat', 'tasks']]) {
-    assert.equal(schemes({ modes, licenseEnabled: false }), undefined);
+    assert.deepEqual(schemes({ modes, licenseEnabled: false }), []);
     assert.deepEqual(schemes({ modes, licenseEnabled: true }), ['acme']);
   }
 });

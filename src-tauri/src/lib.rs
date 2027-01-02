@@ -556,6 +556,10 @@ async fn finish_desktop_setup(
         drain_pending_service_captures(&app_handle, &state);
     }
 
+    // Subscribe before resolving the state gate so cold-launch RunEvent::Opened links cannot
+    // broadcast into zero receivers while startup tasks run.
+    let mut rx = state.event_tx.subscribe();
+
     app_handle.manage(Arc::clone(&state));
     gate.resolve(Ok(Arc::clone(&state)));
 
@@ -571,7 +575,7 @@ async fn finish_desktop_setup(
         spawn_ocr_warmup(Arc::clone(&state), Arc::clone(&shut_down));
     }
     // From here on a Rust panic is written to machine.db before the process dies.
-    telemetry::install_panic_hook(state.telemetry.clone(), Some(state.local_engine.log_ring()));
+    telemetry::install_panic_hook(state.telemetry.clone());
 
     // The Dock badge follows the due count: on every library, profile or language change, and
     // when the next card falls due.
@@ -590,7 +594,6 @@ async fn finish_desktop_setup(
     }
 
     // Bridge all backend AppEvents to Tauri window listeners.
-    let mut rx = state.event_tx.subscribe();
     let bridge_handle = app_handle.clone();
     let bridge_dock = dock.map(|dock| (dock, Arc::clone(&state)));
     tauri::async_runtime::spawn(async move {
@@ -894,12 +897,12 @@ pub fn run() {
         // "Open with Didactum" and files dropped on the Dock icon join the AirDrop queue.
         #[cfg(target_os = "macos")]
         RunEvent::Opened { urls } => {
-            if let Some(invite) = urls.iter().find_map(license_server::invite) {
+            if let Some(link) = urls.iter().find_map(license_server::link) {
                 focus_main_window(app_handle);
                 let handle = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
                     if let Some(state) = app_state(&handle).await {
-                        license_server::follow_invite(&state, invite).await;
+                        license_server::follow(&state, link).await;
                     }
                 });
             }
